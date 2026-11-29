@@ -92,7 +92,7 @@ jobs:
           incremental: 'false'
           resolve_outdated: 'false'
           upload_artifacts: 'true'
-          ocr_version: 'v1.13.13'
+          ocr_version: '1.13.13'
           pr_number: ${{ github.event.issue.number }}
           base_ref: ${{ steps.pr.outputs.base_ref }}
           head_sha: ${{ steps.pr.outputs.head_sha }}
