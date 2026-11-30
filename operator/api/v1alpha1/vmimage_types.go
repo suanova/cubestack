@@ -26,7 +26,9 @@ import (
 // VMImageSpec describes one guest OS image in the platform catalogue. The
 // catalogue is cluster-scoped and maintained by administrators; an environment
 // references an entry by name and cannot name any other source.
-// +kubebuilder:validation:XValidation:rule="(has(self.source.registry) && size(self.source.registry) > 0 && !has(self.source.pvc)) || (!has(self.source.registry) && has(self.source.pvc))",message="exactly one of source.registry and source.pvc is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.source.registry) && size(self.source.registry) > 0 && !has(self.source.pvc) && !has(self.source.s3)) || (!has(self.source.registry) && has(self.source.pvc) && !has(self.source.s3)) || (!has(self.source.registry) && !has(self.source.pvc) && has(self.source.s3))",message="exactly one of source.registry, source.pvc and source.s3 is required"
+// +kubebuilder:validation:XValidation:rule="quantity(string(self.minSystemDisk)).isGreaterThan(quantity('0'))",message="minSystemDisk must be a positive quantity"
+// +kubebuilder:validation:XValidation:rule="self.source == oldSelf.source && quantity(string(self.minSystemDisk)).compareTo(quantity(string(oldSelf.minSystemDisk))) == 0",message="source and minSystemDisk cannot be changed; publish a new image instead"
 type VMImageSpec struct {
 	// DisplayName is the human-readable name.
 	DisplayName string `json:"displayName"`
@@ -40,14 +42,17 @@ type VMImageSpec struct {
 	// Architecture is the guest architecture, e.g. amd64.
 	Architecture string `json:"architecture"`
 
-	// MinSystemDisk is the smallest system disk this image can run on.
+	// MinSystemDisk is the smallest system disk this image can run on. It cannot
+	// be changed once the entry exists.
 	MinSystemDisk resource.Quantity `json:"minSystemDisk"`
 
 	// GuestAgent is whether the image already runs the guest agent.
 	GuestAgent bool `json:"guestAgent"`
 
 	// Source is where the disk comes from: a registry artifact (a container
-	// image holding a disk file) or an already-imported PVC.
+	// image holding a disk file), an S3-compatible bucket, or an
+	// already-imported PVC. Publishing a different disk means a new entry:
+	// this cannot be changed once the entry exists.
 	Source VMImageSource `json:"source"`
 
 	// Deprecated refuses new environments; existing ones are unaffected.
@@ -55,7 +60,7 @@ type VMImageSpec struct {
 	Deprecated bool `json:"deprecated,omitempty"`
 }
 
-// VMImageSource is the origin of an image's disk. Exactly one of the two
+// VMImageSource is the origin of an image's disk. Exactly one of the three
 // fields is set.
 type VMImageSource struct {
 	// Registry is a container image holding the disk.
@@ -67,6 +72,28 @@ type VMImageSource struct {
 	// +kubebuilder:validation:XValidation:rule="size(self.name) > 0",message="the claim name must be set"
 	// +optional
 	PVC *corev1.LocalObjectReference `json:"pvc,omitempty"`
+
+	// S3 is an object in an S3-compatible bucket, typically an in-cluster
+	// MinIO holding the offline image set.
+	// +optional
+	S3 *VMImageS3Source `json:"s3,omitempty"`
+}
+
+// VMImageS3Source is a disk stored as a single object in an S3-compatible
+// bucket.
+type VMImageS3Source struct {
+	// URL is the object's address. It is the HTTP(S) endpoint form, e.g.
+	// http://minio.cubestack-system:9000/images/ubuntu-22.04.qcow2 — an s3://
+	// URI does not name an endpoint the importer can reach.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern="^https?://"
+	URL string `json:"url"`
+
+	// CredentialsRef optionally names the Secret in the platform namespace
+	// holding the accessKeyId and secretKey the importer authenticates with.
+	// Absent means anonymous reads.
+	// +optional
+	CredentialsRef *S3CredentialsRef `json:"credentialsRef,omitempty"`
 }
 
 // VMImageStatus reports whether the golden disk itself is usable. An
