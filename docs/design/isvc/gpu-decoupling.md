@@ -364,6 +364,29 @@ overrides: {prefillReplicas: 2, decodeReplicas: 3}
 
 结论：**改数量在 API 层已经好改；能否真正跑 2P3D 取决于 router 的多端点能力**，应作为独立验收场景，不要默认今天就能扩。
 
+### 6.2 sgl-router 能力与 CR 的对应关系（后续）
+
+sgl-router（`sgl-project/sglang` 的 `sgl-router`）的部署模型与我们的 role 结构对得上：router 是一个 Deployment role，prefill/decode 的角色 Service 就是它的 worker 池。逐项对照：
+
+| sgl-router 能力 | CR 现状 | 结论 |
+| --- | --- | --- |
+| 静态 worker（`--worker-urls`，或旧的 `--prefill/--decode`） | command/args/env + 角色 Service | 今天可用；现有 bundle 的 1P1D router 已验证 |
+| K8s EndpointSlice 发现（`--service-discovery` + `--prefill-selector` / `--decode-selector`） | 角色 Service 带 `ai.cubestack.io/inference-service` / `ai.cubestack.io/role` 标签，EndpointSlice 继承 Service 标签 | **缺 ServiceAccount**：需给 PodTemplate 增加 `serviceAccountName`，并由平台预置 SA + Role（`get/list/watch endpointslices`） |
+| 长度分桶（`--bucket-config`，组内 `worker_services: namespace/name`） | bucket JSON 作为 asset CM 挂载；`worker_services` 可用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染 | **不需要 CRD 改动**；profile 加一个 `router-buckets` 槽位即可 |
+| Peer bootstrap（`--kv-peer-selector`，需要 `POD_NAME/POD_NAMESPACE/POD_IP`） | Env 支持 `fieldRef`；router Service 的 EndpointSlice 存在；Deployment 滚动固定 `maxUnavailable: 1` | env/Service 够用；`maxUnavailable: 0`（先起新副本预热）需要 per-role 滚动策略 |
+| 健康 / 指标 | httpGet probe、ServiceMonitor、命名端口 | 支持 |
+| 多端口 / gRPC | 多容器端口 + 多 Service 端口 | 支持 |
+| 路由策略、admission、affinity、KV signals | 全部是 flag / env / 文件 | 支持（由 profile env 与 asset 提供） |
+
+需要补的两处（与 §6.1 的 PD 多副本一起做，不在本次范围）：
+
+1. `PodTemplate.serviceAccountName`（可选）。SA + Role/RoleBinding 可以沿用 DevEnvironment activity-agent 的模式由 operator 按 ISVC 创建，或由 installer 在目标 namespace 预置；两种都需要单独设计 RBAC 归属。
+2. per-role Deployment 滚动策略（至少 `maxSurge` / `maxUnavailable`），peer bootstrap 要求 `maxUnavailable: 0`。
+
+注意 CLI 版本差异：当前 bundle 的 router 是镜像里内置的旧 `sglang_router`（`--pd-disaggregation --prefill <url> <bootstrap> --decode <url>`）；上游 `sgl-router` main 已改为 `--service-discovery` + selector（不再接受 `--pd-disaggregation`）。CR 只传命令与参数，不关心具体 flag；但目录的"构建"必须绑定镜像与 entrypoint，两者版本要对上。
+
+结论：**bucket 的表达不需要动 API，真正的前置是多端点发现（§6.1）与 SA/RBAC（本节）**。
+
 ## 7. 方案取舍记录（备选方案）
 
 已定：profile 定位为模型族（D8），族内参数放 profile env，族内可变项用 `{{ model.* }}`；不新增 ModelVersion 字段，也不使用命名推导。跨族共享的是 entrypoint launcher。
