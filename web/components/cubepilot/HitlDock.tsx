@@ -207,10 +207,7 @@ export function ApprovalCard({
           {/* Visible, not a tooltip: it has to be reachable by keyboard, touch
               and screen readers, which a hover-only hint is not. */}
           <Box sx={{ flexBasis: "100%", fontSize: 11.5, color: "text.secondary", mt: "2px" }}>
-            {t("cubepilot.chat.approvalHintThisCard")}
-          </Box>
-          <Box sx={{ flexBasis: "100%", fontSize: 11.5, color: "text.secondary" }}>
-            {t("cubepilot.chat.approvalHintTurn")}
+            {t("cubepilot.chat.approvalScopeHint")}
           </Box>
         </Box>
       ) : null}

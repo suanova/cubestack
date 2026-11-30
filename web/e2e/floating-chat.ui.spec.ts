@@ -444,8 +444,9 @@ test.describe("global floating AI chat", () => {
     await expect(panel).toContainText("写操作待审批");
 
     // The scope hint is visible text, not a hover-only tooltip.
-    await expect(panel.getByText("批准、拒绝只处理这一条")).toBeVisible();
-    await expect(panel.getByText("本轮后续免审批只覆盖本次点击后本轮新出现的命令")).toBeVisible();
+    await expect(
+      panel.getByText("批准/拒绝仅此条；始终允许会记住此命令；本轮免审批仅限后续，已待审批仍需处理。"),
+    ).toBeVisible();
 
     await panel.locator('[data-od-id="approval-allow-turn"]').click();
     await expect(panel).toContainText("已批准");
@@ -472,8 +473,9 @@ test.describe("global floating AI chat", () => {
     await expect(panel).toContainText("写操作待审批");
 
     // The scope hint is visible text, not a hover-only tooltip.
-    await expect(panel.getByText("批准、拒绝只处理这一条")).toBeVisible();
-    await expect(panel.getByText("本轮后续免审批只覆盖本次点击后本轮新出现的命令")).toBeVisible();
+    await expect(
+      panel.getByText("批准/拒绝仅此条；始终允许会记住此命令；本轮免审批仅限后续，已待审批仍需处理。"),
+    ).toBeVisible();
 
     await panel.locator('[data-od-id="approval-allow-turn"]').click();
     // Approved once, but the turn could not be covered: the toast says so and
