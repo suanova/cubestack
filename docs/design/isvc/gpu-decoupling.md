@@ -49,7 +49,7 @@ spec:
 
 | 对象 | 携带什么 |
 | --- | --- |
-| ModelVersion | 模型产物（storage/architecture/quantization）；可选的引擎启动 hints（见 §7） |
+| ModelVersion | 模型产物（storage/architecture/quantization） |
 | InferenceRuntimeProfile | `engine.name`、roles 拓扑、probe、common overrides、asset 槽位（无 source） |
 | InferenceService | `modelRef`、`profileRef`、`gpuTypes`（role → 卡型）、overrides |
 | GPU 目录（平台 ConfigMap） | GPU 类型 pattern → vendor、引擎构建（镜像 + entrypoint CM 槽位映射） |
@@ -299,7 +299,7 @@ data:
 
 ### 5.3 模板哈希与滚动
 
-- 解析出的镜像、entrypoint CM 名与内容、hints 注入结果都进入 pod template hash / asset hash：目录变更 → 渲染结果变化 → 下一次 reconcile 滚动。
+- 解析出的镜像、entrypoint CM 名与内容都进入 pod template hash / asset hash：目录变更 → 渲染结果变化 → 下一次 reconcile 滚动。
 - `status.assets[].source` 记录实际使用的 entrypoint CM 名。
 
 ### 5.4 校验时机
