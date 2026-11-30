@@ -17,7 +17,7 @@ spec:
   gpuTypes:
     prefill: MXC550
     decode: MXC550
-  overrides: {prefillReplicas: 2, decodeReplicas: 1, rdmaDevices: mlx5_1}
+  overrides: {prefillReplicas: 1, decodeReplicas: 1, rdmaDevices: mlx5_1}
 ```
 
 4. **新 GPU 类型只改目录**：新增卡型、更新引擎镜像/entrypoint 不需要改任何模型或 profile。
@@ -136,6 +136,8 @@ type RoleStatus struct {
 | `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线但没有 `default` |
 | `EntrypointNotFound` | 引擎构建缺少 profile 声明的 asset 槽位 |
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
+| `EntrypointBuildMismatch` | role 的显式 image 与目录构建镜像不一致，但某个 asset 槽位的 source 来自该构建 |
+| `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
 | `CatalogInvalid` | 目录 ConfigMap 缺失或 YAML 解析失败 |
 | `GPUInteropUnsupported` | PD 各 role 解析出的构建 KV 互通组不同（见 §4.4） |
 
@@ -172,8 +174,9 @@ assets:
 `podTemplate.image` 注入规则：
 
 - 有显式值 → 使用显式值（兼容存量 profile / custom）。
+- 混用校验：role 显式声明 image，而它挂载的某个 asset 槽位无 `configMapRef`（source 来自目录构建）时，显式 image 必须等于该 role 解析出的构建镜像；不等 → `Resolved=False, reason=EntrypointBuildMismatch`。不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
-- 空 + CPU-only role → 服务内唯一构建的镜像；若各 GPU role 解析出多个构建，则 CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
+- 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
 - 全 CPU 的 profile：`gpuTypes` 必须为空，所有 role 的 image 与全部 asset source 必须显式声明，不查询目录。
 - `custom` 引擎：显式 image + 显式 source；目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎），不触发 `EngineUnavailable`。
 
@@ -269,12 +272,12 @@ data:
 
 解析规则：
 
-1. 用户值必须精确等于一个具体型号（不允许 glob 输入）；目录用 pattern 匹配该值。
+1. 用户值必须精确等于一个具体型号（不允许 glob 输入）；目录用 pattern 匹配该值。UI 的候选值来自节点的 vendor product label（§8.3），不是目录 pattern。
 2. 匹配优先级：精确 key > 最长/最具体的 pattern；多命中且无法裁决 → `GPUTypeNotFound`（message 列出命中的 pattern）。
 3. `vendor` 决定 GPU 扩展资源名与 product label key（metax → `metax-tech.com/gpu` / `metax-tech.com/gpu.product`）；product label **的 value 是用户提供的具体型号**，不注入 pattern。
 4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`，无 `default` 报 `EngineVersionRequired`；引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
 5. PD 场景（profile 含 prefill/decode role）各 role 解析出的构建若 `kvInteropGroup` 不同 → `GPUInteropUnsupported`（可选校验，v1 可先只记录）。
-6. 引擎/构建解析按需触发：role 的 image 为空，或任一 asset 槽位没有显式 source 时才查询 `builds`；image 与 source 都显式的 role 不依赖构建。但 GPU role 仍必须命中 `gpuTypes`（vendor 与节点约束的来源）。
+6. 引擎/构建解析按需触发：任一 role 的 image 为空，或任一 asset 槽位没有显式 source 时查询 `builds`。GPU role 用自身的 `(gpuType, engine, version)`；CPU role 的 image 为空时用服务内 GPU role 解析出的唯一构建。image 与 source 都显式的 role 不依赖构建，但 GPU role 仍必须命中 `gpuTypes`（vendor 与节点约束的来源）。
 7. 一个服务内各 GPU role 解析出的构建必须给出相同的 entrypoint 槽位映射（同一槽位 → 同一 CM）；不同则 `GPUInteropUnsupported`（v1 不支持跨脚本契约的异构 PD）。
 
 同一 `(pattern, engine)` 下可并存多条构建线（当前 sglang 有 4 个构建），由 `versions` 映射；`default` 决定省略 version 时的选择。镜像统一后多数引擎只剩一条线，此时 version 可省略、`default` 也可不写。
@@ -310,7 +313,7 @@ data:
 
 ### 5.5 升级语义（D12）
 
-**目录变更即滚动存量服务**（D12），与今天 asset 源 CM 变更的行为一致：目录或其指向的 entrypoint 源 CM 变化 → 重新解析/渲染 → 模板 hash 变化 → 下一次 reconcile 滚动。`status.runtime` 与 `roles[].image` 回显解析结果，便于审计。需要固定在验证线上的 profile 显式写 `engine.version`，不跟随目录默认。
+**目录变更即滚动存量服务**（D12），与今天 asset 源 CM 变更的行为一致：目录或其指向的 entrypoint 源 CM 变化 → 重新解析/渲染 → 模板 hash 变化 → 下一次 reconcile 滚动。`status.runtime` 与 `roles[].image` 回显解析结果，便于审计。需要固定在验证线上的 profile 显式写 `engine.version`，不跟随目录默认；注意它只固定**构建线**，不固定线内构建——installer 把该线映射到新镜像或 entrypoint 时仍按 D12 滚动。要固定到精确构建 ID，v1 不提供。
 
 ## 6. 目标场景（sglang PD on MXC550）
 
@@ -402,9 +405,9 @@ issue #53 的"一份 profile 服务多个模型"按族达成：同族所有 chec
 
 | 文件 | 改动 |
 | --- | --- |
-| `web/app/api/inferenceservices/options/route.ts` | 返回目录中的 GPU 类型列表与 profile GPU role |
+| `web/app/api/inferenceservices/options/route.ts` | 返回**集群节点上的具体 GPU 型号**（按 vendor product label 去重，复用现有 `nodes[].gpuModels`）与 profile 的 GPU role；目录的 pattern 不作为候选值 |
 | `web/app/api/inferenceservices/route.ts` | `roleGpuModel/roleVendor` 改为读 ISVC `gpuTypes` + status；不再依赖 profile.accelerator |
-| `web/app/inference-services/page.tsx` | `GpuTypeSelect` 按 GPU role 启用；创建/更新时发送 `gpuTypes` |
+| `web/app/inference-services/page.tsx` | `GpuTypeSelect` 按 GPU role 启用，候选值来自节点上的具体型号；创建/更新时发送 `gpuTypes` |
 
 ### 8.4 medicine-bundles
 
@@ -436,10 +439,16 @@ issue #53 的"一份 profile 服务多个模型"按族达成：同族所有 chec
 
 ## 10. 迁移与非目标
 
-迁移：
+迁移分三步发布：
 
-- 存量 profile 带 `accelerator` / `image`：CRD 删除字段后会被裁剪；`podTemplate.image` 显式值继续可用，因此旧 profile 至少在镜像层面仍可运行。`gpuTypes` 是新必填语义（对含 GPU role 的 profile），存量 ISVC 需要补字段或重建；建议与 bundle 重组一起做一次性迁移，并在发布说明中写明。
-- `modelRequirements` / `engine.version` / `roles[].accelerator` 的去留影响迁移范围，按 D10–D12 的结论定稿。
+1. **兼容发布**（新字段先上，旧字段仍可读）：CRD 增加 `gpuTypes`；controller 在 `gpuTypes` 缺失时按旧 profile 的 `EffectiveAccelerator(role)` 推导 per-role 型号——单值直接使用；多值时优先取该 role `nodeSelector` 中 product label 的 override 值（现有 bundle 都用 `{{ overrides.*_metax_model }}` 表达实际选择），仍无法确定则 `Resolved=False, reason=GPUTypeRequired`，要求人工指定。
+2. **迁移窗口**：为每个 ISVC 写入推导出的 `gpuTypes`，并切到新格式 profile；`status.runtime` 回显解析结果供核对。
+3. **清理发布**：全部服务迁移完成后，删除 `accelerator` / `roles[].accelerator` 字段、VAP 规则与推导逻辑。
+
+注意：
+
+- 存量 profile 的 `podTemplate.image` 显式值继续可用；CRD 删除字段后旧 spec 的 accelerator 会被裁剪，因此第 1 步必须先于清理发布。
+- 全 CPU 或使用自定义镜像的服务，在第 1 步就要补显式 image / source，否则会命中新规则。
 
 非目标：
 
