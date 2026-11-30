@@ -1000,8 +1000,9 @@ export function FloatingChat() {
       if (decision === "allow-always" && body?.allowlisted !== true) {
         showToast(t("cubepilot.chat.approvalNotAllowlisted"), "error");
       }
-      if (decision === "allow-turn" && body?.turnAllowed !== true) {
-        // Approved once, but the rest of the turn still asks.
+      if (decision === "allow-turn" && body?.turnAllowed === false) {
+        // Approved once, but the platform explicitly reported that the rest of
+        // the turn still asks. An absent field is not a negative answer.
         showToast(t("cubepilot.chat.approvalTurnUnavailable"), "error");
       }
     } catch (e) {

@@ -1634,9 +1634,10 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
         // would tell the user it will not ask again, and it will.
         showToast(t("cubepilot.chat.approvalNotAllowlisted"), "error");
       }
-      if (decision === "allow-turn" && body?.turnAllowed !== true) {
-        // The command ran, but the platform could not bind the approval to a
-        // live turn, so the rest of this turn still asks.
+      if (decision === "allow-turn" && body?.turnAllowed === false) {
+        // The command ran, but the platform explicitly reported that it could
+        // not bind the approval to a live turn, so the rest of this turn asks.
+        // An absent field is not a negative answer.
         showToast(t("cubepilot.chat.approvalTurnUnavailable"), "error");
       }
     } catch (e) {

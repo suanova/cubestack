@@ -54,6 +54,8 @@ function stubApi(
     };
     /** What an allow-turn decision reports for turn coverage (defaults true). */
     turnAllowed?: boolean;
+    /** When true, an allow-turn response omits turnAllowed entirely. */
+    omitTurnAllowed?: boolean;
   } = {},
 ) {
   let turnPolls = 0;
@@ -245,7 +247,9 @@ function stubApi(
           approved: body.decision !== "reject",
           decision: body.decision,
           approvalId: body.approvalId ?? "app-1",
-          ...(body.decision === "allow-turn" ? { turnAllowed: opts.turnAllowed ?? true } : {}),
+          ...(body.decision === "allow-turn" && !opts.omitTurnAllowed
+            ? { turnAllowed: opts.turnAllowed ?? true }
+            : {}),
         });
       }
       if (url.endsWith("/questions/answer")) return json({ questionId: "ask-1", cancelled: false });
@@ -686,6 +690,42 @@ describe("cubepilot page", () => {
     expect(api.decisions).toHaveLength(1);
     expect(api.decisions[0].path).toContain("/api/v1/sessions/");
     expect(api.decisions[0].path).toContain("/approvals/decision");
+    expect(api.decisions[0].body).toEqual({ approvalId: "app-1", decision: "allow-turn" });
+    act(() => root.unmount());
+  }, 15000);
+
+  it("does not warn when an allow-turn response omits turn coverage", async () => {
+    const api = stubApi(undefined, { omitTurnAllowed: true });
+    const { container, root } = renderPage();
+    await act(async () => {});
+    act(() => {
+      (container.querySelector('[data-od-id="obj-cubepilot"]') as HTMLElement).click();
+    });
+
+    await sendTurn(container, "分析 Ceph OSD 使用率告警");
+
+    let parked = false;
+    for (let i = 0; i < 100 && !parked; i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      parked = container.querySelector('[data-od-id="approval-allow-turn"]') !== null;
+    }
+    expect(parked).toBe(true);
+
+    act(() => {
+      (container.querySelector('[data-od-id="approval-allow-turn"]') as HTMLElement).click();
+    });
+    let approved = false;
+    for (let i = 0; i < 100 && !approved; i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      approved = (container.textContent ?? "").includes("已批准");
+    }
+    expect(approved).toBe(true);
+    // An absent field is not a negative answer: only an explicit false warns.
+    expect(container.textContent).not.toContain("本轮无法自动放行");
     expect(api.decisions[0].body).toEqual({ approvalId: "app-1", decision: "allow-turn" });
     act(() => root.unmount());
   }, 15000);
