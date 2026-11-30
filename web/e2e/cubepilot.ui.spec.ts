@@ -729,7 +729,8 @@ test.describe("cubepilot agent chat (CR-backed data)", () => {
     await expect(approval).toContainText("写操作待审批");
 
     // The scope hint is visible text, not a hover-only tooltip.
-    await expect(page.getByText("只对点击之后本轮新出现的命令生效")).toBeVisible();
+    await expect(page.getByText("批准、拒绝只处理这一条")).toBeVisible();
+    await expect(page.getByText("本轮后续免审批只覆盖本次点击后本轮新出现的命令")).toBeVisible();
 
     await page.locator('[data-od-id="approval-allow-turn"]').click();
     await expect(approval).toContainText("已批准");
