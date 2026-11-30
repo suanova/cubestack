@@ -1,0 +1,117 @@
+name: OpenCodeReview (CodeRabbit fallback)
+
+# CodeRabbit is the primary reviewer. When its OSS quota is exhausted it posts a
+# rate-limit notice, and OpenCodeReview reviews that pull request instead. This
+# replaces PR-Agent, whose workflow and config are kept as .disabled files in this
+# repo. OpenCodeReview does not run on ordinary PR events.
+#
+# Manual re-review: a maintainer comments `/open-code-review` or
+# `@open-code-review` on the PR.
+on:
+  issue_comment:
+    types: [created, edited]
+
+concurrency:
+  group: ocr-fallback-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  code-review:
+    if: >-
+      github.event.issue.pull_request != null && (
+        (github.event.comment.user.login == 'coderabbitai[bot]' &&
+         (contains(github.event.comment.body, 'rate limit') ||
+          contains(github.event.comment.body, 'Rate limit') ||
+          contains(github.event.comment.body, 'review limit') ||
+          contains(github.event.comment.body, 'Review limit') ||
+          contains(github.event.comment.body, 'limit reached') ||
+          contains(github.event.comment.body, 'Fair Usage Limits') ||
+          contains(github.event.comment.body, 'usage-based billing')) &&
+         (github.event.action == 'created' ||
+          !contains(github.event.changes.body.from, 'rate limit'))) ||
+        (github.event.action == 'created' &&
+         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+         (startsWith(github.event.comment.body, '/open-code-review') ||
+          startsWith(github.event.comment.body, '@open-code-review')))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+      # The fallback-review marker is a check run on the reviewed commit.
+      checks: write
+    steps:
+      - name: Resolve the pull request refs
+        id: pr
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v7
+        with:
+          script: |
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            core.setOutput('base_ref', pr.data.base.ref);
+            core.setOutput('head_sha', pr.data.head.sha);
+
+      # A rate-limit notice can be created or edited more than once for the same
+      # commit. Keep one fallback review per head SHA. Manual
+      # `/open-code-review` still forces a re-run.
+      - name: Skip a commit that already has an OCR fallback review
+        id: gate
+        if: ${{ !startsWith(github.event.comment.body, '/open-code-review') && !startsWith(github.event.comment.body, '@open-code-review') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          count=$(gh api \
+            "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ocr-fallback" \
+            --jq '.total_count' 2>/dev/null || echo 0)
+          if [ "${count:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Commit $SHA already has an OCR fallback review; skipping."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run OpenCodeReview
+        if: ${{ steps.gate.outputs.skip != 'true' }}
+        uses: alibaba/open-code-review@d4f568f71d3a9d5c5ec972791b1509e40cd31ad1
+        with:
+          # The OCR client sends the model id verbatim; do not add an `openai/`
+          # prefix (it produces 503s through the cuberouter gateway).
+          llm_url: ${{ vars.OCR_LLM_URL || 'https://cuberouter.cn/v1' }}
+          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN || secrets.CUBEROUTER_TOKEN }}
+          llm_model: ${{ vars.OCR_LLM_MODEL || 'gpt-6-luna' }}
+          llm_use_anthropic: 'false'
+          llm_reasoning_effort: 'medium'
+          effort: 'medium'
+          language: 'English'
+          sticky_summary: 'true'
+          incremental: 'false'
+          resolve_outdated: 'false'
+          upload_artifacts: 'true'
+          ocr_version: '1.13.13'
+          pr_number: ${{ github.event.issue.number }}
+          base_ref: ${{ steps.pr.outputs.base_ref }}
+          head_sha: ${{ steps.pr.outputs.head_sha }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record the OCR fallback review on the commit
+        if: ${{ steps.gate.outputs.skip != 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          jq -n --arg sha "$SHA" '{
+            name: "ocr-fallback",
+            head_sha: $sha,
+            status: "completed",
+            conclusion: "neutral",
+            output: {
+              title: "OpenCodeReview fallback",
+              summary: ("Fallback review ran for " + $sha + ".")
+            }
+          }' | gh api "repos/$GITHUB_REPOSITORY/check-runs" --input -
