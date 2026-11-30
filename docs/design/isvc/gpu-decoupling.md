@@ -47,13 +47,13 @@ spec:
 
 ### 3.1 分层
 
-| 对象 | 携带什么 |
-| --- | --- |
-| ModelVersion | 模型产物（storage/architecture/quantization） |
-| InferenceRuntimeProfile | `engine.name`、roles 拓扑、probe、common overrides、asset 槽位（无 source） |
-| InferenceService | `modelRef`、`profileRef`、`gpuTypes`（role → 卡型）、overrides |
-| GPU 目录（平台 ConfigMap） | GPU 类型 pattern → vendor、引擎构建（镜像 + entrypoint CM 槽位映射） |
-| Controller | 解析 gpuTypes → 目录；注入镜像/资源名/节点约束/entrypoint source；渲染与校验 |
+| 分层 | 对象 | 携带什么 | 期望职责 |
+| --- | --- | --- | --- |
+| 模型 | ModelVersion | storage / architecture / quantization | 描述"模型是什么"：产物在哪、怎么存、什么架构与量化。不携带引擎、镜像、GPU 或拓扑信息 |
+| 运行时 | InferenceRuntimeProfile | `engine.name`、roles 拓扑、probe、common overrides、asset 槽位（无 source） | 描述"这一族模型怎么服务"：引擎、拓扑、探针、用户可调参数。不携带具体 checkpoint、镜像、GPU 事实 |
+| 服务 | InferenceService | `modelRef`、`profileRef`、`gpuTypes`（role → 卡型）、overrides | 描述"这一次部署"：选哪个模型、哪份运行时、每个 GPU role 用哪种卡、用户参数。不定义拓扑与引擎细节 |
+| 平台 | 运行时目录（ConfigMap） | GPU 类型 pattern → vendor、引擎构建（镜像 + entrypoint CM 槽位映射） | 描述"平台上有哪些运行时产物"：卡型到 vendor / 构建 / 入口的映射，由 installer 维护。不承载模型事实 |
+| 平台 | Controller | 无 spec（读取上述对象） | 把三层声明合成为工作负载：解析 gpuTypes 与目录、注入镜像 / 资源名 / 节点约束 / entrypoint source、校验并回显解析结果 |
 
 ### 3.2 已确认的决定
 
