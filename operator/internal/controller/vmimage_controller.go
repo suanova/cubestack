@@ -67,6 +67,11 @@ const (
 	// s3SourceKey is CDI's S3 branch of a DataVolume's source.
 	s3SourceKey = "s3"
 
+	// nameField and urlField are the DataVolume keys naming a source and its
+	// address, shared by the rendering code and the specs reading it back.
+	nameField = "name"
+	urlField  = "url"
+
 	// importPollInterval re-checks an import the DataVolume watch may not
 	// report: the watch is only registered on a cluster that serves the CDI
 	// kind at startup.
@@ -218,23 +223,23 @@ func newGoldenDataVolume(image *aiv1alpha1.VMImage) *unstructured.Unstructured {
 	case image.Spec.Source.PVC != nil:
 		source = map[string]any{
 			"pvc": map[string]any{
-				"name":      image.Spec.Source.PVC.Name,
+				nameField:   image.Spec.Source.PVC.Name,
 				"namespace": systemNamespace,
 			},
 		}
 	case image.Spec.Source.S3 != nil:
 		// The importer reads the Secret from the DataVolume's own namespace,
 		// which is where the platform keeps it.
-		s3 := map[string]any{"url": image.Spec.Source.S3.URL}
+		s3 := map[string]any{urlField: image.Spec.Source.S3.URL}
 		if cred := image.Spec.Source.S3.CredentialsRef; cred != nil {
-			s3["secretRef"] = map[string]any{"name": cred.Name}
+			s3["secretRef"] = map[string]any{nameField: cred.Name}
 		}
 		source = map[string]any{s3SourceKey: s3}
 	default:
 		// CDI's registry importer reads container images through docker://.
 		source = map[string]any{
 			"registry": map[string]any{
-				"url": "docker://" + image.Spec.Source.Registry,
+				urlField: "docker://" + image.Spec.Source.Registry,
 			},
 		}
 	}
@@ -243,7 +248,7 @@ func newGoldenDataVolume(image *aiv1alpha1.VMImage) *unstructured.Unstructured {
 		"apiVersion": dataVolumeGVK.GroupVersion().String(),
 		"kind":       dataVolumeGVK.Kind,
 		metadataField: map[string]any{
-			"name":      goldenDataVolumeName(image.Name),
+			nameField:   goldenDataVolumeName(image.Name),
 			"namespace": systemNamespace,
 			"labels": map[string]any{
 				managedByLabelKey: goldenImageManagedByValue,

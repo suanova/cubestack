@@ -152,7 +152,7 @@ var _ = Describe("VMImage controller", func() {
 		Expect(found).To(BeTrue())
 		Expect(spec).To(Equal(map[string]any{
 			dvSourceKey: map[string]any{
-				"registry": map[string]any{"url": "docker://" + vmImageTestRegistry},
+				"registry": map[string]any{urlField: "docker://" + vmImageTestRegistry},
 			},
 			"storage": map[string]any{
 				"accessModes":      []any{string(corev1.ReadWriteOnce)},
@@ -233,7 +233,7 @@ var _ = Describe("VMImage controller", func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(found).To(BeTrue())
 			g.Expect(src).To(Equal(map[string]any{
-				"pvc": map[string]any{"name": "ubuntu-golden-image", "namespace": systemNamespace},
+				"pvc": map[string]any{nameField: "ubuntu-golden-image", "namespace": systemNamespace},
 			}))
 		}, "15s", "200ms").Should(Succeed())
 	})
@@ -262,13 +262,13 @@ var _ = Describe("VMImage controller", func() {
 			"vmimage-from-s3",
 			&aiv1alpha1.S3CredentialsRef{Name: "minio-image-reader"},
 			map[string]any{
-				"url":       vmImageTestS3URL,
-				"secretRef": map[string]any{"name": "minio-image-reader"},
+				urlField:    vmImageTestS3URL,
+				"secretRef": map[string]any{nameField: "minio-image-reader"},
 			}),
 		Entry("with anonymous reads",
 			"vmimage-from-s3-anonymous",
 			nil,
-			map[string]any{"url": vmImageTestS3URL}),
+			map[string]any{urlField: vmImageTestS3URL}),
 	)
 
 	It("refuses a golden DataVolume another object controls", func() {
@@ -277,7 +277,7 @@ var _ = Describe("VMImage controller", func() {
 			"apiVersion": dataVolumeGVK.GroupVersion().String(),
 			"kind":       dataVolumeGVK.Kind,
 			metadataField: map[string]any{
-				"name":      goldenDataVolumeName(name),
+				nameField:   goldenDataVolumeName(name),
 				"namespace": systemNamespace,
 			},
 			dvSpecKey: map[string]any{},

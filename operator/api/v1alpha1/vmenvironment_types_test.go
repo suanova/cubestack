@@ -47,6 +47,10 @@ const (
 	// missing or doubled up.
 	testVMImageOneSourceMessage = "exactly one of source.registry, source.pvc and source.s3 is required"
 
+	// testVMImageClaim names the copied claim in the exclusivity entries, each
+	// of which repeats it.
+	testVMImageClaim = "golden"
+
 	vmEnvironmentKind = "VMEnvironment"
 	vmImageKind       = "VMImage"
 
@@ -489,7 +493,7 @@ var _ = Describe("VMImage", func() {
 			testVMImageOneSourceMessage),
 		Entry("both registry and PVC",
 			"vmimage-registry-and-pvc",
-			VMImageSource{Registry: testVMImageRegistry, PVC: &corev1.LocalObjectReference{Name: "golden"}},
+			VMImageSource{Registry: testVMImageRegistry, PVC: &corev1.LocalObjectReference{Name: testVMImageClaim}},
 			testVMImageOneSourceMessage),
 		Entry("both registry and S3",
 			"vmimage-registry-and-s3",
@@ -497,13 +501,13 @@ var _ = Describe("VMImage", func() {
 			testVMImageOneSourceMessage),
 		Entry("both PVC and S3",
 			"vmimage-pvc-and-s3",
-			VMImageSource{PVC: &corev1.LocalObjectReference{Name: "golden"}, S3: &VMImageS3Source{URL: testVMImageS3URL}},
+			VMImageSource{PVC: &corev1.LocalObjectReference{Name: testVMImageClaim}, S3: &VMImageS3Source{URL: testVMImageS3URL}},
 			testVMImageOneSourceMessage),
 		Entry("all three",
 			"vmimage-all-sources",
 			VMImageSource{
 				Registry: testVMImageRegistry,
-				PVC:      &corev1.LocalObjectReference{Name: "golden"},
+				PVC:      &corev1.LocalObjectReference{Name: testVMImageClaim},
 				S3:       &VMImageS3Source{URL: testVMImageS3URL},
 			},
 			testVMImageOneSourceMessage),
