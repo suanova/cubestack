@@ -1,0 +1,66 @@
+name: Resolve OpenCodeReview threads
+
+# Resolve OCR's own inline threads once the discussion has settled. The policy
+# lives in .github/scripts/resolve-ocr-threads.js: outdated threads with no
+# objection, or a human-confirmed fix with a later commit. It never resolves a
+# thread whose latest human reply says the problem is still present.
+#
+# Runs automatically after a push to a PR and on demand with
+# `/resolve-ocr` or `@resolve-ocr` by a maintainer. A `--dry-run` suffix logs the
+# decisions without changing anything.
+
+on:
+  pull_request_target:
+    types: [synchronize, ready_for_review, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: number
+      dry_run:
+        description: Log decisions without resolving
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  # resolveReviewThread is gated on repository write access.
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: resolve-ocr-${{ github.event.inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request_target' || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        (startsWith(github.event.comment.body, '/resolve-ocr') ||
+         startsWith(github.event.comment.body, '@resolve-ocr'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Only the base/default branch is checked out; this job never runs PR code.
+      - name: Check out the resolver
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Resolve settled OCR threads
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v7
+        env:
+          PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
+          DRY_RUN: ${{ github.event.inputs.dry_run == 'true' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '--dry-run')) }}
+        with:
+          script: |
+            const run = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/resolve-ocr-threads.js`);
+            await run({ github, context, core });
