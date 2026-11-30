@@ -40,7 +40,7 @@ spec:
 
 - vLLM 的 entrypoint 脚本 **不含任何厂商相关行**；厂商差异只在镜像、GPU 资源名、product label。
 - sglang 的差异集中在 fabric env（已 CUDA/MACA 双写）与模型特定 flag/workaround。
-- 脚本方差的主轴是**模型 > 引擎构建线 > 模式（tp/pd）> GPU**；7 个 sglang bundle 用了 4 个不同构建（0.5.12 ×2、0.5.13、0.5.14），vLLM 统一在一个镜像。
+- 把 11 份脚本逐行对比后，差异来源从大到小是：**模型不同 > 引擎构建版本不同 > 运行模式（tp/pd）不同 > GPU 厂商不同**。也就是说，脚本之所以千差万别，主要不是因为换了 GPU，而是因为换了模型：parser、量化、speculative 算法、workaround 都是模型级差异；vLLM 脚本里没有任何厂商相关行，sglang 也只有一段 RDMA/集合通信环境变量与厂商有关。7 个 sglang bundle 用了 4 个不同构建（0.5.12 ×2、0.5.13、0.5.14），vLLM 统一在一个镜像。
 - operator 对 entrypoint CM 只做占位符渲染、复制、哈希，不解析 shell；引擎知识全部在 bundle 里。
 
 ## 3. 总体设计
