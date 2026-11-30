@@ -78,10 +78,10 @@ type StaticStorage struct {
 }
 
 // S3CredentialsRef names the platform-held credentials Secret in
-// cubestack-system; the controller copies it into the service namespace.
+// cubestack-system, scoped by the platform admin to what the reader may
+// consume.
 type S3CredentialsRef struct {
-	// Name is the credentials Secret name in cubestack-system, scoped read-only
-	// to the model's uri prefix by the platform admin.
+	// Name is the credentials Secret name in cubestack-system.
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 }

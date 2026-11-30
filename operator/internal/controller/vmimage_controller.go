@@ -17,7 +17,6 @@ limitations under the License.
 // +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmimages,verbs=get;list;watch
 // +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmimages/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmimages/finalizers,verbs=update
-// +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmenvironments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch;create
 
 package controller
@@ -39,12 +38,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -68,6 +63,9 @@ const (
 	// metadataField is the unstructured object's metadata key, named by the
 	// rendered DataVolume and the specs reading it back.
 	metadataField = "metadata"
+
+	// s3SourceKey is CDI's S3 branch of a DataVolume's source.
+	s3SourceKey = "s3"
 
 	// importPollInterval re-checks an import the DataVolume watch may not
 	// report: the watch is only registered on a cluster that serves the CDI
@@ -102,25 +100,19 @@ type dataVolumeImportState struct {
 }
 
 // VMImageReconciler materialises the golden disk of a VMImage. Publishing a
-// catalogue entry only records where the disk comes from; the import runs when
-// an environment first references the image (design §7.5), so an image nobody
-// uses costs no storage.
+// catalogue entry imports its disk straight away, so an administrator can
+// prepare an image before any environment references it (design §7.5).
 type VMImageReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 }
 
-// Reconcile imports a referenced image's golden disk into the platform
-// namespace and reports its progress on the image's Ready condition.
+// Reconcile imports an image's golden disk into the platform namespace and
+// reports its progress on the image's Ready condition.
 func (r *VMImageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var image aiv1alpha1.VMImage
 	if err := r.Get(ctx, req.NamespacedName, &image); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-
-	referenced, err := r.imageReferenced(ctx, image.Name)
-	if err != nil {
-		return ctrl.Result{}, err
 	}
 
 	desired := image.DeepCopy()
@@ -128,18 +120,8 @@ func (r *VMImageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	dv := &unstructured.Unstructured{}
 	dv.SetGroupVersionKind(dataVolumeGVK)
-	err = r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: goldenDataVolumeName(image.Name)}, dv)
+	err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: goldenDataVolumeName(image.Name)}, dv)
 	switch {
-	case apierrors.IsNotFound(err) && !referenced:
-		// The catalogue entry is published but nothing uses it yet.
-		desired.Status.DataVolume = ""
-		meta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{
-			Type:    aiv1alpha1.ConditionReady,
-			Status:  metav1.ConditionFalse,
-			Reason:  "NotReferenced",
-			Message: "No environment references this image; its golden disk is imported on first reference",
-		})
-
 	case apierrors.IsNotFound(err):
 		golden := newGoldenDataVolume(&image)
 		if err := ctrl.SetControllerReference(&image, golden, r.Scheme); err != nil {
@@ -221,15 +203,6 @@ func (r *VMImageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{}, nil
 }
 
-// imageReferenced reports whether any environment names this image.
-func (r *VMImageReconciler) imageReferenced(ctx context.Context, name string) (bool, error) {
-	envs := &aiv1alpha1.VMEnvironmentList{}
-	if err := r.List(ctx, envs, client.MatchingFields{vmImageRefIndexKey: name}); err != nil {
-		return false, err
-	}
-	return len(envs.Items) > 0, nil
-}
-
 // goldenDataVolumeName is the name of the platform's copy of an image's disk.
 func goldenDataVolumeName(imageName string) string {
 	return imageName + goldenDataVolumeSuffix
@@ -237,18 +210,27 @@ func goldenDataVolumeName(imageName string) string {
 
 // newGoldenDataVolume renders the platform's copy of the golden disk: a
 // read-only clone source for every environment using the image, imported from
-// the image's registry artifact or copied from its source claim (design §7.1,
-// §7.5).
+// the image's registry artifact or S3 object, or copied from its source claim
+// (design §7.1, §7.5).
 func newGoldenDataVolume(image *aiv1alpha1.VMImage) *unstructured.Unstructured {
 	var source map[string]any
-	if image.Spec.Source.PVC != nil {
+	switch {
+	case image.Spec.Source.PVC != nil:
 		source = map[string]any{
 			"pvc": map[string]any{
 				"name":      image.Spec.Source.PVC.Name,
 				"namespace": systemNamespace,
 			},
 		}
-	} else {
+	case image.Spec.Source.S3 != nil:
+		// The importer reads the Secret from the DataVolume's own namespace,
+		// which is where the platform keeps it.
+		s3 := map[string]any{"url": image.Spec.Source.S3.URL}
+		if cred := image.Spec.Source.S3.CredentialsRef; cred != nil {
+			s3["secretRef"] = map[string]any{"name": cred.Name}
+		}
+		source = map[string]any{s3SourceKey: s3}
+	default:
 		// CDI's registry importer reads container images through docker://.
 		source = map[string]any{
 			"registry": map[string]any{
@@ -346,38 +328,17 @@ func parsePercent(progress string) *int32 {
 	return &whole
 }
 
-// SetupWithManager registers the image watch, the environment watch that
-// triggers the first import, and — when the cluster serves CDI — the
-// DataVolume watch that reports import progress. A cluster without CDI starts
-// normally; the DataVolume watch is simply absent until the operator restarts.
+// SetupWithManager registers the image watch and — when the cluster serves
+// CDI — the DataVolume watch that reports import progress. A cluster without
+// CDI starts normally; the DataVolume watch is simply absent until the
+// operator restarts.
 func (r *VMImageReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := registerSharedIndexes(mgr); err != nil {
-		return err
-	}
-
-	b := ctrl.NewControllerManagedBy(mgr).
-		For(&aiv1alpha1.VMImage{}).
-		Watches(&aiv1alpha1.VMEnvironment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueReferencingImage),
-			builder.WithPredicates(imageReferenceChanged()))
+	b := ctrl.NewControllerManagedBy(mgr).For(&aiv1alpha1.VMImage{})
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		b = b.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMImage{}, handler.OnlyControllerOwner()))
 	}
 	return b.Complete(r)
-}
-
-// imageReferenceChanged passes the environment writes that can change which
-// image an environment references — creation, deletion, and a spec.image edit —
-// not the status writes the environment's own controller makes, which would
-// re-enqueue the image on every one of them.
-func imageReferenceChanged() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldEnv, okOld := e.ObjectOld.(*aiv1alpha1.VMEnvironment)
-			newEnv, okNew := e.ObjectNew.(*aiv1alpha1.VMEnvironment)
-			return !okOld || !okNew || oldEnv.Spec.Image != newEnv.Spec.Image
-		},
-	}
 }
 
 // dataVolumeKindServed reports whether the cluster serves CDI's DataVolume
@@ -392,15 +353,6 @@ func newDataVolumeObject() *unstructured.Unstructured {
 	dv := &unstructured.Unstructured{}
 	dv.SetGroupVersionKind(dataVolumeGVK)
 	return dv
-}
-
-// enqueueReferencingImage maps an environment to the image it names.
-func (r *VMImageReconciler) enqueueReferencingImage(_ context.Context, obj client.Object) []reconcile.Request {
-	image := obj.(*aiv1alpha1.VMEnvironment).Spec.Image
-	if image == "" {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: image}}}
 }
 
 // imageNotAllowed reports why a new environment may not use the image, "" when

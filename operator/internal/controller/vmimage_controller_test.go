@@ -51,6 +51,9 @@ const (
 	// testSystemDiskSize is the catalogue entry's minimum system disk.
 	testSystemDiskSize = "20Gi"
 
+	// vmImageTestS3URL is the object address of an image stored in MinIO.
+	vmImageTestS3URL = "http://minio.cubestack-system:9000/vm-images/ubuntu-22.04.qcow2"
+
 	// cdiPhaseFailed is the phase a failed CDI import reports.
 	cdiPhaseFailed = "Failed"
 )
@@ -67,18 +70,6 @@ func testVMImage(name string, source aiv1alpha1.VMImageSource) *aiv1alpha1.VMIma
 			MinSystemDisk: resource.MustParse(testSystemDiskSize),
 			GuestAgent:    true,
 			Source:        source,
-		},
-	}
-}
-
-// testVMEnvironment builds the smallest environment that can reference an
-// image; the VMEnvironment controller itself arrives with #514.
-func testVMEnvironment(name, image string) *aiv1alpha1.VMEnvironment {
-	return &aiv1alpha1.VMEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec: aiv1alpha1.VMEnvironmentSpec{
-			Image:      image,
-			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(testSystemDiskSize)},
 		},
 	}
 }
@@ -141,7 +132,7 @@ var _ = Describe("VMImage controller", func() {
 		_ = k8sClient.Delete(ctx, dv)
 	}
 
-	It("imports the golden disk when an environment first references the image", func() {
+	It("imports the golden disk as soon as the image is published", func() {
 		image := testVMImage(vmImageTestName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		Expect(k8sClient.Create(ctx, image)).To(Succeed())
 		DeferCleanup(func() {
@@ -149,17 +140,8 @@ var _ = Describe("VMImage controller", func() {
 			deleteGolden(goldenDataVolumeName(vmImageTestName))
 		})
 
-		// Published but unused: the catalogue records the image, nothing is
-		// imported.
-		Eventually(func(g Gomega) {
-			g.Expect(imageReady(g, vmImageTestName).Reason).To(Equal("NotReferenced"))
-		}, "15s", "200ms").Should(Succeed())
-		Expect(systemDataVolume(goldenDataVolumeName(vmImageTestName))).To(BeNil())
-
-		env := testVMEnvironment("vme-golden-ref", vmImageTestName)
-		Expect(k8sClient.Create(ctx, env)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
-
+		// No environment is created: an administrator preparing an image ahead
+		// of its first use still gets a ready golden disk.
 		Eventually(func(g Gomega) {
 			g.Expect(systemDataVolume(goldenDataVolumeName(vmImageTestName))).NotTo(BeNil())
 		}, "15s", "200ms").Should(Succeed())
@@ -219,10 +201,6 @@ var _ = Describe("VMImage controller", func() {
 			_ = k8sClient.Delete(ctx, image)
 			deleteGolden(goldenDataVolumeName(name))
 		})
-		env := testVMEnvironment("vme-import-fails", name)
-		Expect(k8sClient.Create(ctx, env)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
-
 		goldenName := goldenDataVolumeName(name)
 		Eventually(func(g Gomega) {
 			g.Expect(systemDataVolume(goldenName)).NotTo(BeNil())
@@ -247,9 +225,6 @@ var _ = Describe("VMImage controller", func() {
 			_ = k8sClient.Delete(ctx, image)
 			deleteGolden(goldenDataVolumeName(name))
 		})
-		env := testVMEnvironment("vme-from-pvc", name)
-		Expect(k8sClient.Create(ctx, env)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
 
 		Eventually(func(g Gomega) {
 			dv := systemDataVolume(goldenDataVolumeName(name))
@@ -262,6 +237,39 @@ var _ = Describe("VMImage controller", func() {
 			}))
 		}, "15s", "200ms").Should(Succeed())
 	})
+
+	DescribeTable("downloads an image from an S3 object",
+		func(name string, creds *aiv1alpha1.S3CredentialsRef, wantS3 map[string]any) {
+			image := testVMImage(name, aiv1alpha1.VMImageSource{
+				S3: &aiv1alpha1.VMImageS3Source{URL: vmImageTestS3URL, CredentialsRef: creds},
+			})
+			Expect(k8sClient.Create(ctx, image)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, image)
+				deleteGolden(goldenDataVolumeName(name))
+			})
+
+			Eventually(func(g Gomega) {
+				dv := systemDataVolume(goldenDataVolumeName(name))
+				g.Expect(dv).NotTo(BeNil())
+				src, found, err := unstructured.NestedMap(dv.Object, dvSpecKey, dvSourceKey)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(found).To(BeTrue())
+				g.Expect(src).To(Equal(map[string]any{s3SourceKey: wantS3}))
+			}, "15s", "200ms").Should(Succeed())
+		},
+		Entry("with credentials",
+			"vmimage-from-s3",
+			&aiv1alpha1.S3CredentialsRef{Name: "minio-image-reader"},
+			map[string]any{
+				"url":       vmImageTestS3URL,
+				"secretRef": map[string]any{"name": "minio-image-reader"},
+			}),
+		Entry("with anonymous reads",
+			"vmimage-from-s3-anonymous",
+			nil,
+			map[string]any{"url": vmImageTestS3URL}),
+	)
 
 	It("refuses a golden DataVolume another object controls", func() {
 		name := "vmimage-conflict"
@@ -283,9 +291,6 @@ var _ = Describe("VMImage controller", func() {
 		image := testVMImage(name, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		Expect(k8sClient.Create(ctx, image)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, image) })
-		env := testVMEnvironment("vme-conflict", name)
-		Expect(k8sClient.Create(ctx, env)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
 
 		Eventually(func(g Gomega) {
 			condition := imageReady(g, name)

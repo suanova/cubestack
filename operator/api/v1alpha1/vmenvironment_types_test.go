@@ -39,6 +39,14 @@ const (
 	// testVMImageRegistry is the catalogue artifact the VMImage specs import.
 	testVMImageRegistry = "harbor.isuanova.com/suanova/ubuntu:24.04"
 
+	// testVMImageS3URL is the object address of an image stored in the
+	// cluster's MinIO.
+	testVMImageS3URL = "http://minio.cubestack-system:9000/vm-images/ubuntu-24.04.qcow2"
+
+	// testVMImageOneSourceMessage is how the CRD reports a source that is
+	// missing or doubled up.
+	testVMImageOneSourceMessage = "exactly one of source.registry, source.pvc and source.s3 is required"
+
 	vmEnvironmentKind = "VMEnvironment"
 	vmImageKind       = "VMImage"
 
@@ -53,11 +61,12 @@ const (
 	specImage     = "image"
 	specResources = "resources"
 
-	// specMinSystemDisk and specRegistry are the catalogue entry's disk and
-	// artifact, named by the raw objects that write them in a form the typed
-	// client cannot.
+	// specMinSystemDisk, specRegistry and objS3 are the catalogue entry's
+	// disk, artifact and object-store branch, named by the raw objects that
+	// write them in a form the typed client cannot.
 	specMinSystemDisk = "minSystemDisk"
 	specRegistry      = "registry"
+	objS3             = "s3"
 )
 
 var vmEnvironmentGVR = schema.GroupVersionResource{
@@ -453,6 +462,18 @@ var _ = Describe("VMImage", func() {
 		Expect(k8sClient.Delete(ctx, img)).To(Succeed())
 	})
 
+	It("accepts an S3 source", func() {
+		img := validVMImage("vmimage-from-s3", VMImageSource{
+			S3: &VMImageS3Source{
+				URL:            testVMImageS3URL,
+				CredentialsRef: &S3CredentialsRef{Name: "minio-image-reader"},
+			},
+		})
+
+		Expect(k8sClient.Create(ctx, img)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, img)).To(Succeed())
+	})
+
 	DescribeTable("requires exactly one source",
 		func(name string, source VMImageSource, wantMessage string) {
 			img := validVMImage(name, source)
@@ -465,11 +486,27 @@ var _ = Describe("VMImage", func() {
 		Entry("no source",
 			"vmimage-no-source",
 			VMImageSource{},
-			"exactly one of source.registry and source.pvc"),
-		Entry("both sources",
-			"vmimage-both-sources",
+			testVMImageOneSourceMessage),
+		Entry("both registry and PVC",
+			"vmimage-registry-and-pvc",
 			VMImageSource{Registry: testVMImageRegistry, PVC: &corev1.LocalObjectReference{Name: "golden"}},
-			"exactly one of source.registry and source.pvc"),
+			testVMImageOneSourceMessage),
+		Entry("both registry and S3",
+			"vmimage-registry-and-s3",
+			VMImageSource{Registry: testVMImageRegistry, S3: &VMImageS3Source{URL: testVMImageS3URL}},
+			testVMImageOneSourceMessage),
+		Entry("both PVC and S3",
+			"vmimage-pvc-and-s3",
+			VMImageSource{PVC: &corev1.LocalObjectReference{Name: "golden"}, S3: &VMImageS3Source{URL: testVMImageS3URL}},
+			testVMImageOneSourceMessage),
+		Entry("all three",
+			"vmimage-all-sources",
+			VMImageSource{
+				Registry: testVMImageRegistry,
+				PVC:      &corev1.LocalObjectReference{Name: "golden"},
+				S3:       &VMImageS3Source{URL: testVMImageS3URL},
+			},
+			testVMImageOneSourceMessage),
 	)
 
 	// The typed client omits an empty string, so an empty registry (or claim
@@ -486,11 +523,19 @@ var _ = Describe("VMImage", func() {
 		Entry("empty registry",
 			"vmimage-empty-registry",
 			map[string]any{specRegistry: ""},
-			"exactly one of source.registry and source.pvc"),
+			testVMImageOneSourceMessage),
 		Entry("empty PVC name",
 			"vmimage-empty-pvc",
 			map[string]any{"pvc": map[string]any{objName: ""}},
 			"the claim name must be set"),
+		Entry("empty S3 URL",
+			"vmimage-empty-s3-url",
+			map[string]any{objS3: map[string]any{"url": ""}},
+			"at least 1 chars long"),
+		Entry("S3 URL that is not an HTTP endpoint",
+			"vmimage-s3-uri",
+			map[string]any{objS3: map[string]any{"url": "s3://vm-images/ubuntu-24.04.qcow2"}},
+			"should match"),
 	)
 
 	DescribeTable("requires a positive minSystemDisk",

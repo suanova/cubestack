@@ -82,7 +82,6 @@ rules:
   resources:
   - inferenceruntimeprofiles
   - modelversions
-  - vmenvironments
   - vmimages
   verbs:
   - get

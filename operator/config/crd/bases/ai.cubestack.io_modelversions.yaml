@@ -122,9 +122,7 @@ spec:
                           anonymous reads or node-level identity.
                         properties:
                           name:
-                            description: |-
-                              Name is the credentials Secret name in cubestack-system, scoped read-only
-                              to the model's uri prefix by the platform admin.
+                            description: Name is the credentials Secret name in cubestack-system.
                             minLength: 1
                             type: string
                         required:

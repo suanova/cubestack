@@ -74,9 +74,9 @@ spec:
               source:
                 description: |-
                   Source is where the disk comes from: a registry artifact (a container
-                  image holding a disk file) or an already-imported PVC. Publishing a
-                  different disk means a new entry: this cannot be changed once the entry
-                  exists.
+                  image holding a disk file), an S3-compatible bucket, or an
+                  already-imported PVC. Publishing a different disk means a new entry:
+                  this cannot be changed once the entry exists.
                 properties:
                   pvc:
                     description: PVC is a claim in the platform namespace.
@@ -99,6 +99,35 @@ spec:
                     description: Registry is a container image holding the disk.
                     minLength: 1
                     type: string
+                  s3:
+                    description: |-
+                      S3 is an object in an S3-compatible bucket, typically an in-cluster
+                      MinIO holding the offline image set.
+                    properties:
+                      credentialsRef:
+                        description: |-
+                          CredentialsRef optionally names the Secret in the platform namespace
+                          holding the accessKeyId and secretKey the importer authenticates with.
+                          Absent means anonymous reads.
+                        properties:
+                          name:
+                            description: Name is the credentials Secret name in cubestack-system.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      url:
+                        description: |-
+                          URL is the object's address. It is the HTTP(S) endpoint form, e.g.
+                          http://minio.cubestack-system:9000/images/ubuntu-22.04.qcow2 — an s3://
+                          URI does not name an endpoint the importer can reach.
+                        minLength: 1
+                        pattern: ^https?://
+                        type: string
+                    required:
+                    - url
+                    type: object
                 type: object
             required:
             - architecture
@@ -110,9 +139,12 @@ spec:
             - source
             type: object
             x-kubernetes-validations:
-            - message: exactly one of source.registry and source.pvc is required
+            - message: exactly one of source.registry, source.pvc and source.s3 is
+                required
               rule: (has(self.source.registry) && size(self.source.registry) > 0 &&
-                !has(self.source.pvc)) || (!has(self.source.registry) && has(self.source.pvc))
+                !has(self.source.pvc) && !has(self.source.s3)) || (!has(self.source.registry)
+                && has(self.source.pvc) && !has(self.source.s3)) || (!has(self.source.registry)
+                && !has(self.source.pvc) && has(self.source.s3))
             - message: minSystemDisk must be a positive quantity
               rule: quantity(string(self.minSystemDisk)).isGreaterThan(quantity('0'))
             - message: source and minSystemDisk cannot be changed; publish a new image
