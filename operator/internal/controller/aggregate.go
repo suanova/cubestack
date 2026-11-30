@@ -61,7 +61,7 @@ func setReadyCondition(conditions *[]metav1.Condition, roles []aiv1alpha1.RoleSt
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    aiv1alpha1.ConditionReady,
 			Status:  metav1.ConditionTrue,
-			Reason:  "Ready",
+			Reason:  reasonReady,
 			Message: "All roles are ready",
 		})
 		return

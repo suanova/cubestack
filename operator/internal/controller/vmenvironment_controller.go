@@ -1,0 +1,1191 @@
+// +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmenvironments,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmenvironments/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmenvironments/finalizers,verbs=update
+// +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmimages,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=kubevirt.io,resources=kubevirts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	utilversion "k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+)
+
+const (
+	// vmPollInterval re-checks an environment whose progress is reported by an
+	// object the controller does not watch: the image's golden disk, or a kind
+	// the cluster does not serve at startup.
+	vmPollInterval = 30 * time.Second
+
+	// vmStopPollInterval re-checks a stop during its graceful window, so a
+	// wedged guest is force-stopped close to the configured grace rather than
+	// at the next periodic poll.
+	vmStopPollInterval = 10 * time.Second
+
+	// kubeVirtVersionFloor is the oldest KubeVirt whose VMI sync deadline does
+	// not strand large guests "Running with no IP" (design §4.10).
+	kubeVirtVersionFloor = "1.10.0"
+
+	// vmGuestUserLabelValue names the KubeVirt installation the preflight
+	// reads its version from.
+	defaultKubeVirtNamespace = "kubevirt"
+	defaultKubeVirtName      = "kubevirt"
+
+	// defaultVMDiskStorageClass is the measured class for VM disks: RBD Block
+	// with exclusive-lock, so the same claim can be attached on another node.
+	defaultVMDiskStorageClass = "ceph-rbd-kubevirt"
+
+	// defaultVMDNS is the platform's cluster DNS service address. A guest on
+	// the pod network reaches it through masquerade; leaving DNS to DHCP is
+	// what leaves a guest "with an IP that cannot resolve names".
+	defaultVMDNS = "10.233.0.3"
+
+	// defaultVMNTP is the time source default; an operator overrides it to
+	// match the environment the cluster runs in.
+	defaultVMNTP = "ntp.aliyun.com"
+)
+
+// VMEnvironmentControllerConfig is the controller's configuration: the gateway
+// the SSH endpoint is published on, the pool it draws from, the storage class
+// the system disk is cloned onto, and the guest's DNS and time sources.
+type VMEnvironmentControllerConfig struct {
+	GatewayName               string
+	GatewayNamespace          string
+	GatewayDataplaneNamespace string
+	GatewayIP                 string
+	L4PortRangeStart          int32
+	L4PortRangeEnd            int32
+	DiskStorageClass          string
+	StopGrace                 time.Duration
+	BootTimeout               time.Duration
+	DNSServers                []string
+	NTPServers                []string
+	KubeVirtNamespace         string
+	KubeVirtName              string
+}
+
+// defaulted fills the settings an unset configuration leaves at their
+// documented defaults.
+func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig {
+	if c.GatewayNamespace == "" {
+		c.GatewayNamespace = "envoy-gateway-system"
+	}
+	if c.L4PortRangeStart == 0 {
+		c.L4PortRangeStart = 20000
+	}
+	if c.L4PortRangeEnd == 0 {
+		c.L4PortRangeEnd = 20999
+	}
+	if c.DiskStorageClass == "" {
+		c.DiskStorageClass = defaultVMDiskStorageClass
+	}
+	if c.StopGrace == 0 {
+		c.StopGrace = 120 * time.Second
+	}
+	if c.BootTimeout == 0 {
+		c.BootTimeout = 10 * time.Minute
+	}
+	if len(c.DNSServers) == 0 {
+		c.DNSServers = []string{defaultVMDNS}
+	}
+	if len(c.NTPServers) == 0 {
+		c.NTPServers = []string{defaultVMNTP}
+	}
+	if c.KubeVirtNamespace == "" {
+		c.KubeVirtNamespace = defaultKubeVirtNamespace
+	}
+	if c.KubeVirtName == "" {
+		c.KubeVirtName = defaultKubeVirtName
+	}
+	return c
+}
+
+// portPool is the allocator's view of this controller's configuration.
+func (c VMEnvironmentControllerConfig) portPool() portPoolConfig {
+	return portPoolConfig{
+		GatewayName:               c.GatewayName,
+		GatewayNamespace:          c.GatewayNamespace,
+		GatewayDataplaneNamespace: c.GatewayDataplaneNamespace,
+		L4PortRangeStart:          c.L4PortRangeStart,
+		L4PortRangeEnd:            c.L4PortRangeEnd,
+	}
+}
+
+// VMEnvironmentReconciler runs the minimal VM environment loop: the spec gate,
+// the system-disk clone, the SSH credentials and cloud-init Secret, the
+// VirtualMachine and its Service, start/stop/restart, and the status
+// aggregation. Data disks, underlay, RDMA, passthrough devices, the console and
+// application ports belong to later stories; their spec fields are refused
+// until then rather than silently ignored.
+type VMEnvironmentReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	Config VMEnvironmentControllerConfig
+	// Recorder emits lifecycle Events. Wired from the manager when nil.
+	Recorder events.EventRecorder
+	// APIReader reads through to the API server. Port allocation depends on it
+	// (see portAllocator.usedPorts). Wired from the manager when nil.
+	APIReader client.Reader
+	// RESTMapper answers whether the cluster serves the kinds whose CRDs may
+	// be absent. Wired from the manager in SetupWithManager.
+	RESTMapper meta.RESTMapper
+	// ports is the shared Gateway L4 allocator; see sharedPortAllocator.
+	ports *portAllocator
+}
+
+// Reconcile drives one pass. Status is written on every pass, including the
+// passes that return an error: a failed step that left status untouched is
+// invisible to the user (::recordVMStepFailure).
+func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var env aiv1alpha1.VMEnvironment
+	if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	desired := env.DeepCopy()
+	desired.Status.ObservedGeneration = env.Generation
+
+	result, reconcileErr := r.reconcile(ctx, &env, desired)
+
+	// The status write is the pass's record of what it saw. It runs even when a
+	// step failed, so the failure is on the object rather than only in the log.
+	if !apiequality.Semantic.DeepEqual(env.Status, desired.Status) {
+		if err := r.Status().Update(ctx, desired); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return result, reconcileErr
+}
+
+// reconcile carries out one pass, mutating desired.Status as it observes.
+func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) (ctrl.Result, error) {
+	cfg := r.Config.defaulted()
+	now := time.Now()
+
+	// The derived objects are read once, here: the spec gate, the lifecycle and
+	// the status aggregation all decide on the same snapshot.
+	image, vm, vmi, dv, err := r.readVMObjects(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Deleting is the environment's last phase. Its objects go with it through
+	// their owner references; nothing new is rendered for a doomed resource.
+	if env.DeletionTimestamp != nil {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseTerminating, "Deleting", "The environment is being deleted")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseTerminating)
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.checkNameConflicts(ctx, env); err != nil {
+		if conflict := (vmNameConflict{}); nameConflictOf(err, &conflict) {
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false, "NameConflict", conflict.message)
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "NameConflict", conflict.message)
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+			return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	findings := vmSpecFindings(env, image, dv != nil)
+	if len(findings) > 0 {
+		// A blocking finding only the user can clear: nothing is provisioned,
+		// and an environment that was running is withdrawn so its phase reflects
+		// reality. The spec itself is never edited.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false,
+			findings[0].reason, vmFindingsMessage(findings))
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, findings[0].reason, vmFindingsMessage(findings))
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+		if err := r.quarantineVM(ctx, env, vm); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true, "Accepted", "The spec is applied as written")
+
+	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
+	if handled {
+		return result, nil
+	}
+
+	// Cloud-init's key material. A missing Secret the spec references waits for
+	// the user to create it; nothing below is rendered, and an existing VM is
+	// left alone, so the environment heals once the Secret appears.
+	keys, assetsBlocked, err := r.reconcileSSHKeyMaterial(ctx, env, desired)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if assetsBlocked {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, false,
+			"AuthorizedKeysMissing", fmt.Sprintf("Secret %s/%s does not hold the authorized key the spec names",
+				env.Namespace, env.Spec.SSH.AuthorizedKeysSecret.Name))
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, "AuthorizedKeysMissing", "The SSH keys the environment references are not available")
+		desired.Status.Endpoints = nil
+		setVMReadyCondition(&desired.Status, desired.Status.Phase.Name)
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, true, reasonReady, "The referenced credentials are available")
+
+	if err := r.applyCloudInit(ctx, env, keys, cfg); err != nil {
+		return r.recordVMStepFailure(desired, err)
+	}
+
+	// Lifecycle decisions are made from the VM as stored, before the desired
+	// object is written: a restart is a stop this pass and a start the next,
+	// and the timestamp it records is what keeps it from repeating.
+	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, now)
+
+	vmDesired := newVirtualMachine(env, running)
+	vmDesired.SetAnnotations(vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested))
+	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
+		return r.recordVMStepFailure(desired, err)
+	}
+
+	if vmSSHEnabled(env) {
+		if err := r.applyVMSSHService(ctx, env); err != nil {
+			return r.recordVMStepFailure(desired, err)
+		}
+	}
+
+	// The guest's own state is observed after the lifecycle write, so a stop
+	// applied this pass is reflected at once.
+	vm, vmi, err = r.readGuest(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	vmi, err = r.reconcileStop(ctx, env, desired, vm, vmi, stopRequested, cfg, now)
+	if err != nil {
+		return r.recordVMStepFailure(desired, err)
+	}
+
+	// Route publication. It runs for a stopped environment too: keeping the
+	// listener and route in place is what keeps the address the user was given
+	// stable across a stop (the endpoint list itself is withheld).
+	route := vmRouteState{ready: true, reason: "NotRequested", message: "No SSH route was requested"}
+	if vmSSHEnabled(env) {
+		route, err = r.reconcileSSHRoute(ctx, env, cfg)
+		if err != nil {
+			return r.recordVMStepFailure(desired, err)
+		}
+	} else if err := r.removeSSHRoute(ctx, env); err != nil {
+		return r.recordVMStepFailure(desired, err)
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
+
+	// Observation and aggregation.
+	state := vmRuntimeState{
+		vmi:                vmi,
+		storagePhase:       storage.phase,
+		storageMessage:     storage.message,
+		platformPending:    !platform.ready && !platform.fatal,
+		platformFatal:      platform.fatal,
+		assetsBlocked:      assetsBlocked,
+		guestAgentExpected: image != nil && image.Spec.GuestAgent,
+		bootTimeout:        cfg.BootTimeout,
+		now:                now,
+	}
+	return r.observeAndPublish(desired, env, state, route, storage.ready), nil
+}
+
+// observeAndPublish derives the phase from the objects below the environment,
+// publishes the conditions and endpoints that follow from it, and returns the
+// requeue the resulting phase asks for.
+func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VMEnvironment, state vmRuntimeState, route vmRouteState, storageReady bool) ctrl.Result {
+	phase, reason, message := deriveVMPhase(env, state)
+	setVMPhase(&desired.Status, phase, reason, message)
+
+	scheduled := state.vmi != nil && vmiNode(state.vmi) != ""
+	scheduledReason, scheduledMessage := "Scheduled", "The guest has been placed on a node"
+	if !scheduled {
+		scheduledReason, scheduledMessage = "NotScheduled", "The guest has not been placed on a node"
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPodScheduled, scheduled, scheduledReason, scheduledMessage)
+	if state.vmi == nil {
+		desired.Status.Node = ""
+	} else {
+		desired.Status.Node = vmiNode(state.vmi)
+	}
+	setGuestReadyCondition(&desired.Status, state.vmi, state.guestAgentExpected, phase)
+	setVMReadyCondition(&desired.Status, phase)
+	desired.Status.Endpoints = vmEndpoints(env, phase, route.address, route.listenerPort)
+
+	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
+		return ctrl.Result{RequeueAfter: vmPollInterval}
+	}
+	if desired.Status.Stopping {
+		return ctrl.Result{RequeueAfter: vmStopPollInterval}
+	}
+	return ctrl.Result{}
+}
+
+// readVMObjects reads the objects a pass decides on. They are read once so the
+// spec gate, the lifecycle and the status aggregation all see one snapshot.
+func (r *VMEnvironmentReconciler) readVMObjects(ctx context.Context, env *aiv1alpha1.VMEnvironment) (
+	*aiv1alpha1.VMImage, *unstructured.Unstructured, *unstructured.Unstructured, *unstructured.Unstructured, error,
+) {
+	image, err := r.vmImage(ctx, env)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	vm, vmi, err := r.readGuest(ctx, env)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	dv, err := r.currentSystemDisk(ctx, env)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return image, vm, vmi, dv, nil
+}
+
+// readGuest re-reads the VirtualMachine and the running instance as they stand
+// now, nil when KubeVirt has neither.
+func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*unstructured.Unstructured, *unstructured.Unstructured, error) {
+	vm, err := r.currentVM(ctx, env)
+	if err != nil {
+		return nil, nil, err
+	}
+	vmi, err := r.currentVMI(ctx, env)
+	if err != nil {
+		return nil, nil, err
+	}
+	return vm, vmi, nil
+}
+
+// reconcilePlatformAndStorage checks the platform the environment needs and
+// converges its system disk, reporting both on their conditions. handled is set
+// when the pass must stop with result before any workload is rendered: an
+// unusable platform, or a clone that failed.
+func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig,
+) (vmPlatformState, vmSystemDiskState, ctrl.Result, bool) {
+	platform := r.vmPlatformCheck(ctx, cfg)
+	if platform.ready {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, reasonReady, "The virtualization platform is ready")
+	} else {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, platform.reason, platform.message)
+	}
+
+	// The system disk is converged before any workload is rendered: its claim
+	// is the VM's root volume, and the clone's progress is what the user watches
+	// while the environment is still Pending. With no usable platform there is
+	// nothing to clone onto, and the storage condition carries the platform's
+	// own reason rather than a failure of its own.
+	storage := vmSystemDiskState{phase: platform.reason, message: platform.message}
+	if platform.ready {
+		storage = r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg)
+	}
+	if storage.ready {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
+	} else {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, storage.phase, storage.message)
+	}
+
+	if !platform.ready {
+		phase := aiv1alpha1.VMPhasePending
+		if platform.fatal {
+			phase = aiv1alpha1.VMPhaseFailed
+		}
+		setVMPhase(&desired.Status, phase, platform.reason, platform.message)
+		desired.Status.Endpoints = nil
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+		setVMReadyCondition(&desired.Status, phase)
+		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+	}
+
+	// A disk whose clone failed is not a workload to start: nothing below is
+	// rendered until the disk is re-created (the spec change that does so is the
+	// user's).
+	if storage.phase == diskPhaseFailed {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ImportFailed", storage.message)
+		desired.Status.Endpoints = nil
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+	}
+	return platform, storage, ctrl.Result{}, false
+}
+
+// reconcileStop drives a stop to completion. A guest still up past the
+// configured grace is force-stopped — ACPI shutdown is a request the guest may
+// ignore — and a completed stop is recorded once and its clock cleared. It
+// returns the VMI as it stands afterwards, nil when the guest was killed.
+func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, stopRequested string, cfg VMEnvironmentControllerConfig, now time.Time,
+) (*unstructured.Unstructured, error) {
+	stopping := !env.Spec.Running && vmi != nil
+	forced := false
+	desired.Status.Stopping = stopping
+	if stopping && stopRequested != "" {
+		if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && now.Sub(requested) > cfg.StopGrace {
+			if err := r.forceStopVMI(ctx, env); err != nil {
+				return vmi, err
+			}
+			forced = true
+			vmi = nil
+			desired.Status.Stopping = false
+			if r.Recorder != nil {
+				r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, "VMAutoStop", "ForceStop",
+					"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
+			}
+		}
+	}
+
+	// A completed stop is recorded once, and its clock cleared. The clock is the
+	// VM annotation the stop was requested with; clearing it is what tells a
+	// later pass that this stop is already accounted for.
+	if !env.Spec.Running && vmi == nil && stopRequested != "" {
+		if forced || desired.Status.LastStop == nil {
+			reason := "UserRequested"
+			if forced {
+				reason = "Forced"
+			}
+			desired.Status.LastStop = &aiv1alpha1.VMStopRecord{At: metav1.Now(), Forced: forced, Reason: reason}
+		}
+		if err := r.clearVMAnnotation(ctx, vm, vmStopRequestedAnnotation); err != nil {
+			return vmi, err
+		}
+	}
+	return vmi, nil
+}
+
+// recordVMStepFailure records a step's error on the status before returning it,
+// so the error reaches backoff while its cause is visible on the object.
+func (r *VMEnvironmentReconciler) recordVMStepFailure(desired *aiv1alpha1.VMEnvironment, err error) (ctrl.Result, error) {
+	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ReconcileFailed", err.Error())
+	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	// The status write is in Reconcile; this pass returns the error so the
+	// manager retries with backoff.
+	return ctrl.Result{}, err
+}
+
+// vmImage reads the image the spec names. A missing entry is reported by the
+// spec gate, not as a reconcile error: it is the user's to correct.
+func (r *VMEnvironmentReconciler) vmImage(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*aiv1alpha1.VMImage, error) {
+	var image aiv1alpha1.VMImage
+	err := r.Get(ctx, types.NamespacedName{Name: env.Spec.Image}, &image)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &image, nil
+}
+
+// currentVM reads the VirtualMachine derived for the environment, nil when it
+// does not exist or the cluster does not serve the kind.
+func (r *VMEnvironmentReconciler) currentVM(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*unstructured.Unstructured, error) {
+	return r.currentUnstructured(ctx, env, virtualMachineGVK, env.Name)
+}
+
+// currentVMI reads the VMI KubeVirt creates, nil when there is none.
+func (r *VMEnvironmentReconciler) currentVMI(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*unstructured.Unstructured, error) {
+	return r.currentUnstructured(ctx, env, virtualMachineInstanceGVK, env.Name)
+}
+
+// currentSystemDisk reads the DataVolume backing the system disk, nil when it
+// does not exist.
+func (r *VMEnvironmentReconciler) currentSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*unstructured.Unstructured, error) {
+	return r.currentUnstructured(ctx, env, dataVolumeGVK, vmRootDiskName(env))
+}
+
+func (r *VMEnvironmentReconciler) currentUnstructured(ctx context.Context, env *aiv1alpha1.VMEnvironment, gvk schema.GroupVersionKind, name string) (*unstructured.Unstructured, error) {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(gvk)
+	err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: name}, obj)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// vmNameConflict is the derived object that already carries an environment's
+// name and is controlled by something else.
+type vmNameConflict struct {
+	kind    string
+	name    string
+	message string
+}
+
+// vmNameProbe is one derived object checked for a same-name collision.
+type vmNameProbe struct {
+	kind   string
+	name   string
+	newObj func() client.Object
+}
+
+// checkNameConflicts refuses to adopt a same-name object that something else
+// controls. The conflict is not retryable, so it is reported as a finding
+// rather than an error.
+func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	probes := []vmNameProbe{
+		{kind: "VirtualMachine", name: env.Name, newObj: func() client.Object { return newVirtualMachineObject() }},
+		{kind: "DataVolume", name: vmRootDiskName(env), newObj: func() client.Object { return newDataVolumeObject() }},
+		{kind: "Service", name: env.Name, newObj: func() client.Object { return &corev1.Service{} }},
+		{kind: secretKind, name: vmCloudInitSecretName(env), newObj: func() client.Object { return &corev1.Secret{} }},
+	}
+	if vmSSHEnabled(env) && (env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil) {
+		probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHClientKeySecretName(env),
+			newObj: func() client.Object { return &corev1.Secret{} }})
+	}
+	for _, probe := range probes {
+		existing := probe.newObj()
+		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: probe.name}, existing)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !vmOwnedBy(existing, env) {
+			return &vmNameConflictError{conflict: vmNameConflict{
+				kind: probe.kind, name: probe.name,
+				message: fmt.Sprintf("%s %s/%s already exists and is not controlled by this environment",
+					probe.kind, env.Namespace, probe.name),
+			}}
+		}
+	}
+	return nil
+}
+
+// vmNameConflictError marks the non-retryable same-name conflict.
+type vmNameConflictError struct {
+	conflict vmNameConflict
+}
+
+func (e *vmNameConflictError) Error() string { return e.conflict.message }
+
+// nameConflictOf extracts the conflict from err, if it is one.
+func nameConflictOf(err error, conflict *vmNameConflict) bool {
+	typed, ok := err.(*vmNameConflictError)
+	if !ok {
+		return false
+	}
+	*conflict = typed.conflict
+	return true
+}
+
+// vmSpecFinding is one spec value the controller refuses to apply.
+type vmSpecFinding struct {
+	reason  string
+	message string
+}
+
+// vmSpecFindings reports every spec value the controller will not apply: the
+// image must be in the catalogue (and not deprecated for a new environment),
+// the disk must meet the image's floor, and the fields later stories own are
+// refused rather than silently dropped.
+func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, diskExists bool) []vmSpecFinding {
+	findings := []vmSpecFinding{}
+	if image == nil {
+		findings = append(findings, vmSpecFinding{reason: reasonImageNotAllowed,
+			message: fmt.Sprintf("VMImage %q is not in the catalogue", env.Spec.Image)})
+	} else {
+		if image.Spec.Deprecated && !diskExists {
+			findings = append(findings, vmSpecFinding{reason: reasonImageNotAllowed, message: imageNotAllowed(image)})
+		}
+		if env.Spec.SystemDisk.Size.Cmp(image.Spec.MinSystemDisk) < 0 {
+			findings = append(findings, vmSpecFinding{reason: "SystemDiskTooSmall",
+				message: fmt.Sprintf("spec.systemDisk.size %s is below the image's minimum %s",
+					env.Spec.SystemDisk.Size.String(), image.Spec.MinSystemDisk.String())})
+		}
+	}
+	if env.Spec.Resources.Memory == "" {
+		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
+			message: "spec.resources.memory is required"})
+	}
+	if len(env.Spec.DataDisks) > 0 {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.dataDisks is not supported yet"})
+	}
+	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.network.rdmaEnabled is not supported yet"})
+	}
+	if env.Spec.Network != nil && env.Spec.Network.Underlay != nil {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.network.underlay is not supported yet"})
+	}
+	if env.Spec.Resources.GPU != nil {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.resources.gpu is not supported yet"})
+	}
+	if len(env.Spec.Ports) > 0 {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.ports is not supported yet"})
+	}
+	if env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: "spec.ssh.passwordAuth is not supported yet"})
+	}
+	return findings
+}
+
+func vmFindingsMessage(findings []vmSpecFinding) string {
+	messages := make([]string, 0, len(findings))
+	for _, finding := range findings {
+		messages = append(messages, finding.message)
+	}
+	return strings.Join(messages, "; ")
+}
+
+// vmPlatformState is the result of the platform preflight.
+type vmPlatformState struct {
+	ready   bool
+	fatal   bool
+	reason  string
+	message string
+}
+
+// vmPlatformCheck verifies what the environment needs from the platform before
+// any derived object is rendered: KubeVirt and CDI serve their kinds, KubeVirt
+// is new enough, and the disk's storage class exists. An absent CRD is a
+// pending condition — installing it makes the environment progress — while a
+// missing storage class is fatal until an administrator acts.
+func (r *VMEnvironmentReconciler) vmPlatformCheck(ctx context.Context, cfg VMEnvironmentControllerConfig) vmPlatformState {
+	if !virtualMachineKindServed(r.RESTMapper) {
+		return vmPlatformState{reason: reasonPlatformNotReady, message: "The cluster does not serve KubeVirt VirtualMachines; install KubeVirt to run VM environments"}
+	}
+	if !dataVolumeKindServed(r.RESTMapper) {
+		return vmPlatformState{reason: reasonPlatformNotReady, message: "The cluster does not serve CDI DataVolumes; install CDI to clone VM images"}
+	}
+
+	kubeVirt := &unstructured.Unstructured{}
+	kubeVirt.SetGroupVersionKind(kubeVirtGVK)
+	err := r.Get(ctx, types.NamespacedName{Namespace: cfg.KubeVirtNamespace, Name: cfg.KubeVirtName}, kubeVirt)
+	switch {
+	case meta.IsNoMatchError(err):
+		return vmPlatformState{reason: reasonPlatformNotReady, message: "The cluster does not serve the KubeVirt installation resource"}
+	case apierrors.IsNotFound(err):
+		return vmPlatformState{reason: reasonPlatformNotReady,
+			message: fmt.Sprintf("KubeVirt is not deployed in %s", cfg.KubeVirtNamespace)}
+	case err != nil:
+		return vmPlatformState{reason: reasonPlatformNotReady, message: err.Error()}
+	}
+	version, _, _ := unstructured.NestedString(kubeVirt.Object, "status", "observedKubeVirtVersion")
+	if version == "" {
+		return vmPlatformState{reason: reasonPlatformNotReady, message: "KubeVirt has not reported its version yet"}
+	}
+	if !kubeVirtVersionAtLeast(version) {
+		return vmPlatformState{reason: reasonPlatformNotReady,
+			message: fmt.Sprintf("KubeVirt %s is below the required %s", version, kubeVirtVersionFloor)}
+	}
+
+	var storageClass storagev1.StorageClass
+	err = r.Get(ctx, types.NamespacedName{Name: cfg.DiskStorageClass}, &storageClass)
+	switch {
+	case apierrors.IsNotFound(err):
+		return vmPlatformState{fatal: true, reason: "StorageUnavailable",
+			message: fmt.Sprintf("StorageClass %q does not exist", cfg.DiskStorageClass)}
+	case err != nil:
+		return vmPlatformState{reason: reasonPlatformNotReady, message: err.Error()}
+	}
+	return vmPlatformState{ready: true, reason: reasonReady, message: "The virtualization platform is ready"}
+}
+
+// virtualMachineKindServed reports whether the cluster serves KubeVirt's
+// VirtualMachine kind, without failing startup when it does not.
+func virtualMachineKindServed(mapper meta.RESTMapper) bool {
+	if mapper == nil {
+		return false
+	}
+	_, err := mapper.RESTMapping(virtualMachineGVK.GroupKind(), virtualMachineGVK.Version)
+	return err == nil
+}
+
+// kubeVirtVersionAtLeast reports whether version meets the floor.
+func kubeVirtVersionAtLeast(version string) bool {
+	parsed, err := utilversion.ParseGeneric(strings.TrimPrefix(version, "v"))
+	if err != nil {
+		return false
+	}
+	return parsed.AtLeast(utilversion.MustParseGeneric(kubeVirtVersionFloor))
+}
+
+// vmSystemDiskState is the storage step's result.
+type vmSystemDiskState struct {
+	phase   string
+	message string
+	ready   bool
+}
+
+// reconcileSystemDisk creates the system disk's clone once the image's golden
+// disk is usable, and reports the clone's progress on status.systemDisk.
+func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig) vmSystemDiskState {
+	status := &aiv1alpha1.VMDiskStatus{
+		Name:    vmSystemDiskName,
+		PVCName: vmRootDiskName(env),
+		Phase:   diskPhaseImporting,
+	}
+	desired.Status.SystemDisk = status
+
+	if image == nil {
+		return vmSystemDiskState{phase: reasonImageNotAllowed, message: fmt.Sprintf("VMImage %q is not in the catalogue", env.Spec.Image)}
+	}
+	imageReady := meta.FindStatusCondition(image.Status.Conditions, aiv1alpha1.ConditionReady)
+	if imageReady == nil || imageReady.Status != metav1.ConditionTrue {
+		reason := "Importing"
+		message := "The image's golden disk is being imported"
+		if imageReady != nil {
+			reason = imageReady.Reason
+			message = imageReady.Message
+		}
+		status.Message = message
+		return vmSystemDiskState{phase: reason, message: message}
+	}
+
+	if dv == nil {
+		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), cfg.DiskStorageClass)
+		if err := ctrl.SetControllerReference(env, clone, r.Scheme); err != nil {
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
+		if err := r.Create(ctx, clone); err != nil && !apierrors.IsAlreadyExists(err) {
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
+		status.Message = vmDiskCloningMessage
+		return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskCloningMessage}
+	}
+
+	state := dataVolumeState(dv)
+	status.ImportProgress = state.progress
+	switch state.phase {
+	case diskPhaseReady:
+		status.Phase = diskPhaseReady
+		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
+	case diskPhaseFailed:
+		status.Phase = diskPhaseFailed
+		status.Message = state.message
+		return vmSystemDiskState{phase: diskPhaseFailed, message: state.message}
+	default:
+		status.Message = state.message
+		if status.Message == "" {
+			status.Message = vmDiskCloningMessage
+		}
+		return vmSystemDiskState{phase: diskPhaseImporting, message: status.Message}
+	}
+}
+
+// reconcileSSHKeyMaterial resolves the public keys cloud-init installs. It
+// returns blocked when the user's Secret (or the named key) is absent, which
+// the caller reports and waits on.
+func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) ([]string, bool, error) {
+	if !vmSSHEnabled(env) {
+		desired.Status.SSHClientKeySecret = nil
+		return nil, false, nil
+	}
+	if env.Spec.SSH != nil && env.Spec.SSH.AuthorizedKeysSecret != nil {
+		selector := env.Spec.SSH.AuthorizedKeysSecret
+		var secret corev1.Secret
+		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: selector.Name}, &secret)
+		if apierrors.IsNotFound(err) {
+			return nil, true, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		value := secret.Data[selector.Key]
+		if len(value) == 0 {
+			return nil, true, nil
+		}
+		desired.Status.SSHClientKeySecret = nil
+		keys := []string{}
+		for line := range strings.SplitSeq(string(value), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				keys = append(keys, line)
+			}
+		}
+		return keys, false, nil
+	}
+
+	// No user-supplied keys: the platform mints an ed25519 keypair once and
+	// keeps it, so the private half a user downloaded stays valid.
+	name := vmSSHClientKeySecretName(env)
+	var secret corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: name}, &secret)
+	if apierrors.IsNotFound(err) {
+		privPEM, pubOpenSSH, err := generateSSHKeyPair()
+		if err != nil {
+			return nil, false, err
+		}
+		secret = corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
+			Type:       corev1.SecretTypeOpaque,
+			Data: map[string][]byte{
+				sshClientKeyKey:    privPEM,
+				sshClientPubKeyKey: pubOpenSSH,
+			},
+		}
+		if err := ctrl.SetControllerReference(env, &secret, r.Scheme); err != nil {
+			return nil, false, err
+		}
+		if err := r.Create(ctx, &secret); err != nil && !apierrors.IsAlreadyExists(err) {
+			return nil, false, err
+		}
+	} else if err != nil {
+		return nil, false, err
+	} else if !vmOwnedBy(&secret, env) {
+		return nil, false, &vmNameConflictError{conflict: vmNameConflict{
+			kind: secretKind, name: name,
+			message: fmt.Sprintf("Secret %s/%s already exists and is not controlled by this environment", env.Namespace, name),
+		}}
+	}
+
+	desired.Status.SSHClientKeySecret = &corev1.SecretReference{Name: name, Namespace: env.Namespace}
+	if len(secret.Data[sshClientPubKeyKey]) == 0 {
+		return nil, true, nil
+	}
+	return []string{strings.TrimSpace(string(secret.Data[sshClientPubKeyKey]))}, false, nil
+}
+
+// applyCloudInit creates or updates the cloud-init Secret.
+func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, cfg VMEnvironmentControllerConfig) error {
+	desired := newCloudInitSecret(env, keys, cfg.DNSServers, cfg.NTPServers)
+	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
+		return err
+	}
+	existing := &corev1.Secret{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	if !vmOwnedBy(existing, env) {
+		return fmt.Errorf("secret %s/%s already exists and is not controlled by this environment", env.Namespace, desired.Name)
+	}
+	if apiequality.Semantic.DeepEqual(existing.Data, desired.Data) {
+		return nil
+	}
+	desired.ResourceVersion = existing.ResourceVersion
+	return r.Update(ctx, desired)
+}
+
+// applyVirtualMachine creates or updates the VM. The spec is compared by the
+// desired hash, not DeepEqual: the API server and KubeVirt's webhook default
+// fields this controller does not write. The controller-owned annotations are
+// compared exactly, so a cleared restart or stop clock is written back.
+func (r *VMEnvironmentReconciler) applyVirtualMachine(ctx context.Context, env *aiv1alpha1.VMEnvironment, existing, desired *unstructured.Unstructured) error {
+	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
+		return err
+	}
+	if existing == nil {
+		return r.Create(ctx, desired)
+	}
+	if !vmOwnedBy(existing, env) {
+		return fmt.Errorf("VirtualMachine %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
+	}
+	wantHash, _, _ := unstructured.NestedString(desired.Object, metadataField, "annotations", vmSpecHashAnnotation)
+	gotHash, _, _ := unstructured.NestedString(existing.Object, metadataField, "annotations", vmSpecHashAnnotation)
+
+	annotations := map[string]string{}
+	maps.Copy(annotations, existing.GetAnnotations())
+	for _, key := range []string{vmSpecHashAnnotation, vmRestartProcessedAnnotation, vmStopRequestedAnnotation} {
+		delete(annotations, key)
+	}
+	maps.Copy(annotations, desired.GetAnnotations())
+	annotationsChanged := !apiequality.Semantic.DeepEqual(annotations, existing.GetAnnotations())
+
+	if wantHash == gotHash && !annotationsChanged {
+		return nil
+	}
+	updated := existing.DeepCopy()
+	updated.Object["spec"] = desired.Object["spec"]
+	updated.SetAnnotations(annotations)
+	return r.Update(ctx, updated)
+}
+
+// vmControllerAnnotations merges the controller-owned lifecycle annotations
+// onto the rendered VM's annotations.
+func vmControllerAnnotations(base map[string]string, processed, stopRequested string) map[string]string {
+	annotations := map[string]string{}
+	maps.Copy(annotations, base)
+	if processed != "" {
+		annotations[vmRestartProcessedAnnotation] = processed
+	}
+	if stopRequested != "" {
+		annotations[vmStopRequestedAnnotation] = stopRequested
+	}
+	return annotations
+}
+
+// applyVMSSHService creates or updates the Service in front of sshd.
+func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	desired := newVMSSHService(env)
+	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
+		return err
+	}
+	existing := &corev1.Service{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	if !vmOwnedBy(existing, env) {
+		return fmt.Errorf("service %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
+	}
+	if apiequality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) &&
+		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) {
+		return nil
+	}
+	desired.ResourceVersion = existing.ResourceVersion
+	return r.Update(ctx, desired)
+}
+
+// quarantineVM withdraws a running workload whose spec the controller refuses.
+// The user's spec is untouched; the derived VM is stopped so the phase Failed
+// reflects that nothing is running.
+func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured) error {
+	if vm == nil {
+		return nil
+	}
+	if !vmOwnedBy(vm, env) {
+		return nil // the conflict path reports the foreign object; do not touch it
+	}
+	running, _, _ := unstructured.NestedBool(vm.Object, "spec", "running")
+	if !running {
+		return nil
+	}
+	updated := vm.DeepCopy()
+	if err := unstructured.SetNestedField(updated.Object, false, "spec", "running"); err != nil {
+		return err
+	}
+	return r.Update(ctx, updated)
+}
+
+// forceStopVMI deletes the VMI without a grace period. KubeVirt's graceful
+// path for running=false is an ACPI shutdown; this is the fallback when the
+// guest does not honour it.
+func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	vmi := &unstructured.Unstructured{}
+	vmi.SetGroupVersionKind(virtualMachineInstanceGVK)
+	vmi.SetNamespace(env.Namespace)
+	vmi.SetName(env.Name)
+	err := r.Delete(ctx, vmi, client.GracePeriodSeconds(0))
+	return client.IgnoreNotFound(err)
+}
+
+// clearVMAnnotation removes a controller-owned annotation from the VM.
+func (r *VMEnvironmentReconciler) clearVMAnnotation(ctx context.Context, vm *unstructured.Unstructured, key string) error {
+	if vm == nil {
+		return nil
+	}
+	annotations := vm.GetAnnotations()
+	if _, ok := annotations[key]; !ok {
+		return nil
+	}
+	updated := vm.DeepCopy()
+	annotations = updated.GetAnnotations()
+	delete(annotations, key)
+	updated.SetAnnotations(annotations)
+	return r.Update(ctx, updated)
+}
+
+// vmRunningDecision is the running state to write this pass, together with the
+// restart and stop clocks the VM carries.
+//
+// A restart is a stop now and a start once the instance is gone. The processed
+// timestamp makes it one-shot: it is recorded only when the start is issued, so
+// a crash between the two steps resumes rather than repeating the stop.
+func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unstructured, now time.Time) (running bool, processed, stopRequested string) {
+	running = env.Spec.Running
+	if vm != nil {
+		annotations := vm.GetAnnotations()
+		processed = annotations[vmRestartProcessedAnnotation]
+		stopRequested = annotations[vmStopRequestedAnnotation]
+	}
+
+	restartAt := env.Annotations[vmRestartRequestedAnnotation]
+	if env.Spec.Running && restartAt != "" && restartAt != processed {
+		if vm == nil {
+			// Nothing to restart before the VM exists; the request is spent.
+			processed = restartAt
+		} else {
+			storedRunning, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
+			if storedRunning {
+				running = false
+				if stopRequested == "" {
+					stopRequested = now.UTC().Format(time.RFC3339)
+				}
+			} else if vmi == nil {
+				running = true
+				processed = restartAt
+			} else {
+				running = false // waiting for the instance to exit
+			}
+		}
+	}
+
+	// The stop clock starts when a running guest is first asked to stop
+	// (including the stop half of a restart); it bounds the graceful window.
+	if vm != nil && !running {
+		storedRunning, _, _ := unstructured.NestedBool(vm.Object, "spec", "running")
+		if storedRunning && stopRequested == "" {
+			stopRequested = now.UTC().Format(time.RFC3339)
+		}
+	}
+	// A guest that is meant to run has no stop in flight. Clearing the clock
+	// here is what keeps a stale one from timing out the next stop the instant
+	// it is requested.
+	if running {
+		stopRequested = ""
+	}
+	return running, processed, stopRequested
+}
+
+// setGuestReadyCondition reports whether the guest finished booting. With a
+// guest agent, its connection is the signal; without one, the VMI's own Ready
+// condition is all there is to go on.
+func setGuestReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, vmi *unstructured.Unstructured, agentExpected bool, phase aiv1alpha1.VMPhaseName) {
+	switch {
+	case vmi == nil || phase != aiv1alpha1.VMPhaseRunning:
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, "NotRunning", "The guest is not running")
+	case agentExpected && !vmiAgentConnected(vmi):
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, "WaitingForAgent", "The guest agent has not connected")
+	case agentExpected:
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, true, "GuestAgentConnected", "The guest agent is connected")
+	default:
+		ready := vmiConditionTrue(vmi, vmiConditionReady)
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, ready, "GuestRunning", "The guest is running")
+	}
+}
+
+// vmOwnedBy reports whether obj is controlled by the environment's controller
+// reference.
+func vmOwnedBy(obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
+	owner := metav1.GetControllerOf(obj)
+	return owner != nil && owner.UID == env.UID
+}
+
+// SetupWithManager registers the environment controller. Kinds whose CRDs may
+// be absent are watched only when the cluster serves them; a missing kind never
+// fails manager startup.
+func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	cfg := r.Config.defaulted()
+	if cfg.GatewayName == "" {
+		return fmt.Errorf("the gateway name is required for publishing VM SSH endpoints")
+	}
+	if cfg.L4PortRangeStart < 1 || cfg.L4PortRangeEnd > 65535 || cfg.L4PortRangeStart > cfg.L4PortRangeEnd {
+		return fmt.Errorf("the L4 port range %d-%d is not a usable range", cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
+	}
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder(vmManagedByValue)
+	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+	if r.RESTMapper == nil {
+		r.RESTMapper = mgr.GetRESTMapper()
+	}
+	if r.ports == nil {
+		r.ports = sharedPortAllocator
+	}
+
+	builder := ctrl.NewControllerManagedBy(mgr).
+		For(&aiv1alpha1.VMEnvironment{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.Secret{}).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret))
+	if dataVolumeKindServed(mgr.GetRESTMapper()) {
+		builder = builder.Watches(newDataVolumeObject(),
+			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
+	}
+	if virtualMachineKindServed(mgr.GetRESTMapper()) {
+		builder = builder.Watches(newVirtualMachineObject(),
+			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
+		builder = builder.Watches(newVMIObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
+	}
+	watches := []struct {
+		kind string
+		add  func()
+	}{
+		{gatewayKind, func() {
+			builder.Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.enqueueAllVMEnvironments))
+		}},
+		{listenerSetKind, func() { builder.Owns(&gatewayv1.ListenerSet{}) }},
+		{tcpRouteKind, func() { builder.Owns(&gatewayv1.TCPRoute{}) }},
+	}
+	for _, watch := range watches {
+		installed, err := gatewayAPICRDInstalled(mgr, watch.kind)
+		if err != nil {
+			return fmt.Errorf("probing whether the %s kind is served: %w", watch.kind, err)
+		}
+		if installed {
+			watch.add()
+		}
+	}
+	return builder.Complete(r)
+}
+
+// enqueueForVMEnvironmentSecret maps a Secret to the environments that name it
+// as their authorized_keys source (spec.ssh.authorizedKeysSecret), so creating
+// or fixing it is seen at once rather than at the next poll. The reference is
+// same-namespace, so Secrets elsewhere short-circuit cheaply. The minted client
+// key needs no mapping: it is owned by its environment, and ::Owns covers it.
+func (r *VMEnvironmentReconciler) enqueueForVMEnvironmentSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	secret := obj.(*corev1.Secret)
+	list := &aiv1alpha1.VMEnvironmentList{}
+	if err := r.List(ctx, list, client.InNamespace(secret.Namespace)); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0)
+	for i := range list.Items {
+		env := &list.Items[i]
+		if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil || env.Spec.SSH.AuthorizedKeysSecret.Name != secret.Name {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: env.Namespace, Name: env.Name}})
+	}
+	return reqs
+}
+
+func newVirtualMachineObject() *unstructured.Unstructured {
+	vm := &unstructured.Unstructured{}
+	vm.SetGroupVersionKind(virtualMachineGVK)
+	return vm
+}
+
+func newVMIObject() *unstructured.Unstructured {
+	vmi := &unstructured.Unstructured{}
+	vmi.SetGroupVersionKind(virtualMachineInstanceGVK)
+	return vmi
+}

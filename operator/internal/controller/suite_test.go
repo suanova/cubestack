@@ -26,8 +26,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -74,6 +76,7 @@ var _ = BeforeSuite(func() {
 			filepath.Join("..", "..", "testdata", "aigateway-crds"),
 			filepath.Join("..", "..", "testdata", "envoy-gateway-crds"),
 			filepath.Join("..", "..", "testdata", "cdi-crds"),
+			filepath.Join("..", "..", "testdata", "kubevirt-crds"),
 		},
 	}
 	// kube-apiserver 1.36 takes ~60s to exit on SIGTERM while informer
@@ -118,6 +121,31 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(apiserverService), apiserverService)).To(Succeed())
 	Expect(apiserverService.Spec.ClusterIP).NotTo(BeEmpty())
 
+	// The VM environment fixtures: a storage class the system disk can be
+	// cloned onto, and a KubeVirt install new enough for the platform preflight.
+	// Neither exists in a bare envtest cluster, and without them every
+	// environment would stop at PlatformNotReady before anything under test ran.
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: testVMDiskStorageClass},
+		Provisioner: "kubernetes.io/no-provisioner",
+	}))).To(Succeed())
+
+	// The KubeVirt CR lives in KubeVirt's own namespace, which envtest does not
+	// create.
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: testKubeVirtNamespace},
+	}))).To(Succeed())
+
+	kubeVirt := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "KubeVirt",
+		"metadata":   map[string]any{nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
+	}}
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, kubeVirt))).To(Succeed())
+	Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testKubeVirtNamespace, Name: testKubeVirtName}, kubeVirt)).To(Succeed())
+	kubeVirt.Object[statusField] = map[string]any{"observedKubeVirtVersion": testKubeVirtVersion}
+	Expect(k8sClient.Status().Update(ctx, kubeVirt)).To(Succeed())
+
 	testMgr, err = ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: testScheme,
 		// Disable the metrics server: its default bind address (:8080) is
@@ -140,7 +168,7 @@ var _ = BeforeSuite(func() {
 		Client: testMgr.GetClient(),
 		Scheme: testMgr.GetScheme(),
 		Config: DevEnvironmentControllerConfig{
-			GatewayName:               "test-gw",
+			GatewayName:               testDevEnvGatewayName,
 			GatewayNamespace:          testNamespace,
 			GatewayDataplaneNamespace: testGatewayDataplaneNamespace,
 			HTTPPort:                  80,
@@ -156,6 +184,28 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	err = (&VMImageReconciler{Client: testMgr.GetClient(), Scheme: testMgr.GetScheme()}).SetupWithManager(testMgr)
+	Expect(err).NotTo(HaveOccurred())
+
+	err = (&VMEnvironmentReconciler{
+		Client: testMgr.GetClient(),
+		Scheme: testMgr.GetScheme(),
+		Config: VMEnvironmentControllerConfig{
+			GatewayName:               vmTestGatewayName,
+			GatewayNamespace:          testNamespace,
+			GatewayDataplaneNamespace: testGatewayDataplaneNamespace,
+			L4PortRangeStart:          testL4PortRangeStart,
+			L4PortRangeEnd:            20100,
+			// Not the production names, so a rendered object can be told from
+			// one the controller defaulted on its own.
+			DiskStorageClass:  testVMDiskStorageClass,
+			StopGrace:         testVMStopGrace,
+			BootTimeout:       time.Hour,
+			DNSServers:        []string{testVMDNSServer},
+			NTPServers:        []string{testVMNTPServer},
+			KubeVirtNamespace: testKubeVirtNamespace,
+			KubeVirtName:      testKubeVirtName,
+		},
+	}).SetupWithManager(testMgr)
 	Expect(err).NotTo(HaveOccurred())
 
 	mgrDone = make(chan struct{})

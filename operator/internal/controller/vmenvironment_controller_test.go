@@ -1,0 +1,677 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+)
+
+const (
+	// vmTestEnvName names the environment the render and decision specs build.
+	vmTestEnvName = "vm-env-test"
+
+	// vmTestImageName is the catalogue entry every spec references.
+	vmTestImageName = "ubuntu-22.04-server"
+
+	// The envtest loop's own names, distinct from the render specs' so a
+	// partially converged object from one cannot satisfy the other.
+	vmLoopEnvName   = "vm-loop"
+	vmLoopImageName = "vm-loop-image"
+
+	// vmTestDiskSize is the system disk both specs ask for.
+	vmTestDiskSize = "40Gi"
+
+	// testMemorySize is the guest memory the render specs ask for and the
+	// DevEnvironment specs render, named once for goconst.
+	testMemorySize = "8Gi"
+
+	// testVMDiskStorageClass is the class the suite creates and the controller
+	// is configured with. It is deliberately not the production default, so a
+	// rendered disk proves the flag reached it.
+	testVMDiskStorageClass = "test-vm-rbd"
+
+	// testKubeVirtNamespace and testKubeVirtName locate the KubeVirt object the
+	// platform preflight reads, which the suite creates with a status version.
+	testKubeVirtNamespace = "kubevirt"
+	testKubeVirtName      = "kubevirt"
+
+	// testKubeVirtVersion is the version the suite's KubeVirt reports: the
+	// floor itself, so a preflight that demanded more would fail the loop.
+	testKubeVirtVersion = "v1.10.0"
+
+	// testVMDNSServer and testVMNTPServer are the values the suite's controller
+	// is configured with; the cloud-init specs read them back out.
+	testVMDNSServer = "10.0.0.53"
+	testVMNTPServer = "ntp.test"
+
+	// vmTestGatewayName is the Gateway the VM specs publish their SSH route on.
+	// It is deliberately not the DevEnvironment specs' own test gateway: those
+	// create theirs per spec and fail if one already exists, and Ginkgo runs the
+	// two files in an order the suite does not pin.
+	vmTestGatewayName = "vm-test-gw"
+
+	// The unstructured field names the specs read back, named once because
+	// goconst counts a package's test files together.
+	runningField = "running"
+)
+
+// testVMStopGrace bounds a stop in the suite. It is short enough that the
+// forced-stop spec does not wait for the production default.
+var testVMStopGrace = 2 * time.Second
+
+// vmTestEnvironment builds the environment the render specs use.
+func vmTestEnvironment() *aiv1alpha1.VMEnvironment {
+	return &aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      vmTestEnvName,
+			Namespace: testNamespace,
+			UID:       types.UID("vm-test-uid"),
+		},
+		Spec: aiv1alpha1.VMEnvironmentSpec{
+			Image:   vmTestImageName,
+			Running: true,
+			Resources: aiv1alpha1.ResourcesSpec{
+				CPU:    "4",
+				Memory: testMemorySize,
+			},
+			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+		},
+	}
+}
+
+var _ = Describe("VMEnvironment rendering", func() {
+	env := vmTestEnvironment()
+
+	It("clones the system disk from the golden image in the platform namespace", func() {
+		dv := newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass)
+
+		Expect(dv.GetName()).To(Equal(vmRootDiskName(env)))
+		Expect(dv.GetNamespace()).To(Equal(testNamespace))
+		Expect(dv.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
+
+		source, _, _ := unstructured.NestedStringMap(dv.Object, "spec", "source", "pvc")
+		Expect(source).To(Equal(map[string]string{nameField: "golden-ubuntu", namespaceField: systemNamespace}))
+
+		storageClass, _, _ := unstructured.NestedString(dv.Object, "spec", "storage", "storageClassName")
+		Expect(storageClass).To(Equal(testVMDiskStorageClass))
+		volumeMode, _, _ := unstructured.NestedString(dv.Object, "spec", "storage", "volumeMode")
+		Expect(volumeMode).To(Equal(string(corev1.PersistentVolumeBlock)))
+		accessModes, _, _ := unstructured.NestedStringSlice(dv.Object, "spec", "storage", "accessModes")
+		Expect(accessModes).To(Equal([]string{string(corev1.ReadWriteMany)}))
+		size, _, _ := unstructured.NestedString(dv.Object, "spec", "storage", "resources", "requests", "storage")
+		Expect(size).To(Equal(vmTestDiskSize))
+	})
+
+	It("renders a VM whose root volume is the cloned claim and whose only network is the pod network", func() {
+		vm := newVirtualMachine(env, true)
+
+		Expect(vm.GetName()).To(Equal(vmTestEnvName))
+		Expect(vm.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
+		running, _, _ := unstructured.NestedBool(vm.Object, "spec", runningField)
+		Expect(running).To(BeTrue())
+
+		eviction, _, _ := unstructured.NestedString(vm.Object, "spec", "template", "spec", "evictionStrategy")
+		Expect(eviction).To(Equal("LiveMigrate"))
+
+		requests, _, _ := unstructured.NestedStringMap(vm.Object, "spec", "template", "spec", "domain", "resources", "requests")
+		Expect(requests).To(Equal(map[string]string{"cpu": "4", "memory": testMemorySize}))
+
+		volumes, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "volumes")
+		Expect(volumes).To(HaveLen(2))
+		root := volumes[0].(map[string]any)
+		Expect(root).To(HaveKeyWithValue(nameField, "rootdisk"))
+		claim, _, _ := unstructured.NestedStringMap(root, "persistentVolumeClaim")
+		Expect(claim).To(Equal(map[string]string{"claimName": vmRootDiskName(env)}))
+
+		cloudInit := volumes[1].(map[string]any)
+		Expect(cloudInit).To(HaveKeyWithValue(nameField, "cloudinit"))
+		userDataRef, _, _ := unstructured.NestedStringMap(cloudInit, "cloudInitNoCloud", "userDataSecretRef")
+		networkDataRef, _, _ := unstructured.NestedStringMap(cloudInit, "cloudInitNoCloud", "networkDataSecretRef")
+		Expect(userDataRef).To(Equal(map[string]string{nameField: vmCloudInitSecretName(env)}))
+		Expect(networkDataRef).To(Equal(map[string]string{nameField: vmCloudInitSecretName(env)}))
+
+		interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
+		Expect(interfaces).To(HaveLen(1))
+		Expect(interfaces[0]).To(HaveKeyWithValue(nameField, "default"))
+		Expect(interfaces[0]).To(HaveKey("masquerade"))
+
+		networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
+		Expect(networks).To(HaveLen(1))
+		Expect(networks[0]).To(HaveKeyWithValue(nameField, "default"))
+		Expect(networks[0]).To(HaveKey("pod"))
+	})
+
+	It("records a spec hash that changes with the running state", func() {
+		running := newVirtualMachine(env, true)
+		stopped := newVirtualMachine(env, false)
+		runningHash, _, _ := unstructured.NestedString(running.Object, metadataField, "annotations", vmSpecHashAnnotation)
+		stoppedHash, _, _ := unstructured.NestedString(stopped.Object, metadataField, "annotations", vmSpecHashAnnotation)
+		Expect(runningHash).NotTo(BeEmpty())
+		Expect(stoppedHash).NotTo(Equal(runningHash))
+	})
+
+	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
+		secret := newCloudInitSecret(env, []string{"ssh-ed25519 AAAA test"}, []string{testVMDNSServer}, []string{testVMNTPServer})
+		userData := string(secret.Data[vmCloudInitUserDataKey])
+		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
+
+		Expect(userData).To(ContainSubstring("#cloud-config"))
+		Expect(userData).To(ContainSubstring("name: " + vmGuestUser))
+		Expect(userData).To(ContainSubstring("ssh-ed25519 AAAA test"))
+		Expect(userData).To(ContainSubstring("ssh_pwauth: false"))
+		Expect(userData).To(ContainSubstring("disable_root: true"))
+		Expect(userData).To(ContainSubstring(testVMNTPServer))
+		// The network section belongs in networkdata: userdata's own is DHCP
+		// without DNS, which is the state the design forbids.
+		Expect(userData).NotTo(ContainSubstring(testVMDNSServer))
+
+		Expect(networkData).To(ContainSubstring("version: 2"))
+		Expect(networkData).To(ContainSubstring("driver: virtio_net"))
+		Expect(networkData).To(ContainSubstring("dhcp4: true"))
+		Expect(networkData).To(ContainSubstring(testVMDNSServer))
+	})
+
+	It("renders the SSH Service on the guest's sshd port", func() {
+		svc := newVMSSHService(env)
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{"kubevirt.io/domain": vmTestEnvName}))
+		Expect(svc.Spec.Ports).To(HaveLen(1))
+		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
+		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
+	})
+})
+
+var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
+	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	vmWith := func(running bool, annotations map[string]string) *unstructured.Unstructured {
+		vm := newVirtualMachine(vmTestEnvironment(), running)
+		vm.SetAnnotations(annotations)
+		return vm
+	}
+	vmi := newVMIObject()
+	vmi.SetName(vmTestEnvName)
+
+	It("starts a stopped VM when the spec asks for it", func() {
+		env := vmTestEnvironment()
+		running, _, stop := vmRunningDecision(env, vmWith(false, nil), nil, now)
+		Expect(running).To(BeTrue())
+		Expect(stop).To(BeEmpty())
+	})
+
+	It("stops a running VM and records the clock the grace window is measured from", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		running, _, stop := vmRunningDecision(env, vmWith(true, nil), vmi, now)
+		Expect(running).To(BeFalse())
+		Expect(stop).To(Equal(now.Format(time.RFC3339)))
+	})
+
+	It("keeps a stop idempotent: a VM already stopped gets no new clock", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		running, _, stop := vmRunningDecision(env, vmWith(false, nil), nil, now)
+		Expect(running).To(BeFalse())
+		Expect(stop).To(BeEmpty())
+	})
+
+	It("preserves an in-flight stop's clock rather than restarting it", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		recorded := now.Add(-time.Minute).Format(time.RFC3339)
+		_, _, stop := vmRunningDecision(env, vmWith(true, map[string]string{vmStopRequestedAnnotation: recorded}), vmi, now)
+		Expect(stop).To(Equal(recorded))
+	})
+
+	It("clears a stale stop clock once the guest is meant to run again", func() {
+		env := vmTestEnvironment()
+		running, _, stop := vmRunningDecision(env, vmWith(true, map[string]string{vmStopRequestedAnnotation: now.Format(time.RFC3339)}), vmi, now)
+		Expect(running).To(BeTrue())
+		Expect(stop).To(BeEmpty())
+	})
+
+	It("restarts in two steps and records the request so it does not repeat", func() {
+		env := vmTestEnvironment()
+		requested := now.Format(time.RFC3339)
+		env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested}
+
+		// First step: the running VM is stopped, and the stop clock is armed.
+		running, processed, stop := vmRunningDecision(env, vmWith(true, nil), vmi, now)
+		Expect(running).To(BeFalse())
+		Expect(processed).To(BeEmpty())
+		Expect(stop).To(Equal(requested))
+
+		// The instance is still there: the VM stays stopped.
+		running, processed, _ = vmRunningDecision(env, vmWith(false, map[string]string{vmStopRequestedAnnotation: requested}), vmi, now)
+		Expect(running).To(BeFalse())
+		Expect(processed).To(BeEmpty())
+
+		// The instance is gone: start, and record the request as processed.
+		running, processed, _ = vmRunningDecision(env, vmWith(false, map[string]string{vmStopRequestedAnnotation: requested}), nil, now)
+		Expect(running).To(BeTrue())
+		Expect(processed).To(Equal(requested))
+
+		// The recorded request makes the next pass a no-op.
+		running, processed, _ = vmRunningDecision(env, vmWith(true, map[string]string{vmRestartProcessedAnnotation: requested}), vmi, now)
+		Expect(running).To(BeTrue())
+		Expect(processed).To(Equal(requested))
+	})
+})
+
+var _ = Describe("VMEnvironment phase derivation", func() {
+	env := vmTestEnvironment()
+	now := time.Now()
+
+	var vmi *unstructured.Unstructured
+	BeforeEach(func() {
+		vmi = newVMIObject()
+	})
+
+	It("reports Stopped whenever the spec does not ask for a running guest", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		phase, _, _ := deriveVMPhase(env, vmRuntimeState{now: now})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseStopped))
+	})
+
+	It("reports Running once the VMI runs and its agent is connected", func() {
+		vmi.Object["status"] = map[string]any{
+			phaseField: vmiPhaseRunning,
+			conditionsField: []any{
+				map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
+				map[string]any{typeField: "AgentConnected", statusField: string(metav1.ConditionTrue)},
+			},
+		}
+		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseRunning))
+	})
+
+	It("reports GuestBootTimeout when the agent never connects", func() {
+		vmi.Object["status"] = map[string]any{
+			phaseField:  vmiPhaseRunning,
+			"startTime": now.Add(-time.Hour).Format(time.RFC3339),
+		}
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal("GuestBootTimeout"))
+	})
+
+	It("reports a paused guest as Failed", func() {
+		vmi.Object["status"] = map[string]any{
+			phaseField:      vmiPhaseRunning,
+			conditionsField: []any{map[string]any{typeField: "Paused", statusField: string(metav1.ConditionTrue)}},
+		}
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{vmi: vmi, storagePhase: diskPhaseReady, now: now})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal("VMPaused"))
+	})
+
+	It("waits on an importing disk before looking at the guest", func() {
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{storagePhase: diskPhaseImporting, now: now})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(reason).To(Equal(diskPhaseImporting))
+	})
+
+	It("reports an import failure with the importer's own message", func() {
+		phase, reason, message := deriveVMPhase(env, vmRuntimeState{
+			storagePhase: diskPhaseFailed, storageMessage: "no space left", now: now,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal("ImportFailed"))
+		Expect(message).To(Equal("no space left"))
+	})
+
+	It("keeps a missing platform Pending and a missing storage class Failed", func() {
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{platformPending: true, now: now})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(reason).To(Equal("PlatformNotReady"))
+
+		phase, reason, _ = deriveVMPhase(env, vmRuntimeState{platformFatal: true, now: now})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal("StorageUnavailable"))
+	})
+})
+
+var _ = Describe("VMEnvironment spec gate", func() {
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+
+	It("accepts a spec the controller can apply", func() {
+		Expect(vmSpecFindings(vmTestEnvironment(), image, false)).To(BeEmpty())
+	})
+
+	It("refuses an image that is not in the catalogue", func() {
+		findings := vmSpecFindings(vmTestEnvironment(), nil, false)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal("ImageNotAllowed"))
+	})
+
+	It("refuses a deprecated image for a new environment but not for one that already cloned it", func() {
+		deprecated := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		deprecated.Spec.Deprecated = true
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, false)).To(HaveLen(1))
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, true)).To(BeEmpty())
+	})
+
+	It("refuses a system disk below the image's floor", func() {
+		env := vmTestEnvironment()
+		env.Spec.SystemDisk.Size = resource.MustParse("10Gi")
+		findings := vmSpecFindings(env, image, false)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal("SystemDiskTooSmall"))
+	})
+
+	It("refuses the fields later stories own instead of silently dropping them", func() {
+		env := vmTestEnvironment()
+		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
+		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: "data-disk"}}
+		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		findings := vmSpecFindings(env, image, false)
+		Expect(findings).To(HaveLen(6))
+		for _, finding := range findings {
+			Expect(finding.reason).To(Equal("NotSupported"))
+		}
+	})
+})
+
+var _ = Describe("KubeVirt version floor", func() {
+	It("accepts the floor and anything newer", func() {
+		Expect(kubeVirtVersionAtLeast("v1.10.0")).To(BeTrue())
+		Expect(kubeVirtVersionAtLeast("1.10.0")).To(BeTrue())
+		Expect(kubeVirtVersionAtLeast("v1.12.1")).To(BeTrue())
+	})
+
+	It("refuses anything older or unparseable", func() {
+		Expect(kubeVirtVersionAtLeast("v1.9.1")).To(BeFalse())
+		Expect(kubeVirtVersionAtLeast("not-a-version")).To(BeFalse())
+	})
+})
+
+var _ = Describe("VMEnvironment minimal loop", func() {
+	// The platform the controller expects: the suite creates the storage class
+	// and the KubeVirt object; the Gateway is this spec's own.
+	It("goes from creation to Running, Ready and an SSH endpoint", func() {
+		gateway := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: vmTestGatewayName, Namespace: testNamespace},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "test-class",
+				Listeners: []gatewayv1.Listener{{
+					Name:     DefaultEndpointPortName,
+					Port:     gatewayv1.PortNumber(80),
+					Protocol: gatewayv1.HTTPProtocolType,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, gateway)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, gateway)
+		})
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
+			gateway.Status.Addresses = []gatewayv1.GatewayStatusAddress{{
+				Type: ptrTo(gatewayv1.IPAddressType), Value: testGatewayIP,
+			}}
+			g.Expect(k8sClient.Status().Update(ctx, gateway)).To(Succeed())
+		}, 5*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The image controller owns the catalogue entry's status, so the spec
+		// does not write it: it reports the golden import CDI would run, and
+		// waits for the controller to record Ready. A hand-written condition
+		// would race the controller, which rewrites Ready=False/Importing on
+		// every reconcile for as long as the golden disk is not Succeeded.
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: systemNamespace},
+		}))).To(Succeed())
+		image := testVMImage(vmLoopImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, image))).To(Succeed())
+		goldenName := goldenDataVolumeName(vmLoopImageName)
+		Eventually(func(g Gomega) {
+			g.Expect(systemDataVolume(goldenName)).NotTo(BeNil())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		setDataVolumeStatus(goldenName, "Succeeded", "100.0%", "")
+		Eventually(func(g Gomega) {
+			stored := &aiv1alpha1.VMImage{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(image), stored)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(stored.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: vmLoopEnvName, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{CPU: "2", Memory: "2Gi"},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName)
+		})
+
+		// The clone CDI would run: envtest has no importer, so the spec writes
+		// the status the importer would.
+		dv := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: vmLoopEnvName + vmRootDiskSuffix,
+			}, dv)).To(Succeed())
+			dv.Object["status"] = map[string]any{phaseField: "Succeeded"}
+			g.Expect(k8sClient.Status().Update(ctx, dv)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		vm := newVirtualMachineObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: vmLoopEnvName,
+			}, vm)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(vm.GetOwnerReferences()).To(HaveLen(1))
+		Expect(vm.GetOwnerReferences()[0].UID).To(Equal(env.UID))
+
+		// The instance KubeVirt would create once the VM is started.
+		vmi := newVMIObject()
+		vmi.SetName(vmLoopEnvName)
+		vmi.SetNamespace(testNamespace)
+		vmi.SetLabels(vmLabels(vmLoopEnvName))
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, vmi))).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+		// The status is written through the subresource, as KubeVirt does once
+		// the guest is up.
+		vmi.Object["status"] = map[string]any{
+			phaseField: vmiPhaseRunning,
+			"nodeName": "test-node",
+			conditionsField: []any{
+				map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
+				map[string]any{typeField: "AgentConnected", statusField: string(metav1.ConditionTrue)},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, vmi)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			// Stand in for the gateway controller: admit the listener, then the
+			// route attached to it.
+			stampDevEnvListenerSet(g, vmLoopEnvName, true, "", "")
+			routes := &gatewayv1.TCPRouteList{}
+			g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace),
+				client.MatchingLabels{vmEnvironmentLabelKey: vmLoopEnvName})).To(Succeed())
+			for i := range routes.Items {
+				route := &routes.Items[i]
+				wanted := gatewayRouteParents(route.Spec.ParentRefs[0], route.Generation, true, "", "")
+				if !routesEqual(route.Status.Parents, wanted) {
+					route.Status.Parents = wanted
+					g.Expect(k8sClient.Status().Update(ctx, route)).To(Succeed())
+				}
+			}
+
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseRunning),
+				"phase reason %s: %s; conditions: %+v", got.Status.Phase.Reason, got.Status.Phase.Message, got.Status.Conditions)
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
+			g.Expect(got.Status.Node).To(Equal("test-node"))
+			g.Expect(got.Status.SystemDisk).NotTo(BeNil())
+			g.Expect(got.Status.SystemDisk.Phase).To(Equal(diskPhaseReady))
+			g.Expect(got.Status.Endpoints).To(HaveLen(1))
+			g.Expect(got.Status.Endpoints[0].Name).To(Equal(sshPortName))
+			g.Expect(strings.HasPrefix(got.Status.Endpoints[0].Address, "ssh://"+vmGuestUser+"@"+testGatewayIP+":")).To(BeTrue())
+			g.Expect(got.Status.Endpoints[0].ListenerPort).To(BeNumerically(">=", testL4PortRangeStart))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The minted keypair is recorded and its public half reached cloud-init.
+		got := &aiv1alpha1.VMEnvironment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+		Expect(got.Status.SSHClientKeySecret).NotTo(BeNil())
+		Expect(got.Status.SSHClientKeySecret.Name).To(Equal(vmLoopEnvName + vmSSHClientKeySuffix))
+	})
+
+	It("withholds the endpoint and reports AuthorizedKeysMissing until the Secret exists", func() {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: vmLoopEnvName + "-keys", Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: "2Gi"},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				SSH: &aiv1alpha1.VMSSHSpec{AuthorizedKeysSecret: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "team-ssh-keys"},
+					Key:                  "authorized_keys",
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-keys")
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+				Name: env.Spec.SSH.AuthorizedKeysSecret.Name, Namespace: testNamespace,
+			}})
+		})
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionFalse(got.Status.Conditions, aiv1alpha1.ConditionAssetsReady)).To(BeTrue())
+			cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAssetsReady)
+			g.Expect(cond.Reason).To(Equal("AuthorizedKeysMissing"))
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhasePending))
+			g.Expect(got.Status.Endpoints).To(BeEmpty())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The environment heals once the Secret appears with the named key.
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-ssh-keys", Namespace: testNamespace},
+			Data:       map[string][]byte{"authorized_keys": []byte("ssh-ed25519 AAAA team")},
+		}))).To(Succeed())
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionAssetsReady)).To(BeTrue())
+			g.Expect(got.Status.SSHClientKeySecret).To(BeNil())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+})
+
+// deleteVMEnvironment removes an environment and the objects derived for it.
+// envtest runs no garbage collector, so the controller's owner references do
+// not cascade into deletion. The routes and listeners matter beyond this file:
+// the DevEnvironment pool specs require the namespace to hold none.
+func deleteVMEnvironment(name string) {
+	_ = k8sClient.Delete(ctx, &aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+	})
+
+	label := client.MatchingLabels{vmEnvironmentLabelKey: name}
+	routes := &gatewayv1.TCPRouteList{}
+	_ = k8sClient.List(ctx, routes, client.InNamespace(testNamespace), label)
+	for i := range routes.Items {
+		_ = k8sClient.Delete(ctx, &routes.Items[i])
+	}
+
+	sets := &gatewayv1.ListenerSetList{}
+	_ = k8sClient.List(ctx, sets, client.InNamespace(testNamespace), label)
+	for i := range sets.Items {
+		_ = k8sClient.Delete(ctx, &sets.Items[i])
+	}
+
+	services := &corev1.ServiceList{}
+	_ = k8sClient.List(ctx, services, client.InNamespace(testNamespace), label)
+	for i := range services.Items {
+		_ = k8sClient.Delete(ctx, &services.Items[i])
+	}
+
+	secrets := &corev1.SecretList{}
+	_ = k8sClient.List(ctx, secrets, client.InNamespace(testNamespace), label)
+	for i := range secrets.Items {
+		_ = k8sClient.Delete(ctx, &secrets.Items[i])
+	}
+
+	for _, object := range []*unstructured.Unstructured{newVirtualMachineObject(), newVMIObject()} {
+		object.SetName(name)
+		object.SetNamespace(testNamespace)
+		_ = k8sClient.Delete(ctx, object)
+	}
+	disk := newDataVolumeObject()
+	disk.SetName(name + vmRootDiskSuffix)
+	disk.SetNamespace(testNamespace)
+	_ = k8sClient.Delete(ctx, disk)
+}
+
+// routesEqual reports whether two route-parent lists carry the same content.
+func routesEqual(got, want []gatewayv1.RouteParentStatus) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if !conditionSetsEqual(got[i].Conditions, want[i].Conditions) {
+			return false
+		}
+	}
+	return true
+}
+
+func conditionSetsEqual(got, want []metav1.Condition) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i].Type != want[i].Type || got[i].Status != want[i].Status ||
+			got[i].Reason != want[i].Reason || got[i].ObservedGeneration != want[i].ObservedGeneration {
+			return false
+		}
+	}
+	return true
+}

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -70,6 +71,19 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+// splitList reads a comma-separated flag value, dropping empty entries so an
+// unset flag does not produce a list containing "".
+func splitList(value string) []string {
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 // nolint:gocyclo
 func main() {
 	var metricsAddr string
@@ -85,6 +99,8 @@ func main() {
 	var hostPortRangeStart, hostPortRangeEnd int
 	var rdmaIBResource, rdmaRoCEResource string
 	var activityAgentImage, permissionInitImage string
+	var vmStopGrace, vmBootTimeout time.Duration
+	var vmDiskStorageClass, vmDNSServers, vmNTPServers string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&gatewayName, "gateway-name", "",
@@ -132,6 +148,22 @@ func main() {
 		"Image reference for the init containers that set the workspace claim's ownership, as "+
 			"repository:tag (or repository@digest). Empty keeps the reference baked into this "+
 			"binary. The operator chart renders it from permissionInit.image.")
+	flag.DurationVar(&vmStopGrace, "vm-stop-grace", 120*time.Second,
+		"How long a VMEnvironment's graceful stop waits for the guest to shut down before the "+
+			"instance is killed. The ACPI shutdown request is the first step; this bounds it.")
+	flag.DurationVar(&vmBootTimeout, "vm-boot-timeout", 10*time.Minute,
+		"How long a running VMEnvironment waits for its guest agent to connect before the phase "+
+			"reports GuestBootTimeout. Only images that run the agent are held to it.")
+	flag.StringVar(&vmDiskStorageClass, "vm-disk-storage-class", "ceph-rbd-kubevirt",
+		"StorageClass the environment's system disk is cloned onto. It must support Block volumes "+
+			"and ReadWriteMany, or the guest cannot be migrated off a draining node.")
+	flag.StringVar(&vmDNSServers, "vm-dns-servers", "10.233.0.3",
+		"Comma-separated DNS servers written into the guest's netplan. The pod network's DHCP "+
+			"answer is not guaranteed to carry them, and a guest left to guess has an address it "+
+			"cannot resolve names on.")
+	flag.StringVar(&vmNTPServers, "vm-ntp-servers", "ntp.aliyun.com",
+		"Comma-separated time sources written into the guest's cloud-init. A guest whose clock "+
+			"drifts fails TLS and token validation in ways that are hard to diagnose.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
@@ -355,6 +387,25 @@ func main() {
 		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMImage")
+		os.Exit(1)
+	}
+	if err = (&controller.VMEnvironmentReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Config: controller.VMEnvironmentControllerConfig{
+			GatewayName:               gatewayName,
+			GatewayNamespace:          gatewayNamespace,
+			GatewayDataplaneNamespace: gatewayDataplaneNamespace,
+			L4PortRangeStart:          int32(l4PortRangeStart),
+			L4PortRangeEnd:            int32(l4PortRangeEnd),
+			DiskStorageClass:          vmDiskStorageClass,
+			StopGrace:                 vmStopGrace,
+			BootTimeout:               vmBootTimeout,
+			DNSServers:                splitList(vmDNSServers),
+			NTPServers:                splitList(vmNTPServers),
+		},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")
 		os.Exit(1)
 	}
 

@@ -52,6 +52,7 @@ rules:
   resources:
   - devenvironments
   - inferenceservices
+  - vmenvironments
   verbs:
   - get
   - list
@@ -62,6 +63,7 @@ rules:
   - ai.cubestack.io
   resources:
   - devenvironments/finalizers
+  - vmenvironments/finalizers
   - vmimages/finalizers
   verbs:
   - update
@@ -72,6 +74,7 @@ rules:
   - inferenceruntimeprofiles/status
   - inferenceservices/status
   - modelversions/status
+  - vmenvironments/status
   - vmimages/status
   verbs:
   - get
@@ -137,8 +140,11 @@ rules:
   - datavolumes
   verbs:
   - create
+  - delete
   - get
   - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - events.k8s.io
@@ -221,6 +227,35 @@ rules:
   - update
   - watch
 - apiGroups:
+  - kubevirt.io
+  resources:
+  - kubevirts
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - kubevirt.io
+  resources:
+  - virtualmachineinstances
+  verbs:
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - kubevirt.io
+  resources:
+  - virtualmachines
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - leaderworkerset.x-k8s.io
   resources:
   - leaderworkersets
@@ -275,4 +310,6 @@ rules:
   - storageclasses
   verbs:
   - get
+  - list
+  - watch
 

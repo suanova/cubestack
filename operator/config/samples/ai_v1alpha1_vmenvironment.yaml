@@ -1,0 +1,25 @@
+# A virtual machine environment in its minimal working form: the pod network,
+# SSH, and a system disk cloned from a catalogued image. Data disks, underlay,
+# RDMA, GPUs and application ports are accepted by the CRD but refused by the
+# controller until the stories that implement them land.
+#
+# The image names an entry in the VMImage catalogue, not a container image:
+# an environment can only be built from a disk the platform has imported.
+#
+# spec.ssh.authorizedKeysSecret is omitted on purpose: the platform then mints
+# an ed25519 keypair into <name>-ssh-client-key and records it in
+# status.sshClientKeySecret. Point the field at a Secret instead to install
+# keys of your own — its data entry is the file the guest reads.
+apiVersion: ai.cubestack.io/v1alpha1
+kind: VMEnvironment
+metadata:
+  name: kernel-dev
+  namespace: project-llm
+spec:
+  image: ubuntu-22.04-server
+  running: true
+  resources:
+    cpu: "4"
+    memory: 8Gi
+  systemDisk:
+    size: 40Gi

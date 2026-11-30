@@ -625,6 +625,50 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
 The kustomize deployment (`make deploy`) carries the same two args in
 `operator/config/manager/manager.yaml`.
 
+### VM environments (VMEnvironment)
+
+A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
+manager needs to know where that clone may be bound and how the guest is driven.
+Five flags carry that, fed by `vm.*` values — these always render:
+
+| Key | Manager flag | Default |
+|---|---|---|
+| `vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-kubevirt` |
+| `vm.stopGrace` | `--vm-stop-grace` | `120s` |
+| `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
+| `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
+| `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
+
+`diskStorageClass` must name the storage class the platform's KubeVirt and CDI
+install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
+a guest's disk can be attached on another node during a live migration. Pointing
+it at a class without those properties does not fail the install — it fails the
+first environment, where the clone cannot bind and the failure is reported in
+`status.systemDisk`.
+
+`stopGrace` is how long a guest that was asked to stop is given to shut down
+before the manager destroys it (and records `status.lastStop.forced`). A guest
+that ignores ACPI is force-stopped when the window closes; set it to the
+longest a guest you run should plausibly take. `bootTimeout` is how long an
+environment may wait for the guest agent before it reports `GuestBootTimeout`
+instead of staying `Starting` forever.
+
+`dnsServers` and `ntpServers` are lists; each renders as one comma-separated
+argument and reaches the guest through cloud-init's network data. The DNS
+default is the cluster's own service address, which a masquerade guest reaches.
+
+The KubeVirt install itself is a prerequisite, not part of this chart: the
+manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
+shared Gateway provides (the `gateway.*` and `l4PortRange.*` values above).
+
+```bash
+helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+  --create-namespace --set vm.diskStorageClass=my-rbd-class
+```
+
+The kustomize deployment (`make deploy`) carries the same five args in
+`operator/config/manager/manager.yaml`.
+
 ## Uninstall
 
 ```bash

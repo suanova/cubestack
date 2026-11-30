@@ -130,7 +130,7 @@ var _ = Describe("phase", func() {
 		first := status.Phase.LastTransitionTime
 		Expect(status.Phase.Name).To(Equal(aiv1alpha1.InferenceServicePhasePending))
 
-		status.Conditions = []metav1.Condition{cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, "Ready")}
+		status.Conditions = []metav1.Condition{cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, reasonReady)}
 		setInferenceServicePhase(status)
 		Expect(status.Phase.Name).To(Equal(aiv1alpha1.InferenceServicePhaseReady))
 		Expect(status.Phase.LastTransitionTime).NotTo(BeIdenticalTo(first))
@@ -164,7 +164,7 @@ var _ = Describe("phase", func() {
 		}, "ModelNotFound"),
 		Entry("a failure outranks a Ready kept from the running deployment", []metav1.Condition{
 			cond(aiv1alpha1.ConditionResolved, metav1.ConditionFalse, "AssetNotFound"),
-			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, "Ready"),
+			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, reasonReady),
 		}, "AssetNotFound"),
 	)
 
@@ -189,9 +189,9 @@ var _ = Describe("phase", func() {
 			Expect(reason).To(Equal(wantReason))
 		},
 		Entry("every role ready is Ready", []metav1.Condition{
-			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, "Ready"),
+			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, reasonReady),
 			cond(aiv1alpha1.ConditionProgressing, metav1.ConditionFalse, "Converged"),
-		}, aiv1alpha1.InferenceServicePhaseReady, "Ready"),
+		}, aiv1alpha1.InferenceServicePhaseReady, reasonReady),
 		Entry("a rollout is Progressing, under the apply reason", []metav1.Condition{
 			cond(aiv1alpha1.ConditionReady, metav1.ConditionFalse, "RolesNotReady"),
 			cond(aiv1alpha1.ConditionProgressing, metav1.ConditionTrue, "Rollout"),
@@ -215,11 +215,11 @@ var _ = Describe("phase", func() {
 			Expect(name).To(Equal(wantName))
 		},
 		Entry("an unpublished or unaccepted route leaves a ready service Ready", []metav1.Condition{
-			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, "Ready"),
+			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, reasonReady),
 			cond(aiv1alpha1.ConditionRouteReady, metav1.ConditionFalse, "GatewayNotAccepted"),
 		}, aiv1alpha1.InferenceServicePhaseReady),
 		Entry("an endpoint that is not yet reachable leaves a ready service Ready", []metav1.Condition{
-			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, "Ready"),
+			cond(aiv1alpha1.ConditionReady, metav1.ConditionTrue, reasonReady),
 			cond(aiv1alpha1.ConditionEndpointReady, metav1.ConditionFalse, "EndpointNotReady"),
 		}, aiv1alpha1.InferenceServicePhaseReady),
 		Entry("a route alone is not a verdict", []metav1.Condition{

@@ -298,7 +298,7 @@ func createGateway(withAddress bool) {
 		Spec: gatewayv1.GatewaySpec{
 			GatewayClassName: gatewayv1.ObjectName("eg"),
 			Listeners: []gatewayv1.Listener{{
-				Name:     "http",
+				Name:     DefaultEndpointPortName,
 				Port:     gatewayv1.PortNumber(80),
 				Protocol: gatewayv1.HTTPProtocolType,
 			}},
@@ -1467,7 +1467,7 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 
 		It("omits the gpu entirely when no block is present", func() {
 			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
-				CPU: "4", Memory: "8Gi",
+				CPU: "4", Memory: testMemorySize,
 			}}}
 			got := desiredResources(env, "")
 			// Neither vendor: a zero request would still pin the pod to a node
