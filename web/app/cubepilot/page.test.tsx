@@ -607,6 +607,11 @@ describe("cubepilot page", () => {
     expect(turnDone).toBe(true);
     expect(container.querySelector('[data-od-id="approval-approve"]')).not.toBeNull();
     expect(container.querySelector('[data-od-id="approval-allow-turn"]')).not.toBeNull();
+    // Settle-this-card actions come first; the wider-scope actions follow.
+    const decisionButtons = Array.from(
+      container.querySelectorAll<HTMLElement>('button[data-od-id^="approval-"]'),
+    ).map((el) => el.textContent?.trim());
+    expect(decisionButtons).toEqual(["批准", "拒绝", "始终允许此命令", "本轮后续免审批"]);
     expect(container.querySelector('[data-od-id="stop-btn"]')).toBeNull();
 
     // The tool card rests collapsed once its call has returned, so what it
