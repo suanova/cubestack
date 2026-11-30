@@ -17,7 +17,7 @@
 // dry_run=true. Dry runs log the decisions and never mutate the threads.
 
 const OCR_MARKER = /<!--\s*ocr-(\d+)-\d+-([0-9a-f]+)\s*-->/i;
-const AFFIRMATIVE = /\b(?:fixed|resolved|addressed|done|handled|verified|updated)\b|已(?:修复|解决|处理|修改|验证)|修复了|解决了/i;
+const AFFIRMATIVE = /\b(?:fixed|resolved|addressed|done|handled|verified)\b|已(?:修复|解决|处理|修改|验证)|修复了|解决了/i;
 const NEGATIVE = /\b(?:not fixed|not resolved|unresolved|still (?:fails|broken|reproduces|an issue)|won'?t fix|wontfix|didn'?t fix|doesn'?t fix|failed)\b|未(?:修复|解决)|仍然|还是|没(?:有)?(?:修复|解决)/i;
 const KNOWN_BOTS = new Set([
   'github-actions[bot]',
