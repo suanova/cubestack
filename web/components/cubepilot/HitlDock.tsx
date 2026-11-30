@@ -181,17 +181,6 @@ export function ApprovalCard({
           >
             {deciding ? t("cubepilot.chat.approvalDeciding") : t("cubepilot.chat.approvalApprove")}
           </Btn>
-          {/* Approve the rest of this turn without asking. Turn-scoped, not
-              durable: the platform drops it when the turn ends, so it is
-              offered under every gated policy, unlike the allowlist rule. */}
-          <Btn
-            small
-            disabled={locked}
-            onClick={() => onDecide?.(approval.callId, "allow-turn")}
-            data-od-id="approval-allow-turn"
-          >
-            {t("cubepilot.chat.approvalAllowTurn")}
-          </Btn>
           <Btn small disabled={locked} onClick={() => onDecide?.(approval.callId, "reject")} data-od-id="approval-reject">
             {t("cubepilot.chat.approvalReject")}
           </Btn>
@@ -204,6 +193,17 @@ export function ApprovalCard({
               {t("cubepilot.chat.approvalAllowAlways")}
             </Btn>
           ) : null}
+          {/* Approve the rest of this turn without asking. Turn-scoped, not
+              durable: the platform drops it when the turn ends, so it is
+              offered under every gated policy, unlike the allowlist rule. */}
+          <Btn
+            small
+            disabled={locked}
+            onClick={() => onDecide?.(approval.callId, "allow-turn")}
+            data-od-id="approval-allow-turn"
+          >
+            {t("cubepilot.chat.approvalAllowTurn")}
+          </Btn>
           {/* Visible, not a tooltip: it has to be reachable by keyboard, touch
               and screen readers, which a hover-only hint is not. */}
           <Box sx={{ flexBasis: "100%", fontSize: 11.5, color: "text.secondary", mt: "2px" }}>
