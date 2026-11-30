@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -27,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -263,7 +266,7 @@ var _ = Describe("VMImage controller", func() {
 			&aiv1alpha1.S3CredentialsRef{Name: "minio-image-reader"},
 			map[string]any{
 				urlField:    vmImageTestS3URL,
-				"secretRef": map[string]any{nameField: "minio-image-reader"},
+				"secretRef": "minio-image-reader",
 			}),
 		Entry("with anonymous reads",
 			"vmimage-from-s3-anonymous",
@@ -349,6 +352,27 @@ var _ = Describe("dataVolumeState", func() {
 var _ = Describe("VMImage catalogue helpers", func() {
 	It("names the golden disk after the image", func() {
 		Expect(goldenDataVolumeName("ubuntu-22.04")).To(Equal("ubuntu-22.04-golden"))
+	})
+
+	// A 247-character image name is the first whose "-golden" form overflows the
+	// DNS-1123 limit. The two names below share their whole kept prefix, so only
+	// the digest can keep the DataVolumes apart.
+	It("shortens a long golden disk name without colliding", func() {
+		head := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
+			strings.Repeat("c", 63) + "." + strings.Repeat("d", 54)
+
+		for _, imageName := range []string{head + "-one", head + "-two"} {
+			Expect(validation.IsDNS1123Subdomain(imageName)).To(BeEmpty())
+		}
+		first := goldenDataVolumeName(head + "-one")
+		second := goldenDataVolumeName(head + "-two")
+
+		Expect(first).NotTo(Equal(second))
+		for _, name := range []string{first, second} {
+			Expect(len(name)).To(BeNumerically("<=", maxDataVolumeNameLength))
+			Expect(validation.IsDNS1123Subdomain(name)).To(BeEmpty())
+			Expect(name).To(HaveSuffix(goldenDataVolumeSuffix))
+		}
 	})
 
 	It("offers an image until it is deprecated", func() {
