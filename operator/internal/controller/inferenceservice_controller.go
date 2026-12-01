@@ -190,6 +190,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	setResolvedCondition(&desired.Status.Conditions, resolved)
 	setProfileEcho(desired, &isvc, resolved.profile)
 	setModelEcho(desired, resolved.model)
+	setRuntimeEcho(desired, resolved)
 	setCustomizedCondition(&desired.Status.Conditions, desired.Spec.Env)
 
 	// Every status write goes through here. The phase is a summary of the
@@ -231,7 +232,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// asset ConfigMaps.
 	res := ctrl.Result{}
 	if len(rendered.Errors) == 0 {
-		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered)
+		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered, resolved.assetSources)
 		if err != nil {
 			setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
 			statusErr := writeStatus()
@@ -440,6 +441,24 @@ func setModelEcho(desired *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelV
 		return
 	}
 	desired.Status.Model = nil
+}
+
+// setRuntimeEcho fills the runtime status echo from the resolved runtime: the
+// profile's engine is echoed whenever a profile resolved, while the catalog
+// build and its image are echoed only when every GPU role agreed on one build
+// (heterogeneous roles carry their image in status.roles instead). With no
+// resolved profile the echo is cleared.
+func setRuntimeEcho(desired *aiv1alpha1.InferenceService, rr *resolveResult) {
+	if rr.profile == nil {
+		desired.Status.Runtime = nil
+		return
+	}
+	echo := &aiv1alpha1.RuntimeStatus{Engine: rr.profile.Spec.Engine.Name}
+	if rr.build != nil {
+		echo.Build = rr.buildID
+		echo.Image = rr.build.Image
+	}
+	desired.Status.Runtime = echo
 }
 
 // updateStatusIfChanged writes the desired status only when it differs from

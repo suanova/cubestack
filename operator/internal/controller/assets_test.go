@@ -109,7 +109,8 @@ var _ = Describe("provisionAssets", func() {
 		r := &InferenceServiceReconciler{Client: &lostRaceClient{Client: inner, key: copyName, winner: winner}, Scheme: scheme}
 		rendered := &renderer.Result{Assets: map[string]map[string]string{testAssetName: {raceAssetDataKey: "fresh"}}}
 
-		statuses, err := r.provisionAssets(context.Background(), isvc, profile, rendered)
+		statuses, err := r.provisionAssets(context.Background(), isvc, profile, rendered,
+			map[string]string{testAssetName: profile.Spec.Assets[0].ConfigMapRef.Name})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(statuses).To(HaveLen(1))
 		Expect(statuses[0].Name).To(Equal(testAssetName))

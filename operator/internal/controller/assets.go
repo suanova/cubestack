@@ -326,16 +326,20 @@ func assetSourceName(a aiv1alpha1.Asset) string {
 
 // provisionAssets creates or updates the rendered asset ConfigMaps in the
 // service namespace, deletes copies whose asset is no longer declared, and
-// returns the audit statuses. A copy whose rendered data hash changed is
-// updated; an unchanged copy is left alone.
-func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result) ([]aiv1alpha1.AssetStatus, error) {
+// returns the audit statuses. assetSources is the resolved source ConfigMap of
+// every asset (an explicit configMapRef or a catalog build entrypoint): an
+// asset without one has no source to copy and is skipped. A copy whose
+// rendered data hash changed is updated; an unchanged copy is left alone.
+func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, assetSources map[string]string) ([]aiv1alpha1.AssetStatus, error) {
 	desired := make(map[string]bool, len(profile.Spec.Assets))
 	var statuses []aiv1alpha1.AssetStatus
 
 	for _, asset := range profile.Spec.Assets {
-		source := assetSourceName(asset)
+		source := assetSources[asset.Name]
 		if source == "" {
-			// Catalog slot: no explicit source, so there is nothing to copy yet.
+			// Unresolved slot: there is no source to copy. A resolved service
+			// always has a source for every asset, so this only guards a
+			// partially resolved declaration.
 			continue
 		}
 		desired[asset.Name] = true
