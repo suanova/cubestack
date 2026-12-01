@@ -163,6 +163,34 @@ var _ = Describe("buildPodSpec", func() {
 		Expect(spec.Affinity.PodAntiAffinity).To(BeNil())
 	})
 
+	It("merges each node affinity label into every existing selector term", func() {
+		// NodeSelectorTerms are OR-combined: appending the new requirement as an
+		// alternative term would let a node matching another term schedule
+		// without satisfying it. Both calls must therefore extend every term.
+		const zoneLabel = "example.com/zone"
+		spec := &corev1.PodSpec{Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{
+					{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: zoneLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"z1"}}}},
+					{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: zoneLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"z2"}}}},
+				},
+			},
+		}}}
+
+		attachNodeAffinity(spec, "example.com/extra", []string{"a"})
+		attachNodeAffinity(spec, "example.com/pool", []string{"pool-a"})
+
+		required := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		Expect(required.NodeSelectorTerms).To(HaveLen(2), "no OR-alternative term is added")
+		for i, zone := range []string{"z1", "z2"} {
+			Expect(required.NodeSelectorTerms[i].MatchExpressions).To(Equal([]corev1.NodeSelectorRequirement{
+				{Key: zoneLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{zone}},
+				{Key: "example.com/extra", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}},
+				{Key: "example.com/pool", Operator: corev1.NodeSelectorOpIn, Values: []string{"pool-a"}},
+			}))
+		}
+	})
+
 	// roleWorkloads builds both role workloads of a profile that declares the
 	// given rendered placement policy, in role order.
 	roleWorkloads := func(policy aiv1alpha1.PodAntiAffinityPolicy) []*appsv1.Deployment {

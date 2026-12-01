@@ -211,6 +211,14 @@ prereq of `helm-package` and `helm-e2e-install`, so packaged charts and the
 helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system --create-namespace
 ```
 
+The chart ships the default platform runtime catalog as the
+`cubestack-gpu-catalog` ConfigMap in the release namespace. The controller
+always reads it from `cubestack-system`, so install the chart into that
+namespace (as above). The shipped catalog is a fallback, not a merge base:
+`helm upgrade` reapplies it and overwrites a catalog customized directly in
+the cluster, so keep the platform's real catalog in the installer's own source
+of truth and reapply it after an upgrade.
+
 ### Install from the OCI registry
 
 The chart is published to the team's Harbor registry as an OCI artifact. The

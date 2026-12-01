@@ -50,7 +50,7 @@ func validInferenceService(name, modelRef string) *aiv1alpha1.InferenceService {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: aiv1alpha1.InferenceServiceSpec{
 			ModelRef:   modelRef,
-			ProfileRef: "metax-sglang-dsv4-pd",
+			ProfileRef: "sglang-dsv4-pd",
 		},
 	}
 }

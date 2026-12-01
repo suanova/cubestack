@@ -570,7 +570,7 @@ spec:
 
 自动钉定与管理员声明的节点选择按 Kubernetes 原生 AND 语义合并。涉及 GPU 型号 label 的声明有三处：`podTemplate.nodeSelector`（Profile 手写）、服务级 `spec.nodeSelector`（值来自 override，并入全部 role）、`roles[].nodeSelector`（逐 role 追加）。若其中任意一处把该厂商型号 label 钉到与解析出的 GPU 类型不同的值（多值选择时其全部值都不包含该型号），调度结果永远无法满足，Controller 判为 `Rendered=False, reason=ModelSchedulingConflict`；等价声明（如 `metax-tech.com/gpu.product: MXC550` 且该 role 的 `gpuTypes` 也是 `MXC550`）与注入一致，不报错。取值是**语法**校验而非**存在性**校验：标签是否真的存在于某个节点由调度器匹配，Operator 不读 Node。
 
-**与多节点 HostPath 的关系**：使用 HostPath 时，模型需预分发到该服务可能调度到的节点。管理员应保证 `gpuTypes` 可能取到的卡型（即目录 pattern 覆盖的型号）所在节点均已完成对应模型的预分发，使预分发范围与钉定后的实际调度范围一致。
+**与多节点 HostPath 的关系**：使用 HostPath 时，模型需预分发到该服务可能调度到的节点。管理员应保证该服务 `gpuTypes` 实际解析到的具体型号所在节点均已完成对应模型的预分发（而不是目录 pattern 覆盖的全部型号），使预分发范围与钉定后的实际调度范围一致。
 
 #### Status
 
@@ -663,7 +663,7 @@ status:
 | Condition | 检查 | 失败 reason 示例 |
 |---|---|---|
 | `Resolved` | 引用解析与运行时解析：`profileRef` 指向的 Profile 存在；`modelRef` 指向的 ModelVersion 存在，且模型的 `architecture` 和 `quantization` 都满足 Profile 的要求；模型的存储策略与 Profile 的模型消费方式兼容（`S3` 策略不能搭配声明 `mounts[]` 的 Profile）；`spec.gpuTypes` 的 key 集合恰好等于 Profile 的 GPU role 集合，value 命中 GPU 目录，`engine` + `engine.version`（构建线）解析出的构建给出每个 role 的镜像与每个 asset 槽位的 source；解析出的源 ConfigMap 都存在于 `cubestack-system`。`Static` 与 `S3` 存储策略额外要求 ModelVersion 的 `StorageResolved=True`（Static 下即 `status.rootPath` 已解析并回显），否则 `Resolved=False, reason=ModelStorageUnresolved`，不创建模型 PVC、凭据 Secret 副本与工作负载。各项校验全部执行，任一失败即为 `False`：reason 按下文 reason 表的顺序取第一个失败项，`message` 汇总全部失败。Profile 对象上的 `AssetsResolved` 预检（§3.2）不依赖服务存在，用于提前发现问题；服务解析时仍会再次校验，避免源对象在两次操作之间被删除。 | `ProfileNotFound`、`ModelNotFound`、`ModelIncompatible`、`ModelStorageIncompatible`、`GPUTypeMismatch`、`GPUTypeInvalid`、`GPUTypeNotFound`、`CatalogInvalid`、`EngineUnavailable`、`EngineVersionRequired`、`EngineVersionUnavailable`、`EntrypointNotFound`、`EntrypointBuildMismatch`、`ImageAmbiguous`、`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported`、`AssetNotFound`、`ModelStorageUnresolved` |
-| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.path }}` 的 role 已挂载对应模型；引用 `{{ model.credentialsPath }}` 的 role 要求对应 ModelVersion 已设置 `storage.s3.credentialsRef`。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelCredentialsUnresolved`、`UnknownEnvRole` |
+| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.path }}` 的 role 已挂载对应模型；引用 `{{ model.credentialsPath }}` 的 role 要求对应 ModelVersion 已设置 `storage.s3.credentialsRef`。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelCredentialsUnresolved`、`UnknownEnvRole`、`ModelSchedulingConflict` |
 | `Provisioned` | 渲染后的 asset ConfigMap、模型 PVC 与 S3 凭据 Secret 副本（§3.1 S3 策略）已在服务 namespace 中创建成功；源 Secret 轮换后副本的重新同步同样由该 condition 反映。仅指对象创建/同步成功；PVC 的绑定与存储供给由存储系统完成，其异常通过 Pod 事件体现。 | `AssetConfigMapFailed`、`PVCCreateFailed`、`SecretCopyFailed` |
 | `WorkloadsApplied` | 期望配置已完整写入 Service 与工作负载（LWS/Deployment），即渲染结果已下发到期望版本。只表示配置已应用，不表示就绪：滚动更新期间保持 `True`，Pod 未就绪由 `Ready` 与 `roles[]` 反映。 | `ServiceApplyFailed`、`WorkloadApplyFailed` |
 | `EndpointReady` | 无论是否发布，内部端点都必须实际可访问：`endpoint.role` 渲染后指向存在的 role，该 role 的 Service 中存在名为 `endpoint.portName`（默认 `http`）的端口，且该 Service 至少有一个就绪的后端端点（对应 Pod 已通过就绪探针）。该 condition 决定 `status.endpoint.internal` 是否有效；`RouteReady` 仅在它为 True 后才在网关上创建路由。 | `EndpointRoleNotFound`、`EndpointPortNotFound`、`EndpointNotReady` |
@@ -671,7 +671,7 @@ status:
 | `Ready` | 按 `readinessPolicy.requireAllRoles` 聚合。v1 要求所有 role 的工作负载（LWS/Deployment）和 Pod 都就绪。 | `RolesNotReady`（message 包含各 role 的状态） |
 | `Progressing` | spec 变更后，Controller 是否仍在应用期望配置。该条件与 `Ready` 独立。 | `True`：`Reconciling`、`Rollout` 或 `Scaling`；`False`：`Converged` |
 | `ProfileDeprecated`（警示） | 引用的 Profile 带有 deprecated label（`ai.cubestack.io/deprecated`）。 | 不阻断；提示迁移 |
-| `ProfileDrifted`（警示） | `profileRef` 未变，但当前内容 hash 与 `status.profile.revision` 不同，通常由删除后以相同名称重新创建 Profile 引起。 | 不阻断；审计告警 |
+| `ProfileDrifted`（警示） | `profileRef` 未变，但当前内容 hash 与 `status.profile.revision` 不同，通常由删除后以相同名称重新创建 Profile 引起。该 hash 也覆盖目录解析出的 entrypoint asset 内容，因此目录重新指向使 entrypoint 内容变化时，服务在 adopt 新 revision 前会先出现该警示。 | 不阻断；审计告警 |
 | `Customized`（警示） | `spec.env` 非空时为 `True, reason=UserEnvironment`，message 列出变量名与 role（上限 8192 字符，超出时截断并给出省略数量）；否则 `False, reason=NoUserEnvironment`。 | 不阻断；不参与 phase 判定 |
 
 **Resolved 的 reason 优先级**（多个检查同时失败时取第一个，`message` 汇总全部失败）：

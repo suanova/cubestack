@@ -33,7 +33,7 @@ const (
 	testDecodeRole   = "decode"
 	testNamespace    = "default"
 	testModelRef     = "deepseek-v4-flash-w8a8-v1"
-	testProfileRef   = "metax-sglang-dsv4-pd"
+	testProfileRef   = "sglang-dsv4-pd"
 )
 
 func validInferenceService(name string) *InferenceService {

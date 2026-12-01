@@ -144,7 +144,7 @@ func renderISVC() *aiv1alpha1.InferenceService {
 		ObjectMeta: metav1.ObjectMeta{Name: "dsv4-flash-pd", Namespace: "project-a"},
 		Spec: aiv1alpha1.InferenceServiceSpec{
 			ModelRef:   "deepseek-v4-flash-w8a8-v1",
-			ProfileRef: "metax-sglang-dsv4-pd",
+			ProfileRef: "sglang-dsv4-pd",
 			Overrides:  map[string]apiextensionsv1.JSON{overridePrefillReplicas: {Raw: []byte("3")}},
 		},
 	}

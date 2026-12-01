@@ -211,7 +211,7 @@ var _ = Describe("InferenceService L1 admission", func() {
 			setupISVCVAP()
 			defer cleanupISVCVAP()
 
-			for i, pattern := range []string{"MXC5*", "MXC5?"} {
+			for i, pattern := range []string{"MXC5*", "MXC5?", "MXC5[0-9]"} {
 				isvc := validInferenceService(fmt.Sprintf("gpu-types-pattern-%d", i))
 				isvc.Spec.GpuTypes = map[string]string{testPrefillRole: pattern}
 				err := k8sClient.Create(ctx, isvc)
