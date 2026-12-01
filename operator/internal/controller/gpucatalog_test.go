@@ -296,5 +296,23 @@ builds:
     engine: sglang
     version: "0.5.14"
 `}, `build "sglang-0.5.14"`),
+		Entry("an empty entrypoint value", map[string]string{gpuCatalogKey: `
+builds:
+  sglang-0.5.14:
+    engine: sglang
+    version: "0.5.14"
+    image: registry/sglang:0.5.14
+    entrypoints:
+      prefill: ""
+`}, `build "sglang-0.5.14" entrypoint "prefill"`),
+		Entry("an empty entrypoint slot name", map[string]string{gpuCatalogKey: `
+builds:
+  sglang-0.5.14:
+    engine: sglang
+    version: "0.5.14"
+    image: registry/sglang:0.5.14
+    entrypoints:
+      "": sglang-0.5.14-prefill
+`}, `build "sglang-0.5.14" has an entrypoint with an empty slot name`),
 	)
 })

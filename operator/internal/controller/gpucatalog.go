@@ -71,7 +71,8 @@ type gpuCatalogEngine struct {
 
 // parseGPUCatalog parses the catalog ConfigMap data. Structural problems
 // (missing catalog.yaml, YAML error, empty pattern, unknown vendor, default
-// not in versions) are returned as errors and surface as CatalogInvalid.
+// not in versions, empty entrypoint slot or ConfigMap name) are returned as
+// errors and surface as CatalogInvalid.
 func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	raw, ok := data[gpuCatalogKey]
 	if !ok {
@@ -107,6 +108,14 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	for id, build := range catalog.Builds {
 		if build.Engine == "" || build.Version == "" || build.Image == "" {
 			return nil, fmt.Errorf("GPU catalog build %q must set engine, version and image", id)
+		}
+		for slot, cm := range build.Entrypoints {
+			if slot == "" {
+				return nil, fmt.Errorf("GPU catalog build %q has an entrypoint with an empty slot name", id)
+			}
+			if cm == "" {
+				return nil, fmt.Errorf("GPU catalog build %q entrypoint %q has an empty ConfigMap name", id, slot)
+			}
 		}
 	}
 
@@ -182,7 +191,7 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 
 	entry, ok := t.Engines[engine]
 	if !ok {
-		return "", nil, "EngineUnavailable", fmt.Sprintf(
+		return "", nil, reasonEngineUnavailable, fmt.Sprintf(
 			"GPU type %q has no %q engine (available engines: %s)",
 			t.Pattern, engine, sortedMapKeys(t.Engines))
 	}
@@ -199,14 +208,14 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	case entry.Default != "":
 		line = entry.Default
 	default:
-		return "", nil, "EngineVersionRequired", fmt.Sprintf(
+		return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
 			"GPU type %q engine %q has no default version and engine.version is empty (versions: %s); set engine.version",
 			t.Pattern, engine, sortedMapKeys(entry.Versions))
 	}
 
 	id, ok := entry.Versions[line]
 	if !ok {
-		return "", nil, "EngineVersionUnavailable", fmt.Sprintf(
+		return "", nil, reasonEngineVersionUnavailable, fmt.Sprintf(
 			"GPU type %q engine %q has no version %q (available versions: %s)",
 			t.Pattern, engine, line, sortedMapKeys(entry.Versions))
 	}
