@@ -411,8 +411,14 @@ func stampDevEnvRouteParents(g Gomega, envName string, accepted bool, reason, me
 // its listeners at all. An environment with no L4 exposure has no ListenerSet,
 // which is not a failure.
 func stampDevEnvListenerSet(g Gomega, envName string, accepted bool, reason, message string) {
+	stampListenerSet(g, envName+l4ListenerSetSuffix, accepted, reason, message)
+}
+
+// stampListenerSet admits a ListenerSet, as the gateway controller would. The
+// container and VM forms name theirs differently, so the name is the argument.
+func stampListenerSet(g Gomega, name string, accepted bool, reason, message string) {
 	ls := &gatewayv1.ListenerSet{}
-	err := k8sClient.Get(ctx, client.ObjectKey{Name: envName + l4ListenerSetSuffix, Namespace: testNamespace}, ls)
+	err := k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, ls)
 	if apierrors.IsNotFound(err) {
 		return
 	}

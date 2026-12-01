@@ -49,9 +49,11 @@ type vmRouteState struct {
 }
 
 // vmListenerSetName is the environment's own ListenerSet, which carries the
-// single SSH listener.
+// single SSH listener. The container form's ListenerSet already answers to the
+// bare environment name, so the VM form's takes a "-vm" marker: the two kinds
+// can share a namespace and a name without fighting over one object.
 func vmListenerSetName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + l4ListenerSetSuffix
+	return env.Name + "-vm" + l4ListenerSetSuffix
 }
 
 // vmTCPRouteName embeds the allocated port, as the container form's routes do:
@@ -275,7 +277,7 @@ func desiredVMTCPRoute(env *aiv1alpha1.VMEnvironment, port int32) *gatewayv1.TCP
 				SectionName: ptr(gatewayv1.SectionName(l4ListenerName(sshPortName, gatewayv1.TCPProtocolType, port))),
 			}}},
 			Rules: []gatewayv1.TCPRouteRule{{
-				BackendRefs: []gatewayv1.BackendRef{serviceBackendRef(env.Name, vmSSHPort)},
+				BackendRefs: []gatewayv1.BackendRef{serviceBackendRef(vmSSHServiceName(env), vmSSHPort)},
 			}},
 		},
 	}

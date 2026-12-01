@@ -403,6 +403,10 @@ func main() {
 			BootTimeout:               vmBootTimeout,
 			DNSServers:                splitList(vmDNSServers),
 			NTPServers:                splitList(vmNTPServers),
+			// The flag carries the default; an explicitly empty flag is an
+			// operator asking for no override.
+			DNSServersConfigured: true,
+			NTPServersConfigured: true,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/yaml"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -56,6 +57,11 @@ const (
 	// vmSSHClientKeySuffix names the Secret holding the keypair the platform
 	// mints when the user brings no keys of their own.
 	vmSSHClientKeySuffix = "-ssh-client-key"
+
+	// vmSSHServiceSuffix names the Service in front of the guest's sshd. The
+	// environment's own name belongs to the VirtualMachine, and the container
+	// form uses that same name for its Service, so the VM Service takes one.
+	vmSSHServiceSuffix = "-ssh"
 
 	// vmGuestUser is the non-root account cloud-init creates in the guest.
 	vmGuestUser = "user"
@@ -90,6 +96,12 @@ const (
 	// reconcile would restart the clock and a wedged guest would never be
 	// force-stopped.
 	vmStopRequestedAnnotation = "ai.cubestack.io/stop-requested-at"
+
+	// vmForceStopRequestedAnnotation records the stop request whose force
+	// delete has been issued, so a retry does not repeat the Warning. Its value
+	// is the request's own timestamp: a later stop is not mistaken for the one
+	// already forced.
+	vmForceStopRequestedAnnotation = "ai.cubestack.io/force-stop-requested-at"
 
 	// kubeVirtAPIGroup is the API group KubeVirt's objects live in. The
 	// controllers write them as unstructured objects, so the group is a string
@@ -156,6 +168,10 @@ func vmCloudInitSecretName(env *aiv1alpha1.VMEnvironment) string {
 
 func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
 	return env.Name + vmSSHClientKeySuffix
+}
+
+func vmSSHServiceName(env *aiv1alpha1.VMEnvironment) string {
+	return env.Name + vmSSHServiceSuffix
 }
 
 // vmSSHEnabled reports whether the environment exposes SSH. The field defaults
@@ -245,8 +261,12 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys, ntpServers []stri
 	// and password authentication stays off until the password feature lands.
 	if len(authorizedKeys) > 0 {
 		b.WriteString("    ssh_authorized_keys:\n")
-		for _, key := range authorizedKeys {
-			fmt.Fprintf(&b, "      - %s\n", strings.TrimSpace(key))
+		// Each key is a YAML string. A key's trailing comment can read as a
+		// mapping — `ssh-ed25519 AAAA team: laptop` — which cloud-init drops
+		// instead of installing.
+		encoded, _ := yaml.Marshal(authorizedKeys)
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(encoded), "\n"), "\n") {
+			b.WriteString("      " + line + "\n")
 		}
 	}
 	b.WriteString("ssh_pwauth: false\n")
@@ -321,7 +341,7 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool) *unstructure
 			map[string]any{
 				nameField: "cloudinit",
 				"cloudInitNoCloud": map[string]any{
-					"userDataSecretRef":    map[string]any{nameField: vmCloudInitSecretName(env)},
+					"secretRef":            map[string]any{nameField: vmCloudInitSecretName(env)},
 					"networkDataSecretRef": map[string]any{nameField: vmCloudInitSecretName(env)},
 				},
 			},
@@ -393,7 +413,7 @@ func stringMap(in map[string]string) map[string]any {
 func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      env.Name,
+			Name:      vmSSHServiceName(env),
 			Namespace: env.Namespace,
 			Labels:    vmLabels(env.Name),
 		},

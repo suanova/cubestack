@@ -239,17 +239,26 @@ func vmiConditionTrue(vmi *unstructured.Unstructured, conditionType string) bool
 }
 
 // vmBootTimedOut reports whether the guest has been up past the boot timeout
-// without its agent connecting.
+// without its agent connecting. KubeVirt stamps each phase change into
+// status.phaseTransitionTimestamps; the latest Running entry is when this guest
+// started.
 func vmBootTimedOut(vmi *unstructured.Unstructured, now time.Time, timeout time.Duration) bool {
-	start, _, _ := unstructured.NestedString(vmi.Object, "status", "startTime")
-	if start == "" {
+	transitions, _, _ := unstructured.NestedSlice(vmi.Object, statusField, "phaseTransitionTimestamps")
+	var startedAt time.Time
+	for _, raw := range transitions {
+		transition, ok := raw.(map[string]any)
+		if !ok || transition[phaseField] != vmiPhaseRunning {
+			continue
+		}
+		stamp, _ := transition["phaseTransitionTimestamp"].(string)
+		if started, err := time.Parse(time.RFC3339, stamp); err == nil {
+			startedAt = started
+		}
+	}
+	if startedAt.IsZero() {
 		return false
 	}
-	started, err := time.Parse(time.RFC3339, start)
-	if err != nil {
-		return false
-	}
-	return now.Sub(started) > timeout
+	return now.Sub(startedAt) > timeout
 }
 
 // vmiAgentConnected is the guest agent's condition, defaulting to false when the

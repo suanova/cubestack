@@ -197,13 +197,15 @@ var _ = BeforeSuite(func() {
 			L4PortRangeEnd:            20100,
 			// Not the production names, so a rendered object can be told from
 			// one the controller defaulted on its own.
-			DiskStorageClass:  testVMDiskStorageClass,
-			StopGrace:         testVMStopGrace,
-			BootTimeout:       time.Hour,
-			DNSServers:        []string{testVMDNSServer},
-			NTPServers:        []string{testVMNTPServer},
-			KubeVirtNamespace: testKubeVirtNamespace,
-			KubeVirtName:      testKubeVirtName,
+			DiskStorageClass:     testVMDiskStorageClass,
+			StopGrace:            testVMStopGrace,
+			BootTimeout:          time.Hour,
+			DNSServers:           []string{testVMDNSServer},
+			NTPServers:           []string{testVMNTPServer},
+			DNSServersConfigured: true,
+			NTPServersConfigured: true,
+			KubeVirtNamespace:    testKubeVirtNamespace,
+			KubeVirtName:         testKubeVirtName,
 		},
 	}).SetupWithManager(testMgr)
 	Expect(err).NotTo(HaveOccurred())
