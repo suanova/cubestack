@@ -92,6 +92,17 @@ spec:
                   type: object
                 maxItems: 64
                 type: array
+              gpuTypes:
+                additionalProperties:
+                  type: string
+                description: |-
+                  GpuTypes maps a role name to the GPU product type that role runs on. Keys
+                  must equal the set of roles in the resolved profile that request GPUs
+                  (podTemplate.resources.gpuPerPod is set); missing or extra keys fail
+                  resolution. Values are concrete product types (e.g. MXC550), never
+                  patterns, and must resolve through the platform GPU catalog.
+                maxProperties: 16
+                type: object
               modelRef:
                 description: |-
                   ModelRef references the ModelVersion to serve. The ModelVersion spec is
@@ -383,12 +394,19 @@ spec:
                   description: RoleStatus reports the resolved topology of one role,
                     for billing and quota.
                   properties:
+                    gpuType:
+                      description: GPUType is the resolved GPU product type of the
+                        role; empty for CPU-only roles.
+                      type: string
                     groupSize:
                       description: |-
                         GroupSize is the number of Pods per group; only present for
                         LeaderWorkerSet roles.
                       format: int64
                       type: integer
+                    image:
+                      description: Image is the role's effective container image.
+                      type: string
                     kind:
                       description: Kind is the workload kind of the role.
                       enum:
@@ -429,6 +447,22 @@ spec:
                   - workloadName
                   type: object
                 type: array
+              runtime:
+                description: Runtime echoes the engine runtime resolved through the
+                  GPU catalog.
+                properties:
+                  build:
+                    description: Build is the catalog build ID, e.g. sglang-0.5.14-maca-3.8.2.122.
+                    type: string
+                  engine:
+                    description: Engine is the profile's engine name.
+                    type: string
+                  image:
+                    description: Image is the engine image of the resolved build.
+                    type: string
+                required:
+                - engine
+                type: object
             type: object
         required:
         - spec
