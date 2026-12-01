@@ -19,6 +19,7 @@ resources:
 - ../rbac
 - ../manager
 - ../vap
+- ../catalog
 # No gateway overlay: the platform supplies the Gateway and its
 # ClientTrafficPolicy. An install target that created them would own an object
 # whose lifecycle the platform decides — and whose dataplane is the EnvoyProxy

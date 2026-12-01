@@ -1,0 +1,5 @@
+# Default platform runtime catalog (design §4.4): GPU type patterns, engine
+# builds and their entrypoint slots. config/default's namePrefix and namespace
+# render it as cubestack-system/cubestack-gpu-catalog.
+resources:
+- cubestack-gpu-catalog.yaml
