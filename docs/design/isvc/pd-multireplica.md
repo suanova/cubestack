@@ -35,7 +35,7 @@
 1. router 脚本只接受一个 prefill URL + 一个 decode URL（ClusterIP）。对 **sglang**，多副本时 prefill 请求与 KV bootstrap 连接可能落到不同 Pod，KV 交接失败（正确性缺口）；对 **vLLM** 的 proxy，prefill 响应自带该 Pod 的地址，正确性不受影响，但负载可能不均（见 §3.2）。
 2. `PodTemplate` 没有 `serviceAccountName`（`operator/api/v1alpha1/inferenceruntimeprofile_types.go:226`）；sgl-router 的 EndpointSlice 发现要求 SA 具有 `endpointslices` 读权限。
 3. 滚动策略不可配；peer bootstrap 要求 router 先起新副本（`maxUnavailable: 0`），当前固定值做不到。
-4. RBAC 归属未定（见 §5.3）。
+4. RBAC 归属：operator 按 ISVC 管理（P7，见 §5.3）。
 
 ## 3. Router 形态与能力映射
 
@@ -84,7 +84,7 @@ PD 的 KV 交接按引擎版本兼容：同一服务的 prefill/decode 必须是
 | --- | --- |
 | P1 | 副本数走 overrides：PD profile 把 `workload.replicas` 模板化为 `{{ overrides.prefillReplicas }}` / `{{ overrides.decodeReplicas }}`，并声明 min/max。bundle 侧改动，不涉及 CRD。对 sglang 与 vLLM 都适用。 |
 | P2 | router 发现方式按实现选：sgl-router 用 EndpointSlice 发现（`--service-discovery` + selector）；vLLM 现有 proxy 依赖 prefill 响应里的 Pod 地址，多副本正确性不需要发现。 |
-| P3 | bucket 仅用于 sgl-router：profile 声明 `router-buckets` 槽位挂载 `buckets.json`，组内 `worker_services` 用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染。vLLM 不引入该概念。 |
+| P3 | bucket 仅用于 sgl-router：profile 声明 `router-buckets` 槽位挂载 `buckets.json`，组内 `worker_services` 用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染；分池时用 `roles[].service.labels` 打 stage 标签（§5.4），selector 按 stage 覆盖全部池。vLLM 不引入该概念。 |
 | P4 | sgl-router 的 peer bootstrap：router pod 用 `fieldRef` 注入 `POD_NAME/POD_NAMESPACE/POD_IP`，加 `--kv-peer-selector kubernetes.io/service-name={{ service.name }}-router`，滚动策略设 `maxUnavailable: 0` + `maxSurge: 1`。vLLM proxy 无状态，不需要预热。 |
 | P5 | `PodTemplate` 新增可选 `serviceAccountName`（任何做 EndpointSlice 发现的 router 需要；vLLM 现有 proxy 可留空）。 |
 | P6 | `Workload` 新增可选 `rollout: {maxSurge, maxUnavailable}`，Deployment 与 LWS 都适用；默认保持 `0 / 1`。 |
@@ -102,7 +102,7 @@ PD 的 KV 交接按引擎版本兼容：同一服务的 prefill/decode 必须是
 // this at a ServiceAccount that carries the required RBAC.
 // +optional
 // +kubebuilder:validation:MaxLength=253
-// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
 ServiceAccountName string `json:"serviceAccountName,omitempty"`
 ```
 
@@ -171,11 +171,34 @@ type KubernetesAPIAccess struct {
   - RoleBinding 把 Role 绑到该 SA；
   - PodSpec 的 `serviceAccountName` 设为该 SA（用户不需要再写 `serviceAccountName`）。
 - `kubernetesAPI` 与显式 `serviceAccountName` **互斥**（VAP）：前者表示平台代管，后者表示自带 SA（RBAC 由用户或平台另行提供）。
-- 所有对象 ownerRef 指向 ISVC，删除 ISVC 或切换 role 时随现有资源清理逻辑回收。
-- operator 的 ClusterRole 需增加 serviceaccounts / roles / rolebindings 的 create/get/update/delete（DevEnvironment 已有同类授权）。
+- 生命周期：ISVC 删除时由 ownerRef 回收；**role 被移除或 `serviceDiscovery` 关闭时**，controller 主动删除该 role 的 managed SA/Role/RoleBinding（现有 `cleanupOrphanWorkloads` 只清 Deployment/LWS/Service，需要扩展）。只删除 operator 自己创建的 SA，绝不删除用户用 `serviceAccountName` 指定的 SA。
+- operator 的 ClusterRole 需增加：
+  - serviceaccounts / roles / rolebindings 的 create/get/update/delete；
+  - **`discovery.k8s.io/endpointslices` 的 get/list/watch**——创建授予该权限的 Role 时，Kubernetes 要求创建者本身持有这些权限（否则需要 `escalate`）。
 - 只授予 `endpointslices` 读权限，不做通用 RBAC 授权。
 
-### 5.4 Conditions / reasons
+### 5.4 RoleService.labels（bucket 分池）
+
+bucket 分池（如 short/long 各一套 prefill/decode）意味着同一阶段有多个 role（`prefill-short`、`prefill-long`…），它们的 `ai.cubestack.io/role` 标签各不相同，单一 selector 覆盖不到全部池。解决：给角色的 Service 增加可配置标签，分池用同一个 **stage** 标签。
+
+```go
+type RoleService struct {
+    // ... Ports 不变
+
+    // Labels are added to the role's Service, and therefore to its
+    // EndpointSlices, so a router's discovery selector can include every
+    // pool of one stage (e.g. ai.cubestack.io/stage=prefill).
+    // +optional
+    Labels map[string]string `json:"labels,omitempty"`
+}
+```
+
+- Service 标签由平台 managed labels 与 `role.service.labels` 合并；平台保留键（`ai.cubestack.io/inference-service`、`ai.cubestack.io/role`、`ai.cubestack.io/managed-by`）不允许覆盖，冲突时拒绝。
+- 分池 profile 给每个池的 role 设置 `service.labels: {ai.cubestack.io/stage: prefill}`（decode 同理）。
+- router selector 使用 `ai.cubestack.io/inference-service=<isvc>,ai.cubestack.io/stage=prefill` / `decode`，从而覆盖该阶段的所有池。
+- `worker_services` 仍按具体 Service 名引用（`<isvc>-prefill-short` 等）。
+
+### 5.5 Conditions / reasons
 
 | reason | 触发 |
 | --- | --- |
@@ -193,12 +216,14 @@ router role 的命令/参数（由 profile env 与 asset 提供，operator 不�
 ```bash
 sgl-router \
   --model-id "{{ model.name }}" \
+  --chat-routing reorg --policy cache_aware \
   --service-discovery \
   --service-discovery-namespace "{{ service.namespace }}" \
-  --prefill-selector "ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/role=prefill" \
-  --decode-selector "ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/role=decode" \
+  --prefill-selector "ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/stage=prefill" \
+  --decode-selector "ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/stage=decode" \
   --bucket-config /scripts/router-buckets/buckets.json \
   --kv-peer-selector "kubernetes.io/service-name={{ service.name }}-router" \
+  --kv-bootstrap-seed-required \
   --pd-one-token-on-prefill-only
 ```
 
@@ -229,9 +254,12 @@ bucket 文件作为 asset 槽位 `router-buckets` 挂载（`buckets.json` 可含
 
 注意：
 
-- `worker_services` 按 Service 的 `namespace/name` 匹配 EndpointSlice（`kubernetes.io/service-name` 标签）；需要分池（如 short/long 各一套）时，profile 增加对应 role（`prefill-short`、`decode-short`…），Service 名随之变化，bucket 文件引用对应的 `<isvc>-<role>`。
-- selector 依赖角色 Service 上的 `ai.cubestack.io/*` 标签；实现时需验证 sgl-router 的 selector 匹配的是 EndpointSlice 标签（文档称继承自 Service），如有偏差，改用 Service 上可配置的标签并在 profile 中显式声明。
-- router role 的建议配置：`replicas: 2`（可选）、`rollout: {maxSurge: 1, maxUnavailable: 0}`、`serviceAccountName: <operator 管理的 SA>`。
+- `worker_services` 按 Service 的 `namespace/name` 匹配 EndpointSlice（`kubernetes.io/service-name` 标签）；需要分池（如 short/long 各一套）时，profile 增加对应 role（`prefill-short`、`decode-short`…），并给同一阶段所有池的 Service 打同一个 `ai.cubestack.io/stage: prefill|decode` 标签（§5.4），selector 用 stage 才能覆盖全部池；bucket 文件引用具体的 `<isvc>-<role>`。
+- selector 依赖角色 Service 上的标签；实现时需验证 sgl-router 的 selector 匹配的是 EndpointSlice 标签（文档称继承自 Service），如有偏差，改用 Service 上可配置的标签并在 profile 中显式声明。
+- `--policy cache_aware`（配合 `--chat-routing reorg`）是使用 KV 前缀树的策略；`--kv-peer-selector` 复制的正是这棵树，`round_robin` 不会用到它。bucket 分组可以各自覆盖 policy。
+- readiness 探针必须用 `/readyz`，并把 `failureThreshold × periodSeconds` 覆盖 peer bootstrap 超时（默认 `--kv-bootstrap-timeout-ms 600000`），否则新副本会在 bootstrap 完成前被标记 Ready、旧副本被摘除。
+- `--kv-bootstrap-seed-required` 让 bootstrap 失败/超时时保持 `/readyz` 503（有界），把"冷启动"变成显式失败；不接受冷启动时必须设置。
+- router role 的建议配置：`replicas: 2`（可选）、`rollout: {maxSurge: 1, maxUnavailable: 0}`、`kubernetesAPI: {serviceDiscovery: true}`（不要同时写 `serviceAccountName`）。
 
 ### 6.2 vLLM PD proxy（当前）
 
@@ -244,7 +272,7 @@ env:
 ```
 
 - ClusterIP Service 即可；多副本正确性由 prefill 响应里的 `remote_host` 保证（§3.2）。
-- 需要更均匀的负载或健康剔除时，再扩展 proxy 做 EndpointSlice 发现；届时才需要 `serviceAccountName` 与 §5.3 的 RBAC。
+- 需要更均匀的负载或健康剔除时，再扩展 proxy 做 EndpointSlice 发现；届时才需要发现权限（§5.3：`kubernetesAPI.serviceDiscovery` 或自带 SA + RBAC）。
 - 没有 bucket、peer bootstrap 这类概念；router role 无状态，滚动策略保持默认即可。
 
 ## 7. 扩缩容路径
@@ -270,7 +298,7 @@ env:
 
 1. 2P3D e2e：同一 profile，ISVC 只改 overrides，router 自动发现 2 个 prefill + 3 个 decode，KV 交接无错误。
 2. bucket 分层：short/long 两档按 `worker_services` 路由到对应池。
-3. router 滚动：`maxUnavailable: 0` 下新副本完成 peer bootstrap 后才 Ready，滚动期间请求不中断。
+3. router 滚动：`maxUnavailable: 0` + `--kv-bootstrap-seed-required` + `/readyz` 探针下，新副本完成 peer bootstrap 后才 Ready，滚动期间请求不中断。
 4. SA/RBAC 缺失时，`ServiceAccountNotFound` 或 Pod 日志能直接定位。
 5. 扩缩容不需要重建 profile/ISVC（只改 overrides）。
 6. vLLM 2P3D：现有 proxy + ClusterIP 下请求正确（KV 拉取成功），并记录负载分布。

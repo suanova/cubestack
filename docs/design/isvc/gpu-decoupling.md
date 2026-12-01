@@ -70,7 +70,7 @@ spec:
 | D9 | `modelRequirements` **保留**：它既是"族"的唯一定义，也是 resolve 门禁与控制台过滤依据 |
 | D10 | `engine.version` **可选**，语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/厂商信息。省略时由目录决定：该卡型上该引擎恰好一条线则用之，多条则用该引擎条目的 `default`，无 `default` → 解析失败；显式指定则 pin 到该线 |
 | D11 | 删除 `roles[].accelerator`（#306 的 profile 侧部分回退）：异构只由 ISVC `gpuTypes` 表达 |
-| D12 | 目录变更即滚动存量服务（与 asset 源 CM 变更一致）；需要固定的 profile 用显式 `engine.version` pin 构建线 |
+| D12 | 目录变更中，影响该服务解析结果（镜像、entrypoint CM 名/内容）的部分会滚动该服务（模板 hash 变化）；无关条目不滚动。需要固定的 profile 用显式 `engine.version` pin 构建线 |
 
 ### 3.3 待决
 
@@ -136,7 +136,7 @@ type RoleStatus struct {
 | `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线但没有 `default` |
 | `EntrypointNotFound` | 引擎构建缺少 profile 声明的 asset 槽位 |
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
-| `EntrypointBuildMismatch` | role 的显式 image 与目录构建镜像不一致，但某个 asset 槽位的 source 来自该构建 |
+| `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
 | `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条 `engine.version` 线 |
 | `CatalogInvalid` | 目录 ConfigMap 缺失或 YAML 解析失败 |
@@ -175,7 +175,11 @@ assets:
 `podTemplate.image` 注入规则：
 
 - 有显式值 → 使用显式值（兼容存量 profile / custom）。
-- 混用校验：role 显式声明 image，而它挂载的某个 asset 槽位无 `configMapRef`（source 来自目录构建）时，显式 image 必须等于该 role 解析出的构建镜像；不等 → `Resolved=False, reason=EntrypointBuildMismatch`。不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
+- 构建一致性（双向）：同一 role 的 image 与它挂载的 entrypoint 槽位必须来自同一个构建。
+  - 显式 image + 槽位由目录解析：显式 image 必须等于该 role 解析出的构建镜像；
+  - 目录注入 image + 槽位显式 `configMapRef`：显式 source 必须等于该 role 构建的对应槽位；
+  - 不等 → `Resolved=False, reason=EntrypointBuildMismatch`；
+  - 不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
 - 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
 - 全 CPU 的 profile：`gpuTypes` 必须为空，所有 role 的 image 与全部 asset source 必须显式声明，不查询目录。
@@ -317,7 +321,7 @@ data:
 
 ### 5.5 升级语义（D12）
 
-**目录变更即滚动存量服务**（D12），与今天 asset 源 CM 变更的行为一致：目录或其指向的 entrypoint 源 CM 变化 → 重新解析/渲染 → 模板 hash 变化 → 下一次 reconcile 滚动。`status.runtime` 与 `roles[].image` 回显解析结果，便于审计。需要固定在验证线上的 profile 显式写 `engine.version`，不跟随目录默认；注意它只固定**构建线**，不固定线内构建——installer 把该线映射到新镜像或 entrypoint 时仍按 D12 滚动。要固定到精确构建 ID，v1 不提供。
+**只有影响该服务渲染结果的目录变更才滚动**（D12）：目录中该服务解析出的镜像、entrypoint CM 名/内容变化 → 重新解析/渲染 → 模板 hash 变化 → 下一次 reconcile 滚动；无关条目（其他 GPU 类型、引擎或构建线）更新只触发 reconcile，不改变 hash、不滚动。`status.runtime` 与 `roles[].image` 回显解析结果，便于审计。需要固定在验证线上的 profile 显式写 `engine.version`，不跟随目录默认；注意它只固定**构建线**，不固定线内构建——installer 把该线映射到新镜像或 entrypoint 时仍按 D12 滚动。要固定到精确构建 ID，v1 不提供。
 
 ## 6. 目标场景（sglang PD on MXC550）
 
