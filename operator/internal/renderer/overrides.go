@@ -36,8 +36,8 @@ const (
 	// name is reserved for the injected S3 credentials copy (design §4.5).
 	ReasonReservedVolumeName ErrorReason = "ReservedVolumeName"
 	// ReasonModelSchedulingConflict marks a podTemplate.nodeSelector that pins
-	// the accelerator product label to a value contradicting the declared
-	// accelerator.models (design §3.2): the merge would be unsatisfiable.
+	// the GPU product label to a value contradicting the role's resolved GPU
+	// type (design §3.2): the merge would be unsatisfiable.
 	ReasonModelSchedulingConflict ErrorReason = "ModelSchedulingConflict"
 	// ReasonUnknownEnvRole marks a spec.env entry naming a role the profile does
 	// not declare.

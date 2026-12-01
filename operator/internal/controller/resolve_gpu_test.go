@@ -20,6 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -56,9 +57,8 @@ func gpuCatalogConfigMap() *corev1.ConfigMap {
 }
 
 // gpuCatalogProfile is a GPU profile: a prefill role requesting 8 GPUs and a
-// CPU-only Deployment router. The prefill image is the catalog build image, so
-// the workload rendered before the renderer consumes the per-role runtime
-// (Task 6) is a valid Deployment.
+// CPU-only Deployment router. The prefill role declares no image: the runtime
+// resolver takes it from the catalog build, which the renderer then injects.
 func gpuCatalogProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	perPod := intstr.FromInt(8)
 	return &aiv1alpha1.InferenceRuntimeProfile{
@@ -85,7 +85,6 @@ func gpuCatalogProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 						Replicas: ptrTo(intstr.FromInt(1)),
 					},
 					PodTemplate: aiv1alpha1.PodTemplate{
-						Image:     runtimeMainImage,
 						Resources: &aiv1alpha1.PodResources{GPUPerPod: &perPod},
 					},
 				},
@@ -290,6 +289,41 @@ var _ = Describe("GPU resolve", func() {
 			g.Expect(got.Status.Runtime.Engine).To(Equal(runtimeEngine))
 			g.Expect(got.Status.Runtime.Build).To(Equal(runtimeMainBuildID))
 			g.Expect(got.Status.Runtime.Image).To(Equal(runtimeMainImage))
+		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("applies the catalog build image and echoes the per-role runtime", func() {
+		profile := gpuCatalogProfile("gpu-resolve-image")
+		mv := validModelVersion("gpu-resolve-image-mv")
+		isvc := gpuCatalogService("gpu-resolve-image", profile.Name, mv.Name)
+		createGPUCatalog()
+		createEntrypointSource()
+		createGPUResolveFixture(mv, profile, isvc)
+
+		// The prefill role declares no image: the workload must carry the one
+		// the catalog build resolved, with the vendor resource and the gpuType
+		// node pin.
+		dep := &appsv1.Deployment{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name + "-" + runtimePrefillRole, Namespace: testNamespace}, dep)
+		}, "15s", "200ms").Should(Succeed())
+		container := dep.Spec.Template.Spec.Containers[0]
+		Expect(container.Image).To(Equal(runtimeMainImage))
+		Expect(container.Resources.Requests).To(HaveKey(corev1.ResourceName("metax-tech.com/gpu")))
+		Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue(testProductLabelMetax, runtimeGPUTypeMetax))
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			roles := make(map[string]aiv1alpha1.RoleStatus, len(got.Status.Roles))
+			for _, rs := range got.Status.Roles {
+				roles[rs.Name] = rs
+			}
+			g.Expect(roles).To(HaveLen(2))
+			g.Expect(roles[runtimePrefillRole].GPUType).To(Equal(runtimeGPUTypeMetax))
+			g.Expect(roles[runtimePrefillRole].Image).To(Equal(runtimeMainImage))
+			g.Expect(roles[runtimeRouterRole].GPUType).To(BeEmpty())
+			g.Expect(roles[runtimeRouterRole].Image).To(Equal(runtimeRouterImage))
 		}, "15s", "200ms").Should(Succeed())
 	})
 

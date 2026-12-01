@@ -38,18 +38,21 @@ const (
 
 // templateHashAnnotations computes the per-component and combined template
 // hashes for one role (design §5.1). The combined hash covers the rendered
-// pod template (spec, labels, annotations), the rendered asset content
-// hashes, and — only for roles that mount the model — the model storage
-// configuration (Quantity fields marshal to canonical form, so 1024Mi and
-// 1Gi hash identically). The resolved overrides are NOT part of the combined
-// hash: the rendered pod template already embeds every referenced override
-// (template-affecting overrides change the pod hash) and asset-affecting
-// overrides change the asset hash, while an override that only changes the
-// replicas must not roll out (design §5.1 scale row). The overrides component
-// is still computed and written as a diagnostic annotation.
+// pod template (spec, labels, annotations), the rendered asset content hashes
+// and the source ConfigMap of every asset, and — only for roles that mount the
+// model — the model storage configuration (Quantity fields marshal to
+// canonical form, so 1024Mi and 1Gi hash identically). Hashing the asset
+// sources too is what makes a catalog repoint to a different ConfigMap with
+// identical content roll the workload (design §5.5). The resolved overrides
+// are NOT part of the combined hash: the rendered pod template already embeds
+// every referenced override (template-affecting overrides change the pod hash)
+// and asset-affecting overrides change the asset hash, while an override that
+// only changes the replicas must not roll out (design §5.1 scale row). The
+// overrides component is still computed and written as a diagnostic
+// annotation.
 // podAnnotations must not contain the hash annotations themselves; the caller
 // adds them afterwards.
-func templateHashAnnotations(podSpec corev1.PodSpec, podLabels, podAnnotations map[string]string, overrides map[string]string, assets map[string]map[string]string, model *aiv1alpha1.ModelVersion, mountsModel bool) map[string]string {
+func templateHashAnnotations(podSpec corev1.PodSpec, podLabels, podAnnotations map[string]string, overrides map[string]string, assets map[string]map[string]string, assetSources map[string]string, model *aiv1alpha1.ModelVersion, mountsModel bool) map[string]string {
 	podHash := sha256.New()
 	podHash.Write(mustJSON(podSpec))
 	podHash.Write(mustJSON(podLabels))
@@ -68,6 +71,17 @@ func templateHashAnnotations(podSpec corev1.PodSpec, podLabels, podAnnotations m
 	slices.Sort(names)
 	for _, name := range names {
 		_, _ = fmt.Fprintf(assetsHash, "|%s=%s", name, assetDataHash(assets[name]))
+	}
+	// The source name is part of the asset hash: when the catalog repoints a
+	// slot to another ConfigMap with identical content, only the source changes
+	// and the workload must still roll (design §5.5).
+	sourceNames := make([]string, 0, len(assetSources))
+	for name := range assetSources {
+		sourceNames = append(sourceNames, name)
+	}
+	slices.Sort(sourceNames)
+	for _, name := range sourceNames {
+		_, _ = fmt.Fprintf(assetsHash, "|source=%s=%s", name, assetSources[name])
 	}
 	as := fmt.Sprintf("sha256:%x", assetsHash.Sum(nil))
 

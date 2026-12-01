@@ -55,10 +55,10 @@ func vendorResource(vendor aiv1alpha1.AcceleratorVendor) string {
 // ever reach here.
 //
 // The renderer keeps its own copies of these two names, unexported, for the
-// accelerator.models constraint; this package cannot reach them and does not
-// import them, exactly as it keeps its own copies of the resource names above.
-// The two pairs answer to the same device plugins, so they have to be kept in
-// step by hand rather than by the compiler.
+// resolved GPU type's product-label pin; this package cannot reach them and
+// does not import them, exactly as it keeps its own copies of the resource
+// names above. The two pairs answer to the same device plugins, so they have
+// to be kept in step by hand rather than by the compiler.
 func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 	switch vendor {
 	case aiv1alpha1.AcceleratorVendorNvidia:
@@ -207,8 +207,8 @@ func attachServiceAntiAffinity(spec *corev1.PodSpec, isvcName, topologyKey strin
 	}
 	// none injects nothing, and returns before touching spec.Affinity so it does
 	// not leave an empty Affinity/PodAntiAffinity behind. Any node affinity a
-	// role carries (the multi-model constraint above) is a separate, independent
-	// constraint and survives.
+	// role carries (the multi-value node-selection terms above) is a separate,
+	// independent constraint and survives.
 	if policy == aiv1alpha1.PodAntiAffinityPolicyNone {
 		return
 	}
@@ -236,9 +236,8 @@ func attachServiceAntiAffinity(spec *corev1.PodSpec, isvcName, topologyKey strin
 }
 
 // attachNodeAffinity adds a required nodeAffinity In term for one node label,
-// AND-combined with any existing affinity. It carries the multi-model
-// accelerator constraint (design §3.2) and the multi-value node selectors
-// resolved from stringList overrides; both need "one of" semantics a
+// AND-combined with any existing affinity. It carries the multi-value node
+// selectors resolved from stringList overrides; they need "one of" semantics a
 // nodeSelector map cannot express. A single value never reaches this helper —
 // that case is a plain nodeSelector entry.
 func attachNodeAffinity(spec *corev1.PodSpec, label string, values []string) {

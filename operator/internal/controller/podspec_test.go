@@ -179,7 +179,7 @@ var _ = Describe("buildPodSpec", func() {
 		deps := make([]*appsv1.Deployment, 0, len(profile.Spec.Roles))
 		for _, role := range profile.Spec.Roles {
 			rr := &renderer.RenderedRole{Name: role.Name, Replicas: 1, PodTemplate: aiv1alpha1.PodTemplate{Image: testEngineImage}}
-			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, modelHostPath())
+			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, modelHostPath(), nil)
 			deps = append(deps, obj.(*appsv1.Deployment))
 		}
 		return deps
@@ -229,16 +229,11 @@ var _ = Describe("buildPodSpec", func() {
 		}
 	})
 
-	It("maps each role's GPU resource through its effective accelerator", func() {
+	It("maps each role's GPU resource through its runtime vendor", func() {
 		r := &InferenceServiceReconciler{Scheme: testScheme}
 		profile := &aiv1alpha1.InferenceRuntimeProfile{Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
-			Accelerator: aiv1alpha1.Accelerator{Vendor: aiv1alpha1.AcceleratorVendorMetax, Models: []string{testGPUModelMXC500}},
 			Roles: []aiv1alpha1.Role{
-				{
-					Name:        "prefill",
-					Workload:    aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment},
-					Accelerator: &aiv1alpha1.Accelerator{Vendor: aiv1alpha1.AcceleratorVendorNvidia, Models: []string{testGPUModelH200}},
-				},
+				{Name: "prefill", Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
 				{Name: "decode", Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
 			},
 		}}
@@ -250,43 +245,18 @@ var _ = Describe("buildPodSpec", func() {
 				Resources: &aiv1alpha1.PodResources{GPUPerPod: &gpu},
 			}}
 		}
+		runtimes := map[string]renderer.RoleRuntime{
+			"prefill": {Vendor: aiv1alpha1.AcceleratorVendorNvidia},
+			"decode":  {Vendor: aiv1alpha1.AcceleratorVendorMetax},
+		}
 
-		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, modelHostPath())
+		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, modelHostPath(), runtimes)
 		requests := prefill.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("nvidia.com/gpu")))
 
-		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor("decode"), &renderer.Result{}, modelHostPath())
+		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor("decode"), &renderer.Result{}, modelHostPath(), runtimes)
 		requests = decode.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("metax-tech.com/gpu")))
-	})
-
-	It("attaches a required nodeAffinity In term for multi-model accelerators", func() {
-		spec := &corev1.PodSpec{}
-		attachNodeAffinity(spec, testProductLabelMetax, []string{testGPUModelMXC500, testGPUModelMXC550})
-		Expect(spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(Equal(&corev1.NodeSelector{
-			NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-				MatchExpressions: []corev1.NodeSelectorRequirement{{
-					Key:      testProductLabelMetax,
-					Operator: corev1.NodeSelectorOpIn,
-					Values:   []string{testGPUModelMXC500, testGPUModelMXC550},
-				}},
-			}},
-		}))
-		// NodeSelectorTerms are OR-combined: the model constraint must be merged
-		// into every existing term, never appended as an alternative term — a
-		// node matching another term alone would otherwise schedule without the
-		// model label.
-		spec2 := &corev1.PodSpec{}
-		attachNodeAffinity(spec2, testProductLabelMetax, []string{testGPUModelMXC500})
-		attachNodeAffinity(spec2, "example.com/extra", []string{"a"})
-		Expect(spec2.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(Equal(&corev1.NodeSelector{
-			NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-				MatchExpressions: []corev1.NodeSelectorRequirement{
-					{Key: testProductLabelMetax, Operator: corev1.NodeSelectorOpIn, Values: []string{testGPUModelMXC500}},
-					{Key: "example.com/extra", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}},
-				},
-			}},
-		}))
 	})
 
 	It("keeps a legacy volume without at as an unmounted volume", func() {

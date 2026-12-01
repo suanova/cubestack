@@ -220,7 +220,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, writeStatus()
 	}
 
-	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets)
+	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.assetSources)
 	setRenderedCondition(&desired.Status.Conditions, &rendered)
 
 	rev := revisionHash(resolved.profile, resolved.assets)
@@ -277,7 +277,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {

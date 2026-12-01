@@ -47,7 +47,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 			envValue("MODEL_PATH", "{{ model.path }}"),
 			envValue("CREDS_FILE", "{{ model.credentialsPath }}"),
 		}
-		res := Render(renderISVC(), p, s3RenderModel(true), nil)
+		res := Render(renderISVC(), p, s3RenderModel(true), nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		router := res.Roles[0]
 		Expect(*router.PodTemplate.Env[0].Value).To(Equal("s3://model-registry/deepseek-v4-flash/w8a8-v1"))
@@ -63,7 +63,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p.Spec.Roles[0].PodTemplate.Env = []aiv1alpha1.EnvVar{
 			envValue("CREDS_FILE", "{{ model.credentialsPath }}"),
 		}
-		res := Render(renderISVC(), p, s3RenderModel(false), nil)
+		res := Render(renderISVC(), p, s3RenderModel(false), nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelCredentialsUnresolved))
 		Expect(res.Roles[0].UsesCredentials).To(BeFalse())
@@ -75,7 +75,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p.Spec.Roles[0].PodTemplate.Env = []aiv1alpha1.EnvVar{
 			envValue("CREDS_FILE", "{{ model.credentialsPath }}"),
 		}
-		res := Render(renderISVC(), p, renderModel(), nil) // no storage strategy
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil) // no storage strategy
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonUnknownPlaceholder))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("not S3"))
@@ -87,7 +87,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p.Spec.Roles[0].PodTemplate.Env = []aiv1alpha1.EnvVar{
 			envValue("MODEL_PATH", "{{ model.path }}"),
 		}
-		res := Render(renderISVC(), p, s3RenderModel(false), nil)
+		res := Render(renderISVC(), p, s3RenderModel(false), nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(*res.Roles[0].PodTemplate.Env[0].Value).To(Equal("s3://model-registry/deepseek-v4-flash/w8a8-v1"))
 	})
@@ -96,7 +96,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p := renderProfile()
 		asset := p.Spec.Assets[0]
 		res := Render(renderISVC(), p, s3RenderModel(true),
-			map[string]map[string]string{asset.Name: {assetDataKey: "{{ model.credentialsPath }}"}})
+			map[string]map[string]string{asset.Name: {assetDataKey: "{{ model.credentialsPath }}"}}, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})
@@ -111,7 +111,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p.Spec.Roles[0].PodTemplate.Env = []aiv1alpha1.EnvVar{
 			envValue("CREDS_FILE", "{{ model.credentialsPath }}"),
 		}
-		res := Render(renderISVC(), p, s3RenderModel(true), nil)
+		res := Render(renderISVC(), p, s3RenderModel(true), nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonReservedVolumeName))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("reserved"))
@@ -127,7 +127,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 		p.Spec.Roles[0].PodTemplate.Env = []aiv1alpha1.EnvVar{
 			envValue("MODEL_PATH", "{{ model.path }}"),
 		}
-		res := Render(renderISVC(), p, s3RenderModel(true), nil)
+		res := Render(renderISVC(), p, s3RenderModel(true), nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].UsesCredentials).To(BeFalse())
 	})
