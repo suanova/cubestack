@@ -84,7 +84,7 @@ vLLM 侧的两种演进：
 | P4 | sgl-router 的 peer bootstrap：router pod 用 `fieldRef` 注入 `POD_NAME/POD_NAMESPACE/POD_IP`，加 `--kv-peer-selector kubernetes.io/service-name={{ service.name }}-router`，滚动策略设 `maxUnavailable: 0` + `maxSurge: 1`。vLLM proxy 无状态，不需要预热。 |
 | P5 | `PodTemplate` 新增可选 `serviceAccountName`（任何做 EndpointSlice 发现的 router 需要；vLLM 现有 proxy 可留空）。 |
 | P6 | `Workload` 新增可选 `rollout: {maxSurge, maxUnavailable}`，Deployment 与 LWS 都适用；默认保持 `0 / 1`。 |
-| P7 | SA + Role/RoleBinding 的归属**待定**（§5.3），推荐方案见该节。 |
+| P7 | 发现所需的 SA + Role/RoleBinding 由 **operator 按 ISVC 管理**（opt-in：`podTemplate.kubernetesAPI.serviceDiscovery: true`），只授予 `endpointslices` 的 get/list/watch；自带 SA 用 `serviceAccountName`，两者互斥。 |
 | P8 | vLLM 多副本先沿用现有 proxy + ClusterIP；是否换成外部 gateway/router 另行评估，不在本次范围。 |
 
 ## 5. CRD 变更
@@ -105,7 +105,7 @@ ServiceAccountName string `json:"serviceAccountName,omitempty"`
 - 写入 `corev1.PodSpec.ServiceAccountName`。
 - resolve 时校验该 SA 在 ISVC namespace 存在；不存在 → `Resolved=False, reason=ServiceAccountNotFound`（名字和 namespace 写进 message），避免 Pod 起来后才失败。
 - 只声明 SA，不隐含任何权限；RBAC 归属见 §5.3。
-- 任何做 EndpointSlice 发现的 router（当前是 sgl-router；未来若扩展 vLLM proxy 也一样）需要该字段；vLLM 现有 proxy 不需要，可留空。
+- 该字段用于**自带 SA** 的场景；平台代管的发现权限用 §5.3 的 `kubernetesAPI.serviceDiscovery`，两者互斥。vLLM 现有 proxy 两者都不需要。
 
 ### 5.2 Workload.rollout
 
@@ -138,22 +138,38 @@ type Rollout struct {
 - 校验：沿用 Kubernetes 规则（不能同时为 0；百分比或整数；非负）。CRD/VAP 校验静态部分，渲染时校验模板解析后的值。
 - peer bootstrap 的 router 设 `maxUnavailable: 0`、`maxSurge: 1`（Kubernetes 不允许两者同时为 0）。
 
-### 5.3 SA + Role/RoleBinding 的归属（待定）
+### 5.3 SA + Role/RoleBinding：operator 管理（P7）
 
-任何做 EndpointSlice 发现的 router（当前是 sgl-router；未来若扩展 vLLM proxy 也适用）都要求 router pod 的 SA 在目标 namespace 拥有 `get/list/watch endpointslices`。SA 本身由 §5.1 指定；**谁创建 SA 和它的 Role/RoleBinding 需要单独拍板**：
+任何做 EndpointSlice 发现的 router（当前是 sgl-router；未来若扩展 vLLM proxy 也适用）都要求 router pod 的 SA 在目标 namespace 拥有 `get/list/watch endpointslices`。**决定：由 operator 按 ISVC 创建和管理**，理由：
 
-| 方案 | 做法 | 代价 |
-| --- | --- | --- |
-| A. operator 按 ISVC 创建（推荐） | 为 opt-in 的 role 创建 `<isvc>-<role>` SA + Role（固定 `endpointslices` 读权限）+ RoleBinding，ownerRef 指向 ISVC，删除即回收。已有先例：DevEnvironment 的 activity-agent 就是 operator 管理 SA/Role/RoleBinding（`devenvironment_controller.go:3199`） | operator 需要创建 SA/Role/RoleBinding 的 RBAC；需要一个新的 opt-in 信号（见下） |
-| B. installer 预置 | 在每个可能承载 ISVC 的 namespace 预置共享 SA + Role/RoleBinding | namespace 是动态的（web 允许用户输入新 namespace），预置会漏 |
-| C. 用户/管理员自建 | profile 只引用 SA 名 | 用户需要懂 RBAC，体验差 |
+- namespace 是动态的（web 允许用户输入新 namespace），installer 预置会漏；
+- 已有先例：DevEnvironment 的 activity-agent 就是 operator 管理 SA/Role/RoleBinding（`devenvironment_controller.go:3199`），机制可复用；
+- 用户不需要懂 RBAC。
 
-推荐 A。opt-in 信号有两个候选，需在实现前定：
+opt-in 采用显式字段：
 
-- 新字段 `podTemplate.kubernetesAPI: {serviceDiscovery: true}`：语义明确，operator 只授予固定权限；
-- 或把 `<isvc>-<role>` 作为约定名，`serviceAccountName` 留空且 role 声明了某个能力时由 operator 生成——更隐式，不推荐。
+```go
+// KubernetesAPI requests platform-managed RBAC for this role's Pods.
+// +optional
+KubernetesAPI *KubernetesAPIAccess `json:"kubernetesAPI,omitempty"`
 
-无论哪种，**只授予 `endpointslices` 的 `get/list/watch`**，不做通用 RBAC 授权。
+type KubernetesAPIAccess struct {
+    // ServiceDiscovery grants get/list/watch on endpointslices in the
+    // service namespace (worker discovery, e.g. sgl-router).
+    // +optional
+    ServiceDiscovery bool `json:"serviceDiscovery,omitempty"`
+}
+```
+
+- `serviceDiscovery: true` 时，operator 创建并维护：
+  - ServiceAccount `<isvc>-<role>`；
+  - Role `<isvc>-<role>-endpointslices`：仅 `get/list/watch endpointslices`；
+  - RoleBinding 把 Role 绑到该 SA；
+  - PodSpec 的 `serviceAccountName` 设为该 SA（用户不需要再写 `serviceAccountName`）。
+- `kubernetesAPI` 与显式 `serviceAccountName` **互斥**（VAP）：前者表示平台代管，后者表示自带 SA（RBAC 由用户或平台另行提供）。
+- 所有对象 ownerRef 指向 ISVC，删除 ISVC 或切换 role 时随现有资源清理逻辑回收。
+- operator 的 ClusterRole 需增加 serviceaccounts / roles / rolebindings 的 create/get/update/delete（DevEnvironment 已有同类授权）。
+- 只授予 `endpointslices` 读权限，不做通用 RBAC 授权。
 
 ### 5.4 Conditions / reasons
 
@@ -259,5 +275,5 @@ env:
 
 - 沿用 [`gpu-decoupling.md`](gpu-decoupling.md) 的 D1–D12：`gpuTypes`、运行时目录、构建线、profile 族、asset 槽位。
 - 本文同时覆盖 sglang 与 vLLM：sgl-router 的 bucket / peer bootstrap 仅适用于 sglang 路线；vLLM 的 router 选型（现有 proxy vs 外部 gateway）见 §3.2 与 P8。
-- 本文的 P5/P6 是主设计之外的增量 CRD 能力；P7 未定，是进入实现前的最后一个决策。
+- 本文的 P5/P6/P7 是主设计之外的增量 CRD 能力；P7 已定（operator 代管 SA/RBAC）。
 - 主设计 §6.1 指向本文；本次 GPU 解耦的验收不包含本文任何一项。
