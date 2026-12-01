@@ -635,7 +635,10 @@ spec:
                       killed.
                     type: boolean
                   reason:
-                    description: Reason is UserRequested, Restart or Forced.
+                    description: |-
+                      Reason is UserRequested, Restart, Forced or ForceUnconfirmed. The last is
+                      a force delete whose acceptance was never recorded: the guest may or may
+                      not have been killed, so Forced stays false and no Warning is raised.
                     type: string
                 required:
                 - at

@@ -110,21 +110,36 @@ const (
 	vmStopRequestedAnnotation = "ai.cubestack.io/stop-requested-at"
 
 	// vmForceStopRequestedAnnotation records the stop request whose force
-	// delete is being issued. It is written before the delete, so an accepted
-	// delete can never outlive the record of it. Its value is the request's own
-	// timestamp: a later stop is not mistaken for the one already forced.
+	// delete is being issued. It is written before the delete, so a delete is
+	// never issued without its intent recorded first. Its value is the
+	// request's own timestamp: a later stop is not mistaken for this one.
 	vmForceStopRequestedAnnotation = "ai.cubestack.io/force-stop-requested-at"
 
-	// vmStopCompletedForcedAnnotation is whether the stop's recorded completion
-	// was a force kill. It is written together with the completion time so a
+	// vmForceStopAcceptedAnnotation records the stop request whose force delete
+	// the API server accepted. The intent marker alone is not evidence of a
+	// kill — a rejected or failed delete leaves only that one — so the
+	// completed stop's classification reads this marker.
+	vmForceStopAcceptedAnnotation = "ai.cubestack.io/force-stop-accepted-at"
+
+	// vmStopCompletedOutcomeAnnotation is how the stop's recorded completion
+	// ended: vmStopOutcomeGraceful, vmStopOutcomeForced, or
+	// vmStopOutcomeUnconfirmed when a force was attempted but its acceptance
+	// was never recorded. It is written together with the completion time so a
 	// retry after a failed status write keeps the outcome, not only the instant.
-	vmStopCompletedForcedAnnotation = "ai.cubestack.io/stop-completed-forced"
+	vmStopCompletedOutcomeAnnotation = "ai.cubestack.io/stop-completed-outcome"
 
 	// vmStopCompletedAnnotation is when the controller first observed the stop
 	// complete. It is written before the status record so a retry after a failed
 	// status write records the same instant, and it is cleared together with the
 	// other stop markers once that record is stored.
 	vmStopCompletedAnnotation = "ai.cubestack.io/stop-completed-at"
+
+	// The recorded outcomes of a completed stop. Unconfirmed is a force that was
+	// attempted but whose acceptance no pass ever recorded; the guest may or may
+	// not have been killed, so the record claims neither.
+	vmStopOutcomeGraceful    = "graceful"
+	vmStopOutcomeForced      = "forced"
+	vmStopOutcomeUnconfirmed = "unconfirmed"
 
 	// kubeVirtAPIGroup is the API group KubeVirt's objects live in. The
 	// controllers write them as unstructured objects, so the group is a string

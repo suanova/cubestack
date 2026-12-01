@@ -380,7 +380,9 @@ type VMStopRecord struct {
 	// +optional
 	Forced bool `json:"forced,omitempty"`
 
-	// Reason is UserRequested, Restart or Forced.
+	// Reason is UserRequested, Restart, Forced or ForceUnconfirmed. The last is
+	// a force delete whose acceptance was never recorded: the guest may or may
+	// not have been killed, so Forced stays false and no Warning is raised.
 	// +optional
 	Reason string `json:"reason,omitempty"`
 }
