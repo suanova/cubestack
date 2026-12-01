@@ -139,6 +139,7 @@ type RoleStatus struct {
 | `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
 | `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条 `engine.version` 线 |
+| `PDVersionUnverified` | PD 的 GPU role 完全显式、无法解析构建，因而无法验证版本线 |
 | `CatalogInvalid` | 目录 ConfigMap 缺失或 YAML 解析失败 |
 | `GPUInteropUnsupported` | PD 各 role 解析出的构建 KV 互通组不同（见 §4.4） |
 
@@ -179,6 +180,7 @@ assets:
   - 显式 image + 槽位由目录解析：显式 image 必须等于该 role 解析出的构建镜像；
   - 目录注入 image + 槽位显式 `configMapRef`：显式 source 必须等于该 role 构建的对应槽位；
   - 不等 → `Resolved=False, reason=EntrypointBuildMismatch`；
+  - 完全显式（image 与所有相关槽位都显式）的 role 视为受信任覆盖，controller 不做构建一致性校验，作者负责；但 PD 的 GPU role 例外（见 §4.4 规则 5，必须可解析构建，否则 `PDVersionUnverified`）；
   - 不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
 - 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
@@ -283,8 +285,8 @@ data:
 4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`，无 `default` 报 `EngineVersionRequired`；引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
 5. PD 场景（profile 含 prefill/decode role）的版本与互通约束：
    - 各 role 解析出的构建必须属于**同一条 `engine.version` 线**；不同 → `PDVersionMismatch`。PD 的 KV/bootstrap 协议按版本兼容，sglang 自身也要求同版本配对（`--pd-version-group-label`）。
-   - 同一条线下，不同 vendor 的构建必须声明相同的 `kvInteropGroup`；两边都声明且不同 → `GPUInteropUnsupported`（v1 可先把跨厂商校验记为警告；版本线不同必须拒绝）。
-   - 同一 vendor 的不同卡型（如 MXC500 / MXC550）通常同组，允许配对。
+   - PD 的 GPU role 必须有可解析的构建：完全显式（image 与所有槽位都显式）的 GPU role 无法验证版本线 → `PDVersionUnverified`（v1 拒绝；custom PD 待后续定义构建引用）。CPU role（router）可以完全显式。
+   - 同一 vendor 的不同卡型（如 MXC500 / MXC550）通常同组，允许配对；**跨 vendor 时两个构建都必须声明相同的 `kvInteropGroup`**，缺失或不一致 → `GPUInteropUnsupported`（不做 warning）。
 6. 引擎/构建解析按需触发：任一 role 的 image 为空，或任一 asset 槽位没有显式 source 时查询 `builds`。GPU role 用自身的 `(gpuType, engine, version)`；CPU role 的 image 为空时用服务内 GPU role 解析出的唯一构建。image 与 source 都显式的 role 不依赖构建，但 GPU role 仍必须命中 `gpuTypes`（vendor 与节点约束的来源）。
 7. 一个服务内各 GPU role 解析出的构建必须给出相同的 entrypoint 槽位映射（同一槽位 → 同一 CM）；不同则 `GPUInteropUnsupported`（v1 不支持跨脚本契约的异构 PD）。
 
@@ -311,6 +313,7 @@ data:
 ### 5.3 模板哈希与滚动
 
 - 解析出的镜像、entrypoint CM 名与内容都进入 pod template hash / asset hash：目录变更 → 渲染结果变化 → 下一次 reconcile 滚动。
+- watch 映射：`cubestack-system` 中的 ConfigMap 变化时，必须 enqueue 所有**已解析的 entrypoint 槽位**引用该 CM 的 ISVC。D5 之后 source 来自目录，现有的 `assets[].configMapRef` 索引覆盖不到；新增 `status.assets[].source` 字段索引，按 source 反查（目录自身的变化仍按 目录 → profile → ISVC 反查）。
 - `status.assets[].source` 记录实际使用的 entrypoint CM 名。
 
 ### 5.4 校验时机

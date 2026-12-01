@@ -90,6 +90,7 @@ PD 的 KV 交接按引擎版本兼容：同一服务的 prefill/decode 必须是
 | P6 | `Workload` 新增可选 `rollout: {maxSurge, maxUnavailable}`，Deployment 与 LWS 都适用；默认保持 `0 / 1`。 |
 | P7 | 发现所需的 SA + Role/RoleBinding 由 **operator 按 ISVC 管理**（opt-in：`podTemplate.kubernetesAPI.serviceDiscovery: true`），只授予 `endpointslices` 的 get/list/watch；自带 SA 用 `serviceAccountName`，两者互斥。 |
 | P8 | vLLM 多副本先沿用现有 proxy + ClusterIP；是否换成外部 gateway/router 另行评估，不在本次范围。 |
+| P9 | 版本线变更采用**停流/蓝绿**升级：先摘流量（router 缩到 0 或取消发布），两侧滚动到新线，再恢复。operator 在 Service 上注入 `ai.cubestack.io/engine-version=<构建线>`，sgl-router 用 `--pd-version-group-label ai.cubestack.io/engine-version` 作为稳态防呆；但单个 Service 在滚动期间同时包含旧/新 Pod，标签是 Service 级的，不能单独保证滚动不混线，因此不能只靠它。vLLM proxy 同样按停流/蓝绿处理。 |
 
 ## 5. CRD 变更
 
@@ -193,8 +194,9 @@ type RoleService struct {
 }
 ```
 
-- Service 标签由平台 managed labels 与 `role.service.labels` 合并；平台保留键（`ai.cubestack.io/inference-service`、`ai.cubestack.io/role`、`ai.cubestack.io/managed-by`）不允许覆盖，冲突时拒绝。
-- 分池 profile 给每个池的 role 设置 `service.labels: {ai.cubestack.io/stage: prefill}`（decode 同理）。
+- Service 标签由平台 managed labels 与 `role.service.labels` 合并；平台保留键（`ai.cubestack.io/inference-service`、`ai.cubestack.io/role`、`ai.cubestack.io/managed-by`、`ai.cubestack.io/engine-version`）不允许覆盖，冲突时拒绝。
+- **所有 PD profile（单池与多池）**都给 prefill/decode 阶段的 Service 设置 `service.labels: {ai.cubestack.io/stage: prefill}`（decode 同理）；否则按 stage 的 selector 匹配不到 worker。多池时每个池的 Service 都打同一个阶段标签。
+- operator 另外在 Service 上注入平台保留标签 `ai.cubestack.io/engine-version=<构建线>`（P9），供 router 做同线配对。
 - router selector 使用 `ai.cubestack.io/inference-service=<isvc>,ai.cubestack.io/stage=prefill` / `decode`，从而覆盖该阶段的所有池。
 - `worker_services` 仍按具体 Service 名引用（`<isvc>-prefill-short` 等）。
 
@@ -223,7 +225,10 @@ sgl-router \
   --decode-selector "ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/stage=decode" \
   --bucket-config /scripts/router-buckets/buckets.json \
   --kv-peer-selector "kubernetes.io/service-name={{ service.name }}-router" \
+  --pd-version-group-label ai.cubestack.io/engine-version \
   --kv-bootstrap-seed-required \
+  --shutdown-drain-secs 30 \
+  --termination-grace-secs 300 \
   --pd-one-token-on-prefill-only
 ```
 
@@ -254,12 +259,14 @@ bucket 文件作为 asset 槽位 `router-buckets` 挂载（`buckets.json` 可含
 
 注意：
 
-- `worker_services` 按 Service 的 `namespace/name` 匹配 EndpointSlice（`kubernetes.io/service-name` 标签）；需要分池（如 short/long 各一套）时，profile 增加对应 role（`prefill-short`、`decode-short`…），并给同一阶段所有池的 Service 打同一个 `ai.cubestack.io/stage: prefill|decode` 标签（§5.4），selector 用 stage 才能覆盖全部池；bucket 文件引用具体的 `<isvc>-<role>`。
+- `worker_services` 按 Service 的 `namespace/name` 匹配 EndpointSlice（`kubernetes.io/service-name` 标签）；需要分池（如 short/long 各一套）时，profile 增加对应 role（`prefill-short`、`decode-short`…），并给同一阶段所有池的 Service 打同一个 `ai.cubestack.io/stage: prefill|decode` 标签（§5.4），selector 用 stage 才能覆盖全部池；**单池同样要打 stage 标签**，否则 selector 匹配不到。bucket 文件引用具体的 `<isvc>-<role>`。
 - selector 依赖角色 Service 上的标签；实现时需验证 sgl-router 的 selector 匹配的是 EndpointSlice 标签（文档称继承自 Service），如有偏差，改用 Service 上可配置的标签并在 profile 中显式声明。
 - `--policy cache_aware`（配合 `--chat-routing reorg`）是使用 KV 前缀树的策略；`--kv-peer-selector` 复制的正是这棵树，`round_robin` 不会用到它。bucket 分组可以各自覆盖 policy。
+- `--pd-version-group-label ai.cubestack.io/engine-version` 在稳态下按构建线配对（一个 Service 一条线时有效）。注意单个 Service 在滚动期间会同时包含旧/新 Pod，而标签是 Service 级的，不能单独保证不混线；版本线变更按 §7 停流/蓝绿。
 - readiness 探针必须用 `/readyz`，并把 `failureThreshold × periodSeconds` 覆盖 peer bootstrap 超时（默认 `--kv-bootstrap-timeout-ms 600000`），否则新副本会在 bootstrap 完成前被标记 Ready、旧副本被摘除。
-- `--kv-bootstrap-seed-required` 让 bootstrap 失败/超时时保持 `/readyz` 503（有界），把"冷启动"变成显式失败；不接受冷启动时必须设置。
-- router role 的建议配置：`replicas: 2`（可选）、`rollout: {maxSurge: 1, maxUnavailable: 0}`、`kubernetesAPI: {serviceDiscovery: true}`（不要同时写 `serviceAccountName`）。
+- `--kv-bootstrap-seed-required` 在有兄弟副本时把 `/readyz` 最多保持 503 `max(3 × --kv-bootstrap-timeout-ms, 60s)`，超时后仍会放行（冷启动）。它是**有界延迟**，不是无限期失败；不接受冷启动时要另外设计更强的就绪判定。
+- 滚动排空：`--shutdown-drain-secs`（默认 30）加上在途流式请求必须装进 Pod 的 `terminationGracePeriodSeconds`；router role 显式设置 `terminationGracePeriodSeconds`，并把 `--termination-grace-secs` 设成同一个值。长流式请求按最坏时长配置，否则旧 Pod 终止会切断连接。
+- router role 的建议配置：`replicas: 2`（可选）、`rollout: {maxSurge: 1, maxUnavailable: 0}`、`terminationGracePeriodSeconds: 300`、`kubernetesAPI: {serviceDiscovery: true}`（不要同时写 `serviceAccountName`）。
 
 ### 6.2 vLLM PD proxy（当前）
 
@@ -282,6 +289,7 @@ env:
 3. 角色 Service 只选 leader，EndpointSlice 自动纳入新副本的 leader Pod；router 的 EndpointSlice watch 自动发现，无需重启。
 4. GPU 容量与放置由 `gpuPerPod × replicas`、`nodeSelector`、anti-affinity 与目录的型号约束决定；容量不足表现为 Pending，不引入新 API。
 5. vLLM：现有 proxy + ClusterIP 下扩缩容即可生效；aiohttp 连接池可能让流量偏向旧副本，观察各副本 metrics，必要时重启 router 或扩展 proxy 调度。
+6. 版本线切换（两种引擎）：必须停流/蓝绿——先把服务从流量摘除（router 缩到 0 或取消发布），两侧滚动到新线，再恢复。sglang 的 `--pd-version-group-label` 只在"一个 Service 一条线"时可靠；单个 Service 的滚动会混有旧/新 Pod，而标签是 Service 级的。后续可用按版本拆分的 Service 实现无停机升级，v1 不做。
 
 ## 8. 失败模式
 
@@ -298,10 +306,11 @@ env:
 
 1. 2P3D e2e：同一 profile，ISVC 只改 overrides，router 自动发现 2 个 prefill + 3 个 decode，KV 交接无错误。
 2. bucket 分层：short/long 两档按 `worker_services` 路由到对应池。
-3. router 滚动：`maxUnavailable: 0` + `--kv-bootstrap-seed-required` + `/readyz` 探针下，新副本完成 peer bootstrap 后才 Ready，滚动期间请求不中断。
-4. SA/RBAC 缺失时，`ServiceAccountNotFound` 或 Pod 日志能直接定位。
-5. 扩缩容不需要重建 profile/ISVC（只改 overrides）。
-6. vLLM 2P3D：现有 proxy + ClusterIP 下请求正确（KV 拉取成功），并记录负载分布。
+3. router 滚动：`maxUnavailable: 0` + `--kv-bootstrap-seed-required` + `/readyz` 探针下，新副本在 bootstrap 成功或达到 seed 等待上限后 Ready；`--shutdown-drain-secs` + `terminationGracePeriodSeconds` 覆盖在途请求，滚动期间连接不被切断。
+4. 版本线切换：两种引擎都按 §7 停流/蓝绿执行；停流窗口内不产生跨线配对。
+5. SA/RBAC 缺失时，`ServiceAccountNotFound` 或 Pod 日志能直接定位。
+6. 扩缩容不需要重建 profile/ISVC（只改 overrides）。
+7. vLLM 2P3D：现有 proxy + ClusterIP 下请求正确（KV 拉取成功），并记录负载分布。
 
 ## 10. 与主设计的关系
 
