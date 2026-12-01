@@ -43,8 +43,14 @@ type resolveResult struct {
 	runtimes     map[string]renderer.RoleRuntime
 	buildID      string           // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild // set only when every GPU role agrees on one build
-	failures     []string
-	reason       string
+	// slotSourceMissing records that an asset source resolved from a catalog
+	// slot (no explicit configMapRef) points at a ConfigMap that does not
+	// exist. Unlike an explicit source, no profile index maps that ConfigMap to
+	// the service, and the unresolved status clears status.assets (the
+	// source-status index), so only a poll can notice its recreation.
+	slotSourceMissing bool
+	failures          []string
+	reason            string
 }
 
 // resolved reports whether all reference checks passed.
@@ -165,6 +171,10 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 					origin := fmt.Sprintf("catalog entrypoint of asset %q", asset.Name)
 					if asset.ConfigMapRef != nil {
 						origin = fmt.Sprintf("configMapRef of asset %q", asset.Name)
+					} else {
+						// A catalog slot source: no index maps its recreation to
+						// the service, so Reconcile must poll for it.
+						rr.slotSourceMissing = true
 					}
 					rr.failures = append(rr.failures, fmt.Sprintf(
 						"Asset source ConfigMap %q (%s) not found in %s", source, origin, systemNamespace))

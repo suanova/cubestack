@@ -270,6 +270,41 @@ var _ = Describe("GPU resolve", func() {
 		Expect(copied.Data).To(Equal(map[string]string{gpuResolveEntrypointDataKey: gpuResolveEntrypointData}))
 	})
 
+	It("recovers from a deleted and recreated catalog entrypoint source", func() {
+		// A slot source is recorded only in status.assets; while the service is
+		// unresolved that echo is cleared, so the recreated ConfigMap maps to no
+		// service. Recovery therefore depends on the slot-source requeue alone:
+		// the ISVC is not touched between the deletion and the assertion.
+		profile := gpuCatalogProfile("gpu-resolve-slot-recovery")
+		mv := validModelVersion("gpu-resolve-slot-recovery-mv")
+		isvc := gpuCatalogService("gpu-resolve-slot-recovery", profile.Name, mv.Name)
+		createGPUCatalog()
+		createEntrypointSource()
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+			g.Expect(got.Status.Assets).To(HaveLen(1))
+			g.Expect(got.Status.Assets[0].Source).To(Equal(runtimeEntrypointCM))
+		}, "15s", "200ms").Should(Succeed())
+
+		source := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: runtimeEntrypointCM, Namespace: systemNamespace}}
+		Expect(k8sClient.Delete(ctx, source)).To(Succeed())
+		expectResolvedFalse(isvc.Name, "AssetNotFound", runtimeEntrypointCM)
+
+		// Recreate the source; only the 30s slot-source requeue can find it.
+		createEntrypointSource()
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+			g.Expect(got.Status.Assets).To(HaveLen(1))
+			g.Expect(got.Status.Assets[0].Source).To(Equal(runtimeEntrypointCM))
+		}, "2m", "250ms").Should(Succeed())
+	})
+
 	It("echoes status.runtime engine/build/image", func() {
 		profile := gpuCatalogProfile("gpu-resolve-runtime")
 		mv := validModelVersion("gpu-resolve-runtime-mv")

@@ -38,6 +38,12 @@ const (
 	// the Pod status nor any owned object necessarily changes: a watch cannot
 	// refresh the conditions, a poll can.
 	workloadNotReadyRequeueInterval = 30 * time.Second
+	// slotSourceRetryInterval is how often a service whose catalog slot source
+	// ConfigMap is missing is re-checked. While the service does not resolve,
+	// status.assets (the source-status index) is cleared, so a recreated source
+	// ConfigMap maps to no service and no watch announces the recovery; a poll
+	// can.
+	slotSourceRetryInterval = 30 * time.Second
 	// eventReasonPodNotStarting is the reason of the Warning Event emitted on
 	// a service whose workload Pod cannot start.
 	eventReasonPodNotStarting = "PodNotStarting"

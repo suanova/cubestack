@@ -217,7 +217,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
 		// Nothing is being applied: a stale True/Rollout must not linger.
 		setProgressingCondition(&desired.Status.Conditions, nil, "")
-		return ctrl.Result{}, writeStatus()
+		return unresolvedRequeue(resolved), writeStatus()
 	}
 
 	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.assetSources)
@@ -362,6 +362,19 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return res, writeStatus()
+}
+
+// unresolvedRequeue is the requeue of a service that does not resolve. A
+// missing catalog slot source is polled: the pass cleared status.assets, which
+// drops the source-status index entry, so a recreated source ConfigMap is
+// attributable to no service and no watch can requeue it. Every other
+// unresolved failure is re-checked by its own object's watch and needs no
+// timer.
+func unresolvedRequeue(rr *resolveResult) ctrl.Result {
+	if rr.slotSourceMissing {
+		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
+	}
+	return ctrl.Result{}
 }
 
 // finalizeCatalogRule removes the catalog finalizer from a service that is
