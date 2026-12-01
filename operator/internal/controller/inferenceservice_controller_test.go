@@ -1857,6 +1857,11 @@ func requestCounts(reqs []reconcile.Request) map[string]int {
 }
 
 var _ = Describe("enqueueForSourceConfigMap", func() {
+	// The GPU-catalog and entrypoint fixtures live in cubestack-system, which
+	// envtest does not create: a focused run of this container must create it
+	// itself instead of relying on another container having run first.
+	BeforeEach(ensureSystemNamespace)
+
 	It("enqueues every service when the GPU catalog changes", func() {
 		first := validProfileRefService("src-watch-catalog-a", testWatchProfile)
 		second := validProfileRefService("src-watch-catalog-b", testWatchProfile)
