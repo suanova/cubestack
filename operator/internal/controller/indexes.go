@@ -24,6 +24,12 @@ const (
 	// InferenceRuntimeProfile assets[].configMapRef.name.
 	assetConfigMapRefIndexKey = "assets[].configMapRef.name"
 
+	// assetSourceStatusIndexKey is the cache index field for
+	// InferenceService status.assets[].source. It backs the source-ConfigMap
+	// watch: a source resolved through the GPU catalog is recorded only in the
+	// service's status, so the profile index cannot find the service.
+	assetSourceStatusIndexKey = "status.assets[].source"
+
 	// credentialsRefIndexKey is the cache index field for
 	// ModelVersion storage.s3.credentialsRef.name.
 	credentialsRefIndexKey = "storage.s3.credentialsRef.name"
@@ -76,6 +82,29 @@ func registerAllIndexes(mgr ctrl.Manager) error {
 				return nil
 			}
 			return []string{string(isvc.Spec.Route.AIGatewayRouter)}
+		}); err != nil {
+		return err
+	}
+	// The sources recorded in status are the ones actually copied — including
+	// entrypoints a catalog slot resolved to, which no profile names. Empty
+	// sources are skipped and repeated sources collapsed, so a service that
+	// resolves two assets to the same ConfigMap indexes it once.
+	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, assetSourceStatusIndexKey,
+		func(o client.Object) []string {
+			isvc := o.(*aiv1alpha1.InferenceService)
+			sources := make([]string, 0, len(isvc.Status.Assets))
+			seen := make(map[string]struct{}, len(isvc.Status.Assets))
+			for _, asset := range isvc.Status.Assets {
+				if asset.Source == "" {
+					continue
+				}
+				if _, ok := seen[asset.Source]; ok {
+					continue
+				}
+				seen[asset.Source] = struct{}{}
+				sources = append(sources, asset.Source)
+			}
+			return sources
 		}); err != nil {
 		return err
 	}

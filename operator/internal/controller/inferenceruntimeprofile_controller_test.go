@@ -275,6 +275,55 @@ var _ = Describe("InferenceRuntimeProfile controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 		})
 
+		It("marks AssetsResolved true/NotApplicable when every asset is a slot", func() {
+			irp := validInferenceRuntimeProfile("irp-assets-slots")
+			irp.Spec.Assets = []aiv1alpha1.Asset{
+				{Name: testAssetName, Mount: &aiv1alpha1.AssetMount{Path: "/opt/cubestack-bootstrap", Mode: 0755}},
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceRuntimeProfile{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: irp.Name}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAssetsResolved)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Reason).To(Equal("NotApplicable"))
+				// The message must say where a slot's source comes from: the
+				// profile has no source of its own to check.
+				g.Expect(cond.Message).To(ContainSubstring("catalog slots"))
+				g.Expect(cond.Message).To(ContainSubstring("per service"))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
+		It("checks explicit assets and reports the slot count when assets are mixed", func() {
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "irp-assets-mixed-cm", Namespace: systemNamespace},
+				Immutable:  ptrTo(true),
+				Data:       map[string]string{testConfigMapDataKey: testConfigMapDataValue},
+			}
+			Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+
+			irp := validInferenceRuntimeProfile("irp-assets-mixed")
+			irp.Spec.Assets = []aiv1alpha1.Asset{
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: cm.Name}, EnvFrom: ptrTo(true)},
+				{Name: testRuntimeConfig, Mount: &aiv1alpha1.AssetMount{Path: "/opt/cubestack-runtime", Mode: 0644}},
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceRuntimeProfile{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: irp.Name}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAssetsResolved)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Reason).To(Equal("Resolved"))
+				g.Expect(cond.Message).To(ContainSubstring("1 asset slot"))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("refreshes AssetsResolved when a source ConfigMap is created", func() {
 			irp := validInferenceRuntimeProfile("irp-assets-late-create")
 			irp.Spec.Assets = []aiv1alpha1.Asset{

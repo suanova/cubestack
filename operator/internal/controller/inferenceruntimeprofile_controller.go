@@ -44,11 +44,16 @@ import (
 // systemNamespace hosts the source ConfigMaps referenced by profile assets.
 const systemNamespace = "cubestack-system"
 
+// reasonNotApplicable is the AssetsResolved reason of a profile with nothing
+// to check: no assets at all, or only catalog slots resolved per service.
+const reasonNotApplicable = "NotApplicable"
+
 // InferenceRuntimeProfileReconciler maintains the reverse index of
 // InferenceServices referencing an InferenceRuntimeProfile (status.usedBy and
 // the InUse condition, fully rebuilt on every reconcile) and the
-// AssetsResolved condition, which checks that all asset source ConfigMaps
-// exist in cubestack-system and are immutable.
+// AssetsResolved condition, which checks that every explicitly sourced asset
+// ConfigMap exists in cubestack-system and is immutable (catalog slots are
+// resolved per service and are not the profile's to check).
 type InferenceRuntimeProfileReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -95,27 +100,30 @@ func (r *InferenceRuntimeProfileReconciler) referringServices(ctx context.Contex
 	return list, nil
 }
 
-// setAssetsResolvedCondition sets the AssetsResolved condition: every
-// assets[].configMapRef.name must exist in cubestack-system and be immutable.
-// A profile without assets is always resolved. A transient lookup error is
-// returned so the reconcile is retried instead of leaving the condition
-// stale.
+// setAssetsResolvedCondition sets the AssetsResolved condition: every asset
+// with an explicit configMapRef.name must exist in cubestack-system and be
+// immutable. An asset without one is a catalog slot — its source is resolved
+// per service through the GPU catalog, so the profile has nothing to check and
+// the message reports the slot instead. A profile without assets is always
+// resolved. A transient lookup error is returned so the reconcile is retried
+// instead of leaving the condition stale.
 func (r *InferenceRuntimeProfileReconciler) setAssetsResolvedCondition(ctx context.Context, conditions *[]metav1.Condition, irp *aiv1alpha1.InferenceRuntimeProfile) error {
 	if len(irp.Spec.Assets) == 0 {
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    aiv1alpha1.ConditionAssetsResolved,
 			Status:  metav1.ConditionTrue,
-			Reason:  "NotApplicable",
+			Reason:  reasonNotApplicable,
 			Message: "Profile declares no assets",
 		})
 		return nil
 	}
 
 	var missing, mutable []string
+	slots := 0
 	for _, asset := range irp.Spec.Assets {
 		name := assetSourceName(asset)
 		if name == "" {
-			// Catalog slot: no explicit source to check.
+			slots++
 			continue
 		}
 		cm := &corev1.ConfigMap{}
@@ -132,27 +140,44 @@ func (r *InferenceRuntimeProfileReconciler) setAssetsResolvedCondition(ctx conte
 		}
 	}
 
+	if slots == len(irp.Spec.Assets) {
+		meta.SetStatusCondition(conditions, metav1.Condition{
+			Type:    aiv1alpha1.ConditionAssetsResolved,
+			Status:  metav1.ConditionTrue,
+			Reason:  reasonNotApplicable,
+			Message: "All assets are catalog slots; their sources are resolved per service through the GPU catalog",
+		})
+		return nil
+	}
+
+	slotNote := ""
+	if slots == 1 {
+		slotNote = "; 1 asset slot is resolved per service through the GPU catalog"
+	} else if slots > 1 {
+		slotNote = fmt.Sprintf("; %d asset slots are resolved per service through the GPU catalog", slots)
+	}
+
 	switch {
 	case len(missing) > 0:
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    aiv1alpha1.ConditionAssetsResolved,
 			Status:  metav1.ConditionFalse,
 			Reason:  "AssetNotFound",
-			Message: fmt.Sprintf("Source ConfigMaps not found in %s: %s", systemNamespace, strings.Join(missing, ", ")),
+			Message: fmt.Sprintf("Source ConfigMaps not found in %s: %s%s", systemNamespace, strings.Join(missing, ", "), slotNote),
 		})
 	case len(mutable) > 0:
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    aiv1alpha1.ConditionAssetsResolved,
 			Status:  metav1.ConditionFalse,
 			Reason:  "ConfigMapNotImmutable",
-			Message: fmt.Sprintf("Source ConfigMaps must be immutable: %s", strings.Join(mutable, ", ")),
+			Message: fmt.Sprintf("Source ConfigMaps must be immutable: %s%s", strings.Join(mutable, ", "), slotNote),
 		})
 	default:
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    aiv1alpha1.ConditionAssetsResolved,
 			Status:  metav1.ConditionTrue,
 			Reason:  "Resolved",
-			Message: "All source ConfigMaps exist and are immutable",
+			Message: "All source ConfigMaps exist and are immutable" + slotNote,
 		})
 	}
 	return nil

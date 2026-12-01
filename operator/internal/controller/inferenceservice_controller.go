@@ -471,8 +471,9 @@ func (r *InferenceServiceReconciler) updateStatusIfChanged(ctx context.Context, 
 }
 
 // SetupWithManager registers the InferenceService watch and the ModelVersion,
-// InferenceRuntimeProfile and source-ConfigMap watches mapped back through the
-// shared cache indexes.
+// InferenceRuntimeProfile and source-ConfigMap watches. The source-ConfigMap
+// map lists through the shared cache indexes, except for the GPU catalog,
+// whose change re-runs every service.
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
@@ -637,22 +638,53 @@ func (r *InferenceServiceReconciler) enqueueForCatalogRoute(ctx context.Context,
 }
 
 // enqueueForSourceConfigMap maps a ConfigMap in cubestack-system to the
-// services whose profile references it as an asset source. Unrelated
-// ConfigMaps short-circuit cheaply.
+// services it feeds. The GPU catalog changes what every service can resolve —
+// images and entrypoint sources — so its change re-runs all of them; D12 keeps
+// unaffected services from rolling because their rendered hashes do not
+// change. Any other ConfigMap maps to the services whose status records it as
+// an asset source (catalog-resolved entrypoints included) plus the services
+// whose profile references it as an asset source; the two lookups are merged
+// and deduplicated. Unrelated ConfigMaps short-circuit cheaply.
 func (r *InferenceServiceReconciler) enqueueForSourceConfigMap(ctx context.Context, obj client.Object) []reconcile.Request {
 	cm := obj.(*corev1.ConfigMap)
 	if cm.Namespace != systemNamespace {
 		return nil
 	}
+	if cm.Name == gpuCatalogName {
+		var list aiv1alpha1.InferenceServiceList
+		if err := r.List(ctx, &list); err != nil {
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(list.Items))
+		for i := range list.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: list.Items[i].Namespace,
+				Name:      list.Items[i].Name,
+			}})
+		}
+		return requests
+	}
+	requests := r.referencingServices(ctx, assetSourceStatusIndexKey, cm.Name)
 	irpList := &aiv1alpha1.InferenceRuntimeProfileList{}
 	if err := r.List(ctx, irpList, client.MatchingFields{assetConfigMapRefIndexKey: cm.Name}); err != nil {
-		return nil
+		// A failed profile lookup keeps the status-index hits: the service's own
+		// record of the source is enough to re-run it.
+		return requests
 	}
-	var reqs []reconcile.Request
-	for _, irp := range irpList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, profileRefIndexKey, irp.Name)...)
+	seen := make(map[types.NamespacedName]struct{}, len(requests))
+	for _, req := range requests {
+		seen[req.NamespacedName] = struct{}{}
 	}
-	return reqs
+	for i := range irpList.Items {
+		for _, req := range r.referencingServices(ctx, profileRefIndexKey, irpList.Items[i].Name) {
+			if _, ok := seen[req.NamespacedName]; ok {
+				continue
+			}
+			seen[req.NamespacedName] = struct{}{}
+			requests = append(requests, req)
+		}
+	}
+	return requests
 }
 
 // enqueueForSourceCredentialsSecret maps a Secret in cubestack-system to the
