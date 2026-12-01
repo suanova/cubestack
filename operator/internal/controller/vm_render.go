@@ -134,6 +134,12 @@ const (
 	// other stop markers once that record is stored.
 	vmStopCompletedAnnotation = "ai.cubestack.io/stop-completed-at"
 
+	// vmStopCompletedForAnnotation is the stop request the completion above
+	// belongs to. A completion is replayed only for the request that produced
+	// it: the VM can still carry one from a stop whose markers a later pass has
+	// not cleared when a new stop begins.
+	vmStopCompletedForAnnotation = "ai.cubestack.io/stop-completed-for"
+
 	// The recorded outcomes of a completed stop. Unconfirmed is a force that was
 	// attempted but whose acceptance no pass ever recorded; the guest may or may
 	// not have been killed, so the record claims neither.

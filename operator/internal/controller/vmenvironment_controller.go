@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -518,7 +519,8 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 	if !stopping {
 		if err := r.clearVMAnnotations(ctx, vm,
 			vmForceStopRequestedAnnotation, vmForceStopAcceptedAnnotation,
-			vmStopCompletedAnnotation, vmStopCompletedOutcomeAnnotation); err != nil {
+			vmStopCompletedAnnotation, vmStopCompletedOutcomeAnnotation,
+			vmStopCompletedForAnnotation); err != nil {
 			return vmi, false, err
 		}
 	}
@@ -571,7 +573,9 @@ func (r *VMEnvironmentReconciler) forceStopExpired(ctx context.Context, vm, vmi 
 			if err != nil {
 				return state, err
 			}
-			state.vm = updated
+			if updated != nil {
+				state.vm = updated
+			}
 		}
 	case forced:
 		// An earlier pass's delete was accepted and has now taken effect: the
@@ -598,15 +602,16 @@ func (r *VMEnvironmentReconciler) forceStopExpired(ctx context.Context, vm, vmi 
 
 // completeStop records a completed stop once per request. Its completion time
 // and outcome are persisted on the VM before the status record, so a retry
-// after a failed status write records the same result rather than a later one.
+// after a failed status write records the same result rather than a later one,
+// and they are scoped to the request that produced them, so a completion an
+// earlier stop left behind is never replayed for a later one.
 // The markers are cleared only once the stored status carries that record: a
 // pass that clears them first would lose the stop altogether if the status
 // write then failed.
 func (r *VMEnvironmentReconciler) completeStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	vm *unstructured.Unstructured, stopRequested, outcome string, forced, intent bool, cfg VMEnvironmentControllerConfig,
 ) (bool, error) {
-	completedAt := vmStopCompletedAt(vm)
-	completedOutcome, _ := vmStopCompletedOutcome(vm)
+	completedAt, completedOutcome := vmRecordedStop(vm, stopRequested)
 	if completedAt.IsZero() {
 		// Taken now, after the instance was observed gone, rather than at the
 		// pass's start, which a long pass can put before the request itself.
@@ -630,7 +635,7 @@ func (r *VMEnvironmentReconciler) completeStop(ctx context.Context, env, desired
 		// The annotation is RFC 3339, which carries whole seconds. Taking the
 		// time at that precision keeps the record this pass computes equal to
 		// the one a later pass reads back from the stored status.
-		if err := r.markVMStopCompleted(ctx, vm, completedAt, completedOutcome); err != nil {
+		if err := r.markVMStopCompleted(ctx, vm, completedAt, completedOutcome, stopRequested); err != nil {
 			return false, err
 		}
 		// The Warning accompanies the recording of a kill, and only then: the
@@ -652,30 +657,34 @@ func (r *VMEnvironmentReconciler) completeStop(ctx context.Context, env, desired
 	}
 	if err := r.clearVMAnnotations(ctx, vm,
 		vmStopRequestedAnnotation, vmStopCompletedAnnotation,
-		vmStopCompletedOutcomeAnnotation, vmForceStopRequestedAnnotation,
-		vmForceStopAcceptedAnnotation); err != nil {
+		vmStopCompletedOutcomeAnnotation, vmStopCompletedForAnnotation,
+		vmForceStopRequestedAnnotation, vmForceStopAcceptedAnnotation); err != nil {
 		return false, err
 	}
 	return false, nil
 }
 
 // reportRestartKill raises the Warning for a stop the platform killed during
-// the stop half of a restart. The persisted completion makes it one-shot.
+// the stop half of a restart. The persisted completion — scoped to the request
+// whose delete was accepted — makes it one-shot.
 func (r *VMEnvironmentReconciler) reportRestartKill(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	vm *unstructured.Unstructured, cfg VMEnvironmentControllerConfig,
 ) (bool, error) {
-	if vm == nil || !vmStopCompletedAt(vm).IsZero() {
+	if vm == nil {
 		return false, nil
 	}
 	accepted := vm.GetAnnotations()[vmForceStopAcceptedAnnotation]
 	if accepted == "" {
 		return false, nil
 	}
+	if at, _ := vmRecordedStop(vm, accepted); !at.IsZero() {
+		return false, nil // this kill has already been reported
+	}
 	completedAt := time.Now().UTC().Truncate(time.Second)
 	if requested, err := time.Parse(time.RFC3339, accepted); err == nil && completedAt.Before(requested) {
 		completedAt = requested
 	}
-	if err := r.markVMStopCompleted(ctx, vm, completedAt, vmStopOutcomeForced); err != nil {
+	if err := r.markVMStopCompleted(ctx, vm, completedAt, vmStopOutcomeForced, accepted); err != nil {
 		return false, err
 	}
 	r.recordVMAutoStop(env, cfg)
@@ -715,12 +724,43 @@ func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstr
 	return r.markVMForceStopState(ctx, vm, vmForceStopRequestedAnnotation, request)
 }
 
-// markVMForceStopAccepted records that this stop's force delete was accepted.
+// markVMForceStopAccepted records that this stop's force delete was accepted,
+// returning nil when the record cannot be attached. The write is retried
+// against a freshly read VM: a status update between the delete and this write
+// is ordinary, and must not cost the stop its record. The acceptance is
+// attached only to the VM this pass wrote the intent to — a replacement has a
+// different UID, and a later stop a different request — so neither inherits
+// evidence of a kill it did not suffer.
 func (r *VMEnvironmentReconciler) markVMForceStopAccepted(ctx context.Context, vm *unstructured.Unstructured, request string) (*unstructured.Unstructured, error) {
 	if vm == nil {
 		return nil, errVMForceStopUnrecorded
 	}
-	return r.markVMForceStopState(ctx, vm, vmForceStopAcceptedAnnotation, request)
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		// Read through to the API server: the cache can lag the intent write
+		// this pass just made, and a stale read would look like a foreign stop.
+		reader = r.APIReader
+	}
+	var accepted *unstructured.Unstructured
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := newVirtualMachineObject()
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(vm), latest); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil // the record is gone; there is nothing to attach the evidence to
+			}
+			return err
+		}
+		if latest.GetUID() != vm.GetUID() || latest.GetAnnotations()[vmForceStopRequestedAnnotation] != request {
+			return nil // another VM, or another stop: leave its record alone
+		}
+		updated, err := r.markVMForceStopState(ctx, latest, vmForceStopAcceptedAnnotation, request)
+		if err != nil {
+			return err
+		}
+		accepted = updated
+		return nil
+	})
+	return accepted, err
 }
 
 func (r *VMEnvironmentReconciler) markVMForceStopState(ctx context.Context, vm *unstructured.Unstructured, key, request string) (*unstructured.Unstructured, error) {
@@ -737,26 +777,22 @@ func (r *VMEnvironmentReconciler) markVMForceStopState(ctx context.Context, vm *
 	return updated, nil
 }
 
-// vmStopCompletedAt is when this VM's stop was first observed complete.
-func vmStopCompletedAt(vm *unstructured.Unstructured) time.Time {
-	if vm == nil {
-		return time.Time{}
+// vmRecordedStop is the completion persisted for this stop request, zero when
+// none is: a completion an earlier stop left on the VM is not replayed for a
+// later one.
+func vmRecordedStop(vm *unstructured.Unstructured, request string) (time.Time, string) {
+	if vm == nil || request == "" {
+		return time.Time{}, ""
 	}
-	at, err := time.Parse(time.RFC3339, vm.GetAnnotations()[vmStopCompletedAnnotation])
+	annotations := vm.GetAnnotations()
+	if annotations[vmStopCompletedForAnnotation] != request {
+		return time.Time{}, ""
+	}
+	at, err := time.Parse(time.RFC3339, annotations[vmStopCompletedAnnotation])
 	if err != nil {
-		return time.Time{}
+		return time.Time{}, ""
 	}
-	return at
-}
-
-// vmStopCompletedOutcome is the outcome persisted with the completion time, and
-// whether one is recorded.
-func vmStopCompletedOutcome(vm *unstructured.Unstructured) (string, bool) {
-	if vm == nil {
-		return "", false
-	}
-	outcome, ok := vm.GetAnnotations()[vmStopCompletedOutcomeAnnotation]
-	return outcome, ok
+	return at, annotations[vmStopCompletedOutcomeAnnotation]
 }
 
 // vmStopReason maps a persisted outcome to the fields of the status record.
@@ -771,8 +807,9 @@ func vmStopReason(outcome string) (reason string, forced bool) {
 	}
 }
 
-// markVMStopCompleted persists the stop's completion time and outcome on the VM.
-func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *unstructured.Unstructured, at time.Time, outcome string) error {
+// markVMStopCompleted persists the stop's completion time and outcome on the
+// VM, scoped to the request that produced them.
+func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *unstructured.Unstructured, at time.Time, outcome, request string) error {
 	if vm == nil {
 		return nil
 	}
@@ -783,6 +820,7 @@ func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *u
 	}
 	annotations[vmStopCompletedAnnotation] = at.UTC().Format(time.RFC3339)
 	annotations[vmStopCompletedOutcomeAnnotation] = outcome
+	annotations[vmStopCompletedForAnnotation] = request
 	updated.SetAnnotations(annotations)
 	return r.Update(ctx, updated)
 }
@@ -1538,11 +1576,19 @@ func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unst
 	}
 
 	// The stop clock starts when a running guest is first asked to stop
-	// (including the stop half of a restart); it bounds the graceful window.
-	if vm != nil && !running {
-		storedRunning, _, _ := unstructured.NestedBool(vm.Object, "spec", "running")
-		if storedRunning && stopRequested == "" {
+	// (including the stop half of a restart); it bounds the graceful window. A
+	// live instance arms it too when the VM record no longer says the guest was
+	// running: a record removed mid-stop is recreated from the spec, which
+	// carries no such flag, but the instance it left behind still needs a
+	// deadline. The apply below persists the clock on that record.
+	if !running && stopRequested == "" {
+		if vmi != nil {
 			stopRequested = now.UTC().Format(time.RFC3339)
+		} else if vm != nil {
+			storedRunning, _, _ := unstructured.NestedBool(vm.Object, "spec", "running")
+			if storedRunning {
+				stopRequested = now.UTC().Format(time.RFC3339)
+			}
 		}
 	}
 	// A guest that is meant to run has no stop in flight. Clearing the clock
