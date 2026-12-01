@@ -18,7 +18,11 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,12 +30,16 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -120,6 +128,20 @@ func vmTestEnvironment() *aiv1alpha1.VMEnvironment {
 			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
 		},
 	}
+}
+
+// kubeVirtVMSchema is the schema KubeVirt v1.10.0 generates for its own
+// VirtualMachine CRD. The release does not ship the CRD as a file — virt-operator
+// builds it in code — so the schema is vendored from the release's generator,
+// and it is what the API server applies on a cluster running that version.
+func kubeVirtVMSchema() *apiextensions.JSONSchemaProps {
+	payload, err := os.ReadFile(filepath.Join("..", "..", "testdata", "kubevirt-crds", "virtualmachine-v1.10.0-schema.yaml"))
+	Expect(err).NotTo(HaveOccurred())
+	var stored apiextensionsv1.CustomResourceValidation
+	Expect(yaml.Unmarshal(payload, &stored)).To(Succeed())
+	var validation apiextensions.CustomResourceValidation
+	Expect(apiextensionsv1.Convert_v1_CustomResourceValidation_To_apiextensions_CustomResourceValidation(&stored, &validation, nil)).To(Succeed())
+	return validation.OpenAPIV3Schema
 }
 
 var _ = Describe("VMEnvironment rendering", func() {
@@ -272,7 +294,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 	// envtest's KubeVirt CRDs preserve unknown fields, so a bad field name
 	// passes there. Decoding into KubeVirt v1.10.0's own types with unknown
 	// fields refused is what proves the rendered object is one KubeVirt
-	// understands.
+	// understands; the CRD schema that release generates is then applied on
+	// top, since required fields and value constraints live only there.
 	It("renders a VirtualMachine KubeVirt v1.10.0 accepts", func() {
 		rendered := newVirtualMachine(vmTestEnvironment(), true)
 		payload, err := json.Marshal(rendered.Object)
@@ -285,6 +308,25 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(vm.Spec.Running).NotTo(BeNil())
 		Expect(*vm.Spec.Running).To(BeTrue())
 		Expect(vm.Spec.Template).NotTo(BeNil())
+
+		// The same schema validation the API server runs on a cluster serving
+		// KubeVirt v1.10.0's VirtualMachine CRD.
+		schema := kubeVirtVMSchema()
+		Expect(schema.Properties).To(HaveKey("spec"), "the vendored schema is the CRD's, not an empty one")
+		validator, _, err := apiservervalidation.NewSchemaValidator(schema)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiservervalidation.ValidateCustomResource(nil, rendered.Object, validator)).To(BeEmpty())
+
+		// The validator is live: the schema requires a template.
+		broken := rendered.DeepCopy()
+		unstructured.RemoveNestedField(broken.Object, "spec", "template")
+		Expect(apiservervalidation.ValidateCustomResource(nil, broken.Object, validator)).NotTo(BeEmpty())
+
+		// The schema does not police unknown names — the server prunes them —
+		// which is why the typed decode above keeps that job.
+		extra := rendered.DeepCopy()
+		Expect(unstructured.SetNestedField(extra.Object, "bogus", "spec", "notAField")).To(Succeed())
+		Expect(apiservervalidation.ValidateCustomResource(nil, extra.Object, validator)).To(BeEmpty())
 	})
 })
 
@@ -850,6 +892,136 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			"recorded %s, want the persisted completion %s", desired.Status.LastStop.At.Time, completed)
 	})
 
+	// The guest can go down between the pass that read it and the delete. That
+	// is not a kill: nothing was forced, no Warning is raised, and the stop is
+	// recorded as the user's own.
+	It("does not record a delete that finds the guest already gone as a kill", func() {
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
+		env, vm := createStopFixture(vmTestEnvName+"-stop-gone", map[string]string{
+			vmStopRequestedAnnotation: requested,
+		})
+
+		// The instance the pass observed no longer exists when the delete runs.
+		observed := newVMIObject()
+		observed.SetName(vm.GetName())
+		observed.SetNamespace(testNamespace)
+		observed.SetUID(types.UID("gone-vmi-uid"))
+
+		recorder := events.NewFakeRecorder(4)
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme, Recorder: recorder}
+		desired := env.DeepCopy()
+		returned, recorded, err := r.reconcileStop(ctx, env, desired, vm, observed, false, requested,
+			VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(BeTrue())
+		Expect(returned).To(BeNil(), "the instance is gone")
+		Expect(desired.Status.LastStop).NotTo(BeNil())
+		Expect(desired.Status.LastStop.Forced).To(BeFalse())
+		Expect(desired.Status.LastStop.Reason).To(Equal("UserRequested"))
+		Expect(recorder.Events).To(BeEmpty(), "a guest that stopped itself was not killed")
+
+		// The outcome is persisted with the completion time, so a retry after a
+		// failed status write cannot turn this stop into a forced one.
+		stored := newVirtualMachineObject()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmStopCompletedForcedAnnotation, "false"))
+	})
+
+	// The warning belongs to the recorded stop: a forced stop says so exactly
+	// once, when it is recorded.
+	It("warns once when the recorded stop was a kill", func() {
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
+		env, vm := createStopFixture(vmTestEnvName+"-stop-warn", map[string]string{
+			vmStopRequestedAnnotation:      requested,
+			vmForceStopRequestedAnnotation: requested,
+		})
+
+		recorder := events.NewFakeRecorder(4)
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme, Recorder: recorder}
+		desired := env.DeepCopy()
+		_, recorded, err := r.reconcileStop(ctx, env, desired, vm, nil, false, requested,
+			VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(BeTrue())
+		Expect(desired.Status.LastStop).NotTo(BeNil())
+		Expect(desired.Status.LastStop.Forced).To(BeTrue())
+		Expect(desired.Status.LastStop.Reason).To(Equal("Forced"))
+		Expect(recorder.Events).To(HaveLen(1))
+		Expect(<-recorder.Events).To(ContainSubstring("did not stop within"))
+	})
+
+	// The force is recorded before it is issued. When that write fails there is
+	// no record to lose: the delete is not attempted, and the guest is left for
+	// the next pass.
+	It("leaves the guest alive when the force cannot be recorded", func() {
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
+		env, vm := createStopFixture(vmTestEnvName+"-stop-unrecorded", map[string]string{
+			vmStopRequestedAnnotation: requested,
+		})
+
+		observed := newVMIObject()
+		observed.SetName(vm.GetName())
+		observed.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, observed)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, observed)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(observed), observed)).To(Succeed())
+
+		r := &VMEnvironmentReconciler{
+			Client: failingUpdateClient{Client: k8sClient, err: errors.New("the record write failed")},
+			Scheme: testScheme,
+		}
+		_, _, err := r.reconcileStop(ctx, env, env.DeepCopy(), vm, observed, false, requested,
+			VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}, time.Now())
+		Expect(err).To(MatchError(ContainSubstring("the record write failed")))
+
+		// The record is the precondition for the delete.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(observed), newVMIObject())).To(Succeed())
+		stored := newVirtualMachineObject()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmForceStopRequestedAnnotation))
+	})
+
+	// The completion is dated when the instance is observed gone, not when the
+	// pass began: a long pass can start before the stop was even requested.
+	It("dates a completion after the instance was observed gone", func() {
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		env, vm := createStopFixture(vmTestEnvName+"-stop-late", map[string]string{
+			vmStopRequestedAnnotation: requested.Format(time.RFC3339),
+		})
+		before := time.Now().Truncate(time.Second)
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		desired := env.DeepCopy()
+		// The pass began ten minutes before the stop was requested.
+		_, recorded, err := r.reconcileStop(ctx, env, desired, vm, nil, false, requested.Format(time.RFC3339),
+			VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}, requested.Add(-10*time.Minute))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(BeTrue())
+		Expect(desired.Status.LastStop).NotTo(BeNil())
+		Expect(desired.Status.LastStop.At.Time).To(BeTemporally(">=", before),
+			"recorded %s, want a time taken after the observation", desired.Status.LastStop.At.Time)
+	})
+
+	// The request bounds the completion from below, so a clock that reads
+	// earlier than the request cannot date the stop before the ask.
+	It("never dates a completion before the stop request", func() {
+		requested := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+		env, vm := createStopFixture(vmTestEnvName+"-stop-future", map[string]string{
+			vmStopRequestedAnnotation: requested.Format(time.RFC3339),
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		desired := env.DeepCopy()
+		_, recorded, err := r.reconcileStop(ctx, env, desired, vm, nil, false, requested.Format(time.RFC3339),
+			VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(BeTrue())
+		Expect(desired.Status.LastStop).NotTo(BeNil())
+		Expect(desired.Status.LastStop.At.Time).To(BeTemporally("==", requested))
+	})
+
 	// A guest that ignores the stop past the grace window is killed, and the
 	// record says so.
 	It("force-stops a guest that ignores the stop and records the kill", func() {
@@ -935,6 +1107,34 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Entry("with spec.ssh but no authorizedKeysSecret", vmLoopEnvName+"-minted-ssh", &aiv1alpha1.VMSSHSpec{}),
 	)
 })
+
+// createStopFixture installs the VM record a stop annotates. The environment is
+// kept in memory and in the stopped state: these specs drive reconcileStop
+// directly, so no live pass can race the record they assert on.
+func createStopFixture(name string, annotations map[string]string) (*aiv1alpha1.VMEnvironment, *unstructured.Unstructured) {
+	env := vmTestEnvironment()
+	env.Name = name
+	env.Spec.Running = false
+	vm := newVirtualMachine(env, false)
+	vm.SetAnnotations(annotations)
+	Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+	DeferCleanup(func() {
+		_ = k8sClient.Delete(ctx, vm)
+	})
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vm), vm)).To(Succeed())
+	return env, vm
+}
+
+// failingUpdateClient refuses every Update, standing in for the API error that
+// would otherwise be raised by a conflicted write.
+type failingUpdateClient struct {
+	client.Client
+	err error
+}
+
+func (c failingUpdateClient) Update(context.Context, client.Object, ...client.UpdateOption) error {
+	return c.err
+}
 
 // createVMLoopEnvironment creates an environment of the minimal-loop image in
 // the running state the caller asks for.

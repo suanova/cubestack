@@ -110,10 +110,15 @@ const (
 	vmStopRequestedAnnotation = "ai.cubestack.io/stop-requested-at"
 
 	// vmForceStopRequestedAnnotation records the stop request whose force
-	// delete has been issued, so a retry does not repeat the Warning. Its value
-	// is the request's own timestamp: a later stop is not mistaken for the one
-	// already forced.
+	// delete is being issued. It is written before the delete, so an accepted
+	// delete can never outlive the record of it. Its value is the request's own
+	// timestamp: a later stop is not mistaken for the one already forced.
 	vmForceStopRequestedAnnotation = "ai.cubestack.io/force-stop-requested-at"
+
+	// vmStopCompletedForcedAnnotation is whether the stop's recorded completion
+	// was a force kill. It is written together with the completion time so a
+	// retry after a failed status write keeps the outcome, not only the instant.
+	vmStopCompletedForcedAnnotation = "ai.cubestack.io/stop-completed-forced"
 
 	// vmStopCompletedAnnotation is when the controller first observed the stop
 	// complete. It is written before the status record so a retry after a failed

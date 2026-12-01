@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
@@ -480,19 +481,32 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 	forced := vmForceStopRequested(vm, stopRequested)
 	desired.Status.Stopping = stopping
 	if stopping && stopRequested != "" {
-		if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && now.Sub(requested) > cfg.StopGrace && !forced {
-			// The warning and the marker follow an accepted delete, not the
-			// attempt: a failed delete must not leave a stop recorded as forced.
-			if err := r.forceStopVMI(ctx, vmi); err != nil {
+		if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && now.Sub(requested) > cfg.StopGrace {
+			// The force is recorded before it is issued. An accepted delete is
+			// irreversible, and a record written afterwards can be lost to a
+			// failed write while the instance disappears; written first, it is
+			// what tells a later pass that this stop was forced.
+			if !forced {
+				updated, err := r.markVMForceStop(ctx, vm, stopRequested)
+				if err != nil {
+					return vmi, false, err
+				}
+				vm = updated
+				forced = true
+			}
+			deleted, err := r.forceStopVMI(ctx, vmi)
+			if err != nil {
+				// The marker stays: the delete may have been accepted before the
+				// error, and the next pass repeats the idempotent delete.
 				return vmi, false, err
 			}
-			if err := r.markVMForceStop(ctx, vm, stopRequested); err != nil {
-				return vmi, false, err
-			}
-			forced = true
-			if r.Recorder != nil {
-				r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, "VMAutoStop", "ForceStop",
-					"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
+			if !deleted {
+				// The guest went down between this pass's read and the delete, so
+				// nothing was forced. Treat the instance as gone and record a
+				// user-requested stop; the completion below annotates it as such.
+				forced = false
+				desired.Status.Stopping = false
+				vmi = nil
 			}
 			// KubeVirt's delete is asynchronous: the VMI can outlive the call
 			// while its finalizers run. The stop therefore stays in flight, and
@@ -509,28 +523,47 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 	// write then failed.
 	if !env.Spec.Running && vmi == nil && stopRequested != "" {
 		completedAt := vmStopCompletedAt(vm)
+		completedForced := forced
+		if recordedForced, ok := vmStopCompletedForced(vm); ok {
+			completedForced = recordedForced
+		}
 		if completedAt.IsZero() {
+			// Taken now, after the instance was observed gone, rather than at
+			// the pass's start, which a long pass can put before the request
+			// itself. The request bounds the instant from below.
+			completedAt = time.Now().UTC().Truncate(time.Second)
+			if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && completedAt.Before(requested) {
+				completedAt = requested
+			}
+			completedForced = forced
 			// The annotation is RFC 3339, which carries whole seconds. Taking the
 			// time at that precision keeps the record this pass computes equal to
 			// the one a later pass reads back from the stored status.
-			completedAt = now.UTC().Truncate(time.Second)
-			if err := r.markVMStopCompleted(ctx, vm, completedAt); err != nil {
+			if err := r.markVMStopCompleted(ctx, vm, completedAt, completedForced); err != nil {
 				return vmi, false, err
 			}
 		}
 		at := metav1.NewTime(completedAt)
-		if desired.Status.LastStop == nil || !desired.Status.LastStop.At.Equal(&at) {
+		recorded := desired.Status.LastStop == nil ||
+			!desired.Status.LastStop.At.Equal(&at) ||
+			desired.Status.LastStop.Forced != completedForced
+		if recorded {
 			reason := "UserRequested"
-			if forced {
+			if completedForced {
 				reason = "Forced"
 			}
-			desired.Status.LastStop = &aiv1alpha1.VMStopRecord{At: at, Forced: forced, Reason: reason}
-		}
-		if env.Status.LastStop == nil || !env.Status.LastStop.At.Equal(&at) {
-			return vmi, true, nil // recorded; a later pass clears the markers
+			desired.Status.LastStop = &aiv1alpha1.VMStopRecord{At: at, Forced: completedForced, Reason: reason}
+			// The Warning accompanies the record, not the attempt: a guest that
+			// stopped by itself, even as the delete was issued, was not killed.
+			if completedForced && r.Recorder != nil {
+				r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, "VMAutoStop", "ForceStop",
+					"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
+			}
+			return vmi, true, nil // a later pass clears the markers
 		}
 		if err := r.clearVMAnnotations(ctx, vm,
-			vmStopRequestedAnnotation, vmStopCompletedAnnotation, vmForceStopRequestedAnnotation); err != nil {
+			vmStopRequestedAnnotation, vmStopCompletedAnnotation,
+			vmStopCompletedForcedAnnotation, vmForceStopRequestedAnnotation); err != nil {
 			return vmi, false, err
 		}
 		return vmi, false, nil
@@ -539,15 +572,16 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 	// A stop that is no longer in flight has nothing left marked; this also
 	// clears what the stop half of a restart left behind.
 	if !stopping {
-		if err := r.clearVMAnnotations(ctx, vm, vmForceStopRequestedAnnotation, vmStopCompletedAnnotation); err != nil {
+		if err := r.clearVMAnnotations(ctx, vm,
+			vmForceStopRequestedAnnotation, vmStopCompletedAnnotation, vmStopCompletedForcedAnnotation); err != nil {
 			return vmi, false, err
 		}
 	}
 	return vmi, false, nil
 }
 
-// vmForceStopRequested reports whether this stop already had its force delete
-// issued, so a retry does not repeat the Warning.
+// vmForceStopRequested reports whether this stop's force delete has been
+// issued. It is what the completed stop's record reads as Forced.
 func vmForceStopRequested(vm *unstructured.Unstructured, stopRequested string) bool {
 	if vm == nil || stopRequested == "" {
 		return false
@@ -555,10 +589,12 @@ func vmForceStopRequested(vm *unstructured.Unstructured, stopRequested string) b
 	return vm.GetAnnotations()[vmForceStopRequestedAnnotation] == stopRequested
 }
 
-// markVMForceStop records that this stop's force delete was accepted.
-func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstructured.Unstructured, request string) error {
+// markVMForceStop records that this stop's force delete is being issued,
+// returning the updated object so later writes in the same pass do not build
+// on the resource version this one superseded.
+func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstructured.Unstructured, request string) (*unstructured.Unstructured, error) {
 	if vm == nil {
-		return nil
+		return nil, nil
 	}
 	updated := vm.DeepCopy()
 	annotations := updated.GetAnnotations()
@@ -567,7 +603,10 @@ func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstr
 	}
 	annotations[vmForceStopRequestedAnnotation] = request
 	updated.SetAnnotations(annotations)
-	return r.Update(ctx, updated)
+	if err := r.Update(ctx, updated); err != nil {
+		return vm, err
+	}
+	return updated, nil
 }
 
 // vmStopCompletedAt is when this VM's stop was first observed complete.
@@ -582,8 +621,18 @@ func vmStopCompletedAt(vm *unstructured.Unstructured) time.Time {
 	return at
 }
 
-// markVMStopCompleted persists the stop's completion time on the VM.
-func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *unstructured.Unstructured, at time.Time) error {
+// vmStopCompletedForced is the outcome persisted with the completion time, and
+// whether that outcome is recorded.
+func vmStopCompletedForced(vm *unstructured.Unstructured) (bool, bool) {
+	if vm == nil {
+		return false, false
+	}
+	value, ok := vm.GetAnnotations()[vmStopCompletedForcedAnnotation]
+	return value == strconv.FormatBool(true), ok
+}
+
+// markVMStopCompleted persists the stop's completion time and outcome on the VM.
+func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *unstructured.Unstructured, at time.Time, forced bool) error {
 	if vm == nil {
 		return nil
 	}
@@ -593,6 +642,7 @@ func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *u
 		annotations = map[string]string{}
 	}
 	annotations[vmStopCompletedAnnotation] = at.UTC().Format(time.RFC3339)
+	annotations[vmStopCompletedForcedAnnotation] = strconv.FormatBool(forced)
 	updated.SetAnnotations(annotations)
 	return r.Update(ctx, updated)
 }
@@ -1249,14 +1299,17 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 	return r.Update(ctx, latest)
 }
 
-// forceStopVMI deletes the VMI without a grace period. KubeVirt's graceful
-// path for running=false is an ACPI shutdown; this is the fallback when the
-// guest does not honour it. The delete is conditioned on the UID of the
-// instance this pass observed: if that instance is replaced first, the delete
-// conflicts and the next pass re-observes instead of killing the replacement.
-func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, observed *unstructured.Unstructured) error {
+// forceStopVMI deletes the VMI without a grace period, reporting whether the
+// delete was accepted. KubeVirt's graceful path for running=false is an ACPI
+// shutdown; this is the fallback when the guest does not honour it. The delete
+// is conditioned on the UID of the instance this pass observed: if that
+// instance is replaced first, the delete conflicts and the next pass
+// re-observes instead of killing the replacement. A NotFound is not an
+// accepted delete: the guest went down on its own, and the stop must not be
+// recorded as a kill.
+func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, observed *unstructured.Unstructured) (bool, error) {
 	if observed == nil {
-		return nil
+		return false, nil
 	}
 	uid := observed.GetUID()
 	vmi := &unstructured.Unstructured{}
@@ -1264,7 +1317,13 @@ func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, observed *un
 	vmi.SetNamespace(observed.GetNamespace())
 	vmi.SetName(observed.GetName())
 	err := r.Delete(ctx, vmi, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid})
-	return client.IgnoreNotFound(err)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // clearVMAnnotations removes the controller-owned annotations from the VM in
