@@ -43,6 +43,10 @@ const (
 	testRefNamespace      = "project-a"
 	testRefServiceName    = "dsv4-flash-pd"
 
+	// testRuntimeConfigMapName is the source ConfigMap of the runtime-config
+	// asset in the shared valid profile.
+	testRuntimeConfigMapName = "metax-dsv4-runtime-v0.5.12-rc1"
+
 	testVolumeShmName  = "shm"
 	testMemoryMedium   = "Memory"
 	testShmMountPath   = "/dev/shm"
@@ -79,7 +83,7 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 				},
 				{
 					Name:         "runtime-config",
-					ConfigMapRef: &AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
+					ConfigMapRef: &AssetConfigMapRef{Name: testRuntimeConfigMapName},
 					EnvFrom:      ptrTo(true),
 				},
 			},
@@ -226,7 +230,7 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 			Expect(got.Spec.Engine.Version).To(BeEmpty())
 			Expect(got.Spec.Roles[0].PodTemplate.Image).To(BeEmpty())
 			Expect(got.Spec.Assets[0].ConfigMapRef).To(BeNil())
-			Expect(got.Spec.Assets[1].ConfigMapRef).To(Equal(&AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"}))
+			Expect(got.Spec.Assets[1].ConfigMapRef).To(Equal(&AssetConfigMapRef{Name: testRuntimeConfigMapName}))
 
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
