@@ -138,6 +138,7 @@ type RoleStatus struct {
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
 | `EntrypointBuildMismatch` | role 的显式 image 与目录构建镜像不一致，但某个 asset 槽位的 source 来自该构建 |
 | `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
+| `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条 `engine.version` 线 |
 | `CatalogInvalid` | 目录 ConfigMap 缺失或 YAML 解析失败 |
 | `GPUInteropUnsupported` | PD 各 role 解析出的构建 KV 互通组不同（见 §4.4） |
 
@@ -149,7 +150,7 @@ type RoleStatus struct {
 | --- | --- |
 | `spec.accelerator` | **删除**（D3） |
 | `spec.engine.name` | 保留，必填；用于目录查询与 status 回显 |
-| `spec.engine.version` | **可选（D10）**：语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/GPU 信息。省略 = 跟随目录（恰好一条线或目录的 `default`）；显式写 = pin 到该线。之所以可选：镜像统一后多数引擎只有一条线，写版本是冗余；同时给需要固定验证线的 profile 保留显式选择。不采用 flavor 进 `engine.name` |
+| `spec.engine.version` | **可选（D10）**：语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/GPU 信息。省略 = 跟随目录（恰好一条线或目录的 `default`）；显式写 = pin 到该线。之所以可选：镜像统一后多数引擎只有一条线，写版本是冗余；同时给需要固定验证线的 profile 保留显式选择。不采用 flavor 进 `engine.name`。**版本是服务级**：一个 PD 服务的所有 role 必须是同一条线（解析结果不同 → `PDVersionMismatch`），只有 vendor/镜像可以按 role 不同 |
 | `roles[].accelerator` | **删除（D11）**：异构只由 ISVC `gpuTypes` 表达；#306 的 profile 侧字段、VAP 规则与 renderer 分支一并回退 |
 | `roles[].podTemplate.image` | 改为可选（D4） |
 | `assets[].configMapRef` | 改为可选（D5）；有值 = 显式 source（custom 逃生口），无值 = 目录槽位 |
@@ -276,7 +277,10 @@ data:
 2. 匹配优先级：精确 key > 最长/最具体的 pattern；多命中且无法裁决 → `GPUTypeNotFound`（message 列出命中的 pattern）。
 3. `vendor` 决定 GPU 扩展资源名与 product label key（metax → `metax-tech.com/gpu` / `metax-tech.com/gpu.product`）；product label **的 value 是用户提供的具体型号**，不注入 pattern。
 4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`，无 `default` 报 `EngineVersionRequired`；引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
-5. PD 场景（profile 含 prefill/decode role）各 role 解析出的构建若 `kvInteropGroup` 不同 → `GPUInteropUnsupported`（可选校验，v1 可先只记录）。
+5. PD 场景（profile 含 prefill/decode role）的版本与互通约束：
+   - 各 role 解析出的构建必须属于**同一条 `engine.version` 线**；不同 → `PDVersionMismatch`。PD 的 KV/bootstrap 协议按版本兼容，sglang 自身也要求同版本配对（`--pd-version-group-label`）。
+   - 同一条线下，不同 vendor 的构建必须声明相同的 `kvInteropGroup`；两边都声明且不同 → `GPUInteropUnsupported`（v1 可先把跨厂商校验记为警告；版本线不同必须拒绝）。
+   - 同一 vendor 的不同卡型（如 MXC500 / MXC550）通常同组，允许配对。
 6. 引擎/构建解析按需触发：任一 role 的 image 为空，或任一 asset 槽位没有显式 source 时查询 `builds`。GPU role 用自身的 `(gpuType, engine, version)`；CPU role 的 image 为空时用服务内 GPU role 解析出的唯一构建。image 与 source 都显式的 role 不依赖构建，但 GPU role 仍必须命中 `gpuTypes`（vendor 与节点约束的来源）。
 7. 一个服务内各 GPU role 解析出的构建必须给出相同的 entrypoint 槽位映射（同一槽位 → 同一 CM）；不同则 `GPUInteropUnsupported`（v1 不支持跨脚本契约的异构 PD）。
 

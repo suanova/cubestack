@@ -74,6 +74,10 @@ vLLM 侧的两种演进：
 
 结论：vLLM 多副本**不依赖** sgl-router 的发现 / bucket / peer bootstrap；CR 层只需要 P1（副本数 overrides）与可选的 P6（滚动策略）。P5/P7 只有在扩展现有 proxy 做 EndpointSlice 发现时才需要。
 
+### 3.3 版本约束（两种引擎通用）
+
+PD 的 KV 交接按引擎版本兼容：同一服务的 prefill/decode 必须是**同一条 `engine.version` 线**（主设计 §4.4 的 `PDVersionMismatch`），只有 vendor/镜像可以按 role 不同。跨厂商还要满足目录的 `kvInteropGroup`（否则 `GPUInteropUnsupported`）。sglang 的 `--pd-version-group-label` 只解决同版本内的配对，不能跨版本；vLLM 的 NixlConnector 同理。
+
 ## 4. 设计决策
 
 | # | 决策 |
