@@ -1,10 +1,10 @@
-# PD 多副本与 sgl-router 集成设计
+# PD 多副本与 PD Router 集成设计
 
 关联：
 - 主设计：[`gpu-decoupling.md`](gpu-decoupling.md)（GPU 与运行时解耦，D1–D12）
-- 上游：[sgl-router](https://github.com/sgl-project/sglang/tree/main/sgl-router)
+- sglang 侧：[sgl-router](https://github.com/sgl-project/sglang/tree/main/sgl-router)
 
-本文设计 PD 多副本（1P1D → NP MD）、sgl-router 的服务发现 / bucket / 滚动预热，以及为此需要的两处 CRD 能力。**本次不实现**，实现顺序由后续计划决定。
+本文设计 PD 多副本（1P1D → NP MD）及其 router 集成，覆盖 sglang 与 vLLM 两种引擎：CR 层的原语（副本数、Service/EndpointSlice、SA、滚动策略）是引擎无关的，router 的实现与配置按引擎区分。**本次不实现**，实现顺序由后续计划决定。
 
 ## 1. 目标与非目标
 
@@ -32,12 +32,16 @@
 
 缺口：
 
-1. router 脚本只接受一个 prefill URL + 一个 decode URL（ClusterIP）。多副本时 ClusterIP 会把 prefill 请求与 KV bootstrap 连接分散到不同 Pod，KV 交接可能失败。
+1. router 脚本只接受一个 prefill URL + 一个 decode URL（ClusterIP）。对 **sglang**，多副本时 prefill 请求与 KV bootstrap 连接可能落到不同 Pod，KV 交接失败（正确性缺口）；对 **vLLM** 的 proxy，prefill 响应自带该 Pod 的地址，正确性不受影响，但负载可能不均（见 §3.2）。
 2. `PodTemplate` 没有 `serviceAccountName`（`operator/api/v1alpha1/inferenceruntimeprofile_types.go:226`）；sgl-router 的 EndpointSlice 发现要求 SA 具有 `endpointslices` 读权限。
 3. 滚动策略不可配；peer bootstrap 要求 router 先起新副本（`maxUnavailable: 0`），当前固定值做不到。
 4. RBAC 归属未定（见 §5.3）。
 
-## 3. sgl-router 能力映射
+## 3. Router 形态与能力映射
+
+两种引擎的 router 形态不同：sglang 用 sgl-router（独立二进制），vLLM 目前用 bundle 自带的小型 proxy。CR 只负责把 router 作为 role 跑起来，不内建任何一种 router 的语义。
+
+### 3.1 sglang：sgl-router
 
 sgl-router 的部署模型与我们的 role 结构对得上：router 是一个 Deployment role，prefill/decode 的角色 Service 就是它的 worker 池。
 
@@ -53,17 +57,35 @@ sgl-router 的部署模型与我们的 role 结构对得上：router 是一个 D
 
 注意 CLI 版本差异：当前 bundle 的 router 是镜像里内置的旧 `sglang_router`（`--pd-disaggregation --prefill <url> <bootstrap> --decode <url>`）；上游 `sgl-router` main 已改为 `--service-discovery` + selector，不再接受 `--pd-disaggregation`。CR 只传命令与参数，不关心具体 flag；但目录的"构建"必须绑定镜像与 entrypoint（主设计 D7），两者版本要对上。
 
+### 3.2 vLLM：bundle 自带的 PD proxy
+
+当前 `metax-vllm-dsv4-flash-pd` 的 router 是一个约 200 行的 Python proxy（`proxy.py`），按 vLLM 的 PD 握手工作：
+
+1. 把请求发给 prefill（`max_tokens=1` + `kv_transfer_params.do_remote_decode=true`）；
+2. prefill 的响应带回 `kv_transfer_params`（`remote_host`、`remote_port`、`remote_block_ids` 等，指向**处理该请求的那个 prefill Pod**）；
+3. proxy 把原始请求连同这些参数转给 decode，decode 按 `remote_host:port` 直接拉 KV。
+
+关键差异：**vLLM 的握手把 prefill Pod 的地址放在响应里，多副本时 router 不需要预先知道每个 Pod**。任意一个 prefill 响应、任意一个 decode 拉取，KV 都能对上。所以 vLLM 的 2P3D 在**正确性**上比 sglang 更容易：现有 proxy + ClusterIP Service 就能工作，剩余问题是**负载是否均匀**（aiohttp 连接池会让请求偏向少数副本）和**健康剔除**。
+
+vLLM 侧的两种演进：
+
+- **A. 扩展现有 proxy**：可选地 watch EndpointSlices（需要 §5.1/§5.3 的 SA 与 RBAC）做健康剔除与 round-robin / least-load；bucket 不是 vLLM 的概念，不需要引入。
+- **B. 采用 vLLM 生态的 gateway/router**（如 llm-d / Gateway API Inference Extension）：把发现与调度交给外部组件，但它会引入自己的 CRD 与部署模型，需要单独评估，不在本文范围。
+
+结论：vLLM 多副本**不依赖** sgl-router 的发现 / bucket / peer bootstrap；CR 层只需要 P1（副本数 overrides）与可选的 P6（滚动策略）。P5/P7 只有在扩展现有 proxy 做 EndpointSlice 发现时才需要。
+
 ## 4. 设计决策
 
 | # | 决策 |
 | --- | --- |
-| P1 | 副本数走 overrides：PD profile 把 `workload.replicas` 模板化为 `{{ overrides.prefillReplicas }}` / `{{ overrides.decodeReplicas }}`，并声明 min/max。bundle 侧改动，不涉及 CRD。 |
-| P2 | router 使用 EndpointSlice 发现：`--service-discovery --service-discovery-namespace {{ service.namespace }}`，selector 用角色 Service 的标签（`ai.cubestack.io/inference-service={{ service.name }},ai.cubestack.io/role=prefill/decode`）。 |
-| P3 | bucket 走 asset：profile 声明 `router-buckets` 槽位，挂载 `buckets.json`；组内 `worker_services` 用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染。 |
-| P4 | peer bootstrap：router pod 用 `fieldRef` 注入 `POD_NAME/POD_NAMESPACE/POD_IP`，加 `--kv-peer-selector kubernetes.io/service-name={{ service.name }}-router`；router role 的滚动策略设为 `maxUnavailable: 0` + `maxSurge: 1`。 |
-| P5 | `PodTemplate` 新增可选 `serviceAccountName`。 |
+| P1 | 副本数走 overrides：PD profile 把 `workload.replicas` 模板化为 `{{ overrides.prefillReplicas }}` / `{{ overrides.decodeReplicas }}`，并声明 min/max。bundle 侧改动，不涉及 CRD。对 sglang 与 vLLM 都适用。 |
+| P2 | router 发现方式按实现选：sgl-router 用 EndpointSlice 发现（`--service-discovery` + selector）；vLLM 现有 proxy 依赖 prefill 响应里的 Pod 地址，多副本正确性不需要发现。 |
+| P3 | bucket 仅用于 sgl-router：profile 声明 `router-buckets` 槽位挂载 `buckets.json`，组内 `worker_services` 用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染。vLLM 不引入该概念。 |
+| P4 | sgl-router 的 peer bootstrap：router pod 用 `fieldRef` 注入 `POD_NAME/POD_NAMESPACE/POD_IP`，加 `--kv-peer-selector kubernetes.io/service-name={{ service.name }}-router`，滚动策略设 `maxUnavailable: 0` + `maxSurge: 1`。vLLM proxy 无状态，不需要预热。 |
+| P5 | `PodTemplate` 新增可选 `serviceAccountName`（任何做 EndpointSlice 发现的 router 需要；vLLM 现有 proxy 可留空）。 |
 | P6 | `Workload` 新增可选 `rollout: {maxSurge, maxUnavailable}`，Deployment 与 LWS 都适用；默认保持 `0 / 1`。 |
 | P7 | SA + Role/RoleBinding 的归属**待定**（§5.3），推荐方案见该节。 |
+| P8 | vLLM 多副本先沿用现有 proxy + ClusterIP；是否换成外部 gateway/router 另行评估，不在本次范围。 |
 
 ## 5. CRD 变更
 
@@ -83,6 +105,7 @@ ServiceAccountName string `json:"serviceAccountName,omitempty"`
 - 写入 `corev1.PodSpec.ServiceAccountName`。
 - resolve 时校验该 SA 在 ISVC namespace 存在；不存在 → `Resolved=False, reason=ServiceAccountNotFound`（名字和 namespace 写进 message），避免 Pod 起来后才失败。
 - 只声明 SA，不隐含任何权限；RBAC 归属见 §5.3。
+- 任何做 EndpointSlice 发现的 router（当前是 sgl-router；未来若扩展 vLLM proxy 也一样）需要该字段；vLLM 现有 proxy 不需要，可留空。
 
 ### 5.2 Workload.rollout
 
@@ -117,7 +140,7 @@ type Rollout struct {
 
 ### 5.3 SA + Role/RoleBinding 的归属（待定）
 
-sgl-router 的发现与 peer bootstrap 都要求 router pod 的 SA 在目标 namespace 拥有 `get/list/watch endpointslices`。SA 本身由 §5.1 指定；**谁创建 SA 和它的 Role/RoleBinding 需要单独拍板**：
+任何做 EndpointSlice 发现的 router（当前是 sgl-router；未来若扩展 vLLM proxy 也适用）都要求 router pod 的 SA 在目标 namespace 拥有 `get/list/watch endpointslices`。SA 本身由 §5.1 指定；**谁创建 SA 和它的 Role/RoleBinding 需要单独拍板**：
 
 | 方案 | 做法 | 代价 |
 | --- | --- | --- |
@@ -142,6 +165,8 @@ sgl-router 的发现与 peer bootstrap 都要求 router pod 的 SA 在目标 nam
 RBAC 权限缺失无法在 resolve 阶段低成本检测（需要 SubjectAccessReview）；表现为 router crashloop / 请求失败，由 `Ready=False` 与 Pod 事件暴露，文档中给出排查命令。
 
 ## 6. Router 配置形态
+
+### 6.1 sgl-router（sglang）
 
 router role 的命令/参数（由 profile env 与 asset 提供，operator 不解释）：
 
@@ -188,20 +213,36 @@ bucket 文件作为 asset 槽位 `router-buckets` 挂载（`buckets.json` 可含
 - selector 依赖角色 Service 上的 `ai.cubestack.io/*` 标签；实现时需验证 sgl-router 的 selector 匹配的是 EndpointSlice 标签（文档称继承自 Service），如有偏差，改用 Service 上可配置的标签并在 profile 中显式声明。
 - router role 的建议配置：`replicas: 2`（可选）、`rollout: {maxSurge: 1, maxUnavailable: 0}`、`serviceAccountName: <operator 管理的 SA>`。
 
+### 6.2 vLLM PD proxy（当前）
+
+现有 proxy 只需要两个 Service 地址与端口（profile 的 `roles.<name>.serviceName` 模板）：
+
+```yaml
+env:
+- {name: PREFILL_URL, value: 'http://{{ roles.prefill.serviceName }}:8000'}
+- {name: DECODE_URL,  value: 'http://{{ roles.decode.serviceName }}:8000'}
+```
+
+- ClusterIP Service 即可；多副本正确性由 prefill 响应里的 `remote_host` 保证（§3.2）。
+- 需要更均匀的负载或健康剔除时，再扩展 proxy 做 EndpointSlice 发现；届时才需要 `serviceAccountName` 与 §5.3 的 RBAC。
+- 没有 bucket、peer bootstrap 这类概念；router role 无状态，滚动策略保持默认即可。
+
 ## 7. 扩缩容路径
 
 1. profile 把 `prefillReplicas` / `decodeReplicas` 声明为 integer override（含 min/max），`workload.replicas` 模板化。
 2. ISVC 只改 overrides：`{prefillReplicas: 2, decodeReplicas: 3}`；controller 走现有 Scaling 路径更新 LWS replicas。
 3. 角色 Service 只选 leader，EndpointSlice 自动纳入新副本的 leader Pod；router 的 EndpointSlice watch 自动发现，无需重启。
 4. GPU 容量与放置由 `gpuPerPod × replicas`、`nodeSelector`、anti-affinity 与目录的型号约束决定；容量不足表现为 Pending，不引入新 API。
+5. vLLM：现有 proxy + ClusterIP 下扩缩容即可生效；aiohttp 连接池可能让流量偏向旧副本，观察各副本 metrics，必要时重启 router 或扩展 proxy 调度。
 
 ## 8. 失败模式
 
 | 现象 | 根因 | 可见性 |
 | --- | --- | --- |
-| router crashloop，日志 `forbidden ... endpointslices` | SA/RBAC 未就绪 | `Ready=False`；Pod 事件与日志 |
+| router crashloop，日志 `forbidden ... endpointslices`（做发现的 router） | SA/RBAC 未就绪 | `Ready=False`；Pod 事件与日志 |
 | router Ready 但没有流量 | selector 不匹配（标签/命名空间错误） | `/health_generate` 失败；Pod 日志 |
 | 扩容后新副本不被使用 | EndpointSlice 未就绪或 selector 未覆盖新 role | router 日志与 metrics |
+| vLLM 请求集中在少数副本 | aiohttp 连接池 / ClusterIP 会话保持 | router 日志与各副本 metrics；必要时扩展 proxy |
 | 滚动期间请求失败 | `maxUnavailable > 0` 且无 peer bootstrap | 配置检查（§5.2） |
 | resolve 阶段失败 | SA 不存在 / rollout 非法 | `Resolved=False`，对应 reason |
 
@@ -212,9 +253,11 @@ bucket 文件作为 asset 槽位 `router-buckets` 挂载（`buckets.json` 可含
 3. router 滚动：`maxUnavailable: 0` 下新副本完成 peer bootstrap 后才 Ready，滚动期间请求不中断。
 4. SA/RBAC 缺失时，`ServiceAccountNotFound` 或 Pod 日志能直接定位。
 5. 扩缩容不需要重建 profile/ISVC（只改 overrides）。
+6. vLLM 2P3D：现有 proxy + ClusterIP 下请求正确（KV 拉取成功），并记录负载分布。
 
 ## 10. 与主设计的关系
 
 - 沿用 [`gpu-decoupling.md`](gpu-decoupling.md) 的 D1–D12：`gpuTypes`、运行时目录、构建线、profile 族、asset 槽位。
+- 本文同时覆盖 sglang 与 vLLM：sgl-router 的 bucket / peer bootstrap 仅适用于 sglang 路线；vLLM 的 router 选型（现有 proxy vs 外部 gateway）见 §3.2 与 P8。
 - 本文的 P5/P6 是主设计之外的增量 CRD 能力；P7 未定，是进入实现前的最后一个决策。
 - 主设计 §6.1 指向本文；本次 GPU 解耦的验收不包含本文任何一项。
