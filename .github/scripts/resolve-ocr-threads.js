@@ -18,6 +18,10 @@
 
 const OCR_MARKER = /<!--\s*ocr-(\d+)-\d+-([0-9a-f]+)\s*-->/i;
 const AFFIRMATIVE = /\b(?:fixed|resolved|addressed|done|handled|verified)\b|已(?:修复|解决|处理|修改|验证)|修复了|解决了/i;
+// "Not addressed" / "not yet fixed" contain an affirmative word, so a plain
+// AFFIRMATIVE match would treat them as confirmation. Reject these negated
+// confirmations before looking at the affirmative words.
+const NEGATED_CONFIRMATION = /\b(?:not(?:\s+yet)?|isn'?t|wasn'?t|hasn'?t(?:\s+been)?|haven'?t(?:\s+been)?|never)\s+(?:fixed|resolved|addressed|done|handled|verified)\b|未(?:修复|解决|处理)|没(?:有)?(?:修复|解决)|还没(?:修复|解决)|仍未(?:修复|解决)/i;
 const NEGATIVE = /\b(?:not fixed|not resolved|unresolved|still (?:fails|broken|reproduces|an issue)|won'?t fix|wontfix|didn'?t fix|doesn'?t fix|failed)\b|未(?:修复|解决)|仍然|还是|没(?:有)?(?:修复|解决)/i;
 const KNOWN_BOTS = new Set([
   'github-actions[bot]',
@@ -131,8 +135,15 @@ module.exports = async ({ github, context, core }) => {
 
     const humanReplies = comments.slice(ocrIndex + 1).filter((c) => !isBot(c.author));
     const latestHuman = humanReplies[humanReplies.length - 1];
-    const latestIsNegative = latestHuman ? NEGATIVE.test(latestHuman.body || '') : false;
-    const latestIsAffirmative = latestHuman ? AFFIRMATIVE.test(latestHuman.body || '') : false;
+    const latestIsNegatedConfirmation = latestHuman
+      ? NEGATED_CONFIRMATION.test(latestHuman.body || '')
+      : false;
+    const latestIsNegative = latestHuman
+      ? NEGATIVE.test(latestHuman.body || '') || latestIsNegatedConfirmation
+      : false;
+    const latestIsAffirmative = latestHuman
+      ? !latestIsNegatedConfirmation && AFFIRMATIVE.test(latestHuman.body || '')
+      : false;
     const commitAfterFinding =
       lastCommitDate && new Date(lastCommitDate) > new Date(ocrComment.createdAt);
 
