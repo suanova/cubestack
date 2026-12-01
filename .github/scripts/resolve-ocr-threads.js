@@ -2,7 +2,8 @@
 //
 // GraphQL is used because GitHub's REST API has no resolveReviewThread endpoint.
 // The policy is deliberately conservative:
-//   - only threads whose first marker is the OCR marker are considered;
+//   - only threads whose opening comment is OCR-authored and carries the OCR
+//     marker are considered; a marker quoted in a reply is not ownership;
 //   - a thread already resolved is skipped;
 //   - an outdated thread is resolved only when there is no human reply, or the
 //     latest human reply is affirmative (fixed/resolved/addressed/...);
@@ -23,6 +24,7 @@ const AFFIRMATIVE = /\b(?:fixed|resolved|addressed|done|handled|verified)\b|已(
 // confirmations before looking at the affirmative words.
 const NEGATED_CONFIRMATION = /\b(?:not(?:\s+yet)?|isn'?t|wasn'?t|hasn'?t(?:\s+been)?|haven'?t(?:\s+been)?|never)\s+(?:fixed|resolved|addressed|done|handled|verified)\b|未(?:修复|解决|处理)|没(?:有)?(?:修复|解决)|还没(?:修复|解决)|仍未(?:修复|解决)/i;
 const NEGATIVE = /\b(?:not fixed|not resolved|unresolved|still (?:fails|broken|reproduces|an issue)|won'?t fix|wontfix|didn'?t fix|doesn'?t fix|failed)\b|未(?:修复|解决)|仍然|还是|没(?:有)?(?:修复|解决)/i;
+const OCR_AUTHORS = new Set(['github-actions', 'github-actions[bot]']);
 const KNOWN_BOTS = new Set([
   'github-actions[bot]',
   'github-actions',
@@ -71,6 +73,11 @@ const RESOLVE_MUTATION = `
   }
 `;
 
+const isOcrOpening = (comment) =>
+  OCR_MARKER.test(comment.body || '') &&
+  comment.author &&
+  OCR_AUTHORS.has(comment.author.login || '');
+
 const isBot = (author) =>
   !author ||
   author.__typename === 'Bot' ||
@@ -114,14 +121,14 @@ module.exports = async ({ github, context, core }) => {
     const comments = [...thread.comments.nodes].sort(
       (a, b) => new Date(a.createdAt) - new Date(b.createdAt),
     );
-    const ocrIndex = comments.findIndex((c) => OCR_MARKER.test(c.body || ''));
-    if (ocrIndex < 0) {
-      // Not an OCR thread (CodeRabbit, PR-Agent, human, ...).
+    const ocrComment = comments[0];
+    if (!ocrComment || !isOcrOpening(ocrComment)) {
+      // Only the opening comment can establish OCR ownership. A CodeRabbit,
+      // PR-Agent, or human thread must not become OCR-owned because a reply
+      // quotes the OCR marker.
       skipped++;
       continue;
     }
-
-    const ocrComment = comments[ocrIndex];
     const marker = OCR_MARKER.exec(ocrComment.body || '');
     const runId = marker ? Number(marker[1]) : 0;
     const line = thread.line || thread.originalLine || 0;
@@ -133,7 +140,7 @@ module.exports = async ({ github, context, core }) => {
       continue;
     }
 
-    const humanReplies = comments.slice(ocrIndex + 1).filter((c) => !isBot(c.author));
+    const humanReplies = comments.slice(1).filter((c) => !isBot(c.author));
     const latestHuman = humanReplies[humanReplies.length - 1];
     const latestIsNegatedConfirmation = latestHuman
       ? NEGATED_CONFIRMATION.test(latestHuman.body || '')
