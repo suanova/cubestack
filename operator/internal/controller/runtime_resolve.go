@@ -88,6 +88,18 @@ func roleRequestsGPU(role *aiv1alpha1.Role) bool {
 	return role.PodTemplate.Resources != nil && role.PodTemplate.Resources.GPUPerPod != nil
 }
 
+// profileRequestsGPU reports whether any role of the profile requests GPUs.
+// Only such a profile consults the GPU catalog: an all-CPU profile with
+// explicit images and sources resolves without one (design §4.2).
+func profileRequestsGPU(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
+	for i := range profile.Spec.Roles {
+		if roleRequestsGPU(&profile.Spec.Roles[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveRuntimes resolves the per-role GPU type, engine build, image and asset
 // sources of isvc against profile and the platform GPU catalog (design
 // §4.1/§4.4). It is pure: catalogErr reports a catalog that exists but could

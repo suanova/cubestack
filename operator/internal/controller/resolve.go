@@ -204,14 +204,21 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	return rr, nil
 }
 
-// resolveRuntime loads the GPU catalog and merges the per-role runtime
-// resolution into rr. A transient read failure is returned so Reconcile retries
-// with backoff; a missing or structurally invalid catalog is recorded by the
+// resolveRuntime merges the per-role runtime resolution into rr. The GPU
+// catalog is read only when the profile has a GPU role: an all-CPU profile with
+// explicit images and sources resolves without one (design §4.2), so a
+// transient catalog read failure must not delay it. For profiles that need the
+// catalog, a transient read failure is returned so Reconcile retries with
+// backoff; a missing or structurally invalid catalog is recorded by the
 // resolver as a Resolved failure (CatalogInvalid).
 func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *aiv1alpha1.InferenceService, rr *resolveResult) error {
-	catalog, catalogErr := r.loadGPUCatalog(ctx)
-	if catalogErr != nil && !isCatalogParseError(catalogErr) {
-		return catalogErr
+	var catalog *gpuCatalog
+	var catalogErr error
+	if profileRequestsGPU(rr.profile) {
+		catalog, catalogErr = r.loadGPUCatalog(ctx)
+		if catalogErr != nil && !isCatalogParseError(catalogErr) {
+			return catalogErr
+		}
 	}
 	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
 	rr.assetSources = resolved.assetSources

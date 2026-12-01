@@ -17,6 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -26,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -419,4 +423,37 @@ var _ = Describe("GPU resolve", func() {
 			g.Expect(got.Status.Runtime.Image).To(BeEmpty())
 		}, "15s", "200ms").Should(Succeed())
 	})
+
+	It("does not read the catalog for a profile without GPU roles", func() {
+		// A transient catalog read failure must not delay an all-CPU service
+		// that never consults the catalog (design §4.2).
+		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		})
+		inner := fake.NewClientBuilder().WithScheme(testScheme).Build()
+		r := &InferenceServiceReconciler{Client: failCatalogGet{Client: inner}, Scheme: testScheme}
+		rr := &resolveResult{profile: profile}
+
+		Expect(r.resolveRuntime(ctx, runtimeTestISVC(nil), rr)).To(Succeed())
+		Expect(rr.failures).To(BeEmpty())
+	})
+
+	It("propagates a transient catalog read error for a profile with GPU roles", func() {
+		profile := gpuCatalogProfile("gpu-resolve-transient-catalog")
+		inner := fake.NewClientBuilder().WithScheme(testScheme).Build()
+		r := &InferenceServiceReconciler{Client: failCatalogGet{Client: inner}, Scheme: testScheme}
+		rr := &resolveResult{profile: profile}
+
+		Expect(r.resolveRuntime(ctx, gpuCatalogService("gpu-resolve-transient", profile.Name, "mv"), rr)).NotTo(Succeed())
+	})
 })
+
+// failCatalogGet simulates a transient API failure on the GPU catalog read.
+type failCatalogGet struct{ client.Client }
+
+func (c failCatalogGet) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if key.Name == gpuCatalogName && key.Namespace == systemNamespace {
+		return errors.New("transient read failure")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
