@@ -910,6 +910,22 @@ type vmNameProbe struct {
 // controls. The conflict is not retryable, so it is reported as a finding
 // rather than an error.
 func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	// An instance is created by the VirtualMachine, not by the environment, so
+	// its owner is checked against the VM rather than the environment. One the
+	// VM did not start belongs to another workload, and a stop must never
+	// reach it.
+	vmi, err := r.currentVMI(ctx, env)
+	if err != nil {
+		return err
+	}
+	if vmi != nil && !vmInstanceOwned(vmi) {
+		return &vmNameConflictError{conflict: vmNameConflict{
+			kind: "VirtualMachineInstance", name: env.Name,
+			message: fmt.Sprintf("VirtualMachineInstance %s/%s already exists and is not controlled by this environment",
+				env.Namespace, env.Name),
+		}}
+	}
+
 	probes := []vmNameProbe{
 		{kind: "VirtualMachine", name: env.Name, newObj: func() client.Object { return newVirtualMachineObject() }},
 		{kind: "DataVolume", name: vmRootDiskName(env), retained: true, newObj: func() client.Object { return newDataVolumeObject() }},
@@ -1404,6 +1420,16 @@ func vmMergedAnnotations(existing, desired *unstructured.Unstructured) (map[stri
 	for _, key := range []string{vmSpecHashAnnotation, vmRestartProcessedAnnotation, vmStopRequestedAnnotation} {
 		delete(annotations, key)
 	}
+	// A stop request is keyed by a whole-second timestamp, so a new request can
+	// carry the same value as the one an earlier completion names. Writing a new
+	// request drops that completion with it, leaving no record a later pass could
+	// mistake for this stop's outcome.
+	if requested := desired.GetAnnotations()[vmStopRequestedAnnotation]; requested != "" &&
+		requested != existing.GetAnnotations()[vmStopRequestedAnnotation] {
+		for _, key := range []string{vmStopCompletedAnnotation, vmStopCompletedOutcomeAnnotation, vmStopCompletedForAnnotation} {
+			delete(annotations, key)
+		}
+	}
 	maps.Copy(annotations, desired.GetAnnotations())
 	return annotations, !apiequality.Semantic.DeepEqual(annotations, existing.GetAnnotations())
 }
@@ -1498,6 +1524,14 @@ func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, observed *un
 	if observed == nil {
 		return false, nil
 	}
+	// The delete is unconditional once issued, so the instance must be one this
+	// environment's VM started. A same-name instance another controller owns is
+	// that controller's guest; the name-conflict check reports it, and this
+	// guard keeps a race with the check from killing it.
+	if !vmInstanceOwned(observed) {
+		return false, fmt.Errorf("VirtualMachineInstance %s/%s is not controlled by this environment's VirtualMachine",
+			observed.GetNamespace(), observed.GetName())
+	}
 	uid := observed.GetUID()
 	vmi := &unstructured.Unstructured{}
 	vmi.SetGroupVersionKind(virtualMachineInstanceGVK)
@@ -1556,10 +1590,7 @@ func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unst
 
 	restartAt := env.Annotations[vmRestartRequestedAnnotation]
 	if env.Spec.Running && restartAt != "" && restartAt != processed {
-		if vm == nil {
-			// Nothing to restart before the VM exists; the request is spent.
-			processed = restartAt
-		} else {
+		if vm != nil {
 			storedRunning, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
 			if storedRunning {
 				running = false
@@ -1572,6 +1603,15 @@ func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unst
 			} else {
 				running = false // waiting for the instance to exit
 			}
+		} else if vmInstanceOwned(vmi) {
+			// The record disappeared while the guest it controls survived: the
+			// stop half is still in flight. Halt the recreated VM, and let the
+			// arm below date the guest's deadline; the restart is spent only
+			// once that instance is gone.
+			running = false
+		} else {
+			// Nothing to restart before the VM exists; the request is spent.
+			processed = restartAt
 		}
 	}
 
@@ -1580,11 +1620,14 @@ func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unst
 	// live instance arms it too when the VM record no longer says the guest was
 	// running: a record removed mid-stop is recreated from the spec, which
 	// carries no such flag, but the instance it left behind still needs a
-	// deadline. The apply below persists the clock on that record.
+	// deadline. Only an instance this environment's own VM started counts; one
+	// merely sharing the name would otherwise be killed by a stop meant for
+	// another environment's guest. The apply below persists the clock on that
+	// record.
 	if !running && stopRequested == "" {
-		if vmi != nil {
+		if vmInstanceOwned(vmi) {
 			stopRequested = now.UTC().Format(time.RFC3339)
-		} else if vm != nil {
+		} else if vmi == nil && vm != nil {
 			storedRunning, _, _ := unstructured.NestedBool(vm.Object, "spec", "running")
 			if storedRunning {
 				stopRequested = now.UTC().Format(time.RFC3339)
@@ -1622,6 +1665,20 @@ func setGuestReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, vmi *unstruc
 func vmOwnedBy(obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
 	owner := metav1.GetControllerOf(obj)
 	return owner != nil && owner.UID == env.UID
+}
+
+// vmInstanceOwned reports whether the instance carrying the environment's name
+// was started by the VirtualMachine KubeVirt gives that name: an instance is
+// created with a controller owner reference to its VM, and the VM is the
+// environment's own. The reference's UID is not compared: a record deleted and
+// recreated under the same name still owns the guest it left running, and that
+// guest is the one a stop must finish.
+func vmInstanceOwned(vmi *unstructured.Unstructured) bool {
+	if vmi == nil {
+		return false
+	}
+	owner := metav1.GetControllerOf(vmi)
+	return owner != nil && owner.Kind == virtualMachineGVK.Kind && owner.Name == vmi.GetName()
 }
 
 // SetupWithManager registers the environment controller. Kinds whose CRDs may

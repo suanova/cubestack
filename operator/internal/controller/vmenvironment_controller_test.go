@@ -342,6 +342,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 	}
 	vmi := newVMIObject()
 	vmi.SetName(vmTestEnvName)
+	ownVMI(vmi)
 
 	It("starts a stopped VM when the spec asks for it", func() {
 		env := vmTestEnvironment()
@@ -379,6 +380,17 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = false
 		_, _, stop := vmRunningDecision(env, nil, nil, now)
+		Expect(stop).To(BeEmpty())
+	})
+
+	// A same-name instance another workload started is not this environment's
+	// guest; arming a clock for it would let the grace window expire into a kill.
+	It("arms no clock for an instance this environment does not control", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		foreign := newVMIObject()
+		foreign.SetName(vmTestEnvName)
+		_, _, stop := vmRunningDecision(env, nil, foreign, now)
 		Expect(stop).To(BeEmpty())
 	})
 
@@ -422,6 +434,71 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 		running, processed, _ = vmRunningDecision(env, vmWith(true, map[string]string{vmRestartProcessedAnnotation: requested}), vmi, now)
 		Expect(running).To(BeTrue())
 		Expect(processed).To(Equal(requested))
+	})
+
+	// The record can disappear during a restart while the guest it controls
+	// survives. The recreated VM is halted with a fresh deadline, and the
+	// restart is spent only once that guest is gone; with both objects absent,
+	// the start is immediate.
+	It("holds a restart while the instance of a lost record is still going", func() {
+		env := vmTestEnvironment()
+		requested := now.Format(time.RFC3339)
+		env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested}
+
+		running, processed, stop := vmRunningDecision(env, nil, vmi, now)
+		Expect(running).To(BeFalse())
+		Expect(processed).To(BeEmpty())
+		Expect(stop).To(Equal(requested))
+
+		running, processed, _ = vmRunningDecision(env, nil, nil, now)
+		Expect(running).To(BeTrue())
+		Expect(processed).To(Equal(requested))
+	})
+})
+
+var _ = Describe("VMEnvironment VM annotation merge", func() {
+	vmWith := func(annotations map[string]string) *unstructured.Unstructured {
+		vm := newVirtualMachine(vmTestEnvironment(), false)
+		vm.SetAnnotations(annotations)
+		return vm
+	}
+
+	// A stop request's key has whole-second precision, so a new request can
+	// carry the same value as the one an earlier completion names. The new
+	// request drops that completion with it.
+	It("drops a completion left by an earlier stop when a new request is written", func() {
+		earlier := time.Date(2026, 11, 30, 9, 59, 59, 0, time.UTC).Format(time.RFC3339)
+		existing := vmWith(map[string]string{
+			vmStopCompletedAnnotation:        earlier,
+			vmStopCompletedOutcomeAnnotation: vmStopOutcomeForced,
+			vmStopCompletedForAnnotation:     earlier,
+		})
+		desired := vmWith(map[string]string{vmStopRequestedAnnotation: earlier})
+
+		merged, changed := vmMergedAnnotations(existing, desired)
+		Expect(changed).To(BeTrue())
+		Expect(merged).To(HaveKeyWithValue(vmStopRequestedAnnotation, earlier))
+		Expect(merged).NotTo(HaveKey(vmStopCompletedAnnotation))
+		Expect(merged).NotTo(HaveKey(vmStopCompletedOutcomeAnnotation))
+		Expect(merged).NotTo(HaveKey(vmStopCompletedForAnnotation))
+	})
+
+	// A retry of the same stop must still find its own completion: it is that
+	// record which keeps the stop from being dated or outcomed twice.
+	It("keeps the completion of the request already in flight", func() {
+		requested := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		existing := vmWith(map[string]string{
+			vmStopRequestedAnnotation:        requested,
+			vmStopCompletedAnnotation:        requested,
+			vmStopCompletedOutcomeAnnotation: vmStopOutcomeGraceful,
+			vmStopCompletedForAnnotation:     requested,
+		})
+		desired := vmWith(map[string]string{vmStopRequestedAnnotation: requested})
+
+		merged, changed := vmMergedAnnotations(existing, desired)
+		Expect(changed).To(BeFalse())
+		Expect(merged).To(HaveKeyWithValue(vmStopCompletedOutcomeAnnotation, vmStopOutcomeGraceful))
+		Expect(merged).To(HaveKeyWithValue(vmStopCompletedForAnnotation, requested))
 	})
 })
 
@@ -690,6 +767,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		vmi.SetName(vmLoopEnvName)
 		vmi.SetNamespace(testNamespace)
 		vmi.SetLabels(vmLabels(vmLoopEnvName))
+		ownVMI(vmi)
 		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, vmi))).To(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
 		// The status is written through the subresource, as KubeVirt does once
@@ -959,6 +1037,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(vm.GetName())
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		observed.SetUID(types.UID("gone-vmi-uid"))
 
 		recorder := events.NewFakeRecorder(4)
@@ -996,6 +1075,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(vm.GetName())
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		observed.SetUID(types.UID("finalized-vmi-uid"))
 
 		recorder := events.NewFakeRecorder(4)
@@ -1127,6 +1207,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(env.Name)
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		Expect(k8sClient.Create(ctx, observed)).To(Succeed())
 		DeferCleanup(func() {
 			_ = k8sClient.Delete(ctx, observed)
@@ -1151,6 +1232,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(vm.GetName())
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		Expect(k8sClient.Create(ctx, observed)).To(Succeed())
 		DeferCleanup(func() {
 			_ = k8sClient.Delete(ctx, observed)
@@ -1190,6 +1272,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(vm.GetName())
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		Expect(k8sClient.Create(ctx, observed)).To(Succeed())
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
@@ -1216,6 +1299,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		observed := newVMIObject()
 		observed.SetName(vm.GetName())
 		observed.SetNamespace(testNamespace)
+		ownVMI(observed)
 		Expect(k8sClient.Create(ctx, observed)).To(Succeed())
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
@@ -1295,6 +1379,45 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(got.Status.LastStop.Forced).To(BeTrue())
 			g.Expect(got.Status.LastStop.Reason).To(Equal("Forced"))
 		}, 20*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// An instance another workload owns is never deleted, however long the stop
+	// waits: the name alone does not make it this environment's guest.
+	It("refuses to force-stop an instance it does not control", func() {
+		foreign := newVMIObject()
+		foreign.SetName(vmLoopEnvName + "-foreign-guest")
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), foreign)).To(Succeed())
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		_, err := r.forceStopVMI(ctx, foreign)
+		Expect(err).To(MatchError(ContainSubstring("not controlled by this environment's VirtualMachine")))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), newVMIObject())).To(Succeed())
+	})
+
+	// The preflight refuses the environment outright rather than stopping a
+	// guest another workload started.
+	It("reports a same-name instance another workload owns as a name conflict", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-vmi-conflict"
+		foreign := newVMIObject()
+		foreign.SetName(env.Name)
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal("VirtualMachineInstance"))
+		Expect(conflict.name).To(Equal(env.Name))
 	})
 
 	// A minted keypair whose Secret lacks its public half blocks provisioning.
@@ -1435,6 +1558,7 @@ func createVMLoopInstance(name string) {
 	vmi.SetName(name)
 	vmi.SetNamespace(testNamespace)
 	vmi.SetLabels(vmLabels(name))
+	ownVMI(vmi)
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, vmi))).To(Succeed())
 	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
 	vmi.Object[statusField] = map[string]any{
@@ -1446,6 +1570,20 @@ func createVMLoopInstance(name string) {
 		},
 	}
 	Expect(k8sClient.Status().Update(ctx, vmi)).To(Succeed())
+}
+
+// ownVMI gives the instance the controller owner reference KubeVirt writes on
+// the VMI it starts for the environment's VirtualMachine. The UID is synthetic:
+// ownership is judged by kind and name, so a record recreated under the same
+// name still owns the guest it left behind.
+func ownVMI(vmi *unstructured.Unstructured) {
+	vmi.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: virtualMachineGVK.GroupVersion().String(),
+		Kind:       virtualMachineGVK.Kind,
+		Name:       vmi.GetName(),
+		UID:        types.UID("vm-" + vmi.GetName()),
+		Controller: ptrTo(true),
+	}})
 }
 
 // ensureLoopImage creates the catalogue entry the minimal-loop specs use and
