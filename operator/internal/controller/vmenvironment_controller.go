@@ -299,7 +299,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	vmi, err = r.reconcileStop(ctx, env, desired, vm, vmi, running, stopRequested, cfg, now)
+	vmi, stopRecorded, err := r.reconcileStop(ctx, env, desired, vm, vmi, running, stopRequested, cfg, now)
 	if err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
@@ -330,13 +330,13 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		bootTimeout:        cfg.BootTimeout,
 		now:                now,
 	}
-	return r.observeAndPublish(desired, env, state, route, storage.ready), nil
+	return r.observeAndPublish(desired, env, state, route, storage.ready, stopRecorded), nil
 }
 
 // observeAndPublish derives the phase from the objects below the environment,
 // publishes the conditions and endpoints that follow from it, and returns the
 // requeue the resulting phase asks for.
-func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VMEnvironment, state vmRuntimeState, route vmRouteState, storageReady bool) ctrl.Result {
+func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VMEnvironment, state vmRuntimeState, route vmRouteState, storageReady, stopRecorded bool) ctrl.Result {
 	phase, reason, message := deriveVMPhase(env, state)
 	setVMPhase(&desired.Status, phase, reason, message)
 
@@ -359,6 +359,10 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
 	if desired.Status.Stopping {
+		return ctrl.Result{RequeueAfter: vmStopPollInterval}
+	}
+	if stopRecorded {
+		// The stop is stored this pass; a later one clears the VM's markers.
 		return ctrl.Result{RequeueAfter: vmStopPollInterval}
 	}
 	if state.guestAgentExpected && state.vmi != nil && !vmiAgentConnected(state.vmi) {
@@ -467,21 +471,26 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 // ignore — and a completed stop is recorded once per request. running is the
 // effective decision for this pass, which is false during the stop half of a
 // restart even though the spec asks for a running guest. It returns the VMI as
-// it stands afterwards.
+// it stands afterwards, and whether this pass recorded a stop whose markers a
+// later pass still has to clear.
 func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	vm, vmi *unstructured.Unstructured, running bool, stopRequested string, cfg VMEnvironmentControllerConfig, now time.Time,
-) (*unstructured.Unstructured, error) {
+) (*unstructured.Unstructured, bool, error) {
 	stopping := !running && vmi != nil
 	forced := vmForceStopRequested(vm, stopRequested)
 	desired.Status.Stopping = stopping
 	if stopping && stopRequested != "" {
-		if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && now.Sub(requested) > cfg.StopGrace {
-			issued, err := r.markVMForceStop(ctx, vm, stopRequested)
-			if err != nil {
-				return vmi, err
+		if requested, err := time.Parse(time.RFC3339, stopRequested); err == nil && now.Sub(requested) > cfg.StopGrace && !forced {
+			// The warning and the marker follow an accepted delete, not the
+			// attempt: a failed delete must not leave a stop recorded as forced.
+			if err := r.forceStopVMI(ctx, vmi); err != nil {
+				return vmi, false, err
 			}
-			forced = forced || issued
-			if issued && r.Recorder != nil {
+			if err := r.markVMForceStop(ctx, vm, stopRequested); err != nil {
+				return vmi, false, err
+			}
+			forced = true
+			if r.Recorder != nil {
 				r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, "VMAutoStop", "ForceStop",
 					"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
 			}
@@ -489,21 +498,27 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 			// while its finalizers run. The stop therefore stays in flight, and
 			// the completion below waits for a pass that reads the instance as
 			// gone.
-			if err := r.forceStopVMI(ctx, env); err != nil {
-				return vmi, err
-			}
 		}
 	}
 
-	// A completed stop is recorded once per request. The request's own clock
-	// identifies it, so a retry after the status write records the same stop
-	// rather than a new one, and a later stop is recorded too.
+	// A completed stop is recorded once per request. Its completion time is
+	// persisted on the VM before the status record, so a retry after a failed
+	// status write records the same instant rather than a later one. The
+	// markers are cleared only once the stored status carries that record: a
+	// pass that clears them first would lose the stop altogether if the status
+	// write then failed.
 	if !env.Spec.Running && vmi == nil && stopRequested != "" {
-		requested, err := time.Parse(time.RFC3339, stopRequested)
-		if err != nil {
-			requested = now
+		completedAt := vmStopCompletedAt(vm)
+		if completedAt.IsZero() {
+			// The annotation is RFC 3339, which carries whole seconds. Taking the
+			// time at that precision keeps the record this pass computes equal to
+			// the one a later pass reads back from the stored status.
+			completedAt = now.UTC().Truncate(time.Second)
+			if err := r.markVMStopCompleted(ctx, vm, completedAt); err != nil {
+				return vmi, false, err
+			}
 		}
-		at := metav1.NewTime(requested)
+		at := metav1.NewTime(completedAt)
 		if desired.Status.LastStop == nil || !desired.Status.LastStop.At.Equal(&at) {
 			reason := "UserRequested"
 			if forced {
@@ -511,25 +526,24 @@ func (r *VMEnvironmentReconciler) reconcileStop(ctx context.Context, env, desire
 			}
 			desired.Status.LastStop = &aiv1alpha1.VMStopRecord{At: at, Forced: forced, Reason: reason}
 		}
-		if err := r.clearVMAnnotation(ctx, vm, vmStopRequestedAnnotation); err != nil {
-			return vmi, err
+		if env.Status.LastStop == nil || !env.Status.LastStop.At.Equal(&at) {
+			return vmi, true, nil // recorded; a later pass clears the markers
 		}
-		if forced {
-			if err := r.clearVMAnnotation(ctx, vm, vmForceStopRequestedAnnotation); err != nil {
-				return vmi, err
-			}
+		if err := r.clearVMAnnotations(ctx, vm,
+			vmStopRequestedAnnotation, vmStopCompletedAnnotation, vmForceStopRequestedAnnotation); err != nil {
+			return vmi, false, err
 		}
-		return vmi, nil
+		return vmi, false, nil
 	}
 
 	// A stop that is no longer in flight has nothing left marked; this also
-	// clears the marker left by the stop half of a restart.
+	// clears what the stop half of a restart left behind.
 	if !stopping {
-		if err := r.clearVMAnnotation(ctx, vm, vmForceStopRequestedAnnotation); err != nil {
-			return vmi, err
+		if err := r.clearVMAnnotations(ctx, vm, vmForceStopRequestedAnnotation, vmStopCompletedAnnotation); err != nil {
+			return vmi, false, err
 		}
 	}
-	return vmi, nil
+	return vmi, false, nil
 }
 
 // vmForceStopRequested reports whether this stop already had its force delete
@@ -541,11 +555,10 @@ func vmForceStopRequested(vm *unstructured.Unstructured, stopRequested string) b
 	return vm.GetAnnotations()[vmForceStopRequestedAnnotation] == stopRequested
 }
 
-// markVMForceStop records the force request on the VM and reports whether this
-// pass is the one that issued it.
-func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstructured.Unstructured, request string) (bool, error) {
-	if vm == nil || vmForceStopRequested(vm, request) {
-		return false, nil
+// markVMForceStop records that this stop's force delete was accepted.
+func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstructured.Unstructured, request string) error {
+	if vm == nil {
+		return nil
 	}
 	updated := vm.DeepCopy()
 	annotations := updated.GetAnnotations()
@@ -554,7 +567,34 @@ func (r *VMEnvironmentReconciler) markVMForceStop(ctx context.Context, vm *unstr
 	}
 	annotations[vmForceStopRequestedAnnotation] = request
 	updated.SetAnnotations(annotations)
-	return true, r.Update(ctx, updated)
+	return r.Update(ctx, updated)
+}
+
+// vmStopCompletedAt is when this VM's stop was first observed complete.
+func vmStopCompletedAt(vm *unstructured.Unstructured) time.Time {
+	if vm == nil {
+		return time.Time{}
+	}
+	at, err := time.Parse(time.RFC3339, vm.GetAnnotations()[vmStopCompletedAnnotation])
+	if err != nil {
+		return time.Time{}
+	}
+	return at
+}
+
+// markVMStopCompleted persists the stop's completion time on the VM.
+func (r *VMEnvironmentReconciler) markVMStopCompleted(ctx context.Context, vm *unstructured.Unstructured, at time.Time) error {
+	if vm == nil {
+		return nil
+	}
+	updated := vm.DeepCopy()
+	annotations := updated.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[vmStopCompletedAnnotation] = at.UTC().Format(time.RFC3339)
+	updated.SetAnnotations(annotations)
+	return r.Update(ctx, updated)
 }
 
 // recordVMStepFailure records a step's error on the status before returning it,
@@ -668,10 +708,12 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 
 // vmRetainedDiskProbe reports whether a probe found a system disk this
 // environment created and retained. A retained disk carries no owner reference,
-// which is what keeps it out of the environment's collection, so the label it
-// was created with is what identifies it.
+// which is what keeps it out of the environment's collection, so it must also
+// be ownerless here: a disk another controller owns is a conflict whatever its
+// label says, and adopting it would mount that controller's volume.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
-	return probe.retained && env.Spec.SystemDisk.Retain && obj.GetLabels()[vmEnvironmentLabelKey] == env.Name
+	return probe.retained && env.Spec.SystemDisk.Retain &&
+		obj.GetLabels()[vmEnvironmentLabelKey] == env.Name && len(obj.GetOwnerReferences()) == 0
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -723,6 +765,16 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		findings = append(findings, vmSpecFinding{reason: "SystemDiskResizeUnsupported",
 			message: fmt.Sprintf("spec.systemDisk.size %s differs from the disk's created size %s; resizing is not supported",
 				env.Spec.SystemDisk.Size.String(), size.String())})
+	}
+	// The clone is created once, from one image. A different image would leave
+	// the old disk mounted while the rest of the pass assumed the new image's
+	// properties, so it is refused rather than silently ignored.
+	if image != nil && dv != nil {
+		if namespace, name := dataVolumeCloneSource(dv); namespace != systemNamespace || name != goldenDataVolumeName(image.Name) {
+			findings = append(findings, vmSpecFinding{reason: "ImageChangeUnsupported",
+				message: fmt.Sprintf("spec.image %q differs from the image the system disk was cloned from; the disk is not replaced",
+					env.Spec.Image)})
+		}
 	}
 	if env.Spec.Resources.Memory == "" {
 		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
@@ -931,6 +983,17 @@ func dataVolumeStorageSize(dv *unstructured.Unstructured) *resource.Quantity {
 		return nil
 	}
 	return &size
+}
+
+// dataVolumeCloneSource is the claim a DataVolume was cloned from, empty when
+// it records none.
+func dataVolumeCloneSource(dv *unstructured.Unstructured) (namespace, name string) {
+	if dv == nil {
+		return "", ""
+	}
+	namespace, _, _ = unstructured.NestedString(dv.Object, specField, "source", "pvc", namespaceField)
+	name, _, _ = unstructured.NestedString(dv.Object, specField, "source", "pvc", nameField)
+	return namespace, name
 }
 
 // vmKeysMissingMessage names the Secret and entry the environment waited on:
@@ -1188,28 +1251,45 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 
 // forceStopVMI deletes the VMI without a grace period. KubeVirt's graceful
 // path for running=false is an ACPI shutdown; this is the fallback when the
-// guest does not honour it.
-func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+// guest does not honour it. The delete is conditioned on the UID of the
+// instance this pass observed: if that instance is replaced first, the delete
+// conflicts and the next pass re-observes instead of killing the replacement.
+func (r *VMEnvironmentReconciler) forceStopVMI(ctx context.Context, observed *unstructured.Unstructured) error {
+	if observed == nil {
+		return nil
+	}
+	uid := observed.GetUID()
 	vmi := &unstructured.Unstructured{}
 	vmi.SetGroupVersionKind(virtualMachineInstanceGVK)
-	vmi.SetNamespace(env.Namespace)
-	vmi.SetName(env.Name)
-	err := r.Delete(ctx, vmi, client.GracePeriodSeconds(0))
+	vmi.SetNamespace(observed.GetNamespace())
+	vmi.SetName(observed.GetName())
+	err := r.Delete(ctx, vmi, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid})
 	return client.IgnoreNotFound(err)
 }
 
-// clearVMAnnotation removes a controller-owned annotation from the VM.
-func (r *VMEnvironmentReconciler) clearVMAnnotation(ctx context.Context, vm *unstructured.Unstructured, key string) error {
+// clearVMAnnotations removes the controller-owned annotations from the VM in
+// one write. Clearing them one at a time would build the second Update from the
+// read the first one superseded, so the API server would reject it.
+func (r *VMEnvironmentReconciler) clearVMAnnotations(ctx context.Context, vm *unstructured.Unstructured, keys ...string) error {
 	if vm == nil {
 		return nil
 	}
 	annotations := vm.GetAnnotations()
-	if _, ok := annotations[key]; !ok {
+	present := false
+	for _, key := range keys {
+		if _, ok := annotations[key]; ok {
+			present = true
+			break
+		}
+	}
+	if !present {
 		return nil
 	}
 	updated := vm.DeepCopy()
 	annotations = updated.GetAnnotations()
-	delete(annotations, key)
+	for _, key := range keys {
+		delete(annotations, key)
+	}
 	updated.SetAnnotations(annotations)
 	return r.Update(ctx, updated)
 }
@@ -1338,8 +1418,16 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		{gatewayKind, func() {
 			builder.Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.enqueueAllVMEnvironments))
 		}},
-		{listenerSetKind, func() { builder.Owns(&gatewayv1.ListenerSet{}) }},
-		{tcpRouteKind, func() { builder.Owns(&gatewayv1.TCPRoute{}) }},
+		{listenerSetKind, func() {
+			// Owns follows this environment's own listener; Watches catches the
+			// other kind's entries, whose release frees a port this one may take.
+			builder = builder.Owns(&gatewayv1.ListenerSet{}).
+				Watches(&gatewayv1.ListenerSet{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPortRelease))
+		}},
+		{tcpRouteKind, func() {
+			builder = builder.Owns(&gatewayv1.TCPRoute{}).
+				Watches(&gatewayv1.TCPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPortRelease))
+		}},
 	}
 	for _, watch := range watches {
 		installed, err := gatewayAPICRDInstalled(mgr, watch.kind)

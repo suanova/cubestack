@@ -49,11 +49,12 @@ type vmRouteState struct {
 }
 
 // vmListenerSetName is the environment's own ListenerSet, which carries the
-// single SSH listener. The container form's ListenerSet already answers to the
-// bare environment name, so the VM form's takes a "-vm" marker: the two kinds
-// can share a namespace and a name without fighting over one object.
+// single SSH listener. Its suffix keeps it outside the container form's name
+// space (<environment>-l4): no DevEnvironment name derives a name ending in
+// "-vm-listeners", so the two forms can share a namespace and a name without
+// fighting over one object.
 func vmListenerSetName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + "-vm" + l4ListenerSetSuffix
+	return env.Name + vmListenerSetSuffix
 }
 
 // vmTCPRouteName embeds the allocated port, as the container form's routes do:
@@ -360,6 +361,28 @@ func (r *VMEnvironmentReconciler) enqueueAllVMEnvironments(ctx context.Context, 
 			Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
 	}
 	return reqs
+}
+
+// enqueueForVMPortRelease maps a change to an entry in the shared port ledger —
+// a ListenerSet or a legacy TCPRoute attached to the configured Gateway — to
+// every VM environment. The pool has no object of its own (::portAllocator), so
+// its entries are what is watched: a port released by another environment wakes
+// one that is waiting for one, instead of the wait lasting until a poll.
+func (r *VMEnvironmentReconciler) enqueueForVMPortRelease(ctx context.Context, obj client.Object) []reconcile.Request {
+	cfg := r.Config.defaulted()
+	switch entry := obj.(type) {
+	case *gatewayv1.ListenerSet:
+		if !listenerSetParentsToGateway(entry, cfg.GatewayName, cfg.GatewayNamespace) {
+			return nil
+		}
+	case *gatewayv1.TCPRoute:
+		if !routeParentsTo(entry.Spec.ParentRefs, entry.Namespace, cfg.GatewayName, cfg.GatewayNamespace) {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return r.enqueueAllVMEnvironments(ctx, obj)
 }
 
 // vmEnqueueForInstance maps the VMI KubeVirt creates back to its environment

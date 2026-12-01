@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -63,6 +65,16 @@ const (
 	// form uses that same name for its Service, so the VM Service takes one.
 	vmSSHServiceSuffix = "-ssh"
 
+	// maxServiceNameLength is what a Service name may be: a DNS-1035 label, not
+	// the DNS subdomain an object's name usually is. Derived names are bounded
+	// to it (see vmSSHServiceName).
+	maxServiceNameLength = 63
+
+	// vmListenerSetSuffix names the VM form's ListenerSet. It must stay outside
+	// the container form's name space, which is <environment>-l4: because this
+	// suffix does not end in "-l4", no DevEnvironment name derives it.
+	vmListenerSetSuffix = "-vm-listeners"
+
 	// vmGuestUser is the non-root account cloud-init creates in the guest.
 	vmGuestUser = "user"
 
@@ -102,6 +114,12 @@ const (
 	// is the request's own timestamp: a later stop is not mistaken for the one
 	// already forced.
 	vmForceStopRequestedAnnotation = "ai.cubestack.io/force-stop-requested-at"
+
+	// vmStopCompletedAnnotation is when the controller first observed the stop
+	// complete. It is written before the status record so a retry after a failed
+	// status write records the same instant, and it is cleared together with the
+	// other stop markers once that record is stored.
+	vmStopCompletedAnnotation = "ai.cubestack.io/stop-completed-at"
 
 	// kubeVirtAPIGroup is the API group KubeVirt's objects live in. The
 	// controllers write them as unstructured objects, so the group is a string
@@ -170,8 +188,26 @@ func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
 	return env.Name + vmSSHClientKeySuffix
 }
 
+// vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's
+// sshd. The environment's own name is a DNS subdomain: it may start with a
+// digit, carry dots, or run well past the 63 characters a Service name allows.
+// The prefix makes the first character a letter; a name that still cannot be a
+// label is cut and given a digest of the whole, as goldenDataVolumeName does for
+// long image names, so two derived names cannot collapse onto one Service.
 func vmSSHServiceName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmSSHServiceSuffix
+	name := "vm-" + env.Name
+	if len(name)+len(vmSSHServiceSuffix) <= maxServiceNameLength && !strings.Contains(name, ".") {
+		return name + vmSSHServiceSuffix
+	}
+	sum := sha256.Sum256([]byte(name))
+	digest := hex.EncodeToString(sum[:4])
+	keep := maxServiceNameLength - len(vmSSHServiceSuffix) - 1 - len(digest)
+	prefix := strings.ReplaceAll(name, ".", "-")
+	if len(prefix) > keep {
+		prefix = prefix[:keep]
+	}
+	prefix = strings.TrimRight(prefix, "-")
+	return prefix + "-" + digest + vmSSHServiceSuffix
 }
 
 // vmSSHEnabled reports whether the environment exposes SSH. The field defaults

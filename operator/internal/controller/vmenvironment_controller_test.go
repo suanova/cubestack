@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -24,11 +26,13 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
@@ -85,6 +89,9 @@ const (
 	runningField = "running"
 	// phaseTransitionField is the timestamp entry's own field on a VMI status.
 	phaseTransitionField = "phaseTransitionTimestamp"
+	// vmiConditionAgentConnected is the VMI condition KubeVirt sets once the
+	// guest agent reports in.
+	vmiConditionAgentConnected = "AgentConnected"
 	// dvPhaseSucceeded is CDI's terminal phase for a completed import.
 	dvPhaseSucceeded = "Succeeded"
 	// testLoopMemory is the guest memory the minimal-loop specs ask for.
@@ -235,6 +242,50 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
 	})
+
+	It("derives a Service name the API server accepts for any object name", func() {
+		long := strings.Repeat("lab", 40)
+		names := []string{vmTestEnvName, "1" + vmTestEnvName, "lab.example", long, long + "-b"}
+		seen := map[string]string{}
+		for _, envName := range names {
+			named := vmTestEnvironment()
+			named.Name = envName
+			name := vmSSHServiceName(named)
+			// A Service name is a DNS-1035 label, not the subdomain the
+			// environment's own name may be.
+			Expect(name).To(MatchRegexp(`^[a-z]([-a-z0-9]*[a-z0-9])?$`), "derived from %q", envName)
+			Expect(len(name)).To(BeNumerically("<=", maxServiceNameLength), "derived from %q", envName)
+			Expect(seen).NotTo(HaveKey(name), "two names collapsed onto one Service")
+			seen[name] = envName
+		}
+	})
+
+	It("names the VM ListenerSet outside the container form's name space", func() {
+		named := vmTestEnvironment()
+		named.Name = "lab"
+		// A DevEnvironment named "lab-vm" derives "lab-vm-l4"; the VM form for
+		// "lab" must not land on it.
+		Expect(vmListenerSetName(named)).NotTo(Equal("lab-vm" + l4ListenerSetSuffix))
+		Expect(vmListenerSetName(named)).NotTo(HaveSuffix(l4ListenerSetSuffix))
+	})
+
+	// envtest's KubeVirt CRDs preserve unknown fields, so a bad field name
+	// passes there. Decoding into KubeVirt v1.10.0's own types with unknown
+	// fields refused is what proves the rendered object is one KubeVirt
+	// understands.
+	It("renders a VirtualMachine KubeVirt v1.10.0 accepts", func() {
+		rendered := newVirtualMachine(vmTestEnvironment(), true)
+		payload, err := json.Marshal(rendered.Object)
+		Expect(err).NotTo(HaveOccurred())
+
+		var vm kubevirtv1.VirtualMachine
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.DisallowUnknownFields()
+		Expect(decoder.Decode(&vm)).To(Succeed())
+		Expect(vm.Spec.Running).NotTo(BeNil())
+		Expect(*vm.Spec.Running).To(BeTrue())
+		Expect(vm.Spec.Template).NotTo(BeNil())
+	})
 })
 
 var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
@@ -335,7 +386,7 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 			phaseField: vmiPhaseRunning,
 			conditionsField: []any{
 				map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
-				map[string]any{typeField: "AgentConnected", statusField: string(metav1.ConditionTrue)},
+				map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
 			},
 		}
 		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
@@ -424,8 +475,9 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	It("refuses a deprecated image for a new environment but not for one that already cloned it", func() {
 		deprecated := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		deprecated.Spec.Deprecated = true
+		cloned := newSystemDiskDataVolume(vmTestEnvironment(), goldenDataVolumeName(deprecated.Name), testVMDiskStorageClass)
 		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, nil)).To(HaveLen(1))
-		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, newDataVolumeObject())).To(BeEmpty())
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, cloned)).To(BeEmpty())
 	})
 
 	It("refuses a system disk below the image's floor", func() {
@@ -438,12 +490,32 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 	It("refuses a size the created disk does not have", func() {
 		env := vmTestEnvironment()
-		disk := newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass)
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
 
 		env.Spec.SystemDisk.Size = resource.MustParse("60Gi")
 		findings := vmSpecFindings(env, image, disk)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("SystemDiskResizeUnsupported"))
+	})
+
+	It("refuses an image change once the disk is cloned", func() {
+		env := vmTestEnvironment()
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName("another-image"), testVMDiskStorageClass)
+		findings := vmSpecFindings(env, image, disk)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal("ImageChangeUnsupported"))
+	})
+
+	It("does not adopt a retained disk another controller owns", func() {
+		env := vmTestEnvironment()
+		env.Spec.SystemDisk.Retain = true
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		disk.SetOwnerReferences([]metav1.OwnerReference{{Name: "someone-else", UID: types.UID("someone-else")}})
+		probe := vmNameProbe{kind: "DataVolume", retained: true}
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
+
+		disk.SetOwnerReferences(nil)
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
 	})
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
@@ -458,6 +530,17 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		for _, finding := range findings {
 			Expect(finding.reason).To(Equal("NotSupported"))
 		}
+	})
+})
+
+var _ = Describe("VMEnvironment retain is fixed at creation", func() {
+	It("refuses to flip retain once the environment exists", func() {
+		env := createVMLoopEnvironment(vmLoopEnvName+"-retain-fixed", false)
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"systemDisk":{"retain":true}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring("fixed at creation"))
 	})
 })
 
@@ -556,7 +639,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			"nodeName": "test-node",
 			conditionsField: []any{
 				map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
-				map[string]any{typeField: "AgentConnected", statusField: string(metav1.ConditionTrue)},
+				map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
 			},
 		}
 		Expect(k8sClient.Status().Update(ctx, vmi)).To(Succeed())
@@ -674,12 +757,127 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 
 		// The disk carries no owner reference, so the name probe has to accept
-		// it as this environment's own rather than call it a conflict.
+		// it as this environment's own rather than call it a conflict. The first
+		// reconcile accepted the spec before the disk existed, so the generation
+		// is advanced and the assertion waits for a pass that read the disk.
+		latest := &aiv1alpha1.VMEnvironment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
+		latest.Spec.SchedulerName = "default-scheduler"
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		generation := latest.Generation
+
 		Eventually(func(g Gomega) {
 			got := &aiv1alpha1.VMEnvironment{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.ObservedGeneration).To(Equal(generation))
 			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionAccepted)).To(BeTrue())
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// A graceful stop is recorded when the instance is observed gone, not when
+	// the stop was requested: the record's At is the completion time.
+	It("records a graceful stop once the guest goes down and then clears the markers", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-stop"
+		env := createVMLoopEnvironment(name, true)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+		waitForVMState(name, true)
+		createVMLoopInstance(name)
+
+		requestStop(env)
+
+		// The stop clock is armed on the VM before the guest goes down. This is
+		// the transition the completion below keys on.
+		Eventually(func(g Gomega) {
+			stored := newVirtualMachineObject()
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, stored)).To(Succeed())
+			running, _, _ := unstructured.NestedBool(stored.Object, specField, runningField)
+			g.Expect(running).To(BeFalse())
+			g.Expect(stored.GetAnnotations()).To(HaveKey(vmStopRequestedAnnotation))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The guest shuts down.
+		Expect(k8sClient.Delete(ctx, &unstructured.Unstructured{Object: map[string]any{
+			apiVersionField: virtualMachineInstanceGVK.GroupVersion().String(),
+			kindField:       virtualMachineInstanceGVK.Kind,
+			metadataField:   map[string]any{nameField: name, namespaceField: testNamespace},
+		}})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.LastStop).NotTo(BeNil())
+			g.Expect(got.Status.LastStop.Forced).To(BeFalse())
+			g.Expect(got.Status.LastStop.Reason).To(Equal("UserRequested"))
+			g.Expect(got.Status.Stopping).To(BeFalse())
+		}, 20*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The markers go only after the stored status carries the record.
+		Eventually(func(g Gomega) {
+			stored := newVirtualMachineObject()
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, stored)).To(Succeed())
+			g.Expect(stored.GetAnnotations()).NotTo(HaveKey(vmStopRequestedAnnotation))
+			g.Expect(stored.GetAnnotations()).NotTo(HaveKey(vmStopCompletedAnnotation))
+			g.Expect(stored.GetAnnotations()).NotTo(HaveKey(vmForceStopRequestedAnnotation))
+		}, 20*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// A stop that a failed status write left recorded only on the VM keeps the
+	// completion time that write persisted, rather than taking a new one. The
+	// call is made directly so no live pass can clear the marker underneath it.
+	It("records the completion time an interrupted stop already persisted", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		completed := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		requested := completed.Add(-2 * time.Minute).Format(time.RFC3339)
+		vm := newVirtualMachine(env, false)
+		vm.SetAnnotations(map[string]string{
+			vmStopRequestedAnnotation: requested,
+			vmStopCompletedAnnotation: completed.Format(time.RFC3339),
+		})
+
+		r := &VMEnvironmentReconciler{Scheme: testScheme}
+		desired := env.DeepCopy()
+		_, recorded, err := r.reconcileStop(ctx, env, desired, vm, nil, false, requested,
+			VMEnvironmentControllerConfig{}, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(BeTrue())
+		Expect(desired.Status.LastStop).NotTo(BeNil())
+		Expect(desired.Status.LastStop.At.Time.Equal(completed)).To(BeTrue(),
+			"recorded %s, want the persisted completion %s", desired.Status.LastStop.At.Time, completed)
+	})
+
+	// A guest that ignores the stop past the grace window is killed, and the
+	// record says so.
+	It("force-stops a guest that ignores the stop and records the kill", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-forced"
+		env := createVMLoopEnvironment(name, true)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+		waitForVMState(name, true)
+		createVMLoopInstance(name)
+
+		requestStop(env)
+
+		// Only the controller deletes the instance: the guest ignores the stop.
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, newVMIObject())
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, 25*time.Second, 200*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.LastStop).NotTo(BeNil())
+			g.Expect(got.Status.LastStop.Forced).To(BeTrue())
+			g.Expect(got.Status.LastStop.Reason).To(Equal("Forced"))
+		}, 20*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
 	// A minted keypair whose Secret lacks its public half blocks provisioning.
@@ -737,6 +935,73 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Entry("with spec.ssh but no authorizedKeysSecret", vmLoopEnvName+"-minted-ssh", &aiv1alpha1.VMSSHSpec{}),
 	)
 })
+
+// createVMLoopEnvironment creates an environment of the minimal-loop image in
+// the running state the caller asks for.
+func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironment {
+	env := &aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: aiv1alpha1.VMEnvironmentSpec{
+			Image:      vmLoopImageName,
+			Running:    running,
+			Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+		},
+	}
+	Expect(k8sClient.Create(ctx, env)).To(Succeed())
+	return env
+}
+
+// markVMLoopDiskReady writes the status CDI's importer would, so provisioning
+// gets past the storage gate.
+func markVMLoopDiskReady(name string) {
+	disk := newDataVolumeObject()
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name + vmRootDiskSuffix}, disk)).To(Succeed())
+		disk.Object[statusField] = map[string]any{phaseField: dvPhaseSucceeded}
+		g.Expect(k8sClient.Status().Update(ctx, disk)).To(Succeed())
+	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
+// waitForVMState waits until the controller has created the VM and written the
+// running state the spec asks for.
+func waitForVMState(name string, running bool) {
+	Eventually(func(g Gomega) {
+		stored := newVirtualMachineObject()
+		g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, stored)).To(Succeed())
+		got, _, _ := unstructured.NestedBool(stored.Object, specField, runningField)
+		g.Expect(got).To(Equal(running))
+	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
+// requestStop asks the environment to stop.
+func requestStop(env *aiv1alpha1.VMEnvironment) {
+	Eventually(func(g Gomega) {
+		latest := &aiv1alpha1.VMEnvironment{}
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
+		latest.Spec.Running = false
+		g.Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
+// createVMLoopInstance simulates the instance KubeVirt creates for a running VM.
+func createVMLoopInstance(name string) {
+	vmi := newVMIObject()
+	vmi.SetName(name)
+	vmi.SetNamespace(testNamespace)
+	vmi.SetLabels(vmLabels(name))
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, vmi))).To(Succeed())
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+	vmi.Object[statusField] = map[string]any{
+		phaseField: vmiPhaseRunning,
+		"nodeName": "test-node",
+		conditionsField: []any{
+			map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
+			map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
+		},
+	}
+	Expect(k8sClient.Status().Update(ctx, vmi)).To(Succeed())
+}
 
 // ensureLoopImage creates the catalogue entry the minimal-loop specs use and
 // drives its golden import to Ready. The image controller owns the entry's
