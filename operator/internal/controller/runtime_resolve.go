@@ -359,6 +359,20 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		if image == "" {
 			switch len(builds) {
 			case 1:
+				// The inherited image is a catalog injection, so the same
+				// build-consistency rule as for injected GPU roles applies: an
+				// explicit slot source must belong to that build (design §4.2).
+				for _, asset := range profile.Spec.Assets {
+					if asset.ConfigMapRef == nil {
+						continue
+					}
+					want := builds[0].build.Entrypoints[asset.Name]
+					if want != asset.ConfigMapRef.Name {
+						rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
+							"role %q takes its image from build %s, but asset %q declares source %q while the build maps the slot to %q",
+							role.Name, builds[0].id, asset.Name, asset.ConfigMapRef.Name, want))
+					}
+				}
 				image = builds[0].build.Image
 			case 0:
 				rr.fail(reasonImageAmbiguous, fmt.Sprintf(

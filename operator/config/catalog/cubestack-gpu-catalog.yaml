@@ -1,6 +1,12 @@
 # Default GPU catalog shipped with the operator (design §4.4). The controller
 # reads this ConfigMap as cubestack-system/cubestack-gpu-catalog, key
 # catalog.yaml; the installer overwrites it with the platform's real catalog.
+#
+# The entrypoint ConfigMaps named under builds[*].entrypoints are NOT shipped
+# here: they carry the engine launcher scripts and belong to the platform
+# installer (or the model bundle that owns the engine build). Install them in
+# cubestack-system — before, or with, the catalog — or services using the
+# default catalog fail resolution with EntrypointNotFound / AssetNotFound.
 apiVersion: v1
 kind: ConfigMap
 metadata:

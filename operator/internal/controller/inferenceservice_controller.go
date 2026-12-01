@@ -349,19 +349,36 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
 		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
 	} else {
-		// A stale Provisioned — and the applied-result conditions, whose steps
-		// only run on a successful render+apply — must not persist when the
-		// current spec no longer renders. Ready is kept: it reflects the
-		// running deployment (design §3.3 "Ready 继续反映当前部署的实际状态"),
-		// and Progressing is set to Converged — nothing is being applied.
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-		setProgressingCondition(&desired.Status.Conditions, nil, "")
+		markRenderFailed(desired, resolved.profile, &res)
 	}
 
 	return res, writeStatus()
+}
+
+// markRenderFailed records a pass whose render failed: the applied-result
+// conditions are removed, Progressing reads Converged, and a slot-bearing
+// profile polls its catalog sources — a failed render clears status.assets, so
+// no watch maps a corrected slot source back to the service.
+func markRenderFailed(desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, res *ctrl.Result) {
+	// Ready is kept: it reflects the running deployment (design §3.3 "Ready
+	// 继续反映当前部署的实际状态"), and Progressing is set to Converged —
+	// nothing is being applied.
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	setProgressingCondition(&desired.Status.Conditions, nil, "")
+	if hasCatalogSlot(profile) {
+		res.RequeueAfter = slotSourceRetryInterval
+	}
+}
+
+// hasCatalogSlot reports whether the profile declares an asset whose source is
+// resolved per service from the GPU catalog (no explicit configMapRef).
+func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
+	return slices.ContainsFunc(profile.Spec.Assets, func(a aiv1alpha1.Asset) bool {
+		return a.ConfigMapRef == nil
+	})
 }
 
 // unresolvedRequeue is the requeue of a service that does not resolve. A

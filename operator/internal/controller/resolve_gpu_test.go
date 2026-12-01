@@ -305,6 +305,48 @@ var _ = Describe("GPU resolve", func() {
 		}, "2m", "250ms").Should(Succeed())
 	})
 
+	It("recovers when a catalog slot source stops rendering and is corrected", func() {
+		// A slot source that resolves but fails to render clears status.assets on
+		// the failed pass, so a corrected source maps to no service; recovery
+		// depends on the slot-source requeue alone.
+		profile := gpuCatalogProfile("gpu-resolve-render-recovery")
+		mv := validModelVersion("gpu-resolve-render-recovery-mv")
+		isvc := gpuCatalogService("gpu-resolve-render-recovery", profile.Name, mv.Name)
+		createGPUCatalog()
+		source := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: runtimeEntrypointCM, Namespace: systemNamespace},
+			Data:       map[string]string{gpuResolveEntrypointDataKey: gpuResolveEntrypointData},
+		}
+		createGPUResolveResource(source)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
+
+		// Break the source: the renderer rejects an undeclared override.
+		source.Data[gpuResolveEntrypointDataKey] = "#!/bin/sh\nexec {{ overrides.undefined }}\n"
+		Expect(k8sClient.Update(ctx, source)).To(Succeed())
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionRendered)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		}, "15s", "200ms").Should(Succeed())
+
+		// Correct it; status.assets was cleared, so only the 30s requeue recovers.
+		source.Data[gpuResolveEntrypointDataKey] = gpuResolveEntrypointData
+		Expect(k8sClient.Update(ctx, source)).To(Succeed())
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
+		}, "2m", "250ms").Should(Succeed())
+	})
+
 	It("echoes status.runtime engine/build/image", func() {
 		profile := gpuCatalogProfile("gpu-resolve-runtime")
 		mv := validModelVersion("gpu-resolve-runtime-mv")

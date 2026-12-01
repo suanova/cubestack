@@ -39,6 +39,9 @@ import (
 // raceAssetDataKey is the data key of the raced asset copy.
 const raceAssetDataKey = "start.sh"
 
+// freshAssetData is the rendered data the retarget spec provisions with.
+const freshAssetData = "fresh"
+
 // lostRaceClient simulates a reconcile that loses the create race for one
 // ConfigMap: its first Get reports NotFound, and its first Create reports
 // AlreadyExists after planting the winner's copy (what a concurrent winning
@@ -107,7 +110,7 @@ var _ = Describe("provisionAssets", func() {
 		}
 		inner := fake.NewClientBuilder().WithScheme(scheme).Build()
 		r := &InferenceServiceReconciler{Client: &lostRaceClient{Client: inner, key: copyName, winner: winner}, Scheme: scheme}
-		rendered := &renderer.Result{Assets: map[string]map[string]string{testAssetName: {raceAssetDataKey: "fresh"}}}
+		rendered := &renderer.Result{Assets: map[string]map[string]string{testAssetName: {raceAssetDataKey: freshAssetData}}}
 
 		statuses, err := r.provisionAssets(context.Background(), isvc, profile, rendered,
 			map[string]string{testAssetName: profile.Spec.Assets[0].ConfigMapRef.Name})
@@ -117,8 +120,33 @@ var _ = Describe("provisionAssets", func() {
 
 		got := &corev1.ConfigMap{}
 		Expect(inner.Get(context.Background(), copyName, got)).To(Succeed())
-		Expect(got.Data).To(Equal(map[string]string{"start.sh": "fresh"}), "the stale winner copy must be synced to the rendered data")
+		Expect(got.Data).To(Equal(map[string]string{"start.sh": freshAssetData}), "the stale winner copy must be synced to the rendered data")
 		Expect(got.Labels[managedByLabelKey]).To(Equal(managedByValue))
 		Expect(metav1.GetControllerOf(got).UID).To(Equal(isvc.UID))
+	})
+
+	It("updates the copy's source annotation when the catalog retargets a slot to identical content", func() {
+		inner := fake.NewClientBuilder().WithScheme(scheme).Build()
+		r := &InferenceServiceReconciler{Client: inner, Scheme: scheme}
+		rendered := &renderer.Result{Assets: map[string]map[string]string{
+			testAssetName: {raceAssetDataKey: freshAssetData},
+		}}
+
+		_, err := r.provisionAssets(context.Background(), isvc, profile, rendered,
+			map[string]string{testAssetName: "source-a"})
+		Expect(err).NotTo(HaveOccurred())
+
+		// The catalog now maps the slot to source-b with identical content: the
+		// copy must be updated so its audit annotation matches status.assets.
+		statuses, err := r.provisionAssets(context.Background(), isvc, profile, rendered,
+			map[string]string{testAssetName: "source-b"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(statuses).To(HaveLen(1))
+		Expect(statuses[0].Source).To(Equal("source-b"))
+
+		got := &corev1.ConfigMap{}
+		Expect(inner.Get(context.Background(), types.NamespacedName{Name: isvc.Name + "-" + testAssetName, Namespace: isvc.Namespace}, got)).To(Succeed())
+		Expect(got.Annotations[assetSourceAnnotationKey]).To(Equal("source-b"))
+		Expect(got.Data).To(Equal(map[string]string{raceAssetDataKey: freshAssetData}))
 	})
 })

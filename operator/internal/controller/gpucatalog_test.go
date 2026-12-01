@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -260,6 +262,56 @@ gpuTypes:
 		Expect(buildID).To(BeEmpty())
 		Expect(build).To(BeNil())
 		Expect(msg).To(ContainSubstring("sglang-missing"))
+	})
+
+	It("rejects a version line that points at another engine's build", func() {
+		catalog := &gpuCatalog{
+			Builds: map[string]gpuCatalogBuild{
+				"vllm-0.27.0": {Engine: runtimeEngineVLLM, Version: "0.27.0", Image: "registry/vllm:0.27.0"},
+			},
+			GPUTypes: []gpuCatalogType{{
+				Pattern: testGPUModelMXC550,
+				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Engines: map[string]gpuCatalogEngine{
+					runtimeEngine: {Versions: map[string]string{runtimeVersion: "vllm-0.27.0"}},
+				},
+			}},
+		}
+
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+
+		Expect(reason).To(Equal("CatalogInvalid"))
+		Expect(buildID).To(BeEmpty())
+		Expect(build).To(BeNil())
+		Expect(msg).To(ContainSubstring(`declared as engine "vllm" version "0.27.0"`))
+	})
+
+	It("rejects a version line that points at another version's build", func() {
+		catalog := &gpuCatalog{
+			Builds: map[string]gpuCatalogBuild{
+				"sglang-old": {Engine: runtimeEngine, Version: "0.5.12-h3-patch", Image: "registry/sglang:0.5.12"},
+			},
+			GPUTypes: []gpuCatalogType{{
+				Pattern: testGPUModelMXC550,
+				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Engines: map[string]gpuCatalogEngine{
+					runtimeEngine: {Versions: map[string]string{runtimeVersion: "sglang-old"}},
+				},
+			}},
+		}
+
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+
+		Expect(reason).To(Equal("CatalogInvalid"))
+		Expect(buildID).To(BeEmpty())
+		Expect(build).To(BeNil())
+		Expect(msg).To(ContainSubstring(`declared as engine "sglang" version "0.5.12-h3-patch"`))
+	})
+
+	It("classifies parse errors apart from transient read errors", func() {
+		Expect(isCatalogParseError(&catalogParseError{err: errors.New("bad catalog")})).To(BeTrue())
+		Expect(isCatalogParseError(errors.New("connection refused"))).To(BeFalse())
+		Expect(isCatalogParseError(nil)).To(BeFalse())
 	})
 
 	DescribeTable("rejects a malformed catalog",

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -181,6 +182,22 @@ func (c *gpuCatalog) matchGPUType(gpuType string) (*gpuCatalogType, string) {
 		gpuType, strings.Join(longest, ", "))
 }
 
+// catalogParseError marks a GPU catalog that exists but cannot be parsed or
+// validated. loadGPUCatalog wraps parse failures in it so the reconciler can
+// tell them from a transient API read error: only the former is a status
+// reason (CatalogInvalid); a read error is returned for a retried reconcile.
+type catalogParseError struct{ err error }
+
+func (e *catalogParseError) Error() string { return e.err.Error() }
+
+func (e *catalogParseError) Unwrap() error { return e.err }
+
+// isCatalogParseError reports whether err came from parsing the catalog.
+func isCatalogParseError(err error) bool {
+	var parseErr *catalogParseError
+	return errors.As(err, &parseErr)
+}
+
 // resolveBuild resolves a build for (entry, engine, version). reason is ""
 // on success, else one of EngineUnavailable, EngineVersionUnavailable,
 // EngineVersionRequired, CatalogInvalid.
@@ -229,6 +246,14 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	if resolved.Engine == "" || resolved.Version == "" || resolved.Image == "" {
 		return "", nil, reasonCatalogInvalid, fmt.Sprintf(
 			"GPU catalog build %q must set engine, version and image", id)
+	}
+	// A build ID must denote the build the mapping claims: a version line that
+	// points at another engine or another version line would otherwise inject
+	// that build's image and entrypoints into this profile.
+	if resolved.Engine != engine || resolved.Version != line {
+		return "", nil, reasonCatalogInvalid, fmt.Sprintf(
+			"GPU type %q engine %q version %q references build %q, which is declared as engine %q version %q",
+			t.Pattern, engine, line, id, resolved.Engine, resolved.Version)
 	}
 
 	return id, &resolved, "", ""

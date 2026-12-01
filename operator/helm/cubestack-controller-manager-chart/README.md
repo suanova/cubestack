@@ -219,6 +219,14 @@ namespace (as above). The shipped catalog is a fallback, not a merge base:
 the cluster, so keep the platform's real catalog in the installer's own source
 of truth and reapply it after an upgrade.
 
+The catalog only names the engine entrypoint ConfigMaps
+(`builds[*].entrypoints`); the chart does not ship those ConfigMaps. The
+platform installer — or the model bundle that owns the engine build — must
+create them in `cubestack-system` before services resolve through the catalog.
+Installing them after the catalog is safe with the current controller (missing
+slot sources are polled), but ordering them first avoids a transient
+resolution failure on rollout.
+
 ### Install from the OCI registry
 
 The chart is published to the team's Harbor registry as an OCI artifact. The

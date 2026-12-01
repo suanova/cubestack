@@ -391,9 +391,13 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 
 		// Compare the copy's actual data, not the stored hash annotation: an
 		// in-place edit of the data leaves the annotation untouched and must
-		// still be repaired. A same-name foreign ConfigMap must not be
-		// overwritten — only a copy owned by this service may be updated.
-		if assetDataHash(existing.Data) != assetDataHash(cm.Data) {
+		// still be repaired. The recorded source participates too: a catalog
+		// retarget from source A to source B with identical data must update
+		// the annotation, or the copy's audit trail contradicts status.assets.
+		// A same-name foreign ConfigMap must not be overwritten — only a copy
+		// owned by this service may be updated.
+		if assetDataHash(existing.Data) != assetDataHash(cm.Data) ||
+			existing.Annotations[assetSourceAnnotationKey] != cm.Annotations[assetSourceAnnotationKey] {
 			if err := ensureOwned(existing, isvc.UID); err != nil {
 				return nil, err
 			}

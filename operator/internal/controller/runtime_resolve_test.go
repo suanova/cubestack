@@ -49,6 +49,7 @@ const (
 	runtimeCustomImage    = "registry.example/custom:1"
 	runtimeCustomSource   = "custom-entrypoint"
 	runtimeRouterImage    = "registry.example/router:stable"
+	runtimeEngineVLLM     = "vllm"
 	runtimeEntrypointSlot = "entrypoint"
 	runtimeEntrypointCM   = "sglang-0.5.14-entrypoint"
 
@@ -209,14 +210,14 @@ func dualBuildCatalog(firstVersion, secondVersion string) *gpuCatalog {
 				Pattern: runtimeGPUTypeMetax,
 				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
-					Versions: map[string]string{runtimeVersion: "build-a"},
+					Versions: map[string]string{firstVersion: "build-a"},
 				}},
 			},
 			{
 				Pattern: runtimeGPUTypeAlt,
 				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
-					Versions: map[string]string{runtimeVersion: "build-b"},
+					Versions: map[string]string{secondVersion: "build-b"},
 				}},
 			},
 		},
@@ -617,6 +618,19 @@ var _ = Describe("runtime resolution", func() {
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
 	})
 
+	It("reports EntrypointBuildMismatch when a CPU role inherits a build its explicit slots do not belong to", func() {
+		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, testGPURole(runtimeWorkerRole, runtimeCustomImage), testCPURole(runtimeRouterRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
+
+		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+	})
+
 	It("trusts a fully explicit non-PD GPU role", func() {
 		profile := testSingleGPUProfile(runtimeCustomImage, []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
@@ -686,7 +700,9 @@ var _ = Describe("runtime resolution", func() {
 
 	It("resolves a build for CPU image inheritance even when the GPU role is fully explicit", func() {
 		profile := runtimeTestProfile("mixed", runtimeEngine, "", []aiv1alpha1.Asset{
-			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+			// The explicit slot must still belong to the build the CPU role
+			// inherits (design §4.2), so it names the build's own entrypoint.
+			testExplicitAsset(runtimeEntrypointSlot, runtimeEntrypointCM),
 		},
 			testGPURole(runtimeWorkerRole, runtimeCustomImage),
 			testCPURole(runtimeRouterRole, ""))

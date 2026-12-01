@@ -145,15 +145,8 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		// failures take precedence over AssetNotFound (see the priority list
 		// in the function comment). A missing model does not block runtime
 		// resolution.
-		catalog, catalogErr := r.loadGPUCatalog(ctx)
-		resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
-		rr.assetSources = resolved.assetSources
-		rr.runtimes = resolved.runtimes
-		rr.buildID = resolved.buildID
-		rr.build = resolved.build
-		rr.failures = append(rr.failures, resolved.failures...)
-		if rr.reason == "" {
-			rr.reason = resolved.reason
+		if err := r.resolveRuntime(ctx, isvc, rr); err != nil {
+			return nil, err
 		}
 	}
 
@@ -211,11 +204,33 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	return rr, nil
 }
 
+// resolveRuntime loads the GPU catalog and merges the per-role runtime
+// resolution into rr. A transient read failure is returned so Reconcile retries
+// with backoff; a missing or structurally invalid catalog is recorded by the
+// resolver as a Resolved failure (CatalogInvalid).
+func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *aiv1alpha1.InferenceService, rr *resolveResult) error {
+	catalog, catalogErr := r.loadGPUCatalog(ctx)
+	if catalogErr != nil && !isCatalogParseError(catalogErr) {
+		return catalogErr
+	}
+	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
+	rr.assetSources = resolved.assetSources
+	rr.runtimes = resolved.runtimes
+	rr.buildID = resolved.buildID
+	rr.build = resolved.build
+	rr.failures = append(rr.failures, resolved.failures...)
+	if rr.reason == "" {
+		rr.reason = resolved.reason
+	}
+	return nil
+}
+
 // loadGPUCatalog reads and parses the platform GPU catalog ConfigMap
 // cubestack-system/cubestack-gpu-catalog. A missing ConfigMap is (nil, nil):
 // only profiles with GPU roles require the catalog, so its absence is not an
-// error here. A ConfigMap that exists but cannot be parsed is (nil, error),
-// which resolveRuntimes reports as CatalogInvalid.
+// error here. A ConfigMap that exists but cannot be parsed is (nil,
+// *catalogParseError), which resolveRuntimes reports as CatalogInvalid; any
+// other error is a transient read failure the caller returns for a retry.
 func (r *InferenceServiceReconciler) loadGPUCatalog(ctx context.Context) (*gpuCatalog, error) {
 	cm := &corev1.ConfigMap{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: gpuCatalogName}, cm); err != nil {
@@ -224,7 +239,11 @@ func (r *InferenceServiceReconciler) loadGPUCatalog(ctx context.Context) (*gpuCa
 		}
 		return nil, err
 	}
-	return parseGPUCatalog(cm.Data)
+	catalog, err := parseGPUCatalog(cm.Data)
+	if err != nil {
+		return nil, &catalogParseError{err: err}
+	}
+	return catalog, nil
 }
 
 // setResolvedCondition sets the Resolved condition from the resolve outcome.
