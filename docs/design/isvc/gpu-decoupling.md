@@ -343,49 +343,9 @@ controller 解析链：
 5. asset 槽位 `prefill/decode/router` → 该构建的三个 entrypoint CM → 渲染、复制、挂载。
 6. 模型参数（parser 等）来自 profile 的 `podTemplate.env`（§4.3），由模型仓库的 base + overlay 生成。
 
-### 6.1 PD 扩缩容（1P1D → 2P3D，本次不实现）
+### 6.1 PD 多副本（本次不实现）
 
-本节记录已知限制，**不在本次改动范围内**：数量字段本身不改 API，但 PD 多副本依赖 router 多端点发现，见下文。
-
-数量本身不改 API：`gpuTypes` 按 role，与副本数正交；副本数走 overrides：
-
-```yaml
-overrides: {prefillReplicas: 2, decodeReplicas: 3}
-```
-
-前提与限制：
-
-1. **profile 必须把 replicas 模板化**：`workload.replicas: '{{ overrides.prefillReplicas }}'`。今天所有 PD bundle 都写死 `replicas: 1`，这是 bundle 侧改动，不涉及 CRD。
-2. **operator 已具备的部分**：LWS replicas 可模板化；角色 Service 只选 leader（worker 不进流量）；另有 headless Service 用于逐 Pod 发现。
-3. **PD router 是真正的缺口**：现有 router 脚本只接受一个 prefill URL + 一个 decode URL（ClusterIP）。多副本时 ClusterIP 会把 prefill 请求与 KV bootstrap 连接分散到不同 Pod，KV 交接可能失败。需要二选一：
-   - 路由器自身支持 K8s/端点服务发现并持续 watch；
-   - 或启动时解析 headless Service（过滤 leader）的 A 记录，展开多个 `--prefill <url> <bootstrap>` / `--decode <url>`；扩容后是否自动生效取决于实现（可能需要重启 router）。
-4. 多副本的 GPU 容量、放置（anti-affinity / nodeSelector）与 PD 比例由 overrides 控制，调度器负责放置。
-
-结论：**改数量在 API 层已经好改；能否真正跑 2P3D 取决于 router 的多端点能力**，应作为独立验收场景，不要默认今天就能扩。
-
-### 6.2 sgl-router 能力与 CR 的对应关系（后续）
-
-sgl-router（`sgl-project/sglang` 的 `sgl-router`）的部署模型与我们的 role 结构对得上：router 是一个 Deployment role，prefill/decode 的角色 Service 就是它的 worker 池。逐项对照：
-
-| sgl-router 能力 | CR 现状 | 结论 |
-| --- | --- | --- |
-| 静态 worker（`--worker-urls`，或旧的 `--prefill/--decode`） | command/args/env + 角色 Service | 今天可用；现有 bundle 的 1P1D router 已验证 |
-| K8s EndpointSlice 发现（`--service-discovery` + `--prefill-selector` / `--decode-selector`） | 角色 Service 带 `ai.cubestack.io/inference-service` / `ai.cubestack.io/role` 标签，EndpointSlice 继承 Service 标签 | **缺 ServiceAccount**：需给 PodTemplate 增加 `serviceAccountName`，并由平台预置 SA + Role（`get/list/watch endpointslices`） |
-| 长度分桶（`--bucket-config`，组内 `worker_services: namespace/name`） | bucket JSON 作为 asset CM 挂载；`worker_services` 可用 `{{ service.namespace }}/{{ service.name }}-<role>` 渲染 | **不需要 CRD 改动**；profile 加一个 `router-buckets` 槽位即可 |
-| Peer bootstrap（`--kv-peer-selector`，需要 `POD_NAME/POD_NAMESPACE/POD_IP`） | Env 支持 `fieldRef`；router Service 的 EndpointSlice 存在；Deployment 滚动固定 `maxUnavailable: 1` | env/Service 够用；`maxUnavailable: 0`（先起新副本预热）需要 per-role 滚动策略 |
-| 健康 / 指标 | httpGet probe、ServiceMonitor、命名端口 | 支持 |
-| 多端口 / gRPC | 多容器端口 + 多 Service 端口 | 支持 |
-| 路由策略、admission、affinity、KV signals | 全部是 flag / env / 文件 | 支持（由 profile env 与 asset 提供） |
-
-需要补的两处（与 §6.1 的 PD 多副本一起做，不在本次范围）：
-
-1. `PodTemplate.serviceAccountName`（可选）。SA + Role/RoleBinding 可以沿用 DevEnvironment activity-agent 的模式由 operator 按 ISVC 创建，或由 installer 在目标 namespace 预置；两种都需要单独设计 RBAC 归属。
-2. per-role Deployment 滚动策略（至少 `maxSurge` / `maxUnavailable`），peer bootstrap 要求 `maxUnavailable: 0`。
-
-注意 CLI 版本差异：当前 bundle 的 router 是镜像里内置的旧 `sglang_router`（`--pd-disaggregation --prefill <url> <bootstrap> --decode <url>`）；上游 `sgl-router` main 已改为 `--service-discovery` + selector（不再接受 `--pd-disaggregation`）。CR 只传命令与参数，不关心具体 flag；但目录的"构建"必须绑定镜像与 entrypoint，两者版本要对上。
-
-结论：**bucket 的表达不需要动 API，真正的前置是多端点发现（§6.1）与 SA/RBAC（本节）**。
+1P1D → 2P3D 的副本数本身不改 API（`gpuTypes` 按 role，与副本数正交；副本数走 overrides），但它依赖 router 多端点发现与两处 CRD 能力（`PodTemplate.serviceAccountName`、per-role 滚动策略）。完整设计见 [`pd-multireplica.md`](pd-multireplica.md)；本次只把它记录为非目标。
 
 ## 7. 方案取舍记录（备选方案）
 
