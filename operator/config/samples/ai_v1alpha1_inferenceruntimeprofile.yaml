@@ -4,15 +4,11 @@ metadata:
   labels:
     app.kubernetes.io/name: cubestack
     app.kubernetes.io/managed-by: kustomize
-  name: metax-sglang-dsv4-pd
+  name: sglang-dsv4-pd
 spec:
-  accelerator:
-    vendor: metax
-    models: [MXC500]
-
   engine:
     name: sglang
-    version: vendor-0.5.12-rc1
+    version: 0.5.12
 
   modelRequirements:
     architectures: [deepseek_v4]

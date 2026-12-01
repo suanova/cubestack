@@ -42,13 +42,9 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 	return &aiv1alpha1.InferenceRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
-			Accelerator: aiv1alpha1.Accelerator{
-				Vendor: aiv1alpha1.AcceleratorVendorMetax,
-				Models: []string{"MXC500"},
-			},
 			Engine: aiv1alpha1.Engine{
 				Name:    "sglang",
-				Version: "vendor-0.5.12-rc1",
+				Version: "0.5.12",
 			},
 			ModelRequirements: aiv1alpha1.ModelRequirements{
 				Architectures: []string{"deepseek_v4"},

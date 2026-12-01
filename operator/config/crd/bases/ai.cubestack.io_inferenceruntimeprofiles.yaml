@@ -15,9 +15,6 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.accelerator.vendor
-      name: Vendor
-      type: string
     - jsonPath: .spec.engine.name
       name: Engine
       type: string
@@ -47,30 +44,6 @@ spec:
           spec:
             description: spec defines the desired state of InferenceRuntimeProfile
             properties:
-              accelerator:
-                description: Accelerator specifies the GPU vendor and the allowed
-                  GPU models.
-                properties:
-                  models:
-                    description: |-
-                      Models restricts the schedulable GPU models, e.g. MXC500. The controller
-                      injects node selection constraints based on the declared models.
-                    items:
-                      type: string
-                    minItems: 1
-                    type: array
-                  vendor:
-                    description: |-
-                      Vendor is the GPU vendor, mapped to a Kubernetes GPU extended resource
-                      name, e.g. metax -> metax-tech.com/gpu, nvidia -> nvidia.com/gpu.
-                    enum:
-                    - metax
-                    - nvidia
-                    type: string
-                required:
-                - models
-                - vendor
-                type: object
               assets:
                 description: Assets lists the ConfigMap templates used by the profile.
                 items:
@@ -202,7 +175,7 @@ spec:
                   profile: a site that splits its nodes into pools names the pool itself,
                   whereas the keys of podTemplate.nodeSelector are fixed by the profile
                   author. The pairs are merged into every role's nodeSelector — a plain AND
-                  with the accelerator model pin, which they must not contradict — and an
+                  with the per-role GPU type pin, which they must not contradict — and an
                   empty value adds no selector at all, which is what every profile that
                   leaves the field unset does. A role's own nodeSelector merges after this
                   one, so it wins on a shared key.
@@ -311,33 +284,6 @@ spec:
                     <isvc>-<role>; the role name is the reference anchor for endpoint.role,
                     dependsOn and templates.
                   properties:
-                    accelerator:
-                      description: |-
-                        Accelerator overrides the profile-level accelerator for this role: a
-                        complete {vendor, models} replacement for heterogeneous profiles (design
-                        §3.2 roles[].accelerator). A role declaring it must declare
-                        podTemplate.resources.gpuPerPod (L1).
-                      properties:
-                        models:
-                          description: |-
-                            Models restricts the schedulable GPU models, e.g. MXC500. The controller
-                            injects node selection constraints based on the declared models.
-                          items:
-                            type: string
-                          minItems: 1
-                          type: array
-                        vendor:
-                          description: |-
-                            Vendor is the GPU vendor, mapped to a Kubernetes GPU extended resource
-                            name, e.g. metax -> metax-tech.com/gpu, nvidia -> nvidia.com/gpu.
-                          enum:
-                          - metax
-                          - nvidia
-                          type: string
-                      required:
-                      - models
-                      - vendor
-                      type: object
                     dependsOn:
                       description: |-
                         DependsOn lists roles that must be ready before this one is created,
@@ -981,7 +927,6 @@ spec:
                   as {{ profile.vars.<key> }}.
                 type: object
             required:
-            - accelerator
             - endpoint
             - engine
             - modelRequirements

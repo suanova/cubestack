@@ -107,8 +107,8 @@ usually ship two:
 
 | Profile | Hardware and engine | Serves |
 | --- | --- | --- |
-| `metax-vllm-gpt2-v027` | MetaX C550, vLLM 0.27.0, single-card LWS | `architecture: gpt2`, `quantization: fp16` |
-| `metax-vllm-qwen2-v027` | MetaX C550, vLLM 0.27.0, single-card LWS | `architecture: qwen2`, `quantization: fp16` |
+| `vllm-metax-gpt2-v027` | MetaX C550, vLLM 0.27.0, single-card LWS | `architecture: gpt2`, `quantization: fp16` |
+| `vllm-metax-qwen2-v027` | MetaX C550, vLLM 0.27.0, single-card LWS | `architecture: qwen2`, `quantization: fp16` |
 
 If they are missing on another cluster, save this file as `runtime-profiles.yaml` — it
 creates both:
@@ -117,17 +117,13 @@ creates both:
 apiVersion: ai.cubestack.io/v1alpha1
 kind: InferenceRuntimeProfile
 metadata:
-  name: metax-vllm-gpt2-v027
+  name: vllm-metax-gpt2-v027
   annotations:
     ai.cubestack.io/description: MetaX C550 + vLLM 0.27.0, single-card GPT-2 checkpoints
 spec:
-  accelerator:
-    vendor: metax
-    models:
-    - MXC550
   engine:
     name: vllm
-    version: 0.27.0-maca.ai3.8.2.302
+    version: 0.27.0
   modelRequirements:
     architectures:
     - gpt2
@@ -211,17 +207,13 @@ spec:
 apiVersion: ai.cubestack.io/v1alpha1
 kind: InferenceRuntimeProfile
 metadata:
-  name: metax-vllm-qwen2-v027
+  name: vllm-metax-qwen2-v027
   annotations:
     ai.cubestack.io/description: MetaX C550 + vLLM 0.27.0, single-card Qwen2 models (merged LoRA exports)
 spec:
-  accelerator:
-    vendor: metax
-    models:
-    - MXC550
   engine:
     name: vllm
-    version: 0.27.0-maca.ai3.8.2.302
+    version: 0.27.0
   modelRequirements:
     architectures:
     - qwen2

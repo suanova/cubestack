@@ -27,7 +27,7 @@ const (
 )
 
 // Vendor product labels, written by the vendor device plugin to every GPU
-// node and used as the fact source of the accelerator.models scheduling
+// node and used as the fact source of the per-role GPU type scheduling
 // constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
 // nvidia nvidia.com/gpu.product=H200.
 const (
@@ -712,9 +712,8 @@ type nodeSelection map[string][]string
 // that cannot be a node selector fails the render with InvalidOverride, so a
 // typo surfaces on the Rendered condition instead of leaving every replica
 // Pending on a node that can never match. That the key exists on some node is
-// not checked here or anywhere else — the profile's accelerator.models
-// constraint is matched by the scheduler too, not by the operator, which reads
-// no Node.
+// not checked here or anywhere else — the per-role GPU type constraint is
+// matched by the scheduler too, not by the operator, which reads no Node.
 func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Error) (nodeSelection, []Error) {
 	if field == "" {
 		return nil, errs

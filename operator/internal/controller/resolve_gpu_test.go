@@ -64,10 +64,6 @@ func gpuCatalogProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	return &aiv1alpha1.InferenceRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
-			Accelerator: aiv1alpha1.Accelerator{
-				Vendor: aiv1alpha1.AcceleratorVendorMetax,
-				Models: []string{runtimeGPUTypeMetax},
-			},
 			Engine: aiv1alpha1.Engine{Name: runtimeEngine},
 			ModelRequirements: aiv1alpha1.ModelRequirements{
 				Architectures: []string{gpuResolveArchitecture},

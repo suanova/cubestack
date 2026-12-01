@@ -83,12 +83,13 @@ spec:
   validationActions: [Deny]
 ---
 # L1 validation for InferenceRuntimeProfile per docs/design/isvc/api.md §3.2:
-# - metadata.name must start with <vendor>-<engine>- (CREATE)
+# - metadata.name must start with <engine>- (CREATE)
 # - spec is immutable (UPDATE)
-# - assets[].name unique; assets[].configMapRef.name versioned, e.g. *-v0.5.12-rc1
+# - assets[].name unique; assets[].configMapRef.name versioned when declared,
+#   e.g. *-v0.5.12-rc1
+# - engine.version is a build line without MACA or vendor tokens
 # - overrides[].name unique; enum excludes min/max; default must be in enum
 # - roles[].name unique; dependsOn must reference an existing role
-# - a role declaring accelerator must declare podTemplate.resources.gpuPerPod
 # - workload.group required for LeaderWorkerSet, forbidden for Deployment
 # - endpoint.role must reference a role that defines a service
 # - hostNetwork requires dnsPolicy ClusterFirstWithHostNet; labels must not
@@ -118,8 +119,11 @@ spec:
   # name does not carry the prefix (created before this policy was deployed)
   # must stay updatable for metadata changes. spec changes are still blocked
   # by the immutability rule below.
-  - expression: "request.operation != 'CREATE' || object.metadata.name.startsWith(object.spec.accelerator.vendor + '-' + object.spec.engine.name + '-')"
-    message: "metadata.name must start with <vendor>-<engine>-"
+  - expression: "request.operation != 'CREATE' || object.metadata.name.startsWith(object.spec.engine.name + '-')"
+    message: "metadata.name must start with <engine>-"
+    reason: Invalid
+  - expression: "!has(object.spec.engine.version) || (object.spec.engine.version.matches('^[0-9]+[.][0-9]+[.][0-9]+([-.][a-zA-Z0-9]+)*$') && !object.spec.engine.version.lowerAscii().contains('maca') && !object.spec.engine.version.lowerAscii().contains('metax') && !object.spec.engine.version.lowerAscii().contains('nvidia') && !object.spec.engine.version.lowerAscii().contains('cuda') && !object.spec.engine.version.lowerAscii().contains('rocm'))"
+    message: "engine.version must be a build line (e.g. 0.5.14, 0.5.12-h3-patch) without MACA or vendor tokens"
     reason: Invalid
   - expression: "oldObject == null || object.spec == oldObject.spec"
     message: "spec is immutable"
@@ -128,8 +132,9 @@ spec:
     message: "asset names must be unique within the profile"
     reason: Invalid
   # The regex uses [.] instead of \. because CEL rejects the latter as an
-  # unknown escape sequence.
-  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, a.configMapRef.name.matches('^.+?-v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9]+)?$'))"
+  # unknown escape sequence. An asset without configMapRef is a catalog slot,
+  # resolved per service, so only declared names are checked.
+  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, !has(a.configMapRef) || a.configMapRef.name.matches('^.+?-v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9]+)?$'))"
     message: "asset configMapRef.name must use a versioned name, e.g. <name>-v0.5.12-rc1"
     reason: Invalid
   - expression: "!has(object.spec.overrides) || object.spec.overrides.all(o, object.spec.overrides.exists_one(p, o.name == p.name))"
@@ -149,9 +154,6 @@ spec:
     reason: Invalid
   - expression: "object.spec.roles.all(r, !has(r.dependsOn) || r.dependsOn.all(d, object.spec.roles.exists(x, x.name == d)))"
     message: "dependsOn must reference an existing role"
-    reason: Invalid
-  - expression: "object.spec.roles.all(r, !has(r.accelerator) || (has(r.podTemplate.resources) && has(r.podTemplate.resources.gpuPerPod)))"
-    message: "a role declaring accelerator must declare podTemplate.resources.gpuPerPod"
     reason: Invalid
   - expression: "object.spec.roles.all(r, r.workload.kind == 'Deployment' ? !has(r.workload.group) : has(r.workload.group))"
     message: "workload.group is required for LeaderWorkerSet and forbidden for Deployment"
@@ -184,9 +186,13 @@ spec:
 # - route.modelName is required when route.aigatewayRouter is set (CREATE and UPDATE)
 # - spec.env must not use platform-reserved prefixes or code-loading variables
 # - spec.env must not repeat a variable name for the same role
+# - spec.gpuTypes must map role names to non-empty concrete product types
+#   (no wildcards)
 #
 # Reference existence (modelRef/profileRef), override values and modelName
 # uniqueness are validated by the controller at L2 (Resolved/Rendered/RouteReady).
+# The gpuTypes roles are checked against the resolved profile at L2 as well: the
+# VAP cannot resolve profileRef.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -211,6 +217,9 @@ spec:
   # Every role may name a variable once; disjoint role sets may repeat a name.
   - expression: "!has(object.spec.env) || object.spec.env.all(e, e.roles.all(r, object.spec.env.exists_one(f, f.name == e.name && f.roles.exists(rr, rr == r))))"
     message: "spec.env must not repeat a variable name for the same role"
+    reason: Invalid
+  - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.size() > 0 && object.spec.gpuTypes[k].size() > 0 && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?'))"
+    message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

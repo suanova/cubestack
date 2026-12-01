@@ -44,18 +44,6 @@ const (
 	AcceleratorVendorNvidia AcceleratorVendor = "nvidia"
 )
 
-// Accelerator specifies the GPU vendor and the allowed GPU models.
-type Accelerator struct {
-	// Vendor is the GPU vendor, mapped to a Kubernetes GPU extended resource
-	// name, e.g. metax -> metax-tech.com/gpu, nvidia -> nvidia.com/gpu.
-	Vendor AcceleratorVendor `json:"vendor"`
-
-	// Models restricts the schedulable GPU models, e.g. MXC500. The controller
-	// injects node selection constraints based on the declared models.
-	// +kubebuilder:validation:MinItems=1
-	Models []string `json:"models"`
-}
-
 // Engine identifies the inference engine and its validated version.
 type Engine struct {
 	// Name is the inference engine name, e.g. sglang.
@@ -687,26 +675,9 @@ type Role struct {
 	// +kubebuilder:validation:Pattern="^([^{}=]+=[^{}=]+(,[^{}=]+=[^{}=]+)*|[{]{2}[^{}]*[}]{2})$"
 	NodeSelector string `json:"nodeSelector,omitempty"`
 
-	// Accelerator overrides the profile-level accelerator for this role: a
-	// complete {vendor, models} replacement for heterogeneous profiles (design
-	// §3.2 roles[].accelerator). A role declaring it must declare
-	// podTemplate.resources.gpuPerPod (L1).
-	// +optional
-	Accelerator *Accelerator `json:"accelerator,omitempty"`
-
 	// Service defines the role's Kubernetes Service.
 	// +optional
 	Service *RoleService `json:"service,omitempty"`
-}
-
-// EffectiveAccelerator returns the accelerator governing the role: its own
-// declaration when present, the profile-level value otherwise (design §3.2
-// roles[].accelerator — a complete replacement, never a partial merge).
-func (r *Role) EffectiveAccelerator(profileAccelerator Accelerator) Accelerator {
-	if r.Accelerator != nil {
-		return *r.Accelerator
-	}
-	return profileAccelerator
 }
 
 // EndpointSpec selects the role serving as the service endpoint.
@@ -732,9 +703,6 @@ type ReadinessPolicy struct {
 
 // InferenceRuntimeProfileSpec defines the desired state of InferenceRuntimeProfile.
 type InferenceRuntimeProfileSpec struct {
-	// Accelerator specifies the GPU vendor and the allowed GPU models.
-	Accelerator Accelerator `json:"accelerator"`
-
 	// Engine identifies the inference engine and its validated version.
 	Engine Engine `json:"engine"`
 
@@ -775,7 +743,7 @@ type InferenceRuntimeProfileSpec struct {
 	// profile: a site that splits its nodes into pools names the pool itself,
 	// whereas the keys of podTemplate.nodeSelector are fixed by the profile
 	// author. The pairs are merged into every role's nodeSelector — a plain AND
-	// with the accelerator model pin, which they must not contradict — and an
+	// with the per-role GPU type pin, which they must not contradict — and an
 	// empty value adds no selector at all, which is what every profile that
 	// leaves the field unset does. A role's own nodeSelector merges after this
 	// one, so it wins on a shared key.
@@ -821,7 +789,6 @@ type InferenceRuntimeProfileStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
-// +kubebuilder:printcolumn:name="Vendor",type=string,JSONPath=".spec.accelerator.vendor"
 // +kubebuilder:printcolumn:name="Engine",type=string,JSONPath=".spec.engine.name"
 
 // InferenceRuntimeProfile is the Schema for the inferenceruntimeprofiles API

@@ -8,7 +8,7 @@ metadata:
   namespace: project-a
 spec:
   modelRef: deepseek-v4-flash-w8a8-v1
-  profileRef: metax-sglang-dsv4-pd
+  profileRef: sglang-dsv4-pd
   overrides:
     prefillReplicas: 1
     decodeReplicas: 2

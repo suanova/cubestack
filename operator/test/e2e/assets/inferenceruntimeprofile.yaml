@@ -2,15 +2,12 @@ apiVersion: ai.cubestack.io/v1alpha1
 kind: InferenceRuntimeProfile
 metadata:
   # VAP rule (config/vap/inferenceruntimeprofile_policy.yaml): name must start
-  # with <accelerator.vendor>-<engine.name>-.
-  name: nvidia-echo-e2e
+  # with <engine.name>-.
+  name: echo-e2e
 spec:
-  accelerator:
-    vendor: nvidia
-    models: [e2e-dummy]
   engine:
     name: echo
-    version: v1
+    version: 1.0.0
   modelRequirements:
     architectures: [e2edummy]
     quantization: [none]

@@ -38,7 +38,6 @@ const (
 	testModelArchitecture = "deepseek_v4"
 	testQuantization      = "w8a8"
 	testModelMXC500       = "MXC500"
-	testModelH200         = "H200"
 	testEndpointPortName  = "http"
 	testRefNamespace      = "project-a"
 	testRefServiceName    = "dsv4-flash-pd"
@@ -62,13 +61,9 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 	return &InferenceRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: InferenceRuntimeProfileSpec{
-			Accelerator: Accelerator{
-				Vendor: AcceleratorVendorMetax,
-				Models: []string{testModelMXC500},
-			},
 			Engine: Engine{
 				Name:    "sglang",
-				Version: "vendor-0.5.12-rc1",
+				Version: "0.5.12",
 			},
 			ModelRequirements: ModelRequirements{
 				Architectures: []string{testModelArchitecture},
@@ -375,18 +370,6 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 					Expect(err.Error()).To(ContainSubstring(wantMessage))
 				}
 			},
-			Entry("missing accelerator.vendor",
-				"irp-invalid-missing-vendor",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Vendor = "" },
-				"spec.accelerator.vendor"),
-			Entry("unsupported accelerator.vendor",
-				"irp-invalid-vendor",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Vendor = "amd" },
-				"Unsupported value"),
-			Entry("empty accelerator.models",
-				"irp-invalid-empty-models",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Models = []string{} },
-				"spec.accelerator.models"),
 			Entry("missing engine.name",
 				"irp-invalid-missing-engine-name",
 				func(s *InferenceRuntimeProfileSpec) { s.Engine.Name = "" },
@@ -615,18 +598,5 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].Service.Ports[0].Port = 70000 },
 				"spec.roles[0].service.ports[0].port"),
 		)
-	})
-})
-
-var _ = Describe("Role.EffectiveAccelerator", func() {
-	It("returns the role's own accelerator when declared", func() {
-		role := &Role{Accelerator: &Accelerator{Vendor: AcceleratorVendorNvidia, Models: []string{testModelH200}}}
-		profileAccel := Accelerator{Vendor: AcceleratorVendorMetax, Models: []string{testModelMXC500}}
-		Expect(role.EffectiveAccelerator(profileAccel)).To(Equal(*role.Accelerator))
-	})
-
-	It("falls back to the profile-level accelerator when not declared", func() {
-		profileAccel := Accelerator{Vendor: AcceleratorVendorMetax, Models: []string{testModelMXC500}}
-		Expect((&Role{}).EffectiveAccelerator(profileAccel)).To(Equal(profileAccel))
 	})
 })
