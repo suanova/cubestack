@@ -63,13 +63,13 @@ func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 // → ModelStorageUnresolved. The resolver's stages, short-circuiting between
 // them (runtime_resolve.go), record:
 //
-//	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid → GPUTypeNotFound →
-//	build resolution, in the order the GPU roles are visited
-//	(PDVersionUnverified, CatalogInvalid, EngineUnavailable,
-//	EngineVersionRequired, EngineVersionUnavailable) → asset sources
-//	(EntrypointNotFound, GPUInteropUnsupported) → images
-//	(EntrypointBuildMismatch, ImageAmbiguous) → PD validation
-//	(PDVersionMismatch, GPUInteropUnsupported).
+//	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid (catalog missing or
+//	unparsable) → GPUTypeNotFound → build resolution, in the order the GPU
+//	roles are visited (PDVersionUnverified, then resolveBuild's return order:
+//	EngineUnavailable, EngineVersionRequired, EngineVersionUnavailable,
+//	CatalogInvalid) → asset sources (EntrypointNotFound,
+//	GPUInteropUnsupported) → images (EntrypointBuildMismatch, ImageAmbiguous)
+//	→ PD validation (PDVersionMismatch, GPUInteropUnsupported).
 //
 // Its first recorded failure is therefore the reason reported when several of
 // its checks would fail.

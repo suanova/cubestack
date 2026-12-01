@@ -47,7 +47,7 @@ const (
 
 // probeIRPVAPRejects reports whether the InferenceRuntimeProfile VAP is
 // currently enforcing: it creates an IRP with a name that violates the
-// <vendor>-<engine>- prefix rule, which the VAP must reject. Returns false
+// <engine>- prefix rule, which the VAP must reject. Returns false
 // (and cleans up) while the VAP is not yet active or already removed, since
 // VAP enforcement is registered asynchronously by the apiserver.
 func probeIRPVAPRejects() bool {
