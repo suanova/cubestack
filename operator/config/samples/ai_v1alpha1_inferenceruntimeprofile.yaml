@@ -6,9 +6,11 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: sglang-dsv4-pd
 spec:
+  # Build line only: the image comes from the GPU catalog's entry for this
+  # engine and version (design §4.2).
   engine:
     name: sglang
-    version: 0.5.12
+    version: 0.5.14
 
   modelRequirements:
     architectures: [deepseek_v4]
@@ -18,17 +20,21 @@ spec:
     prefillHca: "mlx5_0,mlx5_1"
     decodeHca: "mlx5_0,mlx5_1"
 
+  # Catalog slots (design §4.2): no configMapRef, so each source is the
+  # entrypoint the resolved engine build maps this slot name to.
   assets:
-  - name: bootstrap
-    configMapRef:
-      name: metax-c500-bootstrap-v0.5.12-rc1
+  - name: prefill
     mount:
-      path: /opt/cubestack-bootstrap
+      path: /scripts/prefill
       mode: 0755
-  - name: runtime-config
-    configMapRef:
-      name: metax-dsv4-runtime-v0.5.12-rc1
-    envFrom: true
+  - name: decode
+    mount:
+      path: /scripts/decode
+      mode: 0755
+  - name: router
+    mount:
+      path: /scripts/router
+      mode: 0755
 
   overrides:
   - name: prefillReplicas
@@ -55,8 +61,9 @@ spec:
     workload:
       kind: Deployment
       replicas: 1
-    podTemplate:
-      image: metax-registry.local/sglang-router:v0.5.12-rc1
+    # CPU role with no image: it inherits the single build image the GPU roles
+    # resolve (design §4.2).
+    podTemplate: {}
     service:
       ports:
       - name: http
@@ -70,7 +77,6 @@ spec:
         size: "{{ overrides.groupSize }}"
         startupPolicy: LeaderCreated
     podTemplate:
-      image: metax-registry.local/sglang-prefill:v0.5.12-rc1
       resources:
         gpuPerPod: 8
       mounts:
@@ -90,7 +96,6 @@ spec:
         size: "{{ overrides.groupSize }}"
         startupPolicy: LeaderCreated
     podTemplate:
-      image: metax-registry.local/sglang-decode:v0.5.12-rc1
       resources:
         gpuPerPod: 8
       mounts:
