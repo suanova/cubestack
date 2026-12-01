@@ -84,7 +84,9 @@ func registerAllIndexes(mgr ctrl.Manager) error {
 			irp := o.(*aiv1alpha1.InferenceRuntimeProfile)
 			refs := make([]string, 0, len(irp.Spec.Assets))
 			for _, asset := range irp.Spec.Assets {
-				refs = append(refs, asset.ConfigMapRef.Name)
+				if name := assetSourceName(asset); name != "" {
+					refs = append(refs, name)
+				}
 			}
 			return refs
 		}); err != nil {

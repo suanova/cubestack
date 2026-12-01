@@ -62,9 +62,12 @@ type Engine struct {
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
-	// Version is the validated engine version, e.g. vendor-0.5.12-rc1.
+	// Version is the engine build line, e.g. 0.5.14 or 0.5.12-h3-patch; it
+	// carries no MACA or vendor information. Absent means the version follows
+	// the GPU catalog.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	Version string `json:"version"`
+	Version string `json:"version,omitempty"`
 }
 
 // ModelRequirements declares which model architectures and quantizations this
@@ -107,8 +110,10 @@ type Asset struct {
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
-	// ConfigMapRef names the source ConfigMap.
-	ConfigMapRef AssetConfigMapRef `json:"configMapRef"`
+	// ConfigMapRef names the source ConfigMap. Absent means the slot source is
+	// resolved per service from the GPU catalog's engine build entrypoints.
+	// +optional
+	ConfigMapRef *AssetConfigMapRef `json:"configMapRef,omitempty"`
 
 	// Mount mounts the rendered ConfigMap as files at the declared path.
 	// +optional
@@ -224,9 +229,11 @@ type WorkloadGroup struct {
 // fields below are allowed, plus platform fields such as gpuPerPod, mounts and
 // envFromAssets, to avoid bypassing platform constraints.
 type PodTemplate struct {
-	// Image is the container image.
+	// Image is the container image. Empty means the GPU catalog injects the
+	// image per role according to its GPU type.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	Image string `json:"image"`
+	Image string `json:"image,omitempty"`
 
 	// ImagePullPolicy is the image pull policy.
 	// +optional

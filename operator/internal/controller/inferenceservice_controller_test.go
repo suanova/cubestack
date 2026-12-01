@@ -73,8 +73,8 @@ const (
 func validResolveProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	irp := validInferenceRuntimeProfile(name)
 	irp.Spec.Assets = []aiv1alpha1.Asset{
-		{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-a"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
-		{Name: testRuntimeConfig, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-b"}, EnvFrom: ptrTo(true)},
+		{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-a"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
+		{Name: testRuntimeConfig, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-b"}, EnvFrom: ptrTo(true)},
 	}
 	for _, cmName := range []string{name + "-cm-a", name + "-cm-b"} {
 		cm := &corev1.ConfigMap{
@@ -101,7 +101,7 @@ func validRenderProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	irp := validInferenceRuntimeProfile(name)
 	irp.Spec.Vars = map[string]string{"launcher": testLauncher}
 	irp.Spec.Assets = []aiv1alpha1.Asset{
-		{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, EnvFrom: ptrTo(true)},
+		{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, EnvFrom: ptrTo(true)},
 	}
 	irp.Spec.Overrides = []aiv1alpha1.Override{
 		{Name: testOverridePrefillReplicas, Type: aiv1alpha1.OverrideTypeInteger, Min: ptrTo[int64](1), Max: ptrTo[int64](8), Default: &apiextensionsv1.JSON{Raw: []byte("1")}},
@@ -311,7 +311,7 @@ var _ = Describe("InferenceService controller", func() {
 			// the asset check precedes the Static storage gate.
 			irp := validResolveProfile("isvc-resolve-order")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-order-missing-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-order-missing-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -423,7 +423,7 @@ var _ = Describe("InferenceService controller", func() {
 		It("marks Resolved false with AssetNotFound when a source ConfigMap is missing", func() {
 			irp := validResolveProfile("isvc-resolve-noasset")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-noasset-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-noasset-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -500,7 +500,7 @@ var _ = Describe("InferenceService controller", func() {
 		It("flips to true when a source ConfigMap is created", func() {
 			irp := validResolveProfile("isvc-resolve-late-cm")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-late-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-late-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -1615,7 +1615,7 @@ var _ = Describe("InferenceService controller", func() {
 			name := "isvc-mount-asset"
 			irp := validRenderProfile(name)
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			mv := validModelVersion(name + "-mv")

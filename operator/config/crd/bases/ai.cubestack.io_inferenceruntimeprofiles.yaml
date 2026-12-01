@@ -80,7 +80,9 @@ spec:
                     <isvc>-<name> in the service namespace.
                   properties:
                     configMapRef:
-                      description: ConfigMapRef names the source ConfigMap.
+                      description: |-
+                        ConfigMapRef names the source ConfigMap. Absent means the slot source is
+                        resolved per service from the GPU catalog's engine build entrypoints.
                       properties:
                         name:
                           description: |-
@@ -120,7 +122,6 @@ spec:
                       minLength: 1
                       type: string
                   required:
-                  - configMapRef
                   - name
                   type: object
                   x-kubernetes-validations:
@@ -153,12 +154,14 @@ spec:
                     minLength: 1
                     type: string
                   version:
-                    description: Version is the validated engine version, e.g. vendor-0.5.12-rc1.
+                    description: |-
+                      Version is the engine build line, e.g. 0.5.14 or 0.5.12-h3-patch; it
+                      carries no MACA or vendor information. Absent means the version follows
+                      the GPU catalog.
                     minLength: 1
                     type: string
                 required:
                 - name
-                - version
                 type: object
               modelRequirements:
                 description: ModelRequirements declares the supported model architectures
@@ -441,7 +444,9 @@ spec:
                             backfills ports[].containerPort as hostPort.
                           type: boolean
                         image:
-                          description: Image is the container image.
+                          description: |-
+                            Image is the container image. Empty means the GPU catalog injects the
+                            image per role according to its GPU type.
                           minLength: 1
                           type: string
                         imagePullPolicy:
@@ -881,8 +886,6 @@ spec:
                         workingDir:
                           description: WorkingDir is the container working directory.
                           type: string
-                      required:
-                      - image
                       type: object
                     service:
                       description: Service defines the role's Kubernetes Service.

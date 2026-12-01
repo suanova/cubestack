@@ -86,7 +86,7 @@ var _ = Describe("provisionAssets", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "svc-race", Namespace: "team-a", UID: "uid-1"},
 		}
 		profile = &aiv1alpha1.InferenceRuntimeProfile{Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
-			Assets: []aiv1alpha1.Asset{{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "metax-v0.1.0"}}},
+			Assets: []aiv1alpha1.Asset{{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "metax-v0.1.0"}}},
 		}}
 	})
 

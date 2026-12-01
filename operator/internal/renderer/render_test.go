@@ -93,7 +93,7 @@ func renderProfile() *aiv1alpha1.InferenceRuntimeProfile {
 			ModelRequirements: aiv1alpha1.ModelRequirements{Architectures: []string{"deepseek_v4"}, Quantization: []string{"w8a8"}},
 			Vars:              map[string]string{"launcher": "sglang"},
 			Assets: []aiv1alpha1.Asset{
-				{Name: bootstrapAsset, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "cm-bootstrap"}, Mount: &aiv1alpha1.AssetMount{Path: "/opt/bootstrap", Mode: 0755}},
+				{Name: bootstrapAsset, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "cm-bootstrap"}, Mount: &aiv1alpha1.AssetMount{Path: "/opt/bootstrap", Mode: 0755}},
 			},
 			Overrides: []aiv1alpha1.Override{
 				{Name: overridePrefillReplicas, Type: aiv1alpha1.OverrideTypeInteger, Default: &apiextensionsv1.JSON{Raw: []byte("1")}},
@@ -751,7 +751,7 @@ var _ = Describe("Render", func() {
 
 	It("fails with PhaseViolation for role-level variables in asset data", func() {
 		p := renderProfile()
-		p.Spec.Assets[0].ConfigMapRef = aiv1alpha1.AssetConfigMapRef{Name: "cm-bootstrap"}
+		p.Spec.Assets[0].ConfigMapRef = &aiv1alpha1.AssetConfigMapRef{Name: "cm-bootstrap"}
 		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {"script": "{{ role.group.size }}"}})
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))

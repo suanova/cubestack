@@ -315,6 +315,15 @@ chmod 0440 "$SUDOERS_DIR/20-cubestack"
 // model-<key> (design §4.5, v1alpha1 fixes the key to main).
 const modelKeyMain = "main"
 
+// assetSourceName returns the explicit source ConfigMap name of an asset, or
+// "" when the asset is a catalog slot.
+func assetSourceName(a aiv1alpha1.Asset) string {
+	if a.ConfigMapRef == nil {
+		return ""
+	}
+	return a.ConfigMapRef.Name
+}
+
 // provisionAssets creates or updates the rendered asset ConfigMaps in the
 // service namespace, deletes copies whose asset is no longer declared, and
 // returns the audit statuses. A copy whose rendered data hash changed is
@@ -324,6 +333,11 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 	var statuses []aiv1alpha1.AssetStatus
 
 	for _, asset := range profile.Spec.Assets {
+		source := assetSourceName(asset)
+		if source == "" {
+			// Catalog slot: no explicit source, so there is nothing to copy yet.
+			continue
+		}
 		desired[asset.Name] = true
 		data := rendered.Assets[asset.Name]
 		cm := &corev1.ConfigMap{
@@ -337,7 +351,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 					managedByLabelKey:        managedByValue,
 				},
 				Annotations: map[string]string{
-					assetSourceAnnotationKey: asset.ConfigMapRef.Name,
+					assetSourceAnnotationKey: source,
 					assetHashAnnotationKey:   assetDataHash(data),
 				},
 			},
@@ -354,7 +368,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 				// Fresh copy created with the rendered data: nothing to sync.
 				statuses = append(statuses, aiv1alpha1.AssetStatus{
 					Name:   asset.Name,
-					Source: asset.ConfigMapRef.Name,
+					Source: source,
 					Hash:   cm.Annotations[assetHashAnnotationKey],
 				})
 				continue
@@ -387,7 +401,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 
 		statuses = append(statuses, aiv1alpha1.AssetStatus{
 			Name:   asset.Name,
-			Source: asset.ConfigMapRef.Name,
+			Source: source,
 			Hash:   cm.Annotations[assetHashAnnotationKey],
 		})
 	}

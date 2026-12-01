@@ -191,7 +191,7 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			irp := validIRPWithMatchingName()
 			irp.Spec.Assets = append(irp.Spec.Assets, Asset{
 				Name:         "bootstrap",
-				ConfigMapRef: AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
+				ConfigMapRef: &AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
 				EnvFrom:      ptrTo(true),
 			})
 			err := k8sClient.Create(ctx, irp)

@@ -57,12 +57,12 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 			Assets: []aiv1alpha1.Asset{
 				{
 					Name:         testAssetName,
-					ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
+					ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
 					Mount:        &aiv1alpha1.AssetMount{Path: "/opt/cubestack-bootstrap", Mode: 0755},
 				},
 				{
 					Name:         testRuntimeConfig,
-					ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
+					ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
 					EnvFrom:      ptrTo(true),
 				},
 			},
@@ -248,7 +248,7 @@ var _ = Describe("InferenceRuntimeProfile controller", func() {
 
 			irp := validInferenceRuntimeProfile("irp-assets-mutable")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: cm.Name}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: cm.Name}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -282,7 +282,7 @@ var _ = Describe("InferenceRuntimeProfile controller", func() {
 		It("refreshes AssetsResolved when a source ConfigMap is created", func() {
 			irp := validInferenceRuntimeProfile("irp-assets-late-create")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "late-create-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "late-create-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -321,7 +321,7 @@ var _ = Describe("InferenceRuntimeProfile controller", func() {
 
 			irp := validInferenceRuntimeProfile("irp-assets-late-delete")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: cm.Name}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: cm.Name}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()

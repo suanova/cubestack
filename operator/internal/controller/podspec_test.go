@@ -401,9 +401,9 @@ var _ = Describe("buildPodSpec", func() {
 	It("mounts mount-type assets as read-only ConfigMap volumes named asset-<name>", func() {
 		spec := &corev1.PodSpec{Containers: []corev1.Container{{Name: mainContainerName}}}
 		addMountAssetVolumes(spec, "svc-a", []aiv1alpha1.Asset{
-			{Name: "bootstrap", ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "src-bootstrap"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
-			{Name: testRuntimeConfig, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "src-config"}, EnvFrom: ptrTo(true)},
-			{Name: "certs", ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "src-certs"}, Mount: &aiv1alpha1.AssetMount{Path: "/etc/certs", Mode: 0444}},
+			{Name: "bootstrap", ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "src-bootstrap"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
+			{Name: testRuntimeConfig, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "src-config"}, EnvFrom: ptrTo(true)},
+			{Name: "certs", ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "src-certs"}, Mount: &aiv1alpha1.AssetMount{Path: "/etc/certs", Mode: 0444}},
 		})
 
 		Expect(spec.Volumes).To(Equal([]corev1.Volume{

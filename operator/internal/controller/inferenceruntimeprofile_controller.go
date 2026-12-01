@@ -113,17 +113,22 @@ func (r *InferenceRuntimeProfileReconciler) setAssetsResolvedCondition(ctx conte
 
 	var missing, mutable []string
 	for _, asset := range irp.Spec.Assets {
+		name := assetSourceName(asset)
+		if name == "" {
+			// Catalog slot: no explicit source to check.
+			continue
+		}
 		cm := &corev1.ConfigMap{}
-		err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: asset.ConfigMapRef.Name}, cm)
+		err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: name}, cm)
 		if apierrors.IsNotFound(err) {
-			missing = append(missing, asset.ConfigMapRef.Name)
+			missing = append(missing, name)
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		if cm.Immutable == nil || !*cm.Immutable {
-			mutable = append(mutable, asset.ConfigMapRef.Name)
+			mutable = append(mutable, name)
 		}
 	}
 

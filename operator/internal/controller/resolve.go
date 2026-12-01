@@ -111,10 +111,15 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 
 	if rr.profile != nil {
 		for _, asset := range rr.profile.Spec.Assets {
+			source := assetSourceName(asset)
+			if source == "" {
+				// Catalog slot: no explicit source to check.
+				continue
+			}
 			cm := &corev1.ConfigMap{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: asset.ConfigMapRef.Name}, cm); err != nil {
+			if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: source}, cm); err != nil {
 				if apierrors.IsNotFound(err) {
-					rr.failures = append(rr.failures, fmt.Sprintf("Asset source ConfigMap %q not found in %s", asset.ConfigMapRef.Name, systemNamespace))
+					rr.failures = append(rr.failures, fmt.Sprintf("Asset source ConfigMap %q not found in %s", source, systemNamespace))
 					if rr.reason == "" {
 						rr.reason = "AssetNotFound"
 					}

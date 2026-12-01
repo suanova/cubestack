@@ -74,12 +74,12 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 			Assets: []Asset{
 				{
 					Name:         "bootstrap",
-					ConfigMapRef: AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
+					ConfigMapRef: &AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
 					Mount:        &AssetMount{Path: "/opt/cubestack-bootstrap", Mode: 0755},
 				},
 				{
 					Name:         "runtime-config",
-					ConfigMapRef: AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
+					ConfigMapRef: &AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
 					EnvFrom:      ptrTo(true),
 				},
 			},
@@ -208,6 +208,26 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 			irp.Spec.ReadinessPolicy = nil
 
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+
+		It("accepts a profile with omitted engine version, pod image and asset source", func() {
+			irp := validInferenceRuntimeProfile("irp-optional-fields")
+			irp.Spec.Engine.Version = ""
+			for i := range irp.Spec.Roles {
+				irp.Spec.Roles[i].PodTemplate.Image = ""
+			}
+			irp.Spec.Assets[0].ConfigMapRef = nil
+
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+
+			got := &InferenceRuntimeProfile{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: irp.Name}, got)).To(Succeed())
+			Expect(got.Spec.Engine.Version).To(BeEmpty())
+			Expect(got.Spec.Roles[0].PodTemplate.Image).To(BeEmpty())
+			Expect(got.Spec.Assets[0].ConfigMapRef).To(BeNil())
+			Expect(got.Spec.Assets[1].ConfigMapRef).To(Equal(&AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"}))
+
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
 
@@ -367,10 +387,6 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 				"irp-invalid-missing-engine-name",
 				func(s *InferenceRuntimeProfileSpec) { s.Engine.Name = "" },
 				"spec.engine.name"),
-			Entry("missing engine.version",
-				"irp-invalid-missing-engine-version",
-				func(s *InferenceRuntimeProfileSpec) { s.Engine.Version = "" },
-				"spec.engine.version"),
 			Entry("empty modelRequirements.architectures",
 				"irp-invalid-empty-architectures",
 				func(s *InferenceRuntimeProfileSpec) { s.ModelRequirements.Architectures = []string{} },
@@ -403,10 +419,6 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 				"irp-invalid-missing-role-name",
 				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].Name = "" },
 				"spec.roles[0].name"),
-			Entry("missing podTemplate.image",
-				"irp-invalid-missing-image",
-				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].PodTemplate.Image = "" },
-				"spec.roles[0].podTemplate.image"),
 			Entry("missing endpoint.role",
 				"irp-invalid-missing-endpoint-role",
 				func(s *InferenceRuntimeProfileSpec) { s.Endpoint.Role = "" },
