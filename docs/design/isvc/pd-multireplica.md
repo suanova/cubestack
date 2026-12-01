@@ -90,7 +90,7 @@ PD 的 KV 交接按引擎版本兼容：同一服务的 prefill/decode 必须是
 | P6 | `Workload` 新增可选 `rollout: {maxSurge, maxUnavailable}`，Deployment 与 LWS 都适用；默认保持 `0 / 1`。 |
 | P7 | 发现所需的 SA + Role/RoleBinding 由 **operator 按 ISVC 管理**（opt-in：`podTemplate.kubernetesAPI.serviceDiscovery: true`），只授予 `endpointslices` 的 get/list/watch；自带 SA 用 `serviceAccountName`，两者互斥。 |
 | P8 | vLLM 多副本先沿用现有 proxy + ClusterIP；是否换成外部 gateway/router 另行评估，不在本次范围。 |
-| P9 | 版本线变更采用**停流/蓝绿**升级：先摘流量（router 缩到 0 或取消发布），两侧滚动到新线，再恢复。operator 在 Service 上注入 `ai.cubestack.io/engine-version=<构建线>`，sgl-router 用 `--pd-version-group-label ai.cubestack.io/engine-version` 作为稳态防呆；但单个 Service 在滚动期间同时包含旧/新 Pod，标签是 Service 级的，不能单独保证滚动不混线，因此不能只靠它。vLLM proxy 同样按停流/蓝绿处理。 |
+| P9 | 版本线变更由 **operator 编排停流升级**：检测到 PD 服务的目标构建线变化时，按 `drain（router 缩到 0）→ 升级 prefill/decode → restore（router 恢复）` 执行；状态存 `status.rollout`，失败保持停流并报 `PDLineChangeFailed`。operator 在 Service 上注入 `ai.cubestack.io/engine-version=<构建线>`，sgl-router 用 `--pd-version-group-label` 作为稳态防呆；单个 Service 滚动仍会混 Pod，因此不能只靠标签。 |
 
 ## 5. CRD 变更
 
@@ -206,6 +206,7 @@ type RoleService struct {
 | --- | --- |
 | `ServiceAccountNotFound` | `serviceAccountName` 非空，但该 SA 在 ISVC namespace 不存在 |
 | `InvalidRollout` | `rollout` 的模板解析后不满足 Kubernetes 约束（如两者为 0、负数、非法百分比） |
+| `PDLineChangeFailed` | 版本线变更编排的任一阶段失败，服务保持停流 |
 
 RBAC 权限缺失无法在 resolve 阶段低成本检测（需要 SubjectAccessReview）；表现为 router crashloop / 请求失败，由 `Ready=False` 与 Pod 事件暴露，文档中给出排查命令。
 
@@ -289,7 +290,23 @@ env:
 3. 角色 Service 只选 leader，EndpointSlice 自动纳入新副本的 leader Pod；router 的 EndpointSlice watch 自动发现，无需重启。
 4. GPU 容量与放置由 `gpuPerPod × replicas`、`nodeSelector`、anti-affinity 与目录的型号约束决定；容量不足表现为 Pending，不引入新 API。
 5. vLLM：现有 proxy + ClusterIP 下扩缩容即可生效；aiohttp 连接池可能让流量偏向旧副本，观察各副本 metrics，必要时重启 router 或扩展 proxy 调度。
-6. 版本线切换（两种引擎）：必须停流/蓝绿——先把服务从流量摘除（router 缩到 0 或取消发布），两侧滚动到新线，再恢复。sglang 的 `--pd-version-group-label` 只在"一个 Service 一条线"时可靠；单个 Service 的滚动会混有旧/新 Pod，而标签是 Service 级的。后续可用按版本拆分的 Service 实现无停机升级，v1 不做。
+6. 版本线切换（两种引擎）：必须停流/蓝绿——由 operator 编排，见 §7.1。sglang 的 `--pd-version-group-label` 只在"一个 Service 一条线"时可靠；单个 Service 的滚动会混有旧/新 Pod，而标签是 Service 级的。后续可用按版本拆分的 Service 实现无停机升级，v1 不做。
+
+### 7.1 版本线变更的编排（P9）
+
+目标：PD 服务在构建线变化时**从不服务跨线配对**。由 operator 编排，顺序固定：
+
+1. **检测**：resolve 出的构建 `version`（构建线）与 `status.runtime.engineVersion`（上次成功应用的线）不同，且 profile 含 prefill+decode → 进入 line-change 模式，而不是普通滚动。PD profile 建议显式写 `engine.version`，让线变化总是显式且可预测。
+2. **Drain**：router role 的期望副本临时置 0；等待 router Pod 全部退出（尊重 drain / grace）。网关 route 仍指向服务，此窗口请求返回 503，即设计约定的停流窗口。
+3. **Upgrade**：按新渲染结果更新 prefill/decode 的 workload；等待两侧全部副本 Ready 且旧 generation 退出。
+4. **Restore**：router 副本恢复为渲染值；等待 Ready；清空 `status.rollout`，更新 `status.runtime.engineVersion`。
+
+状态与失败：
+
+- `status.rollout: {phase: Draining|Upgrading|Restoring, targetLine, startedAt}` 跨 reconcile 持久化，controller 重启后从当前 phase 继续。
+- 任一阶段失败：保持 drain（服务不可用）并置 `Ready=False, reason=PDLineChangeFailed`；用户回滚 profileRef 后，同一序列反向执行（两侧回到旧线后恢复 router）。
+- 非 PD 服务、或同一条线内的镜像 / entrypoint 变化：仍走普通滚动，不进入该序列。
+- vLLM 同样适用：proxy 也是 router role，drain / restore 相同；区别只是不依赖版本分组标签。
 
 ## 8. 失败模式
 
@@ -307,7 +324,7 @@ env:
 1. 2P3D e2e：同一 profile，ISVC 只改 overrides，router 自动发现 2 个 prefill + 3 个 decode，KV 交接无错误。
 2. bucket 分层：short/long 两档按 `worker_services` 路由到对应池。
 3. router 滚动：`maxUnavailable: 0` + `--kv-bootstrap-seed-required` + `/readyz` 探针下，新副本在 bootstrap 成功或达到 seed 等待上限后 Ready；`--shutdown-drain-secs` + `terminationGracePeriodSeconds` 覆盖在途请求，滚动期间连接不被切断。
-4. 版本线切换：两种引擎都按 §7 停流/蓝绿执行；停流窗口内不产生跨线配对。
+4. 版本线切换：operator 按 §7.1 执行 drain → upgrade → restore；停流窗口内不产生跨线配对；任一阶段失败保持停流并报 `PDLineChangeFailed`。
 5. SA/RBAC 缺失时，`ServiceAccountNotFound` 或 Pod 日志能直接定位。
 6. 扩缩容不需要重建 profile/ISVC（只改 overrides）。
 7. vLLM 2P3D：现有 proxy + ClusterIP 下请求正确（KV 拉取成功），并记录负载分布。
