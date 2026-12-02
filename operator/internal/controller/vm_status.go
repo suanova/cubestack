@@ -48,7 +48,20 @@ const (
 	vmDiskCloningMessage = "Cloning the system disk"
 	// secretKind names the Secret kind in name-conflict probes.
 	secretKind = "Secret"
+	// The AssetsReady reasons for the credentials the spec references. Each is
+	// self-healing: creating or correcting the Secret is what clears it.
+	reasonAuthorizedKeysMissing = "AuthorizedKeysMissing"
+	reasonPasswordSecretMissing = "PasswordSecretMissing"
+	reasonPasswordInvalid       = "PasswordInvalid"
 )
+
+// vmAssetBlocker is an asset the spec references that a pass could not use. Its
+// reason and message are the AssetsReady condition's, and the phase's while the
+// environment is meant to be running.
+type vmAssetBlocker struct {
+	reason  string
+	message string
+}
 
 // vmRuntimeState is everything the phase derivation needs to know about the
 // objects below the environment, gathered in one pass.
@@ -63,9 +76,9 @@ type vmRuntimeState struct {
 	// "wait for an install" and the "nothing will change by waiting" cases.
 	platformPending bool
 	platformFatal   bool
-	// assetsBlocked is set when a Secret the spec references is missing; the
-	// environment waits for it to be created.
-	assetsBlocked bool
+	// assetsBlocked is the Secret the spec references but the pass could not
+	// use; the environment waits for the user to create or correct it.
+	assetsBlocked *vmAssetBlocker
 	// guestAgentExpected is the image's own declaration; it decides whether
 	// GuestReady can rely on the agent's connection.
 	guestAgentExpected bool
@@ -99,8 +112,8 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 	if st.storagePhase != diskPhaseReady {
 		return aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared"
 	}
-	if st.assetsBlocked {
-		return aiv1alpha1.VMPhasePending, "AuthorizedKeysMissing", "The SSH keys the environment references are not available"
+	if st.assetsBlocked != nil {
+		return aiv1alpha1.VMPhasePending, st.assetsBlocked.reason, st.assetsBlocked.message
 	}
 
 	if st.vmi == nil {

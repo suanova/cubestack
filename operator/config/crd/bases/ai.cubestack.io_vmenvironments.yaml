@@ -387,7 +387,9 @@ spec:
                       means off: a reachable sshd with password auth is a brute-force target.
 
                       Public-key authentication is unaffected: with both configured, either
-                      method logs in.
+                      method logs in. The setting is fixed at creation: the guest applies it
+                      when it first boots, so turning it on or off afterwards is refused
+                      rather than silently ignored.
                     properties:
                       passwordSecret:
                         description: |-
@@ -467,6 +469,16 @@ spec:
               rule: '!has(self.network) || !has(self.network.underlay) || has(self.network.underlay.pool)'
             - message: passwordAuth requires ssh.enabled
               rule: '!has(self.ssh) || !has(self.ssh.passwordAuth) || self.ssh.enabled'
+            - message: spec.ssh.passwordAuth is fixed at creation
+              rule: (has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh)
+                && has(oldSelf.ssh.passwordAuth))
+            - message: spec.ssh.passwordAuth is fixed at creation
+              rule: '!has(self.ssh) || !has(self.ssh.passwordAuth) || !has(oldSelf.ssh)
+                || !has(oldSelf.ssh.passwordAuth) || (!has(self.ssh.passwordAuth.passwordSecret)
+                && !has(oldSelf.ssh.passwordAuth.passwordSecret)) || (has(self.ssh.passwordAuth.passwordSecret)
+                && has(oldSelf.ssh.passwordAuth.passwordSecret) && self.ssh.passwordAuth.passwordSecret.name
+                == oldSelf.ssh.passwordAuth.passwordSecret.name && self.ssh.passwordAuth.passwordSecret.key
+                == oldSelf.ssh.passwordAuth.passwordSecret.key)'
           status:
             description: status defines the observed state of VMEnvironment
             properties:

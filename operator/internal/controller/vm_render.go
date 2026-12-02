@@ -60,6 +60,26 @@ const (
 	// mints when the user brings no keys of their own.
 	vmSSHClientKeySuffix = "-ssh-client-key"
 
+	// vmSSHPasswordSuffix names the Secret holding the login password the
+	// platform mints when password auth is on and the spec names no Secret.
+	vmSSHPasswordSuffix = "-ssh-password"
+
+	// vmSSHPasswordKey is the data key the minted password Secret holds the
+	// password under.
+	vmSSHPasswordKey = "password"
+
+	// vmSSHDropInPath is the sshd drop-in the controller always writes. It sorts
+	// first in sshd_config.d, so the image's own drop-ins — cloud-init's
+	// 50-cloud-init.conf in particular — cannot override the password decision.
+	vmSSHDropInPath = "/etc/ssh/sshd_config.d/00-cubestack.conf"
+
+	// maxVMSSHPasswordBytes is the password ceiling: a longer secret is refused
+	// rather than hashed.
+	maxVMSSHPasswordBytes = 128
+
+	// vmMintedPasswordLength is the length of the password the platform mints.
+	vmMintedPasswordLength = 24
+
 	// vmSSHServiceSuffix names the Service in front of the guest's sshd. The
 	// environment's own name belongs to the VirtualMachine, and the container
 	// form uses that same name for its Service, so the VM Service takes one.
@@ -214,6 +234,10 @@ func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
 	return env.Name + vmSSHClientKeySuffix
 }
 
+func vmSSHPasswordSecretName(env *aiv1alpha1.VMEnvironment) string {
+	return env.Name + vmSSHPasswordSuffix
+}
+
 // vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's
 // sshd. The environment's own name is a DNS subdomain: it may start with a
 // digit, carry dots, or run well past the 63 characters a Service name allows.
@@ -287,10 +311,11 @@ func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageCl
 }
 
 // newCloudInitSecret renders the Secret KubeVirt mounts as cloud-init's
-// userdata and networkdata. userdata creates the login account and installs its
-// keys; netplan configuration goes in networkdata, because userdata's network
-// section only ever yields DHCP without DNS (design §7.6).
-func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, dnsServers, ntpServers []string) *corev1.Secret {
+// userdata and networkdata. userdata creates the login account, installs its
+// keys and, when passwordHash is set, its password; netplan configuration goes
+// in networkdata, because userdata's network section only ever yields DHCP
+// without DNS (design §7.6).
+func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers []string) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      vmCloudInitSecretName(env),
@@ -299,7 +324,7 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
-			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, ntpServers)),
+			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers)),
 			vmCloudInitNetworkDataKey: []byte(vmNetworkData(dnsServers)),
 		},
 	}
@@ -308,7 +333,12 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 // vmUserData renders cloud-config for the guest's first boot. It is applied
 // once: cloud-init's instance-id comes from the VM's firmware UUID, so a stop
 // or restart does not re-run it — only a recreated system disk does.
-func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys, ntpServers []string) string {
+//
+// Password auth is driven by two separate entries because the image decides
+// both independently: ssh_pwauth and chpasswd set the account up, while the
+// sshd drop-in decides whether sshd accepts it. The drop-in is written in both
+// states so the choice is the platform's, never the image's.
+func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, ntpServers []string) string {
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
 	fmt.Fprintf(&b, "hostname: %s\n", env.Name)
@@ -319,8 +349,7 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys, ntpServers []stri
 	b.WriteString("    groups: [sudo]\n")
 	b.WriteString("    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n")
 	// The guest's sshd runs either way; this line decides whether an account
-	// exists to log into. PermitRootLogin is left at the image's default (no),
-	// and password authentication stays off until the password feature lands.
+	// exists to log into.
 	if len(authorizedKeys) > 0 {
 		b.WriteString("    ssh_authorized_keys:\n")
 		// Each key is a YAML string. A key's trailing comment can read as a
@@ -331,8 +360,34 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys, ntpServers []stri
 			b.WriteString("      " + line + "\n")
 		}
 	}
-	b.WriteString("ssh_pwauth: false\n")
+	if passwordHash != "" {
+		b.WriteString("chpasswd:\n")
+		// cloud-init defaults expire to true, and since 22.3 that expires
+		// hashed passwords too: without this the first login would demand a
+		// change, which a noninteractive login cannot do.
+		b.WriteString("  expire: false\n")
+		b.WriteString("  users:\n")
+		fmt.Fprintf(&b, "    - name: %s\n", vmGuestUser)
+		// The value is already a SHA-512 crypt hash: `type: hash` is what keeps
+		// cloud-init from hashing it a second time.
+		fmt.Fprintf(&b, "      password: '%s'\n", passwordHash)
+		b.WriteString("      type: hash\n")
+		b.WriteString("ssh_pwauth: true\n")
+	} else {
+		b.WriteString("ssh_pwauth: false\n")
+	}
 	b.WriteString("disable_root: true\n")
+	b.WriteString("write_files:\n")
+	fmt.Fprintf(&b, "  - path: %s\n", vmSSHDropInPath)
+	b.WriteString("    owner: root:root\n")
+	b.WriteString("    permissions: '0644'\n")
+	b.WriteString("    content: |\n")
+	if passwordHash != "" {
+		b.WriteString("      PasswordAuthentication yes\n")
+	} else {
+		b.WriteString("      PasswordAuthentication no\n")
+	}
+	b.WriteString("      PermitRootLogin no\n")
 	if len(ntpServers) > 0 {
 		b.WriteString("ntp:\n")
 		b.WriteString("  enabled: true\n")

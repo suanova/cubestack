@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GehirnInc/crypt/sha512_crypt"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -104,6 +105,17 @@ const (
 	dvPhaseSucceeded = "Succeeded"
 	// testLoopMemory is the guest memory the minimal-loop specs ask for.
 	testLoopMemory = "2Gi"
+
+	// testVMSSHKey is an authorized key the render specs install; its content
+	// is irrelevant beyond appearing in the rendered user data.
+	testVMSSHKey = "ssh-ed25519 AAAA test"
+	// testVMPasswordSecretName is the user-supplied Secret the password specs
+	// create and reference.
+	testVMPasswordSecretName = "team-password"
+
+	// creationLockMessage is the CRD's refusal text for a field fixed at
+	// creation.
+	creationLockMessage = "fixed at creation"
 )
 
 // testVMStopGrace bounds a stop in the suite. It is short enough that the
@@ -219,7 +231,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		secret := newCloudInitSecret(env, []string{
 			"ssh-ed25519 AAAA team: laptop",
 			"ssh-ed25519 BBBB",
-		}, []string{testVMDNSServer}, []string{testVMNTPServer})
+		}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		// A key's comment that reads as a mapping has to stay a string, or
@@ -236,13 +248,13 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
-		secret := newCloudInitSecret(env, []string{"ssh-ed25519 AAAA test"}, []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
 
 		Expect(userData).To(ContainSubstring("#cloud-config"))
 		Expect(userData).To(ContainSubstring("name: " + vmGuestUser))
-		Expect(userData).To(ContainSubstring("ssh-ed25519 AAAA test"))
+		Expect(userData).To(ContainSubstring(testVMSSHKey))
 		Expect(userData).To(ContainSubstring("ssh_pwauth: false"))
 		Expect(userData).To(ContainSubstring("disable_root: true"))
 		Expect(userData).To(ContainSubstring(testVMNTPServer))
@@ -254,6 +266,70 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(networkData).To(ContainSubstring("driver: virtio_net"))
 		Expect(networkData).To(ContainSubstring("dhcp4: true"))
 		Expect(networkData).To(ContainSubstring(testVMDNSServer))
+	})
+
+	It("writes the sshd drop-in with password authentication off by default", func() {
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		userData := string(secret.Data[vmCloudInitUserDataKey])
+
+		Expect(userData).To(ContainSubstring("ssh_pwauth: false\n"))
+		Expect(userData).NotTo(ContainSubstring("chpasswd:"))
+		// The drop-in is written in this state too: leaving it out would hand
+		// the password decision to the image's own 50-cloud-init.conf.
+		Expect(userData).To(ContainSubstring("  - path: " + vmSSHDropInPath + "\n"))
+		Expect(userData).To(ContainSubstring("      PasswordAuthentication no\n"))
+		Expect(userData).To(ContainSubstring("      PermitRootLogin no\n"))
+	})
+
+	It("carries only the password hash and enables password authentication", func() {
+		const plaintext = "correct horse battery staple"
+		hash, err := vmPasswordHash(env, []byte(plaintext))
+		Expect(err).NotTo(HaveOccurred())
+
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer})
+		userData := string(secret.Data[vmCloudInitUserDataKey])
+
+		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
+		Expect(userData).To(ContainSubstring("chpasswd:\n  expire: false\n  users:\n    - name: " + vmGuestUser + "\n"))
+		Expect(userData).To(ContainSubstring("      password: '" + hash + "'\n"))
+		// `type: hash` is what keeps cloud-init from hashing the value again.
+		Expect(userData).To(ContainSubstring("      type: hash\n"))
+		Expect(userData).To(ContainSubstring("      PasswordAuthentication yes\n"))
+		Expect(userData).To(ContainSubstring("      PermitRootLogin no\n"))
+		Expect(userData).NotTo(ContainSubstring(plaintext))
+
+		// The shape matters as much as the text: cloud-init only skips the
+		// second hash when the entry is typed as one, and only skips expiring
+		// the password when expire says so.
+		var parsed struct {
+			SSHPwauth bool `json:"ssh_pwauth"`
+			Chpasswd  struct {
+				Expire *bool            `json:"expire"`
+				Users  []map[string]any `json:"users"`
+			} `json:"chpasswd"`
+			WriteFiles []map[string]any `json:"write_files"`
+		}
+		Expect(yaml.Unmarshal([]byte(userData), &parsed)).To(Succeed())
+		Expect(parsed.SSHPwauth).To(BeTrue())
+		Expect(parsed.Chpasswd.Expire).To(HaveValue(BeFalse()))
+		Expect(parsed.Chpasswd.Users).To(HaveLen(1))
+		Expect(parsed.Chpasswd.Users[0]).To(HaveKeyWithValue("name", vmGuestUser))
+		Expect(parsed.Chpasswd.Users[0]).To(HaveKeyWithValue("password", hash))
+		Expect(parsed.Chpasswd.Users[0]).To(HaveKeyWithValue("type", "hash"))
+		Expect(parsed.WriteFiles).To(HaveLen(1))
+		Expect(parsed.WriteFiles[0]).To(HaveKeyWithValue("path", vmSSHDropInPath))
+		Expect(parsed.WriteFiles[0]["content"]).To(ContainSubstring("PasswordAuthentication yes"))
+	})
+
+	It("hashes the password once, under a salt that is stable across passes", func() {
+		first, err := vmPasswordHash(env, []byte("hunter2"))
+		Expect(err).NotTo(HaveOccurred())
+		second, err := vmPasswordHash(env, []byte("hunter2"))
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(second).To(Equal(first), "a random salt would rewrite the cloud-init Secret every pass")
+		Expect(first).To(HavePrefix("$6$"))
+		Expect(sha512_crypt.New().Verify(first, []byte("hunter2"))).To(Succeed())
 	})
 
 	It("renders the SSH Service on the guest's sshd port", func() {
@@ -329,6 +405,260 @@ var _ = Describe("VMEnvironment rendering", func() {
 		extra := rendered.DeepCopy()
 		Expect(unstructured.SetNestedField(extra.Object, "bogus", "spec", "notAField")).To(Succeed())
 		Expect(apiservervalidation.ValidateCustomResource(nil, extra.Object, validator)).To(BeEmpty())
+	})
+})
+
+var _ = Describe("VMEnvironment SSH password", func() {
+	resolve := func(env *aiv1alpha1.VMEnvironment) (string, *aiv1alpha1.VMEnvironment, *vmAssetBlocker, error) {
+		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		desired := env.DeepCopy()
+		hash, blocked, err := r.reconcileSSHPassword(ctx, env, desired)
+		return hash, desired, blocked, err
+	}
+
+	It("reports PasswordSecretMissing until the Secret the spec names exists", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-pw-missing"
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{
+			PasswordSecret: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testVMPasswordSecretName},
+				Key:                  vmSSHPasswordKey,
+			},
+		}}
+
+		_, desired, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.reason).To(Equal("PasswordSecretMissing"))
+		Expect(blocked.message).To(ContainSubstring(testVMPasswordSecretName))
+		Expect(desired.Status.SSHPasswordSecret).To(BeNil())
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: testVMPasswordSecretName, Namespace: testNamespace},
+			Data:       map[string][]byte{vmSSHPasswordKey: []byte("s3cret")},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, secret))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, secret)
+		})
+
+		hash, _, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).To(BeNil())
+		Expect(hash).To(HavePrefix("$6$"))
+	})
+
+	It("mints a 24-character password once and records only its reference", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-pw-minted"
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		name := env.Name + vmSSHPasswordSuffix
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+		})
+
+		hash, desired, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).To(BeNil())
+		Expect(desired.Status.SSHPasswordSecret).To(Equal(&corev1.SecretReference{Name: name, Namespace: testNamespace}))
+
+		var secret corev1.Secret
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, &secret)).To(Succeed())
+		password := secret.Data[vmSSHPasswordKey]
+		Expect(password).To(HaveLen(vmMintedPasswordLength))
+		Expect(sha512_crypt.New().Verify(hash, password)).To(Succeed())
+
+		statusJSON, err := json.Marshal(desired.Status)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(statusJSON)).NotTo(ContainSubstring(string(password)))
+
+		// A second pass hashes the stored password, not a fresh one.
+		again, _, _, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(again).To(Equal(hash))
+	})
+
+	It("reports PasswordSecretMissing when the minted Secret loses its entry", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-pw-minted-gone"
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		name := env.Name + vmSSHPasswordSuffix
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+		})
+
+		_, _, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).To(BeNil())
+
+		// An emptied entry is not a password the platform can hash; it is the
+		// entry going away, which the user fixes by restoring it.
+		var secret corev1.Secret
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, &secret)).To(Succeed())
+		secret.Data = nil
+		Expect(k8sClient.Update(ctx, &secret)).To(Succeed())
+
+		_, desired, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.reason).To(Equal("PasswordSecretMissing"))
+		Expect(desired.Status.SSHPasswordSecret).NotTo(BeNil())
+	})
+
+	DescribeTable("refuses a password that is empty or over the ceiling",
+		func(password string) {
+			env := vmTestEnvironment()
+			env.Name = vmTestEnvName + "-pw-invalid"
+			env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{
+				PasswordSecret: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "invalid-password"},
+					Key:                  vmSSHPasswordKey,
+				},
+			}}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-password", Namespace: testNamespace},
+				Data:       map[string][]byte{vmSSHPasswordKey: []byte(password)},
+			}
+			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, secret))).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, secret)
+			})
+
+			_, _, blocked, err := resolve(env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(blocked).NotTo(BeNil())
+			Expect(blocked.reason).To(Equal("PasswordInvalid"))
+			Expect(blocked.message).To(ContainSubstring("128"))
+		},
+		Entry("empty", ""),
+		Entry("one byte over the ceiling", strings.Repeat("a", maxVMSSHPasswordBytes+1)),
+	)
+
+	It("refuses a minted-password name another workload controls", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-pw-conflict"
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		name := env.Name + vmSSHPasswordSuffix
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: testNamespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "Secret", Name: "someone-else", UID: types.UID("someone-else"),
+			}},
+		}}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, secret))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, secret)
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(conflict.name).To(Equal(name))
+	})
+
+	It("passes PasswordSecretMissing and PasswordInvalid through AssetsReady and heals", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-pw"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				SSH: &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{
+					PasswordSecret: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testVMPasswordSecretName},
+						Key:                  vmSSHPasswordKey,
+					},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: testVMPasswordSecretName, Namespace: testNamespace}})
+		})
+		markVMLoopDiskReady(name)
+
+		expectAssetsReason := func(reason string) {
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.VMEnvironment{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+				condition := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAssetsReady)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(condition.Reason).To(Equal(reason))
+				g.Expect(got.Status.Phase).NotTo(BeNil())
+				g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhasePending))
+				g.Expect(got.Status.Endpoints).To(BeEmpty())
+			}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		}
+		expectAssetsReason("PasswordSecretMissing")
+
+		const plaintext = "team-password-value"
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: testVMPasswordSecretName, Namespace: testNamespace},
+			Data:       map[string][]byte{vmSSHPasswordKey: {}},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		expectAssetsReason("PasswordInvalid")
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+			secret.Data[vmSSHPasswordKey] = []byte(plaintext)
+			g.Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionAssetsReady)).To(BeTrue())
+			g.Expect(got.Status.SSHPasswordSecret).To(BeNil())
+
+			var rendered corev1.Secret
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name + vmCloudInitSuffix}, &rendered)).To(Succeed())
+			userData := string(rendered.Data[vmCloudInitUserDataKey])
+			g.Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
+			g.Expect(userData).To(ContainSubstring("      type: hash\n"))
+			g.Expect(userData).NotTo(ContainSubstring(plaintext))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("mints a password the status points at without putting the plaintext in the CR", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-pw-minted-loop"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				SSH:        &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+
+		secretName := name + vmSSHPasswordSuffix
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.SSHPasswordSecret).NotTo(BeNil())
+			g.Expect(got.Status.SSHPasswordSecret.Name).To(Equal(secretName))
+
+			var secret corev1.Secret
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: secretName}, &secret)).To(Succeed())
+			g.Expect(secret.Data[vmSSHPasswordKey]).To(HaveLen(vmMintedPasswordLength))
+
+			stored, err := json.Marshal(got)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(string(stored)).NotTo(ContainSubstring(string(secret.Data[vmSSHPasswordKey])))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 })
 
@@ -661,23 +991,86 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: "data-disk"}}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
-		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
 		findings := vmSpecFindings(env, image, nil)
-		Expect(findings).To(HaveLen(6))
+		Expect(findings).To(HaveLen(5))
 		for _, finding := range findings {
 			Expect(finding.reason).To(Equal("NotSupported"))
 		}
+	})
+
+	It("accepts password authentication now that it is implemented", func() {
+		env := vmTestEnvironment()
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		Expect(vmSpecFindings(env, image, nil)).To(BeEmpty())
 	})
 })
 
 var _ = Describe("VMEnvironment retain is fixed at creation", func() {
 	It("refuses to flip retain once the environment exists", func() {
 		env := createVMLoopEnvironment(vmLoopEnvName+"-retain-fixed", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-retain-fixed")
+		})
 
 		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"systemDisk":{"retain":true}}}`))
 		err := k8sClient.Patch(ctx, env, patch)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
-		Expect(err.Error()).To(ContainSubstring("fixed at creation"))
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+})
+
+var _ = Describe("VMEnvironment password authentication is fixed at creation", func() {
+	createdEnv := func(name string, passwordAuth *aiv1alpha1.VMSSHPasswordAuth) *aiv1alpha1.VMEnvironment {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				SSH:        &aiv1alpha1.VMSSHSpec{PasswordAuth: passwordAuth},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		return env
+	}
+
+	It("refuses to enable it once the environment exists", func() {
+		env := createVMLoopEnvironment(vmLoopEnvName+"-password-added", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-password-added")
+		})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"ssh":{"passwordAuth":{}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to disable it once the environment exists", func() {
+		env := createdEnv(vmLoopEnvName+"-password-removed", &aiv1alpha1.VMSSHPasswordAuth{})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"ssh":{"passwordAuth":null}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to repoint the password Secret", func() {
+		env := createdEnv(vmLoopEnvName+"-password-repointed", &aiv1alpha1.VMSSHPasswordAuth{
+			PasswordSecret: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testVMPasswordSecretName},
+				Key:                  vmSSHPasswordKey,
+			},
+		})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"ssh":{"passwordAuth":{"passwordSecret":{"name":"another-secret","key":"password"}}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
 	})
 })
 

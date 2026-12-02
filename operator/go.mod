@@ -3,6 +3,7 @@ module github.com/suanova/cubestack
 go 1.27.1
 
 require (
+	github.com/GehirnInc/crypt v0.0.0-20230320061759-8cc1b52080c5
 	github.com/envoyproxy/ai-gateway v1.2.0
 	github.com/envoyproxy/gateway v1.9.2
 	github.com/go-logr/logr v1.4.4

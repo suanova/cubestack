@@ -34,6 +34,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.pvcName) || d.type == 'shared')",message="pvcName is only allowed for type=shared"
 // +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.network.underlay) || has(self.network.underlay.pool)",message="spec.network.underlay.pool is required when underlay is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || self.ssh.enabled",message="passwordAuth requires ssh.enabled"
+// +kubebuilder:validation:XValidation:rule="(has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh) && has(oldSelf.ssh.passwordAuth))",message="spec.ssh.passwordAuth is fixed at creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || !has(oldSelf.ssh) || !has(oldSelf.ssh.passwordAuth) || (!has(self.ssh.passwordAuth.passwordSecret) && !has(oldSelf.ssh.passwordAuth.passwordSecret)) || (has(self.ssh.passwordAuth.passwordSecret) && has(oldSelf.ssh.passwordAuth.passwordSecret) && self.ssh.passwordAuth.passwordSecret.name == oldSelf.ssh.passwordAuth.passwordSecret.name && self.ssh.passwordAuth.passwordSecret.key == oldSelf.ssh.passwordAuth.passwordSecret.key)",message="spec.ssh.passwordAuth is fixed at creation"
 type VMEnvironmentSpec struct {
 	// Image is the name of a VMImage in the platform catalogue. Only
 	// catalogued images are accepted: this is not a container image reference,
@@ -222,7 +224,9 @@ type VMSSHSpec struct {
 	// means off: a reachable sshd with password auth is a brute-force target.
 	//
 	// Public-key authentication is unaffected: with both configured, either
-	// method logs in.
+	// method logs in. The setting is fixed at creation: the guest applies it
+	// when it first boots, so turning it on or off afterwards is refused
+	// rather than silently ignored.
 	// +optional
 	PasswordAuth *VMSSHPasswordAuth `json:"passwordAuth,omitempty"`
 }
