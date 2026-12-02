@@ -34,7 +34,9 @@ spec:
   - expression: "!has(object.spec.env) || object.spec.env.all(e, e.roles.all(r, object.spec.env.exists_one(f, f.name == e.name && f.roles.exists(rr, rr == r))))"
     message: "spec.env must not repeat a variable name for the same role"
     reason: Invalid
-  - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.size() > 0 && object.spec.gpuTypes[k].size() > 0 && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
+  # Keys and values must contain a non-whitespace character: size() alone would
+  # admit a value like "   " that can never match a catalog entry.
+  - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.matches('.*[^[:space:]].*') && object.spec.gpuTypes[k].matches('.*[^[:space:]].*') && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
     message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
     reason: Invalid
 ---

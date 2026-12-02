@@ -81,8 +81,13 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	}
 
 	catalog := &gpuCatalog{}
-	if err := yaml.Unmarshal([]byte(raw), catalog); err != nil {
+	// Strict: a misspelled top-level key (e.g. `build:` for `builds:`) must
+	// fail loudly instead of unmarshalling into an empty catalog.
+	if err := yaml.UnmarshalStrict([]byte(raw), catalog); err != nil {
 		return nil, fmt.Errorf("parsing GPU catalog: %w", err)
+	}
+	if len(catalog.Builds) == 0 && len(catalog.GPUTypes) == 0 {
+		return nil, fmt.Errorf("GPU catalog defines neither builds nor gpuTypes")
 	}
 
 	seenPatterns := make(map[string]int, len(catalog.GPUTypes))

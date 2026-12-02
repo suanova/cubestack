@@ -220,5 +220,24 @@ var _ = Describe("InferenceService L1 admission", func() {
 				Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
 			}
 		})
+
+		It("rejects whitespace-only role names and product types", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			blankKey := validInferenceService("gpu-types-blank-key")
+			blankKey.Spec.GpuTypes = map[string]string{"  ": testModelMXC500}
+			err := k8sClient.Create(ctx, blankKey)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
+
+			blankValue := validInferenceService("gpu-types-blank-value")
+			blankValue.Spec.GpuTypes = map[string]string{testPrefillRole: "   "}
+			err = k8sClient.Create(ctx, blankValue)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
+		})
 	})
 })
