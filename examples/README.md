@@ -313,6 +313,15 @@ In the console, **Inference Services → Deploy Model**:
   to the gateway's shared route, and `/v1/messages` also makes the model appear twice
   in `/v1/models`.
 
+The console does not send `spec.gpuTypes` yet. Both example profiles run a GPU role
+named `vllm`, so set the map before waiting for readiness; until it is set the service
+reports `Resolved=False` with reason `GPUTypeMismatch`:
+
+```bash
+kubectl -n <namespace> patch inferenceservice <name> --type merge \
+  -p '{"spec":{"gpuTypes":{"vllm":"MXC550"}}}'
+```
+
 `Ready` covers the workload, not the catalog. Publication is a separate condition,
 `RouteReady`: it stays `False` while the shared route has not accepted the backend
 (`GatewayNotAccepted`), when another service on the same route already holds the

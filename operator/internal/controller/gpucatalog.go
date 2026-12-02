@@ -71,9 +71,9 @@ type gpuCatalogEngine struct {
 }
 
 // parseGPUCatalog parses the catalog ConfigMap data. Structural problems
-// (missing catalog.yaml, YAML error, empty pattern, unknown vendor, default
-// not in versions, empty entrypoint slot or ConfigMap name) are returned as
-// errors and surface as CatalogInvalid.
+// (missing catalog.yaml, YAML error, empty, malformed or duplicate pattern,
+// unknown vendor, default not in versions, empty entrypoint slot or ConfigMap
+// name) are returned as errors and surface as CatalogInvalid.
 func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	raw, ok := data[gpuCatalogKey]
 	if !ok {
@@ -85,10 +85,20 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 		return nil, fmt.Errorf("parsing GPU catalog: %w", err)
 	}
 
+	seenPatterns := make(map[string]int, len(catalog.GPUTypes))
 	for i, gpuType := range catalog.GPUTypes {
 		if gpuType.Pattern == "" {
 			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] has an empty pattern", i)
 		}
+		if _, err := path.Match(gpuType.Pattern, ""); err != nil {
+			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] pattern %q is not a valid glob: %v", i, gpuType.Pattern, err)
+		}
+		if prev, ok := seenPatterns[gpuType.Pattern]; ok {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] and gpuTypes[%d] share the pattern %q; patterns must be unique",
+				prev, i, gpuType.Pattern)
+		}
+		seenPatterns[gpuType.Pattern] = i
 		switch gpuType.Vendor {
 		case aiv1alpha1.AcceleratorVendorMetax, aiv1alpha1.AcceleratorVendorNvidia:
 		default:

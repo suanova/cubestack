@@ -342,6 +342,18 @@ gpuTypes:
       versions:
         "0.5.14": sglang-0.5.14
 `}, `default "0.5.9"`),
+		Entry("a duplicate pattern", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC550"
+  vendor: metax
+- pattern: "MXC550"
+  vendor: nvidia
+`}, `share the pattern "MXC550"`),
+		Entry("a malformed glob", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC[5"
+  vendor: metax
+`}, "not a valid glob"),
 		Entry("a build without an image", map[string]string{gpuCatalogKey: `
 builds:
   sglang-0.5.14:
