@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -43,6 +44,10 @@ const (
 	// vmiPhaseRunning is the phase KubeVirt reports for a guest that is up. It
 	// is KubeVirt's token, not this operator's.
 	vmiPhaseRunning = "Running"
+	// The VMI status's phase-transition list and the field that stamps one
+	// entry. KubeVirt records no separate start time on a VMI.
+	vmiPhaseTransitionsField         = "phaseTransitionTimestamps"
+	vmiPhaseTransitionTimestampField = "phaseTransitionTimestamp"
 	// vmDiskCloningMessage is what status.systemDisk says while the clone is
 	// importing.
 	vmDiskCloningMessage = "Cloning the system disk"
@@ -53,6 +58,32 @@ const (
 	reasonAuthorizedKeysMissing = "AuthorizedKeysMissing"
 	reasonPasswordSecretMissing = "PasswordSecretMissing"
 	reasonPasswordInvalid       = "PasswordInvalid"
+	// The GuestReady reasons other than a boot timeout. SshdNotRunning is
+	// observed on the guest's SSH channel; both keep the phase at Running.
+	reasonWaitingForAgent = "WaitingForAgent"
+	reasonSshdNotRunning  = "SshdNotRunning"
+	// reasonGuestBootTimeout turns the phase Failed: a guest whose agent never
+	// connects will not heal by waiting.
+	reasonGuestBootTimeout = "GuestBootTimeout"
+	// reasonImportFailed is the phase's reason when the system disk could not be
+	// populated; the importer's own message is carried alongside it.
+	reasonImportFailed = "ImportFailed"
+	// The event reasons §12.1 names for the transitions this story owns.
+	reasonImported     = "Imported"
+	reasonGuestReady   = "GuestReady"
+	reasonRestarted    = "Restarted"
+	reasonForceStopped = "ForceStopped"
+	// The virt-launcher fault reasons. They are checked before the VMI's own
+	// phase, so a broken launcher is reported as such instead of as a generic
+	// Scheduling.
+	reasonVMCrashLoop              = "VMCrashLoop"
+	reasonLauncherImageUnavailable = "LauncherImageUnavailable"
+	// The labels KubeVirt puts on the pod that runs a guest.
+	virtLauncherLabel      = "kubevirt.io"
+	virtLauncherLabelValue = "virt-launcher"
+	// KubeVirt's own virt-launcher container states, read as classification
+	// input and never copied into a reason verbatim.
+	launcherCrashLoopBackOff = "CrashLoopBackOff"
 )
 
 // vmAssetBlocker is an asset the spec references that a pass could not use. Its
@@ -63,11 +94,36 @@ type vmAssetBlocker struct {
 	message string
 }
 
+// vmLauncherFault is a fault of the virt-launcher pod, the container that runs
+// the guest. It is reported before the VMI's own phase because a launcher that
+// cannot start explains why there is nothing to schedule.
+type vmLauncherFault struct {
+	// reason is VMCrashLoop (Failed) or LauncherImageUnavailable (Pending).
+	reason  string
+	pending bool
+	message string
+}
+
+// vmSSHProbeState is the observed state of the guest's SSH channel. The zero
+// value means the channel was not probed this pass — it is disabled, or there
+// is no running VMI to ask.
+type vmSSHProbeState struct {
+	probed    bool
+	reachable bool
+	message   string
+}
+
 // vmRuntimeState is everything the phase derivation needs to know about the
 // objects below the environment, gathered in one pass.
 type vmRuntimeState struct {
 	// vmi is the running instance, nil when KubeVirt has none.
 	vmi *unstructured.Unstructured
+	// launcher is a fault of the instance's virt-launcher pod, nil when it has
+	// none worth reporting.
+	launcher *vmLauncherFault
+	// ssh is the state of the guest's SSH channel, probed once the instance is
+	// running.
+	ssh vmSSHProbeState
 	// storagePhase is Importing, Ready or Failed, and storageMessage carries
 	// the importer's own detail on a failure.
 	storagePhase   string
@@ -107,13 +163,20 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 		if message == "" {
 			message = "the system disk could not be populated"
 		}
-		return aiv1alpha1.VMPhaseFailed, "ImportFailed", message
+		return aiv1alpha1.VMPhaseFailed, reasonImportFailed, message
 	}
 	if st.storagePhase != diskPhaseReady {
 		return aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared"
 	}
 	if st.assetsBlocked != nil {
 		return aiv1alpha1.VMPhasePending, st.assetsBlocked.reason, st.assetsBlocked.message
+	}
+	if st.launcher != nil {
+		phase := aiv1alpha1.VMPhaseFailed
+		if st.launcher.pending {
+			phase = aiv1alpha1.VMPhasePending
+		}
+		return phase, st.launcher.reason, st.launcher.message
 	}
 
 	if st.vmi == nil {
@@ -125,7 +188,7 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 	switch vmiPhase(st.vmi) {
 	case vmiPhaseRunning:
 		if st.guestAgentExpected && !vmiConditionTrue(st.vmi, "AgentConnected") && vmBootTimedOut(st.vmi, st.now, st.bootTimeout) {
-			return aiv1alpha1.VMPhaseFailed, "GuestBootTimeout",
+			return aiv1alpha1.VMPhaseFailed, reasonGuestBootTimeout,
 				fmt.Sprintf("The guest agent did not connect within %s", st.bootTimeout)
 		}
 		return aiv1alpha1.VMPhaseRunning, reasonRunning, "The guest is running"
@@ -205,6 +268,117 @@ func setVMReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, phase aiv1alpha
 	setVMCondition(&status.Conditions, aiv1alpha1.ConditionReady, true, reasonReady, "The environment is ready")
 }
 
+// setGuestReadyCondition reports whether the guest finished booting. With a
+// guest agent, its connection is the signal; without one, the VMI's own Ready
+// condition is all there is to go on. An enabled SSH channel must also accept
+// connections: a guest whose sshd never started is not ready even though the
+// agent says the machine booted.
+func setGuestReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured, agentExpected bool, ssh vmSSHProbeState, phase aiv1alpha1.VMPhaseName,
+) {
+	switch {
+	case phase == aiv1alpha1.VMPhaseFailed && status.Phase != nil && status.Phase.Reason == reasonGuestBootTimeout:
+		// The guest never finished booting; that is the condition's own reason,
+		// not a generic "not running".
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false,
+			reasonGuestBootTimeout, status.Phase.Message)
+	case vmi == nil || phase != aiv1alpha1.VMPhaseRunning:
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, "NotRunning", "The guest is not running")
+	case agentExpected && !vmiAgentConnected(vmi):
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, reasonWaitingForAgent, "The guest agent has not connected")
+	case vmSSHEnabled(env) && ssh.probed && !ssh.reachable:
+		message := ssh.message
+		if message == "" {
+			message = "The guest's SSH service is not accepting connections"
+		}
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, reasonSshdNotRunning, message)
+	case agentExpected:
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, true, "GuestAgentConnected", "The guest agent is connected")
+	default:
+		ready := vmiConditionTrue(vmi, vmiConditionReady)
+		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, ready, "GuestRunning", "The guest is running")
+	}
+}
+
+// launcherContainerName is the container KubeVirt runs the guest's process in.
+// The virt-launcher pod also carries KubeVirt's own helpers and whatever a
+// cluster injects beside it; their states are not the guest's.
+const launcherContainerName = "compute"
+
+// launcherFault classifies the instance's virt-launcher pods. Only the two
+// states the design names are faults: a crash loop, which will not clear by
+// waiting, and an image that cannot be pulled, which may. The container's own
+// message is carried through; its reason is not, because it is KubeVirt's
+// vocabulary rather than this CRD's.
+//
+// More than one launcher can exist while a migration runs: the source keeps
+// serving the guest until the target takes over. A pod whose guest container
+// is running means the instance has a working launcher, so no other pod's
+// waiting state is its fault; among real faults the newest pod decides, so
+// the order the API returns pods in never changes the answer.
+func launcherFault(pods []*corev1.Pod) *vmLauncherFault {
+	var newest *corev1.Pod
+	var fault *vmLauncherFault
+	for _, pod := range pods {
+		if pod == nil || pod.DeletionTimestamp != nil {
+			// A pod on its way out cannot explain the instance's state.
+			continue
+		}
+		status := launcherContainerStatus(pod, launcherContainerName)
+		if status == nil {
+			continue
+		}
+		if status.State.Running != nil {
+			return nil
+		}
+		next := launcherStatusFault(status)
+		if next == nil {
+			continue
+		}
+		if newest == nil || newerPod(pod, newest) {
+			newest, fault = pod, next
+		}
+	}
+	return fault
+}
+
+// launcherContainerStatus is the named container's status; nil when the pod
+// does not report one yet.
+func launcherContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == name {
+			return &pod.Status.ContainerStatuses[i]
+		}
+	}
+	return nil
+}
+
+// launcherStatusFault classifies one launcher container status.
+func launcherStatusFault(status *corev1.ContainerStatus) *vmLauncherFault {
+	if status.State.Waiting == nil {
+		return nil
+	}
+	message := status.State.Waiting.Message
+	switch status.State.Waiting.Reason {
+	case launcherCrashLoopBackOff:
+		return &vmLauncherFault{reason: reasonVMCrashLoop,
+			message: nonEmpty(message, "The virtual machine process keeps exiting")}
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable":
+		return &vmLauncherFault{reason: reasonLauncherImageUnavailable, pending: true,
+			message: nonEmpty(message, "The platform's virtual machine runtime image is not available")}
+	}
+	return nil
+}
+
+// newerPod orders two pods by creation time, then by name, so a choice between
+// them is deterministic.
+func newerPod(a, b *corev1.Pod) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.After(b.CreationTimestamp.Time)
+	}
+	return a.Name > b.Name
+}
+
 // vmEndpoints publishes the environment's access addresses. A stopped
 // environment publishes none: an address is a promise that something answers.
 func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, address string, listenerPort int32) []aiv1alpha1.Endpoint {
@@ -252,26 +426,31 @@ func vmiConditionTrue(vmi *unstructured.Unstructured, conditionType string) bool
 }
 
 // vmBootTimedOut reports whether the guest has been up past the boot timeout
-// without its agent connecting. KubeVirt stamps each phase change into
-// status.phaseTransitionTimestamps; the latest Running entry is when this guest
-// started.
+// without its agent connecting. KubeVirt stamps an entry in
+// status.phaseTransitionTimestamps each time the instance enters a phase; the
+// latest Running entry is when the current boot began. A VMI that has never
+// reported one has not begun booting as far as this deadline is concerned.
 func vmBootTimedOut(vmi *unstructured.Unstructured, now time.Time, timeout time.Duration) bool {
-	transitions, _, _ := unstructured.NestedSlice(vmi.Object, statusField, "phaseTransitionTimestamps")
-	var startedAt time.Time
+	transitions, _, _ := unstructured.NestedSlice(vmi.Object, statusField, vmiPhaseTransitionsField)
+	var bootedAt time.Time
 	for _, raw := range transitions {
 		transition, ok := raw.(map[string]any)
 		if !ok || transition[phaseField] != vmiPhaseRunning {
 			continue
 		}
-		stamp, _ := transition["phaseTransitionTimestamp"].(string)
-		if started, err := time.Parse(time.RFC3339, stamp); err == nil {
-			startedAt = started
+		stamp, _ := transition[vmiPhaseTransitionTimestampField].(string)
+		at, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			continue
+		}
+		if at.After(bootedAt) {
+			bootedAt = at
 		}
 	}
-	if startedAt.IsZero() {
+	if bootedAt.IsZero() {
 		return false
 	}
-	return now.Sub(startedAt) > timeout
+	return now.Sub(bootedAt) > timeout
 }
 
 // vmiAgentConnected is the guest agent's condition, defaulting to false when the
