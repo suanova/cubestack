@@ -365,8 +365,9 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 // vmSpecGate evaluates the spec findings and the name conflict, records their
 // verdict on Accepted and the phase, and reports whether the pass stops here.
 // A stopped environment is not failed by a refused spec, but Accepted still
-// says why the spec cannot be applied; a finding also quarantines a guest the
-// controller had left running.
+// says why the spec cannot be applied. A guest the controller had left running
+// is quarantined when the spec is refused or the environment is stopped: this
+// pass returns before the lifecycle, which is what would otherwise stop it.
 func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
 ) (bool, error) {
@@ -395,7 +396,11 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
 	}
-	if len(findings) > 0 {
+	// The pass stops here, before the lifecycle, so a guest still marked running
+	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
+	// this environment does not own is left alone — the conflict path is what
+	// reports it.
+	if len(findings) > 0 || !env.Spec.Running {
 		if err := r.quarantineVM(ctx, env, vm); err != nil {
 			return false, err
 		}
@@ -1031,8 +1036,9 @@ func (r *VMEnvironmentReconciler) vmLauncherFaultState(ctx context.Context, env 
 
 // vmLauncherPod finds the virt-launcher pod KubeVirt created for the instance.
 // The pod carries the virt-launcher label and a controller reference to the
-// VMI; the reference identifies it exactly. The name prefix is the fallback
-// for a pod whose owner has no UID yet.
+// VMI; the reference identifies it exactly. A pod without one is not this
+// instance's, and is ignored here as it is by the watch that maps a launcher
+// back to its environment.
 func (r *VMEnvironmentReconciler) vmLauncherPod(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured,
 ) (*corev1.Pod, error) {
@@ -1044,16 +1050,9 @@ func (r *VMEnvironmentReconciler) vmLauncherPod(ctx context.Context, env *aiv1al
 		client.MatchingLabels{virtLauncherLabel: virtLauncherLabelValue}); err != nil {
 		return nil, err
 	}
-	prefix := "virt-launcher-" + vmi.GetName() + "-"
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if owner := metav1.GetControllerOf(pod); owner != nil {
-			if vmi.GetUID() != "" && owner.UID == vmi.GetUID() {
-				return pod, nil
-			}
-			continue
-		}
-		if strings.HasPrefix(pod.Name, prefix) {
+		if owner := metav1.GetControllerOf(pod); owner != nil && vmi.GetUID() != "" && owner.UID == vmi.GetUID() {
 			return pod, nil
 		}
 	}

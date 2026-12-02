@@ -2293,6 +2293,45 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
+	// A stop must reach the environment's own guest even while a conflict keeps
+	// the pass from reaching the lifecycle. The status already says Stopped, so
+	// leaving the guest up would make the record a lie.
+	It("stops the environment's own guest when a stop meets a name conflict", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-stopped-conflict"
+		env := createVMLoopEnvironment(name, true)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+		waitForVMState(name, true)
+
+		// Another workload starts an instance under the environment's name after
+		// this environment's guest is already up.
+		foreign := newVMIObject()
+		foreign.SetName(name)
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			accepted := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAccepted)
+			g.Expect(accepted).NotTo(BeNil())
+			g.Expect(accepted.Reason).To(Equal("NameConflict"))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		requestStop(env)
+
+		// The environment's own record is stopped; the conflicting instance is
+		// another workload's and is left alone.
+		waitForVMState(name, false)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), newVMIObject())).To(Succeed())
+	})
+
 	// The launcher pod is identified by its label and its controller reference,
 	// not by its name alone: a pod left behind by another instance must not be
 	// read as this guest's.
@@ -2326,12 +2365,27 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		labels := map[string]string{virtLauncherLabel: virtLauncherLabelValue}
 		foreign := launcherPod("virt-launcher-launcher-vm-old", types.UID("another-vmi-uid"), labels)
 		owed := launcherPod("virt-launcher-launcher-vm-new", vmi.GetUID(), labels)
+		// An ownerless pod whose name sorts ahead of the owed one: the name
+		// prefix alone must not identify it, or the lookup would read another
+		// launcher's state as this guest's.
+		stray := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "virt-launcher-launcher-vm-a-stray", Namespace: testNamespace, Labels: labels,
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "compute", Image: "test"}}},
+		}
+		Expect(k8sClient.Create(ctx, stray)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, stray))
+		})
 
 		r := &VMEnvironmentReconciler{Client: k8sClient}
 		pod, err := r.vmLauncherPod(ctx, env, vmi)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pod).NotTo(BeNil())
 		Expect(pod.Name).To(Equal(owed.Name), "the pod owned by another instance is %s", foreign.Name)
+		Expect(vmEnqueueForLauncherPod(ctx, stray)).To(BeEmpty(),
+			"a launcher without KubeVirt's controller reference maps to no environment")
 
 		fault, err := r.vmLauncherFaultState(ctx, env, vmi)
 		Expect(err).NotTo(HaveOccurred())
