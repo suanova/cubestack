@@ -300,30 +300,83 @@ func setGuestReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, env *aiv1alp
 	}
 }
 
-// launcherFault classifies the virt-launcher pod's container state. Only the
-// two states the design names are faults: a crash loop, which will not clear by
+// launcherContainerName is the container KubeVirt runs the guest's process in.
+// The virt-launcher pod also carries KubeVirt's own helpers and whatever a
+// cluster injects beside it; their states are not the guest's.
+const launcherContainerName = "compute"
+
+// launcherFault classifies the instance's virt-launcher pods. Only the two
+// states the design names are faults: a crash loop, which will not clear by
 // waiting, and an image that cannot be pulled, which may. The container's own
 // message is carried through; its reason is not, because it is KubeVirt's
 // vocabulary rather than this CRD's.
-func launcherFault(pod *corev1.Pod) *vmLauncherFault {
-	if pod == nil {
-		return nil
-	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.State.Waiting == nil {
+//
+// More than one launcher can exist while a migration runs: the source keeps
+// serving the guest until the target takes over. A pod whose guest container
+// is running means the instance has a working launcher, so no other pod's
+// waiting state is its fault; among real faults the newest pod decides, so
+// the order the API returns pods in never changes the answer.
+func launcherFault(pods []*corev1.Pod) *vmLauncherFault {
+	var newest *corev1.Pod
+	var fault *vmLauncherFault
+	for _, pod := range pods {
+		if pod == nil || pod.DeletionTimestamp != nil {
+			// A pod on its way out cannot explain the instance's state.
 			continue
 		}
-		message := status.State.Waiting.Message
-		switch status.State.Waiting.Reason {
-		case launcherCrashLoopBackOff:
-			return &vmLauncherFault{reason: reasonVMCrashLoop,
-				message: nonEmpty(message, "The virtual machine process keeps exiting")}
-		case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable":
-			return &vmLauncherFault{reason: reasonLauncherImageUnavailable, pending: true,
-				message: nonEmpty(message, "The platform's virtual machine runtime image is not available")}
+		status := launcherContainerStatus(pod, launcherContainerName)
+		if status == nil {
+			continue
+		}
+		if status.State.Running != nil {
+			return nil
+		}
+		next := launcherStatusFault(status)
+		if next == nil {
+			continue
+		}
+		if newest == nil || newerPod(pod, newest) {
+			newest, fault = pod, next
+		}
+	}
+	return fault
+}
+
+// launcherContainerStatus is the named container's status; nil when the pod
+// does not report one yet.
+func launcherContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == name {
+			return &pod.Status.ContainerStatuses[i]
 		}
 	}
 	return nil
+}
+
+// launcherStatusFault classifies one launcher container status.
+func launcherStatusFault(status *corev1.ContainerStatus) *vmLauncherFault {
+	if status.State.Waiting == nil {
+		return nil
+	}
+	message := status.State.Waiting.Message
+	switch status.State.Waiting.Reason {
+	case launcherCrashLoopBackOff:
+		return &vmLauncherFault{reason: reasonVMCrashLoop,
+			message: nonEmpty(message, "The virtual machine process keeps exiting")}
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable":
+		return &vmLauncherFault{reason: reasonLauncherImageUnavailable, pending: true,
+			message: nonEmpty(message, "The platform's virtual machine runtime image is not available")}
+	}
+	return nil
+}
+
+// newerPod orders two pods by creation time, then by name, so a choice between
+// them is deterministic.
+func newerPod(a, b *corev1.Pod) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.After(b.CreationTimestamp.Time)
+	}
+	return a.Name > b.Name
 }
 
 // vmEndpoints publishes the environment's access addresses. A stopped

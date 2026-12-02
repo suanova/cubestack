@@ -44,6 +44,8 @@ import (
 	"k8s.io/client-go/tools/events"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
@@ -983,13 +985,17 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 
 var _ = Describe("VMEnvironment launcher faults", func() {
 	waitingPod := func(reason, message string) *corev1.Pod {
-		return &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
-		}}}}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "virt-launcher-vm"},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  launcherContainerName,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
+			}}},
+		}
 	}
 
 	It("classifies a crash loop as Failed with the container's own message", func() {
-		fault := launcherFault(waitingPod(launcherCrashLoopBackOff, "back-off 40s restarting"))
+		fault := launcherFault([]*corev1.Pod{waitingPod(launcherCrashLoopBackOff, "back-off 40s restarting")})
 		Expect(fault).NotTo(BeNil())
 		Expect(fault.reason).To(Equal(reasonVMCrashLoop))
 		Expect(fault.pending).To(BeFalse())
@@ -998,7 +1004,7 @@ var _ = Describe("VMEnvironment launcher faults", func() {
 
 	It("classifies an image that cannot be pulled as Pending", func() {
 		for _, reason := range []string{"ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable"} {
-			fault := launcherFault(waitingPod(reason, ""))
+			fault := launcherFault([]*corev1.Pod{waitingPod(reason, "")})
 			Expect(fault).NotTo(BeNil(), reason)
 			Expect(fault.reason).To(Equal(reasonLauncherImageUnavailable), reason)
 			Expect(fault.pending).To(BeTrue(), reason)
@@ -1009,9 +1015,46 @@ var _ = Describe("VMEnvironment launcher faults", func() {
 	It("ignores a launcher that is merely starting, and one that does not exist", func() {
 		Expect(launcherFault(nil)).To(BeNil())
 		starting := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  launcherContainerName,
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 		}}}}
-		Expect(launcherFault(starting)).To(BeNil())
+		Expect(launcherFault([]*corev1.Pod{starting})).To(BeNil())
+	})
+
+	It("does not report an injected sidecar's crash loop as the guest's", func() {
+		pod := waitingPod("", "")
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "istio-proxy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+				Reason: launcherCrashLoopBackOff, Message: "sidecar keeps exiting"}}},
+			{Name: launcherContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		}
+		Expect(launcherFault([]*corev1.Pod{pod})).To(BeNil())
+	})
+
+	It("lets a launcher that is serving the guest outrank a fault in another pod", func() {
+		serving := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "virt-launcher-vm-source", CreationTimestamp: metav1.Now()},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  launcherContainerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}}},
+		}
+		target := waitingPod("ImagePullBackOff", "")
+		target.Name = "virt-launcher-vm-target"
+		target.CreationTimestamp = metav1.NewTime(serving.CreationTimestamp.Add(time.Minute))
+		Expect(launcherFault([]*corev1.Pod{target, serving})).To(BeNil(),
+			"a migration target that cannot start does not make a running guest faulty")
+	})
+
+	It("reports the newest fault, so the API's list order cannot decide", func() {
+		source := waitingPod(launcherCrashLoopBackOff, "old")
+		source.Name = "virt-launcher-vm-source"
+		target := waitingPod("ImagePullBackOff", "new")
+		target.Name = "virt-launcher-vm-target"
+		target.CreationTimestamp = metav1.NewTime(source.CreationTimestamp.Add(time.Minute))
+
+		Expect(launcherFault([]*corev1.Pod{source, target}).reason).To(Equal(reasonLauncherImageUnavailable))
+		Expect(launcherFault([]*corev1.Pod{target, source}).reason).To(Equal(reasonLauncherImageUnavailable))
 	})
 })
 
@@ -1181,6 +1224,26 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 		// the evidence the Stopped event needs.
 		r.emitVMTransition(stored, stopped, true)
 		Expect(<-emitted).To(ContainSubstring(eventReasonStopped))
+	})
+
+	It("does not decide the Stopped event on a failed VM read", func() {
+		readErr := errors.New("the VM could not be read")
+		reader := fake.NewClientBuilder().WithScheme(testScheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				return readErr
+			},
+		}).Build()
+		r := &VMEnvironmentReconciler{Client: reader}
+		stored := newEnv(aiv1alpha1.VMPhaseFailed, reasonGuestBootTimeout, "the guest agent did not connect")
+		stopped := newEnv(aiv1alpha1.VMPhaseStopped, eventReasonStopped, "The environment is stopped")
+
+		// An unknown answer must reach the caller: once Stopped is stored, the
+		// next pass treats it as the old phase and the event is lost for good.
+		provisioned, err := r.vmWasProvisioned(ctx, stored, stopped)
+		Expect(err).To(MatchError(readErr))
+		Expect(provisioned).To(BeFalse())
 	})
 
 	It("warns once when the boot deadline is crossed", func() {
@@ -2465,10 +2528,10 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		})
 
 		r := &VMEnvironmentReconciler{Client: k8sClient}
-		pod, err := r.vmLauncherPod(ctx, env, vmi)
+		pods, err := r.vmLauncherPods(ctx, env, vmi)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pod).NotTo(BeNil())
-		Expect(pod.Name).To(Equal(owed.Name), "the pod owned by another instance is %s", foreign.Name)
+		Expect(pods).To(HaveLen(1), "only the pod owned by this instance is a launcher")
+		Expect(pods[0].Name).To(Equal(owed.Name), "the pod owned by another instance is %s", foreign.Name)
 		Expect(vmEnqueueForLauncherPod(ctx, stray)).To(BeEmpty(),
 			"a launcher without KubeVirt's controller reference maps to no environment")
 
@@ -2476,7 +2539,9 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fault).To(BeNil(), "a pod with no container status is not a fault")
 
-		Expect(r.vmLauncherPod(ctx, env, nil)).To(BeNil(), "no instance, no launcher")
+		pods, err = r.vmLauncherPods(ctx, env, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods).To(BeEmpty(), "no instance, no launcher")
 
 		// The watch maps a launcher pod back through the instance's controller
 		// reference; any other pod is not this controller's concern.

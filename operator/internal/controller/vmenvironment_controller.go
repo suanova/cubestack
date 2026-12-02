@@ -206,6 +206,15 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
 
+	// A Stopped event needs to know whether a guest exists. Resolve that before
+	// the status write: if the answer is unknown, committing Stopped now would
+	// skip the event for good, because the next pass reads Stopped as the old
+	// phase.
+	provisioned, err := r.vmWasProvisioned(ctx, &env, desired)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// The status write is the pass's record of what it saw. It runs even when a
 	// step failed, so the failure is on the object rather than only in the log.
 	if !apiequality.Semantic.DeepEqual(env.Status, desired.Status) {
@@ -215,7 +224,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// Emitted only once the transition is stored: a failed write leaves the old
 	// status in place, and the retry would announce the same transition again.
-	r.emitVMTransition(&env, desired, r.vmWasProvisioned(ctx, &env, desired))
+	r.emitVMTransition(&env, desired, provisioned)
 	return result, reconcileErr
 }
 
@@ -969,17 +978,24 @@ func (r *VMEnvironmentReconciler) recordVMRestarted(env *aiv1alpha1.VMEnvironmen
 // refused before rendering anything (Failed/ImageNotAllowed with no VM) apart
 // from a guest that ran and later failed, so a VM record this environment owns
 // is the lifecycle evidence. A stored Running phase is evidence on its own.
-func (r *VMEnvironmentReconciler) vmWasProvisioned(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) bool {
+//
+// A failed lookup is returned, not read as "no guest": the caller must not
+// persist the Stopped phase until the answer is known, since the event it
+// gates can never be emitted once Stopped is the stored phase.
+func (r *VMEnvironmentReconciler) vmWasProvisioned(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) (bool, error) {
 	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhaseStopped ||
 		env.Status.Phase == nil || env.Status.Phase.Name == "" ||
 		env.Status.Phase.Name == aiv1alpha1.VMPhaseStopped {
-		return false
+		return false, nil
 	}
 	if env.Status.Phase.Name == aiv1alpha1.VMPhaseRunning {
-		return true
+		return true, nil
 	}
 	vm, err := r.currentVM(ctx, env)
-	return err == nil && vm != nil && vmOwnedBy(vm, env)
+	if err != nil {
+		return false, err
+	}
+	return vm != nil && vmOwnedBy(vm, env), nil
 }
 
 // emitVMTransition records the events §12.1 names for the transitions this
@@ -1052,21 +1068,22 @@ func (r *VMEnvironmentReconciler) vmLauncherFaultState(ctx context.Context, env 
 		// A stopped environment's launcher is not this story's to explain.
 		return nil, nil
 	}
-	pod, err := r.vmLauncherPod(ctx, env, vmi)
+	pods, err := r.vmLauncherPods(ctx, env, vmi)
 	if err != nil {
 		return nil, err
 	}
-	return launcherFault(pod), nil
+	return launcherFault(pods), nil
 }
 
-// vmLauncherPod finds the virt-launcher pod KubeVirt created for the instance.
-// The pod carries the virt-launcher label and a controller reference to the
-// VMI; the reference identifies it exactly. A pod without one is not this
-// instance's, and is ignored here as it is by the watch that maps a launcher
-// back to its environment.
-func (r *VMEnvironmentReconciler) vmLauncherPod(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+// vmLauncherPods finds the virt-launcher pods KubeVirt created for the
+// instance. Each pod carries the virt-launcher label and a controller
+// reference to the VMI; the reference identifies it exactly. A pod without one
+// is not this instance's, and is ignored here as it is by the watch that maps
+// a launcher back to its environment. More than one can match while a live
+// migration runs, so the caller decides among them.
+func (r *VMEnvironmentReconciler) vmLauncherPods(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured,
-) (*corev1.Pod, error) {
+) ([]*corev1.Pod, error) {
 	if vmi == nil {
 		return nil, nil
 	}
@@ -1075,13 +1092,14 @@ func (r *VMEnvironmentReconciler) vmLauncherPod(ctx context.Context, env *aiv1al
 		client.MatchingLabels{virtLauncherLabel: virtLauncherLabelValue}); err != nil {
 		return nil, err
 	}
+	var owned []*corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if owner := metav1.GetControllerOf(pod); owner != nil && vmi.GetUID() != "" && owner.UID == vmi.GetUID() {
-			return pod, nil
+			owned = append(owned, pod)
 		}
 	}
-	return nil, nil
+	return owned, nil
 }
 
 // vmSSHChannelState probes the guest's SSH channel once the instance runs and
