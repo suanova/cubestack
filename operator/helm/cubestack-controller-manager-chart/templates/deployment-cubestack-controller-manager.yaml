@@ -61,6 +61,11 @@ spec:
         {{- with .Values.permissionInit.image.repository }}
         - --permission-init-image={{ . }}:{{ $.Values.permissionInit.image.tag | default $.Chart.AppVersion }}
         {{- end }}
+        - --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}
+        - --vm-stop-grace={{ .Values.vm.stopGrace }}
+        - --vm-boot-timeout={{ .Values.vm.bootTimeout }}
+        - --vm-dns-servers={{ join "," .Values.vm.dnsServers }}
+        - --vm-ntp-servers={{ join "," .Values.vm.ntpServers }}
         command:
         - /manager
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"

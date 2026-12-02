@@ -97,13 +97,16 @@ type VMEnvironmentSpec struct {
 // VMSystemDisk is the guest OS disk.
 type VMSystemDisk struct {
 	// Size is the disk capacity. It must be at least the image's
-	// minSystemDisk, and can only grow, and only while the environment is
-	// stopped.
+	// minSystemDisk. It is fixed once the disk is created: a change is refused
+	// rather than applied.
 	Size resource.Quantity `json:"size"`
 
 	// Retain keeps the disk when the environment is deleted. Default false:
-	// the disk is deleted with the environment.
+	// the disk is deleted with the environment. The choice is made at
+	// creation: the field cannot be changed afterwards, so the disk's fate
+	// cannot be rewritten underneath a deletion that is already under way.
 	// +kubebuilder:default=false
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.systemDisk.retain is fixed at creation"
 	// +optional
 	Retain bool `json:"retain,omitempty"`
 }
@@ -377,7 +380,9 @@ type VMStopRecord struct {
 	// +optional
 	Forced bool `json:"forced,omitempty"`
 
-	// Reason is UserRequested, Restart or Forced.
+	// Reason is UserRequested, Restart, Forced or ForceUnconfirmed. The last is
+	// a force delete whose acceptance was never recorded: the guest may or may
+	// not have been killed, so Forced stays false and no Warning is raised.
 	// +optional
 	Reason string `json:"reason,omitempty"`
 }

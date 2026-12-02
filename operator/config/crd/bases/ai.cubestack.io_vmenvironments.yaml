@@ -431,16 +431,21 @@ spec:
                     default: false
                     description: |-
                       Retain keeps the disk when the environment is deleted. Default false:
-                      the disk is deleted with the environment.
+                      the disk is deleted with the environment. The choice is made at
+                      creation: the field cannot be changed afterwards, so the disk's fate
+                      cannot be rewritten underneath a deletion that is already under way.
                     type: boolean
+                    x-kubernetes-validations:
+                    - message: spec.systemDisk.retain is fixed at creation
+                      rule: self == oldSelf
                   size:
                     anyOf:
                     - type: integer
                     - type: string
                     description: |-
                       Size is the disk capacity. It must be at least the image's
-                      minSystemDisk, and can only grow, and only while the environment is
-                      stopped.
+                      minSystemDisk. It is fixed once the disk is created: a change is refused
+                      rather than applied.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                 required:
@@ -630,7 +635,10 @@ spec:
                       killed.
                     type: boolean
                   reason:
-                    description: Reason is UserRequested, Restart or Forced.
+                    description: |-
+                      Reason is UserRequested, Restart, Forced or ForceUnconfirmed. The last is
+                      a force delete whose acceptance was never recorded: the guest may or may
+                      not have been killed, so Forced stays false and no Warning is raised.
                     type: string
                 required:
                 - at

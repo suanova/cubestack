@@ -46,14 +46,16 @@ func convergenceReconciler() *InferenceServiceReconciler {
 	}
 }
 
-// reconcileConvergence reconciles the isvc directly, retrying the conflict the
-// suite's manager can cause on the status write it runs concurrently.
+// reconcileConvergence reconciles the isvc directly, retrying the races the
+// suite's manager runs concurrently: a conflict on the status write, and an
+// AlreadyExists from the apply's read-then-create when the manager creates the
+// same object first (the retry's read then finds it).
 func reconcileConvergence(name string) error {
 	r := convergenceReconciler()
 	var err error
 	for range 3 {
 		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: testNamespace}})
-		if err == nil || !apierrors.IsConflict(err) {
+		if err == nil || (!apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err)) {
 			return err
 		}
 	}

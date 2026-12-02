@@ -451,7 +451,7 @@ var _ = Describe("buildPodSpec", func() {
 		pt := aiv1alpha1.PodTemplate{
 			Image:       testEngineImage,
 			HostNetwork: ptrTo(true),
-			Ports:       []aiv1alpha1.ContainerPort{{Name: "http", ContainerPort: 8001}},
+			Ports:       []aiv1alpha1.ContainerPort{{Name: DefaultEndpointPortName, ContainerPort: 8001}},
 		}
 		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.HostNetwork).To(BeTrue())

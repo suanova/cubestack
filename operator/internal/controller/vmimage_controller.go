@@ -245,8 +245,8 @@ func newGoldenDataVolume(image *aiv1alpha1.VMImage) *unstructured.Unstructured {
 	case image.Spec.Source.PVC != nil:
 		source = map[string]any{
 			"pvc": map[string]any{
-				nameField:   image.Spec.Source.PVC.Name,
-				"namespace": systemNamespace,
+				nameField:      image.Spec.Source.PVC.Name,
+				namespaceField: systemNamespace,
 			},
 		}
 	case image.Spec.Source.S3 != nil:
@@ -268,24 +268,24 @@ func newGoldenDataVolume(image *aiv1alpha1.VMImage) *unstructured.Unstructured {
 	}
 
 	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": dataVolumeGVK.GroupVersion().String(),
-		"kind":       dataVolumeGVK.Kind,
+		apiVersionField: dataVolumeGVK.GroupVersion().String(),
+		kindField:       dataVolumeGVK.Kind,
 		metadataField: map[string]any{
-			nameField:   goldenDataVolumeName(image.Name),
-			"namespace": systemNamespace,
-			"labels": map[string]any{
+			nameField:      goldenDataVolumeName(image.Name),
+			namespaceField: systemNamespace,
+			labelsField: map[string]any{
 				managedByLabelKey: goldenImageManagedByValue,
 			},
 		},
-		"spec": map[string]any{
+		specField: map[string]any{
 			"source": source,
-			"storage": map[string]any{
+			storageField: map[string]any{
 				"accessModes":      []any{string(corev1.ReadWriteOnce)},
 				"volumeMode":       string(corev1.PersistentVolumeBlock),
 				"storageClassName": goldenImageStorageClass,
-				"resources": map[string]any{
-					"requests": map[string]any{
-						"storage": image.Spec.MinSystemDisk.String(),
+				resourcesField: map[string]any{
+					requestsField: map[string]any{
+						storageField: image.Spec.MinSystemDisk.String(),
 					},
 				},
 			},
@@ -322,7 +322,7 @@ func dataVolumeFailureMessage(dv *unstructured.Unstructured) string {
 	conditions, _, _ := unstructured.NestedSlice(dv.Object, "status", "conditions")
 	for _, raw := range conditions {
 		condition, ok := raw.(map[string]any)
-		if !ok || condition["type"] != "Ready" || condition["status"] != "False" {
+		if !ok || condition["type"] != aiv1alpha1.ConditionReady || condition["status"] != "False" {
 			continue
 		}
 		if message, ok := condition["message"].(string); ok && message != "" {
