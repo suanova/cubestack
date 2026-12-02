@@ -19,11 +19,17 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/GehirnInc/crypt/sha512_crypt"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -251,27 +257,34 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return result, nil
 	}
 
-	// Cloud-init's key material. A missing Secret the spec references waits for
+	// Cloud-init's credentials. A missing Secret the spec references waits for
 	// the user to create it; nothing below is rendered, and an existing VM is
 	// left alone, so the environment heals once the Secret appears. A stop is
-	// the exception: it needs no keys, so a guest that is meant to be down is
-	// taken down even while the Secret is missing.
+	// the exception: it needs no credentials, so a guest that is meant to be
+	// down is taken down even while one is missing.
 	keys, assetsBlocked, err := r.reconcileSSHKeyMaterial(ctx, env, desired)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if assetsBlocked {
+	passwordHash, passwordBlocked, err := r.reconcileSSHPassword(ctx, env, desired)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if assetsBlocked == nil {
+		assetsBlocked = passwordBlocked
+	}
+	if assetsBlocked != nil {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, false,
-			"AuthorizedKeysMissing", vmKeysMissingMessage(env))
+			assetsBlocked.reason, assetsBlocked.message)
 		if env.Spec.Running {
-			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, "AuthorizedKeysMissing", "The SSH keys the environment references are not available")
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, assetsBlocked.reason, assetsBlocked.message)
 			desired.Status.Endpoints = nil
 			setVMReadyCondition(&desired.Status, desired.Status.Phase.Name)
 			return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 		}
 	} else {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, true, reasonReady, "The referenced credentials are available")
-		if err := r.applyCloudInit(ctx, env, keys, cfg); err != nil {
+		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg); err != nil {
 			return r.recordVMStepFailure(desired, err)
 		}
 	}
@@ -938,6 +951,11 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 			probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHClientKeySecretName(env),
 				newObj: func() client.Object { return &corev1.Secret{} }})
 		}
+		if env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil &&
+			env.Spec.SSH.PasswordAuth.PasswordSecret == nil {
+			probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHPasswordSecretName(env),
+				newObj: func() client.Object { return &corev1.Secret{} }})
+		}
 	}
 	for _, probe := range probes {
 		existing := probe.newObj()
@@ -1052,10 +1070,6 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 	if len(env.Spec.Ports) > 0 {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
 			message: "spec.ports is not supported yet"})
-	}
-	if env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.ssh.passwordAuth is not supported yet"})
 	}
 	return findings
 }
@@ -1260,27 +1274,52 @@ func vmKeysMissingMessage(env *aiv1alpha1.VMEnvironment) string {
 	return fmt.Sprintf("Secret %s/%s does not hold the authorized key entry %s", env.Namespace, name, key)
 }
 
+func vmKeysMissingBlocker(env *aiv1alpha1.VMEnvironment) *vmAssetBlocker {
+	return &vmAssetBlocker{reason: reasonAuthorizedKeysMissing, message: vmKeysMissingMessage(env)}
+}
+
+// vmPasswordMissingMessage names the Secret and entry the environment waited
+// on: the user's selector when the spec has one, otherwise the password Secret
+// the platform mints.
+func vmPasswordMissingMessage(env *aiv1alpha1.VMEnvironment) string {
+	name, key := vmSSHPasswordSecretName(env), vmSSHPasswordKey
+	if selector := env.Spec.SSH.PasswordAuth.PasswordSecret; selector != nil {
+		name, key = selector.Name, selector.Key
+	}
+	return fmt.Sprintf("Secret %s/%s does not hold the password entry %s", env.Namespace, name, key)
+}
+
+// vmSecretConflict reports a same-name Secret this environment does not
+// control: adopting it would hand the guest's credentials to, or take them
+// from, another workload.
+func vmSecretConflict(env *aiv1alpha1.VMEnvironment, name string) error {
+	return &vmNameConflictError{conflict: vmNameConflict{
+		kind: secretKind, name: name,
+		message: fmt.Sprintf("Secret %s/%s already exists and is not controlled by this environment", env.Namespace, name),
+	}}
+}
+
 // reconcileSSHKeyMaterial resolves the public keys cloud-init installs. It
 // returns blocked when the user's Secret (or the named key) is absent, which
 // the caller reports and waits on.
-func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) ([]string, bool, error) {
+func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) ([]string, *vmAssetBlocker, error) {
 	if !vmSSHEnabled(env) {
 		desired.Status.SSHClientKeySecret = nil
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	if env.Spec.SSH != nil && env.Spec.SSH.AuthorizedKeysSecret != nil {
 		selector := env.Spec.SSH.AuthorizedKeysSecret
 		var secret corev1.Secret
 		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: selector.Name}, &secret)
 		if apierrors.IsNotFound(err) {
-			return nil, true, nil
+			return nil, vmKeysMissingBlocker(env), nil
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		value := secret.Data[selector.Key]
 		if len(value) == 0 {
-			return nil, true, nil
+			return nil, vmKeysMissingBlocker(env), nil
 		}
 		desired.Status.SSHClientKeySecret = nil
 		keys := []string{}
@@ -1289,7 +1328,7 @@ func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, e
 				keys = append(keys, line)
 			}
 		}
-		return keys, false, nil
+		return keys, nil, nil
 	}
 
 	// No user-supplied keys: the platform mints an ed25519 keypair once and
@@ -1300,7 +1339,7 @@ func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, e
 	if apierrors.IsNotFound(err) {
 		privPEM, pubOpenSSH, err := generateSSHKeyPair()
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		secret = corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
@@ -1311,45 +1350,151 @@ func (r *VMEnvironmentReconciler) reconcileSSHKeyMaterial(ctx context.Context, e
 			},
 		}
 		if err := ctrl.SetControllerReference(env, &secret, r.Scheme); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if err := r.Create(ctx, &secret); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
-				return nil, false, err
+				return nil, nil, err
 			}
 			// The cached read missed a Secret that already exists: the stored
 			// keypair is the one that was persisted, so it is the one to use.
 			// Rendering the generated key would hand cloud-init a public half
 			// that no Secret holds.
 			if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: name}, &secret); err != nil {
-				return nil, false, err
+				return nil, nil, err
 			}
 			if !vmOwnedBy(&secret, env) {
-				return nil, false, &vmNameConflictError{conflict: vmNameConflict{
-					kind: secretKind, name: name,
-					message: fmt.Sprintf("Secret %s/%s already exists and is not controlled by this environment", env.Namespace, name),
-				}}
+				return nil, nil, vmSecretConflict(env, name)
 			}
 		}
 	} else if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	} else if !vmOwnedBy(&secret, env) {
-		return nil, false, &vmNameConflictError{conflict: vmNameConflict{
-			kind: secretKind, name: name,
-			message: fmt.Sprintf("Secret %s/%s already exists and is not controlled by this environment", env.Namespace, name),
-		}}
+		return nil, nil, vmSecretConflict(env, name)
 	}
 
 	desired.Status.SSHClientKeySecret = &corev1.SecretReference{Name: name, Namespace: env.Namespace}
 	if len(secret.Data[sshClientPubKeyKey]) == 0 {
-		return nil, true, nil
+		return nil, vmKeysMissingBlocker(env), nil
 	}
-	return []string{strings.TrimSpace(string(secret.Data[sshClientPubKeyKey]))}, false, nil
+	return []string{strings.TrimSpace(string(secret.Data[sshClientPubKeyKey]))}, nil, nil
+}
+
+// reconcileSSHPassword resolves the login password when spec.ssh.passwordAuth
+// is set: the user's Secret at the key their selector names, or the Secret the
+// platform mints. Only the SHA-512 crypt hash is returned — the plaintext never
+// leaves the source Secret and this process's memory.
+func (r *VMEnvironmentReconciler) reconcileSSHPassword(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) (string, *vmAssetBlocker, error) {
+	if !vmSSHEnabled(env) || env.Spec.SSH == nil || env.Spec.SSH.PasswordAuth == nil {
+		desired.Status.SSHPasswordSecret = nil
+		return "", nil, nil
+	}
+	password, blocked, err := r.vmLoginPassword(ctx, env, desired)
+	if blocked != nil || err != nil {
+		return "", blocked, err
+	}
+	if len(password) == 0 || len(password) > maxVMSSHPasswordBytes {
+		return "", &vmAssetBlocker{reason: reasonPasswordInvalid,
+			message: fmt.Sprintf("The password must be non-empty and at most %d bytes", maxVMSSHPasswordBytes)}, nil
+	}
+	hash, err := vmPasswordHash(env, password)
+	if err != nil {
+		return "", nil, err
+	}
+	return hash, nil, nil
+}
+
+// vmLoginPassword reads the password from the user's Secret, or mints it into
+// the environment's own. The value is returned only to be hashed; it is never
+// put in an error, a status field or a descriptor.
+func (r *VMEnvironmentReconciler) vmLoginPassword(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) ([]byte, *vmAssetBlocker, error) {
+	if selector := env.Spec.SSH.PasswordAuth.PasswordSecret; selector != nil {
+		desired.Status.SSHPasswordSecret = nil
+		var secret corev1.Secret
+		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: selector.Name}, &secret)
+		if apierrors.IsNotFound(err) {
+			return nil, &vmAssetBlocker{reason: reasonPasswordSecretMissing, message: vmPasswordMissingMessage(env)}, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		// A missing key is the Secret not carrying a password at all; a key
+		// present but empty is a password the user has not filled in yet, which
+		// the caller refuses as invalid.
+		password, ok := secret.Data[selector.Key]
+		if !ok {
+			return nil, &vmAssetBlocker{reason: reasonPasswordSecretMissing, message: vmPasswordMissingMessage(env)}, nil
+		}
+		return password, nil, nil
+	}
+
+	// No user-supplied Secret: the platform mints the password once and keeps
+	// it, so the value a user has already retrieved stays valid.
+	name := vmSSHPasswordSecretName(env)
+	var secret corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: name}, &secret)
+	if apierrors.IsNotFound(err) {
+		password, err := generateVMSSHPassword()
+		if err != nil {
+			return nil, nil, err
+		}
+		secret = corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{vmSSHPasswordKey: []byte(password)},
+		}
+		if err := ctrl.SetControllerReference(env, &secret, r.Scheme); err != nil {
+			return nil, nil, err
+		}
+		if err := r.Create(ctx, &secret); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return nil, nil, err
+			}
+			// The cached read missed a Secret that already exists: the stored
+			// password is the one its owner may hold, so it is the one to hash.
+			if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: name}, &secret); err != nil {
+				return nil, nil, err
+			}
+			if !vmOwnedBy(&secret, env) {
+				return nil, nil, vmSecretConflict(env, name)
+			}
+		}
+	} else if err != nil {
+		return nil, nil, err
+	} else if !vmOwnedBy(&secret, env) {
+		return nil, nil, vmSecretConflict(env, name)
+	}
+	desired.Status.SSHPasswordSecret = &corev1.SecretReference{Name: name, Namespace: env.Namespace}
+	return secret.Data[vmSSHPasswordKey], nil, nil
+}
+
+// vmPasswordHash renders the password in the form the cloud-init chpasswd entry
+// accepts: SHA-512 crypt. The salt is derived from the environment's identity
+// rather than drawn at random, so the hash — and with it the cloud-init Secret
+// — is stable across passes.
+func vmPasswordHash(env *aiv1alpha1.VMEnvironment, password []byte) (string, error) {
+	sum := sha256.Sum256([]byte(string(env.UID) + "/" + env.Namespace + "/" + env.Name))
+	hash, err := sha512_crypt.New().Generate(password, []byte("$6$"+hex.EncodeToString(sum[:8])))
+	if err != nil {
+		return "", fmt.Errorf("hashing the login password: %w", err)
+	}
+	return hash, nil
+}
+
+// generateVMSSHPassword returns a random login password. The base64 URL-safe
+// alphabet keeps it typeable, and the 32 random bytes behind it make the 24
+// kept characters carry 144 bits of entropy.
+func generateVMSSHPassword() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf)[:vmMintedPasswordLength], nil
 }
 
 // applyCloudInit creates or updates the cloud-init Secret.
-func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, cfg VMEnvironmentControllerConfig) error {
-	desired := newCloudInitSecret(env, keys, cfg.DNSServers, cfg.NTPServers)
+func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string, cfg VMEnvironmentControllerConfig) error {
+	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}
@@ -1753,10 +1898,12 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // enqueueForVMEnvironmentSecret maps a Secret to the environments that name it
-// as their authorized_keys source (spec.ssh.authorizedKeysSecret), so creating
-// or fixing it is seen at once rather than at the next poll. The reference is
-// same-namespace, so Secrets elsewhere short-circuit cheaply. The minted client
-// key needs no mapping: it is owned by its environment, and ::Owns covers it.
+// as a credential source (spec.ssh.authorizedKeysSecret or
+// spec.ssh.passwordAuth.passwordSecret), so creating or fixing it is seen at
+// once rather than at the next poll. The references are same-namespace, so
+// Secrets elsewhere short-circuit cheaply. The platform's own credential
+// Secrets need no mapping: they are owned by their environment, and ::Owns
+// covers them.
 func (r *VMEnvironmentReconciler) enqueueForVMEnvironmentSecret(ctx context.Context, obj client.Object) []reconcile.Request {
 	secret := obj.(*corev1.Secret)
 	list := &aiv1alpha1.VMEnvironmentList{}
@@ -1766,12 +1913,25 @@ func (r *VMEnvironmentReconciler) enqueueForVMEnvironmentSecret(ctx context.Cont
 	reqs := make([]reconcile.Request, 0)
 	for i := range list.Items {
 		env := &list.Items[i]
-		if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil || env.Spec.SSH.AuthorizedKeysSecret.Name != secret.Name {
+		if !vmReferencesSecret(env, secret.Name) {
 			continue
 		}
 		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: env.Namespace, Name: env.Name}})
 	}
 	return reqs
+}
+
+// vmReferencesSecret reports whether the environment's spec names this Secret
+// as a credential source.
+func vmReferencesSecret(env *aiv1alpha1.VMEnvironment, name string) bool {
+	if env.Spec.SSH == nil {
+		return false
+	}
+	if env.Spec.SSH.AuthorizedKeysSecret != nil && env.Spec.SSH.AuthorizedKeysSecret.Name == name {
+		return true
+	}
+	password := env.Spec.SSH.PasswordAuth
+	return password != nil && password.PasswordSecret != nil && password.PasswordSecret.Name == name
 }
 
 // enqueueForVMDataplaneService maps the Gateway's dataplane Service to every

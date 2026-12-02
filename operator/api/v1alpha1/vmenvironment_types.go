@@ -222,7 +222,8 @@ type VMSSHSpec struct {
 	// means off: a reachable sshd with password auth is a brute-force target.
 	//
 	// Public-key authentication is unaffected: with both configured, either
-	// method logs in.
+	// method logs in. The password is installed when the guest first boots;
+	// changing it afterwards has no effect until the system disk is recreated.
 	// +optional
 	PasswordAuth *VMSSHPasswordAuth `json:"passwordAuth,omitempty"`
 }
