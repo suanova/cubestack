@@ -215,7 +215,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// Emitted only once the transition is stored: a failed write leaves the old
 	// status in place, and the retry would announce the same transition again.
-	r.emitVMTransition(&env, desired)
+	r.emitVMTransition(&env, desired, r.vmWasProvisioned(ctx, &env, desired))
 	return result, reconcileErr
 }
 
@@ -396,6 +396,10 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
 	}
+	// The phase leaves Running, and an endpoint is a promise that something
+	// answers. Withhold the published addresses; the route and the allocated
+	// port stay, so a later start reuses the same address.
+	desired.Status.Endpoints = nil
 	// The pass stops here, before the lifecycle, so a guest still marked running
 	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
 	// this environment does not own is left alone — the conflict path is what
@@ -960,12 +964,31 @@ func (r *VMEnvironmentReconciler) recordVMRestarted(env *aiv1alpha1.VMEnvironmen
 		"VMEnvironment %s/%s restarted its guest", env.Namespace, env.Name)
 }
 
+// vmWasProvisioned reports whether a Stopped event this pass announces has a
+// guest behind it. The stored phase alone cannot tell a spec the controller
+// refused before rendering anything (Failed/ImageNotAllowed with no VM) apart
+// from a guest that ran and later failed, so a VM record this environment owns
+// is the lifecycle evidence. A stored Running phase is evidence on its own.
+func (r *VMEnvironmentReconciler) vmWasProvisioned(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) bool {
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhaseStopped ||
+		env.Status.Phase == nil || env.Status.Phase.Name == "" ||
+		env.Status.Phase.Name == aiv1alpha1.VMPhaseStopped {
+		return false
+	}
+	if env.Status.Phase.Name == aiv1alpha1.VMPhaseRunning {
+		return true
+	}
+	vm, err := r.currentVM(ctx, env)
+	return err == nil && vm != nil && vmOwnedBy(vm, env)
+}
+
 // emitVMTransition records the events §12.1 names for the transitions this
 // story owns. The previous phase is the stored one, so a pass that observes the
 // same state again is silent. None of these fire on a first sighting of the
 // state the object was created in — except GuestReady, which is a transition
-// from "not read yet" into ready and is worth announcing.
-func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEnvironment) {
+// from "not read yet" into ready and is worth announcing. provisioned says
+// whether a Stopped event has a guest behind it (see vmWasProvisioned).
+func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEnvironment, provisioned bool) {
 	if r.Recorder == nil || desired.Status.Phase == nil {
 		return
 	}
@@ -978,9 +1001,11 @@ func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEn
 	case phase == aiv1alpha1.VMPhaseRunning && oldPhase != aiv1alpha1.VMPhaseRunning:
 		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonStarted, eventReasonStarted,
 			"VMEnvironment %s/%s is running", env.Namespace, env.Name)
-	case phase == aiv1alpha1.VMPhaseStopped && oldPhase != "" && oldPhase != aiv1alpha1.VMPhaseStopped:
-		// The guard on a previously stored phase keeps a never-started
-		// environment from announcing a stop it never went through.
+	case phase == aiv1alpha1.VMPhaseStopped && oldPhase != "" && oldPhase != aiv1alpha1.VMPhaseStopped &&
+		(oldPhase == aiv1alpha1.VMPhaseRunning || provisioned):
+		// Only a provisioned guest can have been stopped: the stored phase may be
+		// Failed for a spec the controller refused, in which case no VM ever
+		// existed and there is no stop to announce.
 		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonStopped, eventReasonStopped,
 			"VMEnvironment %s/%s is stopped", env.Namespace, env.Name)
 	case phase == aiv1alpha1.VMPhaseFailed && reason == reasonGuestBootTimeout &&

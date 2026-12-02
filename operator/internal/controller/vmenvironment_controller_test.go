@@ -57,6 +57,10 @@ const (
 	// vmTestImageName is the catalogue entry every spec references.
 	vmTestImageName = "ubuntu-22.04-server"
 
+	// vmNotInCatalogue is an image reference the catalogue does not hold, so
+	// the spec gate refuses it.
+	vmNotInCatalogue = "not-in-the-catalogue"
+
 	// The envtest loop's own names, distinct from the render specs' so a
 	// partially converged object from one cannot satisfy the other.
 	vmLoopEnvName   = "vm-loop"
@@ -1145,11 +1149,11 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 		stored := newEnv("", "", "")
 		running := newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, "The guest is running")
 
-		r.emitVMTransition(stored, running)
+		r.emitVMTransition(stored, running, false)
 		Expect(emitted).To(HaveLen(1))
 		Expect(<-emitted).To(ContainSubstring(eventReasonStarted))
 
-		r.emitVMTransition(running.DeepCopy(), running.DeepCopy())
+		r.emitVMTransition(running.DeepCopy(), running.DeepCopy(), false)
 		Expect(emitted).To(BeEmpty(), "a pass that re-observes Running is not a new start")
 	})
 
@@ -1158,10 +1162,24 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 		stored := newEnv("", "", "")
 		stopped := newEnv(aiv1alpha1.VMPhaseStopped, eventReasonStopped, "The environment is stopped")
 
-		r.emitVMTransition(stored, stopped)
+		r.emitVMTransition(stored, stopped, false)
 		Expect(emitted).To(BeEmpty())
 
-		r.emitVMTransition(newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, ""), stopped)
+		r.emitVMTransition(newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, ""), stopped, false)
+		Expect(<-emitted).To(ContainSubstring(eventReasonStopped))
+	})
+
+	It("does not announce a stop for a spec refused before any guest existed", func() {
+		r, emitted := newReconciler()
+		stored := newEnv(aiv1alpha1.VMPhaseFailed, reasonImageNotAllowed, "VMImage is not in the catalogue")
+		stopped := newEnv(aiv1alpha1.VMPhaseStopped, eventReasonStopped, "The environment is stopped")
+
+		r.emitVMTransition(stored, stopped, false)
+		Expect(emitted).To(BeEmpty())
+
+		// A guest that ran and later failed leaves the VM record behind; that is
+		// the evidence the Stopped event needs.
+		r.emitVMTransition(stored, stopped, true)
 		Expect(<-emitted).To(ContainSubstring(eventReasonStopped))
 	})
 
@@ -1170,12 +1188,12 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 		stored := newEnv("", "", "")
 		failed := newEnv(aiv1alpha1.VMPhaseFailed, reasonGuestBootTimeout, "The guest agent did not connect within 1m0s")
 
-		r.emitVMTransition(stored, failed)
+		r.emitVMTransition(stored, failed, false)
 		event := <-emitted
 		Expect(event).To(ContainSubstring(corev1.EventTypeWarning))
 		Expect(event).To(ContainSubstring(reasonGuestBootTimeout))
 
-		r.emitVMTransition(failed.DeepCopy(), failed.DeepCopy())
+		r.emitVMTransition(failed.DeepCopy(), failed.DeepCopy(), false)
 		Expect(emitted).To(BeEmpty(), "the deadline is re-evaluated every pass, but it is news once")
 	})
 
@@ -1185,15 +1203,15 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 
 		importing := newEnv(aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared")
 		setVMCondition(&importing.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
-		r.emitVMTransition(stored, importing)
+		r.emitVMTransition(stored, importing, false)
 		Expect(<-emitted).To(ContainSubstring(reasonImported))
 
-		r.emitVMTransition(importing.DeepCopy(), importing.DeepCopy())
+		r.emitVMTransition(importing.DeepCopy(), importing.DeepCopy(), false)
 		Expect(emitted).To(BeEmpty())
 
 		failed := newEnv(aiv1alpha1.VMPhaseFailed, reasonImportFailed, "no space left")
 		setVMCondition(&failed.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reasonImportFailed, "no space left")
-		r.emitVMTransition(stored, failed)
+		r.emitVMTransition(stored, failed, false)
 		event := <-emitted
 		Expect(event).To(ContainSubstring(corev1.EventTypeWarning))
 		Expect(event).To(ContainSubstring(reasonImportFailed))
@@ -1206,10 +1224,10 @@ var _ = Describe("VMEnvironment lifecycle events", func() {
 		ready := stored.DeepCopy()
 		setVMCondition(&ready.Status.Conditions, aiv1alpha1.ConditionGuestReady, true, "GuestAgentConnected", "The guest agent is connected")
 
-		r.emitVMTransition(stored, ready)
+		r.emitVMTransition(stored, ready, false)
 		Expect(<-emitted).To(ContainSubstring(reasonGuestReady))
 
-		r.emitVMTransition(ready.DeepCopy(), ready.DeepCopy())
+		r.emitVMTransition(ready.DeepCopy(), ready.DeepCopy(), false)
 		Expect(emitted).To(BeEmpty())
 	})
 })
@@ -1225,6 +1243,32 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		findings := vmSpecFindings(vmTestEnvironment(), nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("ImageNotAllowed"))
+	})
+
+	It("withholds published endpoints when the gate blocks", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-gate-endpoints"
+		env.Status.Endpoints = []aiv1alpha1.Endpoint{{
+			Name: sshPortName, Address: "10.66.3.100", ListenerPort: 30022,
+		}}
+		foreign := newVMIObject()
+		foreign.SetName(env.Name)
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		desired := env.DeepCopy()
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeTrue())
+		Expect(desired.Status.Endpoints).To(BeEmpty(),
+			"a phase that is no longer Running publishes no address")
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Reason).To(Equal("NameConflict"))
 	})
 
 	It("refuses a deprecated image for a new environment but not for one that already cloned it", func() {
@@ -2230,7 +2274,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			env := &aiv1alpha1.VMEnvironment{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 				Spec: aiv1alpha1.VMEnvironmentSpec{
-					Image:      "not-in-the-catalogue",
+					Image:      vmNotInCatalogue,
 					Running:    running,
 					Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
 					SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
@@ -2256,6 +2300,47 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Entry("a running environment fails", vmLoopEnvName+"-running-finding", true, aiv1alpha1.VMPhaseFailed),
 	)
 
+	// A Stopped event needs a guest behind it. A refused spec never rendered a
+	// VM, so the stop that follows is not a stop of anything.
+	It("does not announce a stop for a spec that never created a guest", func() {
+		name := vmLoopEnvName + "-never-created"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmNotInCatalogue,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		requestStop(env)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// Events are delivered asynchronously: give the recorder time to publish
+		// anything it emitted before asserting silence.
+		Consistently(func() []eventsv1.Event {
+			return listVMEvents(name, eventReasonStopped)
+		}, 2*time.Second, 200*time.Millisecond).Should(BeEmpty())
+	})
+
 	// A finding outranks a conflict: it is what the user has to fix, and the
 	// conflict may clear once the environment is corrected.
 	It("reports a spec finding ahead of a name conflict", func() {
@@ -2271,7 +2356,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env := &aiv1alpha1.VMEnvironment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 			Spec: aiv1alpha1.VMEnvironmentSpec{
-				Image:      "not-in-the-catalogue",
+				Image:      vmNotInCatalogue,
 				Running:    true,
 				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
 				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
@@ -2547,6 +2632,24 @@ func ensureLoopImage() {
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(image), stored)).To(Succeed())
 		g.Expect(meta.IsStatusConditionTrue(stored.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
 	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
+// listVMEvents returns the events.k8s.io/v1 Events recorded for the named
+// VMEnvironment with the given reason. Events accumulate in the test namespace
+// across specs under the shared manager, so assertions filter by the unique
+// environment name.
+func listVMEvents(name, reason string) []eventsv1.Event {
+	var evts eventsv1.EventList
+	if err := k8sClient.List(ctx, &evts, client.InNamespace(testNamespace)); err != nil {
+		return nil
+	}
+	out := []eventsv1.Event{}
+	for _, e := range evts.Items {
+		if e.Regarding.Name == name && e.Regarding.Kind == "VMEnvironment" && e.Reason == reason {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // deleteVMEnvironment removes an environment and the objects derived for it.
