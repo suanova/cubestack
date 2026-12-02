@@ -1465,7 +1465,13 @@ func (r *VMEnvironmentReconciler) vmLoginPassword(ctx context.Context, env, desi
 		return nil, nil, vmSecretConflict(env, name)
 	}
 	desired.Status.SSHPasswordSecret = &corev1.SecretReference{Name: name, Namespace: env.Namespace}
-	return secret.Data[vmSSHPasswordKey], nil, nil
+	// An owned Secret that has lost its entry is not a password: report it as
+	// missing, not as an empty value the user could correct in place.
+	password, ok := secret.Data[vmSSHPasswordKey]
+	if !ok {
+		return nil, &vmAssetBlocker{reason: reasonPasswordSecretMissing, message: vmPasswordMissingMessage(env)}, nil
+	}
+	return password, nil, nil
 }
 
 // vmPasswordHash renders the password in the form the cloud-init chpasswd entry

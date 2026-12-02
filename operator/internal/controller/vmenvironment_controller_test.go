@@ -112,6 +112,10 @@ const (
 	// testVMPasswordSecretName is the user-supplied Secret the password specs
 	// create and reference.
 	testVMPasswordSecretName = "team-password"
+
+	// creationLockMessage is the CRD's refusal text for a field fixed at
+	// creation.
+	creationLockMessage = "fixed at creation"
 )
 
 // testVMStopGrace bounds a stop in the suite. It is short enough that the
@@ -286,7 +290,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
-		Expect(userData).To(ContainSubstring("chpasswd:\n  users:\n    - name: " + vmGuestUser + "\n"))
+		Expect(userData).To(ContainSubstring("chpasswd:\n  expire: false\n  users:\n    - name: " + vmGuestUser + "\n"))
 		Expect(userData).To(ContainSubstring("      password: '" + hash + "'\n"))
 		// `type: hash` is what keeps cloud-init from hashing the value again.
 		Expect(userData).To(ContainSubstring("      type: hash\n"))
@@ -295,16 +299,19 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(userData).NotTo(ContainSubstring(plaintext))
 
 		// The shape matters as much as the text: cloud-init only skips the
-		// second hash when the entry is typed as one.
+		// second hash when the entry is typed as one, and only skips expiring
+		// the password when expire says so.
 		var parsed struct {
 			SSHPwauth bool `json:"ssh_pwauth"`
 			Chpasswd  struct {
-				Users []map[string]any `json:"users"`
+				Expire *bool            `json:"expire"`
+				Users  []map[string]any `json:"users"`
 			} `json:"chpasswd"`
 			WriteFiles []map[string]any `json:"write_files"`
 		}
 		Expect(yaml.Unmarshal([]byte(userData), &parsed)).To(Succeed())
 		Expect(parsed.SSHPwauth).To(BeTrue())
+		Expect(parsed.Chpasswd.Expire).To(HaveValue(BeFalse()))
 		Expect(parsed.Chpasswd.Users).To(HaveLen(1))
 		Expect(parsed.Chpasswd.Users[0]).To(HaveKeyWithValue("name", vmGuestUser))
 		Expect(parsed.Chpasswd.Users[0]).To(HaveKeyWithValue("password", hash))
@@ -469,6 +476,33 @@ var _ = Describe("VMEnvironment SSH password", func() {
 		again, _, _, err := resolve(env)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(again).To(Equal(hash))
+	})
+
+	It("reports PasswordSecretMissing when the minted Secret loses its entry", func() {
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-pw-minted-gone"
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+		name := env.Name + vmSSHPasswordSuffix
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+		})
+
+		_, _, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).To(BeNil())
+
+		// An emptied entry is not a password the platform can hash; it is the
+		// entry going away, which the user fixes by restoring it.
+		var secret corev1.Secret
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, &secret)).To(Succeed())
+		secret.Data = nil
+		Expect(k8sClient.Update(ctx, &secret)).To(Succeed())
+
+		_, desired, blocked, err := resolve(env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.reason).To(Equal("PasswordSecretMissing"))
+		Expect(desired.Status.SSHPasswordSecret).NotTo(BeNil())
 	})
 
 	DescribeTable("refuses a password that is empty or over the ceiling",
@@ -974,11 +1008,69 @@ var _ = Describe("VMEnvironment spec gate", func() {
 var _ = Describe("VMEnvironment retain is fixed at creation", func() {
 	It("refuses to flip retain once the environment exists", func() {
 		env := createVMLoopEnvironment(vmLoopEnvName+"-retain-fixed", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-retain-fixed")
+		})
 
 		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"systemDisk":{"retain":true}}}`))
 		err := k8sClient.Patch(ctx, env, patch)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
-		Expect(err.Error()).To(ContainSubstring("fixed at creation"))
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+})
+
+var _ = Describe("VMEnvironment password authentication is fixed at creation", func() {
+	createdEnv := func(name string, passwordAuth *aiv1alpha1.VMSSHPasswordAuth) *aiv1alpha1.VMEnvironment {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				SSH:        &aiv1alpha1.VMSSHSpec{PasswordAuth: passwordAuth},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		return env
+	}
+
+	It("refuses to enable it once the environment exists", func() {
+		env := createVMLoopEnvironment(vmLoopEnvName+"-password-added", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-password-added")
+		})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"ssh":{"passwordAuth":{}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to disable it once the environment exists", func() {
+		env := createdEnv(vmLoopEnvName+"-password-removed", &aiv1alpha1.VMSSHPasswordAuth{})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"ssh":{"passwordAuth":null}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to repoint the password Secret", func() {
+		env := createdEnv(vmLoopEnvName+"-password-repointed", &aiv1alpha1.VMSSHPasswordAuth{
+			PasswordSecret: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testVMPasswordSecretName},
+				Key:                  vmSSHPasswordKey,
+			},
+		})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"ssh":{"passwordAuth":{"passwordSecret":{"name":"another-secret","key":"password"}}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
 	})
 })
 

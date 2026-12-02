@@ -362,6 +362,10 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 	}
 	if passwordHash != "" {
 		b.WriteString("chpasswd:\n")
+		// cloud-init defaults expire to true, and since 22.3 that expires
+		// hashed passwords too: without this the first login would demand a
+		// change, which a noninteractive login cannot do.
+		b.WriteString("  expire: false\n")
 		b.WriteString("  users:\n")
 		fmt.Fprintf(&b, "    - name: %s\n", vmGuestUser)
 		// The value is already a SHA-512 crypt hash: `type: hash` is what keeps
