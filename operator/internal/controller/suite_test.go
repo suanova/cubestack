@@ -189,6 +189,9 @@ var _ = BeforeSuite(func() {
 	err = (&VMEnvironmentReconciler{
 		Client: testMgr.GetClient(),
 		Scheme: testMgr.GetScheme(),
+		// envtest serves no guest and no DNS for one; the specs that care about
+		// the channel replace this probe themselves.
+		SSHProbe: func(context.Context, string) error { return nil },
 		Config: VMEnvironmentControllerConfig{
 			GatewayName:               vmTestGatewayName,
 			GatewayNamespace:          testNamespace,

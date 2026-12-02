@@ -31,6 +31,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
@@ -96,8 +97,9 @@ const (
 	// The unstructured field names the specs read back, named once because
 	// goconst counts a package's test files together.
 	runningField = "running"
-	// phaseTransitionField is the timestamp entry's own field on a VMI status.
-	phaseTransitionField = "phaseTransitionTimestamp"
+	// vmiStartTimeField is where KubeVirt stamps the moment the instance began
+	// booting; the boot deadline is measured from it.
+	vmiStartTimeField = "startTime"
 	// vmiConditionAgentConnected is the VMI condition KubeVirt sets once the
 	// guest agent reports in.
 	vmiConditionAgentConnected = "AgentConnected"
@@ -864,11 +866,8 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 
 	It("reports GuestBootTimeout when the agent never connects", func() {
 		vmi.Object["status"] = map[string]any{
-			phaseField: vmiPhaseRunning,
-			"phaseTransitionTimestamps": []any{
-				map[string]any{phaseField: "Pending", phaseTransitionField: now.Add(-2 * time.Hour).Format(time.RFC3339)},
-				map[string]any{phaseField: vmiPhaseRunning, phaseTransitionField: now.Add(-time.Hour).Format(time.RFC3339)},
-			},
+			phaseField:        vmiPhaseRunning,
+			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
 		}
 		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
@@ -879,10 +878,8 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 
 	It("keeps a guest inside the boot timeout Pending on its agent", func() {
 		vmi.Object["status"] = map[string]any{
-			phaseField: vmiPhaseRunning,
-			"phaseTransitionTimestamps": []any{
-				map[string]any{phaseField: vmiPhaseRunning, phaseTransitionField: now.Add(-time.Second).Format(time.RFC3339)},
-			},
+			phaseField:        vmiPhaseRunning,
+			vmiStartTimeField: now.Add(-time.Second).Format(time.RFC3339),
 		}
 		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
@@ -923,6 +920,282 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 		phase, reason, _ = deriveVMPhase(env, vmRuntimeState{platformFatal: true, now: now})
 		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
 		Expect(reason).To(Equal("StorageUnavailable"))
+	})
+
+	It("reports a crash-looping launcher as Failed and an unpullable one as Pending", func() {
+		phase, reason, message := deriveVMPhase(env, vmRuntimeState{
+			storagePhase: diskPhaseReady, now: now,
+			launcher: &vmLauncherFault{reason: reasonVMCrashLoop, message: "the container exited 1"},
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal(reasonVMCrashLoop))
+		Expect(message).To(Equal("the container exited 1"))
+
+		phase, reason, _ = deriveVMPhase(env, vmRuntimeState{
+			storagePhase: diskPhaseReady, now: now,
+			launcher: &vmLauncherFault{reason: reasonLauncherImageUnavailable, pending: true},
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(reason).To(Equal(reasonLauncherImageUnavailable))
+	})
+
+	It("reports a pause before the boot deadline, since a paused guest cannot boot", func() {
+		vmi.Object["status"] = map[string]any{
+			phaseField:        vmiPhaseRunning,
+			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
+			conditionsField:   []any{map[string]any{typeField: "Paused", statusField: string(metav1.ConditionTrue)}},
+		}
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(reason).To(Equal("VMPaused"))
+	})
+
+	It("does not count an instance with no start time as booted too long", func() {
+		vmi.Object["status"] = map[string]any{phaseField: vmiPhaseRunning}
+		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseRunning))
+	})
+
+	It("heals a boot timeout once the agent connects", func() {
+		vmi.Object["status"] = map[string]any{
+			phaseField:        vmiPhaseRunning,
+			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
+			conditionsField: []any{
+				map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
+			},
+		}
+		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseRunning))
+	})
+})
+
+var _ = Describe("VMEnvironment launcher faults", func() {
+	waitingPod := func(reason, message string) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
+		}}}}
+	}
+
+	It("classifies a crash loop as Failed with the container's own message", func() {
+		fault := launcherFault(waitingPod(launcherCrashLoopBackOff, "back-off 40s restarting"))
+		Expect(fault).NotTo(BeNil())
+		Expect(fault.reason).To(Equal(reasonVMCrashLoop))
+		Expect(fault.pending).To(BeFalse())
+		Expect(fault.message).To(Equal("back-off 40s restarting"))
+	})
+
+	It("classifies an image that cannot be pulled as Pending", func() {
+		for _, reason := range []string{"ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable"} {
+			fault := launcherFault(waitingPod(reason, ""))
+			Expect(fault).NotTo(BeNil(), reason)
+			Expect(fault.reason).To(Equal(reasonLauncherImageUnavailable), reason)
+			Expect(fault.pending).To(BeTrue(), reason)
+			Expect(fault.message).NotTo(BeEmpty(), "a default message stands in when the container gives none")
+		}
+	})
+
+	It("ignores a launcher that is merely starting, and one that does not exist", func() {
+		Expect(launcherFault(nil)).To(BeNil())
+		starting := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}}}
+		Expect(launcherFault(starting)).To(BeNil())
+	})
+})
+
+var _ = Describe("VMEnvironment guest readiness", func() {
+	runningVMI := func(agent bool) *unstructured.Unstructured {
+		conditions := []any{
+			map[string]any{typeField: vmiConditionReady, statusField: string(metav1.ConditionTrue)},
+		}
+		if agent {
+			conditions = append(conditions, map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)})
+		}
+		vmi := newVMIObject()
+		vmi.Object["status"] = map[string]any{phaseField: vmiPhaseRunning, conditionsField: conditions}
+		return vmi
+	}
+
+	guestReady := func(status *aiv1alpha1.VMEnvironmentStatus) *metav1.Condition {
+		return meta.FindStatusCondition(status.Conditions, aiv1alpha1.ConditionGuestReady)
+	}
+
+	It("waits for the agent before looking at the channel", func() {
+		env := vmTestEnvironment()
+		status := aiv1alpha1.VMEnvironmentStatus{}
+		setGuestReadyCondition(&status, env, runningVMI(false), true, vmSSHProbeState{probed: true}, aiv1alpha1.VMPhaseRunning)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionFalse))
+		Expect(guestReady(&status).Reason).To(Equal(reasonWaitingForAgent))
+	})
+
+	It("reports SshdNotRunning while the guest's SSH service refuses connections", func() {
+		env := vmTestEnvironment()
+		status := aiv1alpha1.VMEnvironmentStatus{}
+		setGuestReadyCondition(&status, env, runningVMI(true), true,
+			vmSSHProbeState{probed: true, message: "connection refused"}, aiv1alpha1.VMPhaseRunning)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionFalse))
+		Expect(guestReady(&status).Reason).To(Equal(reasonSshdNotRunning))
+		Expect(guestReady(&status).Message).To(Equal("connection refused"))
+	})
+
+	It("reports the guest ready once the agent and the channel are both up", func() {
+		env := vmTestEnvironment()
+		status := aiv1alpha1.VMEnvironmentStatus{}
+		setGuestReadyCondition(&status, env, runningVMI(true), true,
+			vmSSHProbeState{probed: true, reachable: true}, aiv1alpha1.VMPhaseRunning)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("does not require the channel when SSH is disabled", func() {
+		disabled := false
+		env := vmTestEnvironment()
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{Enabled: &disabled}
+		status := aiv1alpha1.VMEnvironmentStatus{}
+		setGuestReadyCondition(&status, env, runningVMI(true), true,
+			vmSSHProbeState{probed: true, message: "connection refused"}, aiv1alpha1.VMPhaseRunning)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("reports a guest that has not started as not running", func() {
+		env := vmTestEnvironment()
+		status := aiv1alpha1.VMEnvironmentStatus{}
+		setGuestReadyCondition(&status, env, nil, true, vmSSHProbeState{}, aiv1alpha1.VMPhasePending)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionFalse))
+		Expect(guestReady(&status).Reason).To(Equal("NotRunning"))
+	})
+
+	It("carries the boot timeout into GuestReady rather than a bare NotRunning", func() {
+		env := vmTestEnvironment()
+		status := aiv1alpha1.VMEnvironmentStatus{Phase: &aiv1alpha1.VMPhase{
+			Name: aiv1alpha1.VMPhaseFailed, Reason: reasonGuestBootTimeout,
+			Message: "The guest agent did not connect within 1m0s",
+		}}
+		setGuestReadyCondition(&status, env, runningVMI(false), true, vmSSHProbeState{}, aiv1alpha1.VMPhaseFailed)
+		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionFalse))
+		Expect(guestReady(&status).Reason).To(Equal(reasonGuestBootTimeout))
+		Expect(guestReady(&status).Message).To(ContainSubstring("did not connect"))
+	})
+
+	// The probe is the only evidence the channel works, so it is what the
+	// condition follows; without a guest agent an enabled channel still decides.
+	It("probes the SSH Service only while the instance runs and SSH is enabled", func() {
+		env := vmTestEnvironment()
+		var probed []string
+		r := &VMEnvironmentReconciler{SSHProbe: func(_ context.Context, address string) error {
+			probed = append(probed, address)
+			return errors.New("connection refused")
+		}}
+
+		vmi := runningVMI(true)
+		state := r.vmSSHChannelState(context.Background(), env, vmi)
+		Expect(probed).To(Equal([]string{vmSSHServiceName(env) + "." + testNamespace + ".svc:22"}))
+		Expect(state.probed).To(BeTrue())
+		Expect(state.reachable).To(BeFalse())
+
+		notRunning := newVMIObject()
+		notRunning.Object["status"] = map[string]any{phaseField: "Pending"}
+		Expect(r.vmSSHChannelState(context.Background(), env, notRunning)).To(Equal(vmSSHProbeState{}))
+		Expect(r.vmSSHChannelState(context.Background(), env, nil)).To(Equal(vmSSHProbeState{}))
+
+		disabled := false
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{Enabled: &disabled}
+		Expect(r.vmSSHChannelState(context.Background(), env, vmi)).To(Equal(vmSSHProbeState{}))
+		Expect(probed).To(HaveLen(1), "only the running, enabled case reaches the network")
+	})
+})
+
+var _ = Describe("VMEnvironment lifecycle events", func() {
+	newEnv := func(phase aiv1alpha1.VMPhaseName, reason, message string) *aiv1alpha1.VMEnvironment {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: vmTestEnvName, Namespace: testNamespace},
+		}
+		if phase != "" {
+			env.Status.Phase = &aiv1alpha1.VMPhase{Name: phase, Reason: reason, Message: message}
+		}
+		return env
+	}
+	newReconciler := func() (*VMEnvironmentReconciler, chan string) {
+		recorder := events.NewFakeRecorder(10)
+		return &VMEnvironmentReconciler{Recorder: recorder}, recorder.Events
+	}
+
+	It("announces a start once, on the transition into Running", func() {
+		r, emitted := newReconciler()
+		stored := newEnv("", "", "")
+		running := newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, "The guest is running")
+
+		r.emitVMTransition(stored, running)
+		Expect(emitted).To(HaveLen(1))
+		Expect(<-emitted).To(ContainSubstring(eventReasonStarted))
+
+		r.emitVMTransition(running.DeepCopy(), running.DeepCopy())
+		Expect(emitted).To(BeEmpty(), "a pass that re-observes Running is not a new start")
+	})
+
+	It("does not announce a stop for an environment that never started", func() {
+		r, emitted := newReconciler()
+		stored := newEnv("", "", "")
+		stopped := newEnv(aiv1alpha1.VMPhaseStopped, eventReasonStopped, "The environment is stopped")
+
+		r.emitVMTransition(stored, stopped)
+		Expect(emitted).To(BeEmpty())
+
+		r.emitVMTransition(newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, ""), stopped)
+		Expect(<-emitted).To(ContainSubstring(eventReasonStopped))
+	})
+
+	It("warns once when the boot deadline is crossed", func() {
+		r, emitted := newReconciler()
+		stored := newEnv("", "", "")
+		failed := newEnv(aiv1alpha1.VMPhaseFailed, reasonGuestBootTimeout, "The guest agent did not connect within 1m0s")
+
+		r.emitVMTransition(stored, failed)
+		event := <-emitted
+		Expect(event).To(ContainSubstring(corev1.EventTypeWarning))
+		Expect(event).To(ContainSubstring(reasonGuestBootTimeout))
+
+		r.emitVMTransition(failed.DeepCopy(), failed.DeepCopy())
+		Expect(emitted).To(BeEmpty(), "the deadline is re-evaluated every pass, but it is news once")
+	})
+
+	It("announces the disk becoming ready and its import failing", func() {
+		r, emitted := newReconciler()
+		stored := newEnv("", "", "")
+
+		importing := newEnv(aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared")
+		setVMCondition(&importing.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
+		r.emitVMTransition(stored, importing)
+		Expect(<-emitted).To(ContainSubstring(reasonImported))
+
+		r.emitVMTransition(importing.DeepCopy(), importing.DeepCopy())
+		Expect(emitted).To(BeEmpty())
+
+		failed := newEnv(aiv1alpha1.VMPhaseFailed, reasonImportFailed, "no space left")
+		setVMCondition(&failed.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reasonImportFailed, "no space left")
+		r.emitVMTransition(stored, failed)
+		event := <-emitted
+		Expect(event).To(ContainSubstring(corev1.EventTypeWarning))
+		Expect(event).To(ContainSubstring(reasonImportFailed))
+		Expect(event).To(ContainSubstring("no space left"))
+	})
+
+	It("announces the guest becoming ready once", func() {
+		r, emitted := newReconciler()
+		stored := newEnv(aiv1alpha1.VMPhaseRunning, reasonRunning, "The guest is running")
+		ready := stored.DeepCopy()
+		setVMCondition(&ready.Status.Conditions, aiv1alpha1.ConditionGuestReady, true, "GuestAgentConnected", "The guest agent is connected")
+
+		r.emitVMTransition(stored, ready)
+		Expect(<-emitted).To(ContainSubstring(reasonGuestReady))
+
+		r.emitVMTransition(ready.DeepCopy(), ready.DeepCopy())
+		Expect(emitted).To(BeEmpty())
 	})
 })
 
@@ -1197,6 +1470,16 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseRunning),
 				"phase reason %s: %s; conditions: %+v", got.Status.Phase.Reason, got.Status.Phase.Message, got.Status.Conditions)
 			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
+			for _, conditionType := range []aiv1alpha1.ConditionType{
+				aiv1alpha1.ConditionAccepted, aiv1alpha1.ConditionPlatformReady,
+				aiv1alpha1.ConditionAssetsReady, aiv1alpha1.ConditionStorageReady,
+				aiv1alpha1.ConditionPodScheduled, aiv1alpha1.ConditionGuestReady,
+				aiv1alpha1.ConditionRouteReady, aiv1alpha1.ConditionLiveMigratable,
+				aiv1alpha1.ConditionReady,
+			} {
+				g.Expect(meta.FindStatusCondition(got.Status.Conditions, conditionType)).NotTo(BeNil(),
+					conditionType)
+			}
 			g.Expect(got.Status.Node).To(Equal("test-node"))
 			g.Expect(got.Status.SystemDisk).NotTo(BeNil())
 			g.Expect(got.Status.SystemDisk.Phase).To(Equal(diskPhaseReady))
@@ -1211,6 +1494,21 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
 		Expect(got.Status.SSHClientKeySecret).NotTo(BeNil())
 		Expect(got.Status.SSHClientKeySecret.Name).To(Equal(vmLoopEnvName + vmSSHClientKeySuffix))
+
+		// §12.1's transitions reached the event stream. The recorder posts
+		// asynchronously, so the list is polled rather than read once.
+		Eventually(func(g Gomega) {
+			eventList := &eventsv1.EventList{}
+			g.Expect(k8sClient.List(ctx, eventList, client.InNamespace(testNamespace))).To(Succeed())
+			reasons := make([]string, 0, len(eventList.Items))
+			for i := range eventList.Items {
+				if eventList.Items[i].Regarding.Name == vmLoopEnvName {
+					reasons = append(reasons, eventList.Items[i].Reason)
+				}
+			}
+			g.Expect(reasons).To(ContainElements(
+				eventReasonCreated, eventReasonStarted, reasonImported, reasonGuestReady))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
 	It("withholds the endpoint and reports AuthorizedKeysMissing until the Secret exists", func() {
@@ -1867,6 +2165,124 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Entry("with spec.ssh omitted", vmLoopEnvName+"-minted", nil),
 		Entry("with spec.ssh but no authorizedKeysSecret", vmLoopEnvName+"-minted-ssh", &aiv1alpha1.VMSSHSpec{}),
 	)
+
+	// The gate's order is observable: a stopped environment stays Stopped
+	// whatever its spec says, and Accepted still carries the finding so the
+	// user can act on it.
+	DescribeTable("records a spec finding without overriding the phase the spec asks for",
+		func(name string, running bool, wantPhase aiv1alpha1.VMPhaseName) {
+			env := &aiv1alpha1.VMEnvironment{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+				Spec: aiv1alpha1.VMEnvironmentSpec{
+					Image:      "not-in-the-catalogue",
+					Running:    running,
+					Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+					SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				},
+			}
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				deleteVMEnvironment(name)
+			})
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.VMEnvironment{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+				accepted := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAccepted)
+				g.Expect(accepted).NotTo(BeNil())
+				g.Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(accepted.Reason).To(Equal(reasonImageNotAllowed))
+				g.Expect(got.Status.Phase).NotTo(BeNil())
+				g.Expect(got.Status.Phase.Name).To(Equal(wantPhase))
+			}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		},
+		Entry("a stopped environment stays Stopped", vmLoopEnvName+"-stopped-finding", false, aiv1alpha1.VMPhaseStopped),
+		Entry("a running environment fails", vmLoopEnvName+"-running-finding", true, aiv1alpha1.VMPhaseFailed),
+	)
+
+	// A finding outranks a conflict: it is what the user has to fix, and the
+	// conflict may clear once the environment is corrected.
+	It("reports a spec finding ahead of a name conflict", func() {
+		name := vmLoopEnvName + "-finding-conflict"
+		foreign := newVMIObject()
+		foreign.SetName(name)
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      "not-in-the-catalogue",
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			accepted := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAccepted)
+			g.Expect(accepted).NotTo(BeNil())
+			g.Expect(accepted.Reason).To(Equal(reasonImageNotAllowed), "message: %s", accepted.Message)
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// The launcher pod is identified by its label and its controller reference,
+	// not by its name alone: a pod left behind by another instance must not be
+	// read as this guest's.
+	It("finds the instance's own virt-launcher pod", func() {
+		env := vmTestEnvironment()
+		vmi := newVMIObject()
+		vmi.SetName("launcher-vm")
+		vmi.SetUID(types.UID("launcher-vm-uid"))
+
+		launcherPod := func(name string, ownerUID types.UID, labels map[string]string) *corev1.Pod {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: testNamespace, Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
+						Kind:       virtualMachineInstanceGVK.Kind,
+						Name:       vmi.GetName(),
+						UID:        ownerUID,
+						Controller: ptrTo(true),
+					}},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "compute", Image: "test"}}},
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(func() {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, pod))
+			})
+			return pod
+		}
+
+		labels := map[string]string{virtLauncherLabel: virtLauncherLabelValue}
+		foreign := launcherPod("virt-launcher-launcher-vm-old", types.UID("another-vmi-uid"), labels)
+		owed := launcherPod("virt-launcher-launcher-vm-new", vmi.GetUID(), labels)
+
+		r := &VMEnvironmentReconciler{Client: k8sClient}
+		pod, err := r.vmLauncherPod(ctx, env, vmi)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod).NotTo(BeNil())
+		Expect(pod.Name).To(Equal(owed.Name), "the pod owned by another instance is %s", foreign.Name)
+
+		fault, err := r.vmLauncherFaultState(ctx, env, vmi)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fault).To(BeNil(), "a pod with no container status is not a fault")
+
+		Expect(r.vmLauncherPod(ctx, env, nil)).To(BeNil(), "no instance, no launcher")
+	})
 })
 
 // createStopFixture installs the VM record a stop annotates. The environment is

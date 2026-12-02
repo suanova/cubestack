@@ -8,6 +8,7 @@
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes/source,verbs=create
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
@@ -26,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"strings"
 	"time"
 
@@ -64,6 +66,11 @@ const (
 	// wedged guest is force-stopped close to the configured grace rather than
 	// at the next periodic poll.
 	vmStopPollInterval = 10 * time.Second
+
+	// vmSSHProbeTimeout bounds the connection check to the guest's sshd. It is
+	// short because the probe holds a pass: an unreachable channel is the answer,
+	// not a delay the user waits out.
+	vmSSHProbeTimeout = 2 * time.Second
 
 	// kubeVirtVersionFloor is the oldest KubeVirt whose VMI sync deadline does
 	// not strand large guests "Running with no IP" (design §4.10).
@@ -178,6 +185,9 @@ type VMEnvironmentReconciler struct {
 	// RESTMapper answers whether the cluster serves the kinds whose CRDs may
 	// be absent. Wired from the manager in SetupWithManager.
 	RESTMapper meta.RESTMapper
+	// SSHProbe checks the guest's SSH channel at the given address. Nil dials
+	// it; tests replace it so no socket is needed.
+	SSHProbe func(ctx context.Context, address string) error
 	// ports is the shared Gateway L4 allocator; see sharedPortAllocator.
 	ports *portAllocator
 }
@@ -195,6 +205,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	desired.Status.ObservedGeneration = env.Generation
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
+	r.emitVMTransition(&env, desired)
 
 	// The status write is the pass's record of what it saw. It runs even when a
 	// step failed, so the failure is on the object rather than only in the log.
@@ -226,31 +237,16 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.checkNameConflicts(ctx, env); err != nil {
-		if conflict := (vmNameConflict{}); nameConflictOf(err, &conflict) {
-			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false, "NameConflict", conflict.message)
-			setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "NameConflict", conflict.message)
-			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
-			return ctrl.Result{RequeueAfter: vmPollInterval}, nil
-		}
+	// The rules are evaluated top-down, as the design orders them: a blocking
+	// spec finding outranks a name conflict, and a stopped environment is
+	// Stopped whatever else stands in its way.
+	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	findings := vmSpecFindings(env, image, dv)
-	if len(findings) > 0 {
-		// A blocking finding only the user can clear: nothing is provisioned,
-		// and an environment that was running is withdrawn so its phase reflects
-		// reality. The spec itself is never edited.
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false,
-			findings[0].reason, vmFindingsMessage(findings))
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, findings[0].reason, vmFindingsMessage(findings))
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
-		if err := r.quarantineVM(ctx, env, vm); err != nil {
-			return ctrl.Result{}, err
-		}
+	if handled {
 		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
-	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true, "Accepted", "The spec is applied as written")
 
 	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
 	if handled {
@@ -294,12 +290,21 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// and the timestamp it records is what keeps it from repeating. The stop
 	// clock starts at the write, not at the pass, or a long pass would count
 	// against the guest's graceful window.
+	restartProcessedBefore := ""
+	if vm != nil {
+		restartProcessedBefore = vm.GetAnnotations()[vmRestartProcessedAnnotation]
+	}
 	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, time.Now())
 
 	vmDesired := newVirtualMachine(env, running)
 	vmDesired.SetAnnotations(vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
 		return r.recordVMStepFailure(desired, err)
+	}
+	if vm != nil && running && processed != "" && processed != restartProcessedBefore {
+		// The start half of a restart was issued this pass: the record already
+		// existed, so this is not a first start.
+		r.recordVMRestarted(env)
 	}
 
 	if vmSSHEnabled(env) {
@@ -318,6 +323,11 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	if err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
+	launcher, err := r.vmLauncherFaultState(ctx, env, vmi)
+	if err != nil {
+		return r.recordVMStepFailure(desired, err)
+	}
+	ssh := r.vmSSHChannelState(ctx, env, vmi)
 
 	// Route publication. It runs for a stopped environment too: keeping the
 	// listener and route in place is what keeps the address the user was given
@@ -336,6 +346,8 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// Observation and aggregation.
 	state := vmRuntimeState{
 		vmi:                vmi,
+		launcher:           launcher,
+		ssh:                ssh,
 		storagePhase:       storage.phase,
 		storageMessage:     storage.message,
 		platformPending:    !platform.ready && !platform.fatal,
@@ -348,6 +360,47 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	return r.observeAndPublish(desired, env, state, route, storage.ready, stopRecorded), nil
 }
 
+// vmSpecGate evaluates the spec findings and the name conflict, records their
+// verdict on Accepted and the phase, and reports whether the pass stops here.
+// A stopped environment is not failed by a refused spec, but Accepted still
+// says why the spec cannot be applied; a finding also quarantines a guest the
+// controller had left running.
+func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
+) (bool, error) {
+	findings := vmSpecFindings(env, image, dv)
+	conflictErr := r.checkNameConflicts(ctx, env)
+	var conflict vmNameConflict
+	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
+	if conflictErr != nil && !conflicted {
+		return false, conflictErr
+	}
+	if len(findings) == 0 && !conflicted {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
+			"Accepted", "The spec is applied as written")
+		return false, nil
+	}
+
+	reason, message := "NameConflict", conflict.message
+	if len(findings) > 0 {
+		reason, message = findings[0].reason, vmFindingsMessage(findings)
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false, reason, message)
+	if env.Spec.Running {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, reason, message)
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	} else {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
+	}
+	if len(findings) > 0 {
+		if err := r.quarantineVM(ctx, env, vm); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // observeAndPublish derives the phase from the objects below the environment,
 // publishes the conditions and endpoints that follow from it, and returns the
 // requeue the resulting phase asks for.
@@ -357,7 +410,11 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 
 	scheduled := state.vmi != nil && vmiNode(state.vmi) != ""
 	scheduledReason, scheduledMessage := "Scheduled", "The guest has been placed on a node"
-	if !scheduled {
+	switch {
+	case state.vmi == nil:
+		// KubeVirt has not created the pod that runs the guest yet.
+		scheduledReason, scheduledMessage = "PodNotCreated", "The guest's pod has not been created"
+	case !scheduled:
 		scheduledReason, scheduledMessage = "NotScheduled", "The guest has not been placed on a node"
 	}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPodScheduled, scheduled, scheduledReason, scheduledMessage)
@@ -366,11 +423,21 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 	} else {
 		desired.Status.Node = vmiNode(state.vmi)
 	}
-	setGuestReadyCondition(&desired.Status, state.vmi, state.guestAgentExpected, phase)
+	setGuestReadyCondition(&desired.Status, env, state.vmi, state.guestAgentExpected, state.ssh, phase)
+	// M1's guest has no passthrough device and its root disk is requested
+	// ReadWriteMany Block, so nothing blocks a live migration. The reasons that
+	// turn this False arrive with the devices and disks that cause them.
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable, true,
+		"LiveMigratable", "The guest can be live-migrated")
 	setVMReadyCondition(&desired.Status, phase)
 	desired.Status.Endpoints = vmEndpoints(env, phase, route.address, route.listenerPort)
 
 	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
+		return ctrl.Result{RequeueAfter: vmPollInterval}
+	}
+	if vmSSHEnabled(env) && state.ssh.probed && !state.ssh.reachable {
+		// The channel is re-probed on the poll: no event announces an sshd that
+		// starts, stops or crashes, and Ready must not stay true without it.
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
 	if desired.Status.Stopping {
@@ -843,7 +910,7 @@ func (r *VMEnvironmentReconciler) recordVMAutoStop(env *aiv1alpha1.VMEnvironment
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, "VMAutoStop", "ForceStop",
+	r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonForceStopped, reasonForceStopped,
 		"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
 }
 
@@ -855,6 +922,163 @@ func (r *VMEnvironmentReconciler) recordVMStepFailure(desired *aiv1alpha1.VMEnvi
 	// The status write is in Reconcile; this pass returns the error so the
 	// manager retries with backoff.
 	return ctrl.Result{}, err
+}
+
+// recordVMCreated announces the VirtualMachine's creation, which happens once
+// per environment: the object is owned by it and is never recreated while it
+// exists.
+func (r *VMEnvironmentReconciler) recordVMCreated(env *aiv1alpha1.VMEnvironment) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonCreated, eventReasonCreated,
+		"VMEnvironment %s/%s created VirtualMachine %s", env.Namespace, env.Name, env.Name)
+}
+
+// recordVMRestarted announces the start half of a restart. It is raised where
+// the processed mark is written, so a retried pass cannot repeat it.
+func (r *VMEnvironmentReconciler) recordVMRestarted(env *aiv1alpha1.VMEnvironment) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonRestarted, reasonRestarted,
+		"VMEnvironment %s/%s restarted its guest", env.Namespace, env.Name)
+}
+
+// emitVMTransition records the events §12.1 names for the transitions this
+// story owns. The previous phase is the stored one, so a pass that observes the
+// same state again is silent. None of these fire on a first sighting of the
+// state the object was created in — except GuestReady, which is a transition
+// from "not read yet" into ready and is worth announcing.
+func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEnvironment) {
+	if r.Recorder == nil || desired.Status.Phase == nil {
+		return
+	}
+	oldPhase, oldReason := aiv1alpha1.VMPhaseName(""), ""
+	if env.Status.Phase != nil {
+		oldPhase, oldReason = env.Status.Phase.Name, env.Status.Phase.Reason
+	}
+	phase, reason := desired.Status.Phase.Name, desired.Status.Phase.Reason
+	switch {
+	case phase == aiv1alpha1.VMPhaseRunning && oldPhase != aiv1alpha1.VMPhaseRunning:
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonStarted, eventReasonStarted,
+			"VMEnvironment %s/%s is running", env.Namespace, env.Name)
+	case phase == aiv1alpha1.VMPhaseStopped && oldPhase != "" && oldPhase != aiv1alpha1.VMPhaseStopped:
+		// The guard on a previously stored phase keeps a never-started
+		// environment from announcing a stop it never went through.
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonStopped, eventReasonStopped,
+			"VMEnvironment %s/%s is stopped", env.Namespace, env.Name)
+	case phase == aiv1alpha1.VMPhaseFailed && reason == reasonGuestBootTimeout &&
+		(oldPhase != phase || oldReason != reason):
+		// The boot deadline is evaluated on every pass; only the pass that
+		// crosses it is news.
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonGuestBootTimeout, reasonGuestBootTimeout,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, desired.Status.Phase.Message)
+	}
+	r.emitVMConditionTransitions(env, desired)
+}
+
+// emitVMConditionTransitions announces the state changes of the two conditions
+// whose transitions §12.1 names events for: the disk becoming usable, and the
+// guest finishing boot. Each fires on the pass that crosses the boundary.
+func (r *VMEnvironmentReconciler) emitVMConditionTransitions(env, desired *aiv1alpha1.VMEnvironment) {
+	storageNow := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionStorageReady)
+	storageBefore := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionStorageReady)
+	if storageNow != nil && storageNow.Status == metav1.ConditionTrue &&
+		(storageBefore == nil || storageBefore.Status != metav1.ConditionTrue) {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonImported, reasonImported,
+			"VMEnvironment %s/%s: the system disk is ready", env.Namespace, env.Name)
+	}
+	if storageNow != nil && storageNow.Status == metav1.ConditionFalse && storageNow.Reason == reasonImportFailed &&
+		(storageBefore == nil || storageBefore.Reason != reasonImportFailed) {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonImportFailed, reasonImportFailed,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, storageNow.Message)
+	}
+	guestNow := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionGuestReady)
+	guestBefore := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionGuestReady)
+	if guestNow != nil && guestNow.Status == metav1.ConditionTrue &&
+		(guestBefore == nil || guestBefore.Status != metav1.ConditionTrue) {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonGuestReady, reasonGuestReady,
+			"VMEnvironment %s/%s: the guest is ready", env.Namespace, env.Name)
+	}
+}
+
+// vmLauncherFaultState reads the instance's virt-launcher pod and classifies
+// its container state.
+func (r *VMEnvironmentReconciler) vmLauncherFaultState(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) (*vmLauncherFault, error) {
+	if !env.Spec.Running || vmi == nil {
+		// A stopped environment's launcher is not this story's to explain.
+		return nil, nil
+	}
+	pod, err := r.vmLauncherPod(ctx, env, vmi)
+	if err != nil {
+		return nil, err
+	}
+	return launcherFault(pod), nil
+}
+
+// vmLauncherPod finds the virt-launcher pod KubeVirt created for the instance.
+// The pod carries the virt-launcher label and a controller reference to the
+// VMI; the reference identifies it exactly. The name prefix is the fallback
+// for a pod whose owner has no UID yet.
+func (r *VMEnvironmentReconciler) vmLauncherPod(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) (*corev1.Pod, error) {
+	if vmi == nil {
+		return nil, nil
+	}
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(env.Namespace),
+		client.MatchingLabels{virtLauncherLabel: virtLauncherLabelValue}); err != nil {
+		return nil, err
+	}
+	prefix := "virt-launcher-" + vmi.GetName() + "-"
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if owner := metav1.GetControllerOf(pod); owner != nil {
+			if vmi.GetUID() != "" && owner.UID == vmi.GetUID() {
+				return pod, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(pod.Name, prefix) {
+			return pod, nil
+		}
+	}
+	return nil, nil
+}
+
+// vmSSHChannelState probes the guest's SSH channel once the instance runs and
+// the spec asks for one. A failure is an observation, not an error: the guest
+// is up and its sshd is not, which is what the caller reports.
+func (r *VMEnvironmentReconciler) vmSSHChannelState(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) vmSSHProbeState {
+	if vmi == nil || !env.Spec.Running || vmiPhase(vmi) != vmiPhaseRunning || !vmSSHEnabled(env) {
+		return vmSSHProbeState{}
+	}
+	probe := r.SSHProbe
+	if probe == nil {
+		probe = dialVMSSH
+	}
+	address := fmt.Sprintf("%s.%s.svc:%d", vmSSHServiceName(env), env.Namespace, vmSSHPort)
+	if err := probe(ctx, address); err != nil {
+		return vmSSHProbeState{probed: true,
+			message: fmt.Sprintf("The guest's SSH service is not accepting connections at %s", address)}
+	}
+	return vmSSHProbeState{probed: true, reachable: true}
+}
+
+// dialVMSSH opens a TCP connection to the guest's sshd. A successful connect
+// is all that is needed: the banner is sshd's business.
+func dialVMSSH(ctx context.Context, address string) error {
+	conn, err := (&net.Dialer{Timeout: vmSSHProbeTimeout}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 // vmImage reads the image the spec names. A missing entry is reported by the
@@ -1531,7 +1755,11 @@ func (r *VMEnvironmentReconciler) applyVirtualMachine(ctx context.Context, env *
 		return err
 	}
 	if existing == nil {
-		return r.Create(ctx, desired)
+		if err := r.Create(ctx, desired); err != nil {
+			return err
+		}
+		r.recordVMCreated(env)
+		return nil
 	}
 	if !vmOwnedBy(existing, env) {
 		return fmt.Errorf("VirtualMachine %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
@@ -1792,23 +2020,6 @@ func vmRunningDecision(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unst
 		stopRequested = ""
 	}
 	return running, processed, stopRequested
-}
-
-// setGuestReadyCondition reports whether the guest finished booting. With a
-// guest agent, its connection is the signal; without one, the VMI's own Ready
-// condition is all there is to go on.
-func setGuestReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, vmi *unstructured.Unstructured, agentExpected bool, phase aiv1alpha1.VMPhaseName) {
-	switch {
-	case vmi == nil || phase != aiv1alpha1.VMPhaseRunning:
-		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, "NotRunning", "The guest is not running")
-	case agentExpected && !vmiAgentConnected(vmi):
-		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, false, "WaitingForAgent", "The guest agent has not connected")
-	case agentExpected:
-		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, true, "GuestAgentConnected", "The guest agent is connected")
-	default:
-		ready := vmiConditionTrue(vmi, vmiConditionReady)
-		setVMCondition(&status.Conditions, aiv1alpha1.ConditionGuestReady, ready, "GuestRunning", "The guest is running")
-	}
 }
 
 // vmOwnedBy reports whether obj is controlled by the environment's controller
