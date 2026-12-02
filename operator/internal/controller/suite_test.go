@@ -43,6 +43,7 @@ import (
 	aigwv1beta1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	egv1alpha1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
@@ -92,6 +93,7 @@ var _ = BeforeSuite(func() {
 	utilruntime.Must(clientgoscheme.AddToScheme(testScheme))
 	utilruntime.Must(apiextensionsv1.AddToScheme(testScheme))
 	utilruntime.Must(aiv1alpha1.AddToScheme(testScheme))
+	utilruntime.Must(ipamv1alpha1.AddToScheme(testScheme))
 	utilruntime.Must(leaderworkersetv1.AddToScheme(testScheme))
 	utilruntime.Must(gatewayv1.Install(testScheme))
 	utilruntime.Must(monitoringv1.AddToScheme(testScheme))

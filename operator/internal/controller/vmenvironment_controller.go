@@ -10,11 +10,13 @@
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;delete
 
 package controller
 
@@ -201,6 +203,19 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// A deleting environment gets its own pass: the cleanup order, the
+	// Terminating status and the finalizer removal are driven by
+	// ::finalizeVMEnvironment, and nothing downstream may render or stop
+	// anything for a doomed object.
+	if env.DeletionTimestamp != nil {
+		return r.finalizeVMEnvironment(ctx, &env)
+	}
+	// The finalizer goes on before any derived object exists, so a delete that
+	// lands mid-pass cannot race the cleanup away.
+	if err := r.ensureVMFinalizer(ctx, &env); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	desired := env.DeepCopy()
 	desired.Status.ObservedGeneration = env.Generation
 
@@ -240,14 +255,6 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return ctrl.Result{}, err
 	}
 
-	// Deleting is the environment's last phase. Its objects go with it through
-	// their owner references; nothing new is rendered for a doomed resource.
-	if env.DeletionTimestamp != nil {
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseTerminating, "Deleting", "The environment is being deleted")
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseTerminating)
-		return ctrl.Result{}, nil
-	}
-
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
@@ -257,6 +264,13 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	if handled {
 		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+	}
+
+	// Objects the environment owns but the current spec no longer wants go
+	// before the new shape is rendered. A pass the gate stopped never reaches
+	// here, so a name conflict deletes nothing.
+	if err := r.collectVMOrphans(ctx, env); err != nil {
+		return r.recordVMStepFailure(desired, err)
 	}
 
 	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
@@ -1223,6 +1237,8 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
 			newObj: func() client.Object { return &corev1.Service{} }})
+		probes = append(probes, vmNameProbe{kind: "ListenerSet", name: vmListenerSetName(env),
+			newObj: func() client.Object { return &gatewayv1.ListenerSet{} }})
 		if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil {
 			probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHClientKeySecretName(env),
 				newObj: func() client.Object { return &corev1.Secret{} }})
@@ -1260,7 +1276,9 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 // label says, and adopting it would mount that controller's volume.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
 	return probe.retained && env.Spec.SystemDisk.Retain &&
-		obj.GetLabels()[vmEnvironmentLabelKey] == env.Name && len(obj.GetOwnerReferences()) == 0
+		obj.GetLabels()[vmEnvironmentLabelKey] == env.Name &&
+		obj.GetLabels()[vmDiskRoleLabelKey] == vmSystemDiskRoleValue &&
+		len(obj.GetOwnerReferences()) == 0
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -1496,6 +1514,36 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	status.ImportProgress = state.progress
 	switch state.phase {
 	case diskPhaseReady:
+		// A finished DataVolume promises a claim; one that is gone was deleted
+		// underneath it. The guest's data went with it, so the clone is made
+		// again from the image — this is the one place data loss is accepted.
+		// The read goes through the API server: a cache that has the finished
+		// DataVolume but not yet the claim would report a false loss.
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		var claim corev1.PersistentVolumeClaim
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+		switch {
+		case apierrors.IsNotFound(err):
+			if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
+				r.recordVMDataLost(env)
+			}
+			// The finished DataVolume would never make a new claim; removing it
+			// is what sends CDI back through the clone.
+			if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
+				status.Phase = diskPhaseFailed
+				status.Message = err.Error()
+				return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+			}
+			status.Message = vmDiskLostMessage
+			return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
+		case err != nil:
+			status.Phase = diskPhaseFailed
+			status.Message = err.Error()
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
 		status.Phase = diskPhaseReady
 		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
 	case diskPhaseFailed:
@@ -1783,7 +1831,8 @@ func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1a
 	existing := &corev1.Secret{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, desired)
+		_, err := r.createVMObject(ctx, env, secretKind, desired, func() client.Object { return &corev1.Secret{} })
+		return err
 	}
 	if err != nil {
 		return err
@@ -1791,6 +1840,7 @@ func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1a
 	if !vmOwnedBy(existing, env) {
 		return fmt.Errorf("secret %s/%s already exists and is not controlled by this environment", env.Namespace, desired.Name)
 	}
+	vmMergeObjectMeta(existing, desired)
 	if apiequality.Semantic.DeepEqual(existing.Data, desired.Data) {
 		return nil
 	}
@@ -1807,10 +1857,13 @@ func (r *VMEnvironmentReconciler) applyVirtualMachine(ctx context.Context, env *
 		return err
 	}
 	if existing == nil {
-		if err := r.Create(ctx, desired); err != nil {
+		created, err := r.createVMObject(ctx, env, "VirtualMachine", desired, func() client.Object { return newVirtualMachineObject() })
+		if err != nil {
 			return err
 		}
-		r.recordVMCreated(env)
+		if created {
+			r.recordVMCreated(env)
+		}
 		return nil
 	}
 	if !vmOwnedBy(existing, env) {
@@ -1888,7 +1941,8 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 	existing := &corev1.Service{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, desired)
+		_, err := r.createVMObject(ctx, env, "Service", desired, func() client.Object { return &corev1.Service{} })
+		return err
 	}
 	if err != nil {
 		return err
@@ -1896,6 +1950,7 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 	if !vmOwnedBy(existing, env) {
 		return fmt.Errorf("service %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
 	}
+	vmMergeObjectMeta(existing, desired)
 	if apiequality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) &&
 		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) {
 		return nil

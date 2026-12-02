@@ -1,0 +1,551 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
+	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+)
+
+const (
+	// vmFinalizer keeps the environment alive until cleanupVM has taken its
+	// derived objects down in the design's order. Owner references alone are
+	// not enough: the garbage collector deletes the dependents concurrently,
+	// which would release the address and the disk while the guest still runs.
+	vmFinalizer = "ai.cubestack.io/vmenvironment-finalizer"
+
+	// eventReasonDeleted announces the environment's removal. It is raised
+	// while the object still exists — the finalizer removal is what deletes it.
+	eventReasonDeleted = "Deleted"
+
+	// reasonDataLost is the Warning recording that the system disk's claim was
+	// deleted underneath its DataVolume: the guest's data is gone and the disk
+	// is re-cloned from the image.
+	reasonDataLost = "DataLost"
+
+	// vmDiskLostMessage is what the disk status says while the lost claim is
+	// re-cloned.
+	vmDiskLostMessage = "The system disk's claim was deleted; the disk is being re-cloned and the data on it is lost"
+)
+
+// ensureVMFinalizer adds the cleanup finalizer once. It is a merge patch, not
+// an Update: a whole-object write would conflict with any change that lands
+// between the read and this call, and the finalizer is the only field meant to
+// change.
+func (r *VMEnvironmentReconciler) ensureVMFinalizer(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	if controllerutil.ContainsFinalizer(env, vmFinalizer) {
+		return nil
+	}
+	patch := client.MergeFrom(env.DeepCopy())
+	controllerutil.AddFinalizer(env, vmFinalizer)
+	return r.Patch(ctx, env, patch)
+}
+
+// finalizeVMEnvironment drives deletion: the Terminating status, the ordered
+// cleanup, then the finalizer. The status is written on every pass that has
+// not finished, so the teardown is visible; once the finalizer is gone the API
+// server deletes the object and there is nothing left to write to.
+func (r *VMEnvironmentReconciler) finalizeVMEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment) (ctrl.Result, error) {
+	desired := env.DeepCopy()
+	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseTerminating, "Deleting", "The environment is being deleted")
+	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseTerminating)
+
+	done, result, err := r.cleanupVM(ctx, env)
+	if err != nil {
+		// The status write is the pass's record even on failure, but it must not
+		// hide the cleanup error.
+		_ = r.writeVMStatus(ctx, env, desired)
+		return ctrl.Result{}, err
+	}
+	if !done {
+		if err := r.writeVMStatus(ctx, env, desired); err != nil {
+			return ctrl.Result{}, err
+		}
+		return result, nil
+	}
+
+	// The event is recorded before the finalizer goes: once it is removed the
+	// object is gone and an event referring to it would point at nothing.
+	if r.Recorder != nil {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, eventReasonDeleted, eventReasonDeleted,
+			"VMEnvironment %s/%s deleted", env.Namespace, env.Name)
+	}
+	return ctrl.Result{}, r.releaseVMFinalizer(ctx, env)
+}
+
+// writeVMStatus stores the pass's status when it differs from the stored one.
+func (r *VMEnvironmentReconciler) writeVMStatus(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) error {
+	if apiequality.Semantic.DeepEqual(env.Status, desired.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, desired)
+}
+
+// releaseVMFinalizer removes the cleanup finalizer from a fresh read: the
+// status writes above advance the resourceVersion, so a stale Update would
+// conflict and force yet another pass.
+func (r *VMEnvironmentReconciler) releaseVMFinalizer(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	fresh := &aiv1alpha1.VMEnvironment{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: env.Name}, fresh); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !controllerutil.ContainsFinalizer(fresh, vmFinalizer) {
+		return nil
+	}
+	controllerutil.RemoveFinalizer(fresh, vmFinalizer)
+	return r.Update(ctx, fresh)
+}
+
+// cleanupVM takes the environment's objects down in the design's order (§4.5)
+// and reports done once none of them is left. Every step that has to wait
+// returns a requeue instead of blocking the pass, so the same flow converges
+// whether it runs in one pass or ten.
+//
+// Deletion must use the default background propagation. A foreground delete
+// makes the garbage collector queue the owner's dependents — the IPClaim among
+// them — while this flow is still stopping the guest; an orphan delete leaves
+// the claim behind for good. The ordering below only means anything under the
+// background default, and the rule is documented for hand-written kubectl
+// (design §10.4, §12.4).
+func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1.VMEnvironment) (bool, ctrl.Result, error) {
+	cfg := r.Config.defaulted()
+	vm, vmi, err := r.readGuest(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+
+	// The guest goes first. Stopping through the VM record lets KubeVirt shut
+	// it down gracefully; the deletion timestamp is the clock for the kill
+	// after the configured grace. A same-name instance this environment's VM
+	// did not start is left alone.
+	if vmi != nil && vmInstanceOwned(vmi) {
+		if err := r.stopVMForDeletion(ctx, env, vm, vmi, cfg); err != nil {
+			return false, ctrl.Result{}, err
+		}
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+
+	// The access surface next: the route and the ListenerSet are what hold the
+	// L4 port, so withdrawing them releases it.
+	if err := r.removeSSHRoute(ctx, env); err != nil {
+		return false, ctrl.Result{}, err
+	}
+
+	// The VM record. It is deleted explicitly rather than left to the garbage
+	// collector, so the guest cannot be restarted between the stop and the
+	// finalizer.
+	if vm != nil && vmOwnedBy(vm, env) {
+		if err := r.Delete(ctx, vm); err != nil && !apierrors.IsNotFound(err) {
+			return false, ctrl.Result{}, err
+		}
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+
+	// Disk policy. A retained disk is detached rather than deleted: without an
+	// owner reference the garbage collector cannot take it once the finalizer
+	// goes, and a same-name rebuild finds it by name and label. A disk another
+	// workload controls is never touched.
+	disk, err := r.currentSystemDisk(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if disk != nil && vmOwnedBy(disk, env) {
+		if env.Spec.SystemDisk.Retain {
+			if err := r.detachVMDisk(ctx, env, disk); err != nil {
+				return false, ctrl.Result{}, err
+			}
+		} else {
+			if err := r.Delete(ctx, disk); err != nil && !apierrors.IsNotFound(err) {
+				return false, ctrl.Result{}, err
+			}
+			// CDI normally reclaims the claim along with its DataVolume. Deleting
+			// it here is what keeps the pair gone even where that cascade does not
+			// run (no importer, or a deletion queued with orphan propagation).
+			if err := r.deleteVMRootDiskClaim(ctx, env); err != nil {
+				return false, ctrl.Result{}, err
+			}
+			return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+		}
+	}
+
+	// The address must not return to its pool while a launcher pod may still be
+	// using it: wait for the pod, then delete the claim. The claim's own
+	// finalizer deletes the NAD it minted and waits for that to disappear
+	// before releasing the address (design §10.4).
+	pods, err := r.vmLauncherPodsForEnvironment(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if len(pods) > 0 {
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+	claims, err := r.deleteVMOwnedIPClaims(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if claims {
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+
+	if err := r.deleteVMGeneratedObjects(ctx, env); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	pending, err := r.vmCleanupPending(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if pending {
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+	return true, ctrl.Result{}, nil
+}
+
+// stopVMForDeletion asks the guest to stop and, once the grace measured from
+// the deletion request has passed, kills the instance. It never touches an
+// instance the environment's VM did not start.
+func (r *VMEnvironmentReconciler) stopVMForDeletion(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig,
+) error {
+	if vm != nil && vmOwnedBy(vm, env) {
+		running, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
+		if running {
+			// KubeVirt's own shutdown, and the record keeps running=false so the
+			// instance is not restarted while the cleanup waits for it.
+			return r.applyVirtualMachine(ctx, env, vm, newVirtualMachine(env, false))
+		}
+	}
+	if time.Since(env.DeletionTimestamp.Time) < cfg.StopGrace {
+		return nil
+	}
+	deleted, err := r.forceStopVMI(ctx, vmi)
+	if err != nil {
+		return err
+	}
+	if deleted && r.Recorder != nil {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonForceStopped, reasonForceStopped,
+			"Guest %s/%s did not stop within %s; the instance was killed", env.Namespace, env.Name, cfg.StopGrace)
+	}
+	return nil
+}
+
+// detachVMDisk drops this environment's owner reference from a retained disk.
+// The disk keeps the labels that identify it, so a same-name rebuild can adopt
+// it (::vmRetainedDiskProbe).
+func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment, disk *unstructured.Unstructured) error {
+	owners := disk.GetOwnerReferences()
+	kept := make([]metav1.OwnerReference, 0, len(owners))
+	for _, owner := range owners {
+		if owner.UID != env.UID {
+			kept = append(kept, owner)
+		}
+	}
+	if len(kept) == len(owners) {
+		return nil
+	}
+	disk.SetOwnerReferences(kept)
+	return r.Update(ctx, disk)
+}
+
+// deleteVMRootDiskClaim removes the claim the system disk's clone populated.
+// The name is the derived one, so the object can only be the disk this
+// environment's contract reserves.
+func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: vmRootDiskName(env), Namespace: env.Namespace,
+	}}
+	// Through the API server: the cache may not have observed the claim yet, and
+	// a stale NotFound would release the finalizer with the claim still there.
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	err := reader.Get(ctx, client.ObjectKeyFromObject(claim), claim)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// vmLauncherPodsForEnvironment lists the pods still carrying the environment's
+// label — the virt-launcher pod, while it exists. A terminating pod is counted:
+// the address is in use until it is actually gone.
+func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	err := r.List(ctx, &pods, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name})
+	if err != nil {
+		return nil, err
+	}
+	return pods.Items, nil
+}
+
+// deleteVMOwnedIPClaims deletes the claims this environment controls. They are
+// only reached after the launcher pod is gone (::cleanupVM); a claim carrying
+// its own teardown finalizer lingers until its NAD has left the API server, and
+// the caller requeues while any is still present.
+func (r *VMEnvironmentReconciler) deleteVMOwnedIPClaims(ctx context.Context, env *aiv1alpha1.VMEnvironment) (bool, error) {
+	var claims ipamv1alpha1.IPClaimList
+	err := r.List(ctx, &claims, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name})
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	remaining := false
+	for i := range claims.Items {
+		claim := &claims.Items[i]
+		if !vmOwnedBy(claim, env) {
+			continue
+		}
+		remaining = true
+		if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
+	return remaining, nil
+}
+
+// deleteVMGeneratedObjects issues the deletes for the Secrets and Service the
+// environment generated. Objects the environment does not own — a credential
+// the user supplied, or a same-name object another workload controls — are
+// never deleted.
+func (r *VMEnvironmentReconciler) deleteVMGeneratedObjects(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	var secrets corev1.SecretList
+	if err := r.List(ctx, &secrets, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
+		return err
+	}
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+		if !vmOwnedBy(secret, env) {
+			continue
+		}
+		if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	var services corev1.ServiceList
+	if err := r.List(ctx, &services, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
+		return err
+	}
+	for i := range services.Items {
+		service := &services.Items[i]
+		if !vmOwnedBy(service, env) {
+			continue
+		}
+		if err := r.Delete(ctx, service); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// vmCleanupPending reports whether an object this environment controls is
+// still present. It is the final sweep: nothing is left to the garbage
+// collector, and the finalizer is only released once the objects are gone.
+func (r *VMEnvironmentReconciler) vmCleanupPending(ctx context.Context, env *aiv1alpha1.VMEnvironment) (bool, error) {
+	var secrets corev1.SecretList
+	if err := r.List(ctx, &secrets, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
+		return false, err
+	}
+	for i := range secrets.Items {
+		if vmOwnedBy(&secrets.Items[i], env) {
+			return true, nil
+		}
+	}
+
+	var services corev1.ServiceList
+	if err := r.List(ctx, &services, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
+		return false, err
+	}
+	for i := range services.Items {
+		if vmOwnedBy(&services.Items[i], env) {
+			return true, nil
+		}
+	}
+
+	var sets gatewayv1.ListenerSetList
+	if err := r.List(ctx, &sets, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
+		return false, err
+	}
+	for i := range sets.Items {
+		if vmOwnedBy(&sets.Items[i], env) {
+			return true, nil
+		}
+	}
+
+	var routes gatewayv1.TCPRouteList
+	if err := r.List(ctx, &routes, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
+		return false, err
+	}
+	for i := range routes.Items {
+		if vmOwnedBy(&routes.Items[i], env) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// collectVMOrphans deletes the objects this environment owns but the current
+// spec no longer asks for: the minted credential Secrets a spec change stopped
+// using, and the SSH Service when SSH is turned off. It runs only on a pass the
+// spec gate let through, so a name conflict deletes nothing.
+func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	desired := vmGeneratedSecretNames(env)
+	var secrets corev1.SecretList
+	if err := r.List(ctx, &secrets, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
+		return err
+	}
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+		if !vmOwnedBy(secret, env) || desired[secret.Name] {
+			continue
+		}
+		if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	if vmSSHEnabled(env) {
+		return nil
+	}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: vmSSHServiceName(env), Namespace: env.Namespace,
+	}}
+	err := r.Get(ctx, client.ObjectKeyFromObject(service), service)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case vmOwnedBy(service, env):
+		if err := r.Delete(ctx, service); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// vmGeneratedSecretNames is the set of Secrets the current spec asks the
+// platform to keep. Everything else the environment owns is an orphan.
+func vmGeneratedSecretNames(env *aiv1alpha1.VMEnvironment) map[string]bool {
+	names := map[string]bool{vmCloudInitSecretName(env): true}
+	if !vmSSHEnabled(env) {
+		return names
+	}
+	if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil {
+		names[vmSSHClientKeySecretName(env)] = true
+	}
+	if env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil &&
+		env.Spec.SSH.PasswordAuth.PasswordSecret == nil {
+		names[vmSSHPasswordSecretName(env)] = true
+	}
+	return names
+}
+
+// createVMObject creates a derived object and never adopts a same-name object
+// that lost the create race to another writer. The winner is re-read through
+// the API server: the cached read that let the create through can be stale.
+// An object this environment owns means the race was against an earlier pass or
+// another instance of this controller, and the next pass converges.
+func (r *VMEnvironmentReconciler) createVMObject(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	kind string, desired client.Object, probe func() client.Object,
+) (bool, error) {
+	if err := r.Create(ctx, desired); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return false, err
+		}
+		existing := probe()
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+			return false, err
+		}
+		if !vmOwnedBy(existing, env) {
+			return false, &vmNameConflictError{conflict: vmNameConflict{
+				kind: kind, name: desired.GetName(),
+				message: fmt.Sprintf("%s %s/%s already exists and is not controlled by this environment",
+					kind, desired.GetNamespace(), desired.GetName()),
+			}}
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// vmMergeObjectMeta keeps the labels and annotations another writer added to a
+// derived object when the controller updates its own fields. The controller's
+// values win on a key it authors; everything else is left as the user wrote it.
+func vmMergeObjectMeta(existing, desired client.Object) {
+	if labels := existing.GetLabels(); len(labels) > 0 {
+		merged := map[string]string{}
+		maps.Copy(merged, labels)
+		maps.Copy(merged, desired.GetLabels())
+		desired.SetLabels(merged)
+	}
+	if annotations := existing.GetAnnotations(); len(annotations) > 0 {
+		merged := map[string]string{}
+		maps.Copy(merged, annotations)
+		maps.Copy(merged, desired.GetAnnotations())
+		desired.SetAnnotations(merged)
+	}
+}
+
+// recordVMDataLost announces that the system disk's claim disappeared: the
+// DataVolume is being re-cloned and the guest's data on it is gone.
+func (r *VMEnvironmentReconciler) recordVMDataLost(env *aiv1alpha1.VMEnvironment) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonDataLost, reasonDataLost,
+		"The system disk's claim for %s/%s was deleted; the disk is being re-cloned and its data is lost",
+		env.Namespace, env.Name)
+}

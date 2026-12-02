@@ -44,6 +44,17 @@ const (
 	// vmManagedByValue marks the objects the VM environment controller manages.
 	vmManagedByValue = "vmenvironment-controller"
 
+	// vmDiskRoleLabelKey names the role a disk object plays. A retained disk
+	// carries no owner reference, so this label — with the environment's own —
+	// is what lets a same-name rebuild tell its disk from an unrelated one
+	// (design §4.5).
+	vmDiskRoleLabelKey = "ai.cubestack.io/role"
+
+	// vmSystemDiskRoleValue marks the system disk's DataVolume. The retained
+	// disk contract gives a user data disk the same label with the value
+	// vm-data-disk (design §4.5).
+	vmSystemDiskRoleValue = "vm-system-disk"
+
 	// vmSystemDiskName is the name status.systemDisk uses for the one disk the
 	// environment does not name itself.
 	vmSystemDiskName = "system"
@@ -277,13 +288,15 @@ func vmSSHEnabled(env *aiv1alpha1.VMEnvironment) bool {
 // the clone outright. Cloning with the operator's identity is the path V-1
 // verified, and it lets the disk's progress be observed before the VM exists.
 func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageClass string) *unstructured.Unstructured {
+	labels := vmLabels(env.Name)
+	labels[vmDiskRoleLabelKey] = vmSystemDiskRoleValue
 	dv := &unstructured.Unstructured{Object: map[string]any{
 		apiVersionField: dataVolumeGVK.GroupVersion().String(),
 		kindField:       dataVolumeGVK.Kind,
 		metadataField: map[string]any{
 			nameField:      vmRootDiskName(env),
 			namespaceField: env.Namespace,
-			labelsField:    stringMap(vmLabels(env.Name)),
+			labelsField:    stringMap(labels),
 		},
 		specField: map[string]any{
 			"source": map[string]any{
