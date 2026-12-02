@@ -7243,13 +7243,16 @@ var _ = Describe("DevEnvironment controller", func() {
 			defer deleteGateway()
 
 			// Start from an empty pool: earlier specs release their environments
-			// and routes asynchronously via the finalizer.
+			// and routes asynchronously via the finalizer. Only DevEnvironment
+			// routes matter here — VMEnvironment routes carry a different label
+			// and never occupy this Gateway's listener pool.
 			Eventually(func(g Gomega) {
 				envs := &aiv1alpha1.DevEnvironmentList{}
 				g.Expect(k8sClient.List(ctx, envs)).To(Succeed())
 				g.Expect(envs.Items).To(BeEmpty())
 				routes := &gatewayv1.TCPRouteList{}
-				g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace))).To(Succeed())
+				g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace),
+					client.HasLabels{devEnvironmentLabelKey})).To(Succeed())
 				g.Expect(routes.Items).To(BeEmpty())
 			}, "15s", "200ms").Should(Succeed())
 
@@ -7324,13 +7327,16 @@ var _ = Describe("DevEnvironment controller", func() {
 			defer deleteGateway()
 
 			// Start from an empty pool: earlier specs release their environments
-			// and routes asynchronously via the finalizer.
+			// and routes asynchronously via the finalizer. Only DevEnvironment
+			// routes matter here — VMEnvironment routes carry a different label
+			// and never occupy this Gateway's listener pool.
 			Eventually(func(g Gomega) {
 				envs := &aiv1alpha1.DevEnvironmentList{}
 				g.Expect(k8sClient.List(ctx, envs)).To(Succeed())
 				g.Expect(envs.Items).To(BeEmpty())
 				routes := &gatewayv1.TCPRouteList{}
-				g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace))).To(Succeed())
+				g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace),
+					client.HasLabels{devEnvironmentLabelKey})).To(Succeed())
 				g.Expect(routes.Items).To(BeEmpty())
 			}, "15s", "200ms").Should(Succeed())
 
