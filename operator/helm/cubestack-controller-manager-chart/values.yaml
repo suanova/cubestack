@@ -114,6 +114,23 @@ rdma:
   ibResource: rdma/ib_shared_devices    # --rdma-ib-resource
   roceResource: rdma/roce_shared_devices  # --rdma-roce-resource
 
+# VMEnvironment (KubeVirt) platform settings. An environment's root disk is a
+# clone of its VMImage's golden disk, and the clone is bound in this storage
+# class: it must be the ReadWriteMany Block class the platform's KubeVirt and
+# CDI install was configured with, or the guest cannot be live-migrated. The
+# stop grace is how long a guest is given to shut down before the controller
+# destroys it; the boot timeout is how long it may take to reach the guest
+# agent before the environment reports it. dnsServers and ntpServers reach the
+# guest through cloud-init and are rendered as one comma-separated flag each.
+vm:
+  diskStorageClass: ceph-rbd-kubevirt   # --vm-disk-storage-class
+  stopGrace: 120s                       # --vm-stop-grace
+  bootTimeout: 10m                      # --vm-boot-timeout
+  dnsServers:                           # --vm-dns-servers
+    - 10.233.0.3
+  ntpServers:                           # --vm-ntp-servers
+    - ntp.aliyun.com
+
 # Replicas of the manager Deployment. The manager is leader-elected, so a
 # second replica is a hot standby: it serves nothing until the leader's lease
 # expires, then takes over. 1 is a single point of failure; use 2 or more for

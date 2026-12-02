@@ -109,7 +109,10 @@ sed -i 's|namespace: cubestack-system|namespace: {{ .Release.Namespace }}|g' "${
 # unconditionally: the pool always has a range, so .Values.l4PortRange.start/end
 # are always passed. The RDMA extended resource flags follow that pattern for
 # the same reason — a name always exists, and the cluster's device plugin
-# ConfigMap, not this chart, is what defines it.
+# ConfigMap, not this chart, is what defines it. The VMEnvironment platform
+# flags (--vm-*) do too: the storage class, the stop grace, the boot timeout and
+# the DNS/NTP lists all have a value whatever the cluster, so each renders from
+# its vm.* value unconditionally.
 awk '
 /^[[:space:]]*- --gateway-name=cubestack-gateway$/ {
   if (gateway_name++) { print "duplicate --gateway-name line in kustomize output" > "/dev/stderr"; exit 1 }
@@ -178,6 +181,38 @@ awk '
   print ind "{{- end }}"
   next
 }
+/^[[:space:]]*- --vm-disk-storage-class=ceph-rbd-kubevirt$/ {
+  if (vm_disk_class++) { print "duplicate --vm-disk-storage-class line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}"
+  next
+}
+/^[[:space:]]*- --vm-stop-grace=[0-9]+s$/ {
+  if (vm_stop_grace++) { print "duplicate --vm-stop-grace line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-stop-grace={{ .Values.vm.stopGrace }}"
+  next
+}
+/^[[:space:]]*- --vm-boot-timeout=[0-9]+m$/ {
+  if (vm_boot_timeout++) { print "duplicate --vm-boot-timeout line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-boot-timeout={{ .Values.vm.bootTimeout }}"
+  next
+}
+# The two list flags render as one comma-separated argument each: that is the
+# form splitList in cmd/main.go reads.
+/^[[:space:]]*- --vm-dns-servers=10\.233\.0\.3$/ {
+  if (vm_dns++) { print "duplicate --vm-dns-servers line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-dns-servers={{ join \",\" .Values.vm.dnsServers }}"
+  next
+}
+/^[[:space:]]*- --vm-ntp-servers=ntp\.aliyun\.com$/ {
+  if (vm_ntp++) { print "duplicate --vm-ntp-servers line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-ntp-servers={{ join \",\" .Values.vm.ntpServers }}"
+  next
+}
 { print }
 END {
   # Fail loudly if the needles above matched nothing (e.g. the args in
@@ -198,6 +233,10 @@ END {
   }
   if (rdma_ib != 1 || rdma_roce != 1) {
     print "rdma resource args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
+    exit 1
+  }
+  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1) {
+    print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
 }

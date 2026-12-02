@@ -298,7 +298,7 @@ func createGateway(withAddress bool) {
 		Spec: gatewayv1.GatewaySpec{
 			GatewayClassName: gatewayv1.ObjectName("eg"),
 			Listeners: []gatewayv1.Listener{{
-				Name:     "http",
+				Name:     DefaultEndpointPortName,
 				Port:     gatewayv1.PortNumber(80),
 				Protocol: gatewayv1.HTTPProtocolType,
 			}},
@@ -411,8 +411,14 @@ func stampDevEnvRouteParents(g Gomega, envName string, accepted bool, reason, me
 // its listeners at all. An environment with no L4 exposure has no ListenerSet,
 // which is not a failure.
 func stampDevEnvListenerSet(g Gomega, envName string, accepted bool, reason, message string) {
+	stampListenerSet(g, envName+l4ListenerSetSuffix, accepted, reason, message)
+}
+
+// stampListenerSet admits a ListenerSet, as the gateway controller would. The
+// container and VM forms name theirs differently, so the name is the argument.
+func stampListenerSet(g Gomega, name string, accepted bool, reason, message string) {
 	ls := &gatewayv1.ListenerSet{}
-	err := k8sClient.Get(ctx, client.ObjectKey{Name: envName + l4ListenerSetSuffix, Namespace: testNamespace}, ls)
+	err := k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, ls)
 	if apierrors.IsNotFound(err) {
 		return
 	}
@@ -1467,7 +1473,7 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 
 		It("omits the gpu entirely when no block is present", func() {
 			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
-				CPU: "4", Memory: "8Gi",
+				CPU: "4", Memory: testMemorySize,
 			}}}
 			got := desiredResources(env, "")
 			// Neither vendor: a zero request would still pin the pod to a node

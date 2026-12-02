@@ -99,9 +99,9 @@ func setDataVolumeStatus(name, phase, progress, failure string) {
 	}
 	if failure != "" {
 		status[dvConditionsKey] = []any{map[string]any{
-			"type":    "Ready",
-			"status":  "False",
-			"message": failure,
+			typeField:   aiv1alpha1.ConditionReady,
+			dvStatusKey: "False",
+			"message":   failure,
 		}}
 	}
 	dv.Object[dvStatusKey] = status
@@ -236,7 +236,7 @@ var _ = Describe("VMImage controller", func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(found).To(BeTrue())
 			g.Expect(src).To(Equal(map[string]any{
-				"pvc": map[string]any{nameField: "ubuntu-golden-image", "namespace": systemNamespace},
+				"pvc": map[string]any{nameField: "ubuntu-golden-image", namespaceField: systemNamespace},
 			}))
 		}, "15s", "200ms").Should(Succeed())
 	})
@@ -327,7 +327,7 @@ var _ = Describe("dataVolumeState", func() {
 			map[string]any{dvStatusKey: map[string]any{
 				dvPhaseKey: cdiPhaseFailed,
 				dvConditionsKey: []any{map[string]any{
-					"type": "Ready", "status": "False", "message": "no space left on device",
+					typeField: aiv1alpha1.ConditionReady, dvStatusKey: "False", "message": "no space left on device",
 				}},
 			}},
 			dataVolumeImportState{phase: diskPhaseFailed, message: "no space left on device"}),

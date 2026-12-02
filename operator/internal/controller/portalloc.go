@@ -64,6 +64,13 @@ type portAllocator struct {
 	beforeLock func()
 }
 
+// sharedPortAllocator is the one allocator every controller in the manager
+// draws from. Each controller's own mutex would serialise its reconciles
+// against itself only, which says nothing about the other kind's: a VM
+// environment and a container environment could read the same pool in the same
+// instant and take the same number.
+var sharedPortAllocator = &portAllocator{}
+
 // locked runs fn with the pool held. A caller wraps its whole allocation in it
 // — the read of what is taken, and every write that claims or releases a
 // number. Locking the read alone would leave the window the lock exists to

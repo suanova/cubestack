@@ -1008,7 +1008,7 @@ func (r *DevEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.APIReader = mgr.GetAPIReader()
 	}
 	if r.ports == nil {
-		r.ports = &portAllocator{}
+		r.ports = sharedPortAllocator
 	}
 	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&aiv1alpha1.DevEnvironment{}).
