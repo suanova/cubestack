@@ -205,7 +205,6 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	desired.Status.ObservedGeneration = env.Generation
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
-	r.emitVMTransition(&env, desired)
 
 	// The status write is the pass's record of what it saw. It runs even when a
 	// step failed, so the failure is on the object rather than only in the log.
@@ -214,6 +213,9 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 	}
+	// Emitted only once the transition is stored: a failed write leaves the old
+	// status in place, and the retry would announce the same transition again.
+	r.emitVMTransition(&env, desired)
 	return result, reconcileErr
 }
 
@@ -435,9 +437,10 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
-	if vmSSHEnabled(env) && state.ssh.probed && !state.ssh.reachable {
-		// The channel is re-probed on the poll: no event announces an sshd that
-		// starts, stops or crashes, and Ready must not stay true without it.
+	if vmSSHEnabled(env) && state.ssh.probed {
+		// The channel is re-probed on the poll, reachable or not: no event
+		// announces an sshd that starts, stops or crashes, and Ready must not
+		// stay true on an observation nothing refreshed.
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
 	if desired.Status.Stopping {
@@ -520,7 +523,14 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 	if storage.ready {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
 	} else {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, storage.phase, storage.message)
+		// The condition speaks the design's reason vocabulary, which is not the
+		// disk's own phase token: a failed clone is ImportFailed here and
+		// Failed in status.systemDisk.
+		reason := storage.phase
+		if storage.phase == diskPhaseFailed {
+			reason = reasonImportFailed
+		}
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reason, storage.message)
 	}
 
 	if !platform.ready {
@@ -2083,6 +2093,10 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if virtualMachineInstanceKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newVMIObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
+		// The launcher pod is a status input (its waiting state is a fault this
+		// controller reports). The VMI owns it, not the environment, so a pod
+		// change is mapped back through that reference.
+		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
 	}
 	watches := []struct {
 		kind string
@@ -2112,6 +2126,22 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 	}
 	return builder.Complete(r)
+}
+
+// vmEnqueueForLauncherPod maps a virt-launcher pod back to its environment. The
+// pod's controller reference points at the VMI, which this controller names
+// after the environment, so the reference is followed without a read.
+func vmEnqueueForLauncherPod(_ context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod.Labels[virtLauncherLabel] != virtLauncherLabelValue {
+		return nil
+	}
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.Kind != virtualMachineInstanceGVK.Kind {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{
+		Namespace: pod.Namespace, Name: owner.Name}}}
 }
 
 // enqueueForVMEnvironmentSecret maps a Secret to the environments that name it

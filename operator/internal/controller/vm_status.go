@@ -44,6 +44,10 @@ const (
 	// vmiPhaseRunning is the phase KubeVirt reports for a guest that is up. It
 	// is KubeVirt's token, not this operator's.
 	vmiPhaseRunning = "Running"
+	// The VMI status's phase-transition list and the field that stamps one
+	// entry. KubeVirt records no separate start time on a VMI.
+	vmiPhaseTransitionsField         = "phaseTransitionTimestamps"
+	vmiPhaseTransitionTimestampField = "phaseTransitionTimestamp"
 	// vmDiskCloningMessage is what status.systemDisk says while the clone is
 	// importing.
 	vmDiskCloningMessage = "Cloning the system disk"
@@ -159,7 +163,7 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 		if message == "" {
 			message = "the system disk could not be populated"
 		}
-		return aiv1alpha1.VMPhaseFailed, "ImportFailed", message
+		return aiv1alpha1.VMPhaseFailed, reasonImportFailed, message
 	}
 	if st.storagePhase != diskPhaseReady {
 		return aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared"
@@ -369,18 +373,31 @@ func vmiConditionTrue(vmi *unstructured.Unstructured, conditionType string) bool
 }
 
 // vmBootTimedOut reports whether the guest has been up past the boot timeout
-// without its agent connecting. KubeVirt stamps status.startTime when the
-// instance starts; a guest that has not reported one has not begun booting.
+// without its agent connecting. KubeVirt stamps an entry in
+// status.phaseTransitionTimestamps each time the instance enters a phase; the
+// latest Running entry is when the current boot began. A VMI that has never
+// reported one has not begun booting as far as this deadline is concerned.
 func vmBootTimedOut(vmi *unstructured.Unstructured, now time.Time, timeout time.Duration) bool {
-	startTime, _, _ := unstructured.NestedString(vmi.Object, statusField, "startTime")
-	if startTime == "" {
+	transitions, _, _ := unstructured.NestedSlice(vmi.Object, statusField, vmiPhaseTransitionsField)
+	var bootedAt time.Time
+	for _, raw := range transitions {
+		transition, ok := raw.(map[string]any)
+		if !ok || transition[phaseField] != vmiPhaseRunning {
+			continue
+		}
+		stamp, _ := transition[vmiPhaseTransitionTimestampField].(string)
+		at, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			continue
+		}
+		if at.After(bootedAt) {
+			bootedAt = at
+		}
+	}
+	if bootedAt.IsZero() {
 		return false
 	}
-	startedAt, err := time.Parse(time.RFC3339, startTime)
-	if err != nil {
-		return false
-	}
-	return now.Sub(startedAt) > timeout
+	return now.Sub(bootedAt) > timeout
 }
 
 // vmiAgentConnected is the guest agent's condition, defaulting to false when the

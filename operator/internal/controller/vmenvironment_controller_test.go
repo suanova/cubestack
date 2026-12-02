@@ -97,9 +97,6 @@ const (
 	// The unstructured field names the specs read back, named once because
 	// goconst counts a package's test files together.
 	runningField = "running"
-	// vmiStartTimeField is where KubeVirt stamps the moment the instance began
-	// booting; the boot deadline is measured from it.
-	vmiStartTimeField = "startTime"
 	// vmiConditionAgentConnected is the VMI condition KubeVirt sets once the
 	// guest agent reports in.
 	vmiConditionAgentConnected = "AgentConnected"
@@ -865,10 +862,7 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 	})
 
 	It("reports GuestBootTimeout when the agent never connects", func() {
-		vmi.Object["status"] = map[string]any{
-			phaseField:        vmiPhaseRunning,
-			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
-		}
+		vmi.Object["status"] = vmiStatusRunningAt(now.Add(-time.Hour))
 		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
 		})
@@ -877,10 +871,7 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 	})
 
 	It("keeps a guest inside the boot timeout Pending on its agent", func() {
-		vmi.Object["status"] = map[string]any{
-			phaseField:        vmiPhaseRunning,
-			vmiStartTimeField: now.Add(-time.Second).Format(time.RFC3339),
-		}
+		vmi.Object["status"] = vmiStatusRunningAt(now.Add(-time.Second))
 		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
 		})
@@ -940,11 +931,9 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 	})
 
 	It("reports a pause before the boot deadline, since a paused guest cannot boot", func() {
-		vmi.Object["status"] = map[string]any{
-			phaseField:        vmiPhaseRunning,
-			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
-			conditionsField:   []any{map[string]any{typeField: "Paused", statusField: string(metav1.ConditionTrue)}},
-		}
+		status := vmiStatusRunningAt(now.Add(-time.Hour))
+		status[conditionsField] = []any{map[string]any{typeField: "Paused", statusField: string(metav1.ConditionTrue)}}
+		vmi.Object["status"] = status
 		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
 		})
@@ -952,7 +941,7 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 		Expect(reason).To(Equal("VMPaused"))
 	})
 
-	It("does not count an instance with no start time as booted too long", func() {
+	It("does not count an instance with no Running transition as booted too long", func() {
 		vmi.Object["status"] = map[string]any{phaseField: vmiPhaseRunning}
 		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
@@ -960,14 +949,27 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 		Expect(phase).To(Equal(aiv1alpha1.VMPhaseRunning))
 	})
 
-	It("heals a boot timeout once the agent connects", func() {
+	It("measures the deadline from the latest Running transition after a restart", func() {
 		vmi.Object["status"] = map[string]any{
-			phaseField:        vmiPhaseRunning,
-			vmiStartTimeField: now.Add(-time.Hour).Format(time.RFC3339),
-			conditionsField: []any{
-				map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
+			phaseField: vmiPhaseRunning,
+			vmiPhaseTransitionsField: []any{
+				map[string]any{phaseField: vmiPhaseRunning, vmiPhaseTransitionTimestampField: now.Add(-2 * time.Hour).Format(time.RFC3339)},
+				map[string]any{phaseField: "Failed", vmiPhaseTransitionTimestampField: now.Add(-90 * time.Minute).Format(time.RFC3339)},
+				map[string]any{phaseField: vmiPhaseRunning, vmiPhaseTransitionTimestampField: now.Add(-time.Second).Format(time.RFC3339)},
 			},
 		}
+		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
+			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhaseRunning))
+	})
+
+	It("heals a boot timeout once the agent connects", func() {
+		status := vmiStatusRunningAt(now.Add(-time.Hour))
+		status[conditionsField] = []any{
+			map[string]any{typeField: vmiConditionAgentConnected, statusField: string(metav1.ConditionTrue)},
+		}
+		vmi.Object["status"] = status
 		phase, _, _ := deriveVMPhase(env, vmRuntimeState{
 			vmi: vmi, storagePhase: diskPhaseReady, guestAgentExpected: true, now: now, bootTimeout: time.Minute,
 		})
@@ -1060,6 +1062,19 @@ var _ = Describe("VMEnvironment guest readiness", func() {
 		setGuestReadyCondition(&status, env, runningVMI(true), true,
 			vmSSHProbeState{probed: true, message: "connection refused"}, aiv1alpha1.VMPhaseRunning)
 		Expect(guestReady(&status).Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("keeps polling a running SSH-enabled environment after a successful probe", func() {
+		env := vmTestEnvironment()
+		desired := env.DeepCopy()
+		result := (&VMEnvironmentReconciler{}).observeAndPublish(desired, env, vmRuntimeState{
+			vmi: runningVMI(true), storagePhase: diskPhaseReady,
+			guestAgentExpected: true, ssh: vmSSHProbeState{probed: true, reachable: true},
+			now: time.Now(), bootTimeout: time.Hour,
+		}, vmRouteState{ready: true}, true, false)
+		Expect(result.RequeueAfter).To(Equal(vmPollInterval),
+			"nothing else announces an sshd that stops later")
+		Expect(guestReady(&desired.Status).Status).To(Equal(metav1.ConditionTrue))
 	})
 
 	It("reports a guest that has not started as not running", func() {
@@ -1508,6 +1523,47 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			}
 			g.Expect(reasons).To(ContainElements(
 				eventReasonCreated, eventReasonStarted, reasonImported, reasonGuestReady))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("reports a failed import with the reason the design names", func() {
+		// The design's StorageReady vocabulary is ImportFailed; the disk's own
+		// phase token (Failed) stays in status.systemDisk.
+		ensureLoopImage()
+		name := vmLoopEnvName + "-import-failed"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		disk := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+			}, disk)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		disk.Object[statusField] = map[string]any{phaseField: cdiPhaseFailed}
+		Expect(k8sClient.Status().Update(ctx, disk)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+			g.Expect(got.Status.Phase.Reason).To(Equal(reasonImportFailed))
+			storage := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionStorageReady)
+			g.Expect(storage).NotTo(BeNil())
+			g.Expect(storage.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(storage.Reason).To(Equal(reasonImportFailed))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
@@ -2282,6 +2338,16 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(fault).To(BeNil(), "a pod with no container status is not a fault")
 
 		Expect(r.vmLauncherPod(ctx, env, nil)).To(BeNil(), "no instance, no launcher")
+
+		// The watch maps a launcher pod back through the instance's controller
+		// reference; any other pod is not this controller's concern.
+		requests := vmEnqueueForLauncherPod(ctx, owed)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].NamespacedName).To(Equal(types.NamespacedName{
+			Namespace: testNamespace, Name: vmi.GetName()}))
+		Expect(vmEnqueueForLauncherPod(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: testNamespace},
+		})).To(BeEmpty())
 	})
 })
 
@@ -2359,6 +2425,18 @@ func requestStop(env *aiv1alpha1.VMEnvironment) {
 		latest.Spec.Running = false
 		g.Expect(k8sClient.Update(ctx, latest)).To(Succeed())
 	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
+// vmiStatusRunningAt is the status KubeVirt writes for a running instance whose
+// current boot began at t.
+func vmiStatusRunningAt(t time.Time) map[string]any {
+	return map[string]any{
+		phaseField: vmiPhaseRunning,
+		vmiPhaseTransitionsField: []any{map[string]any{
+			phaseField:                       vmiPhaseRunning,
+			vmiPhaseTransitionTimestampField: t.Format(time.RFC3339),
+		}},
+	}
 }
 
 // createVMLoopInstance simulates the instance KubeVirt creates for a running VM.
