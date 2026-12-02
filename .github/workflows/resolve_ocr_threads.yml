@@ -5,13 +5,18 @@ name: Resolve OpenCodeReview threads
 # objection, or a human-confirmed fix with a later commit. It never resolves a
 # thread whose latest human reply says the problem is still present.
 #
-# Runs automatically after a push to a PR and on demand with
+# Runs automatically after a push to a PR, after an inline review reply (so a
+# maintainer's "Addressed in <sha>" is seen immediately), and on demand with
 # `/resolve-ocr` or `@resolve-ocr` by a maintainer. A `--dry-run` suffix logs the
 # decisions without changing anything.
 
 on:
   pull_request_target:
     types: [synchronize, ready_for_review, reopened]
+  # A reply to an inline review thread is a pull_request_review_comment. Without
+  # this event the resolver only saw the reply on the next push or manual command.
+  pull_request_review_comment:
+    types: [created, edited]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -39,7 +44,8 @@ jobs:
   resolve:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'pull_request_target' || (
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'pull_request_review_comment' || (
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
