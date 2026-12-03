@@ -184,6 +184,45 @@ var _ = Describe("VMEnvironment deletion", func() {
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
 	})
 
+	It("waits for the launcher pod before deleting the system disk", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-disk-order")
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
+		disk.SetUID(types.UID("dv-" + env.Name))
+		ownedBy(disk, env)
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace,
+		}}
+		cdiOwnsClaim(claim, disk)
+		podLabels := vmLabels(env.Name)
+		podLabels[virtLauncherLabel] = virtLauncherLabelValue
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: env.Name + "-virt-launcher", Namespace: testNamespace, Labels: podLabels,
+			OwnerReferences: launcherOwnerRef(env),
+		}}
+
+		r, c, _ := newLifecycleReconciler(env, disk, claim, pod)
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)}
+
+		// The pod may still be mounting the claim: the disk waits with the address.
+		result, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(vmStopPollInterval))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(disk), newDataVolumeObject())).To(Succeed(),
+			"the disk is not deleted while the launcher pod may still hold it")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+
+		// The pod goes; the disk and its claim go with it.
+		Expect(c.Delete(ctx, pod)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(disk), newDataVolumeObject()))).To(BeTrue())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue())
+
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+	})
+
 	It("does not wait for a labelled pod no VirtualMachineInstance controls", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-stray-pod")
 		podLabels := vmLabels(env.Name)
@@ -296,10 +335,11 @@ var _ = Describe("VMEnvironment deletion", func() {
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
 	})
 
-	It("deletes the system disk's claim after its DataVolume is already gone", func() {
+	It("leaves a claim whose DataVolume is already gone", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-claim-only")
-		// CDI's controller reference survives the DataVolume it names: with no
-		// DataVolume left to compare UIDs against, the reference is the evidence.
+		// The reference names the derived DataVolume, but without that DataVolume
+		// there is nothing to prove the claim is this incarnation's: a same-name
+		// predecessor produces the same name. Its data stays.
 		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
 			OwnerReferences: []metav1.OwnerReference{{
@@ -308,12 +348,14 @@ var _ = Describe("VMEnvironment deletion", func() {
 			}},
 		}}
 
-		r, c, _ := newLifecycleReconciler(env, claim)
+		r, c, emitted := newLifecycleReconciler(env, claim)
 
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue(),
-			"the claim is cleaned up even when there is no DataVolume left to cascade from")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed(),
+			"the claim cannot be shown to be this environment's without its DataVolume")
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+		Eventually(emitted).Should(Receive(ContainSubstring(vmReasonNameConflict)))
 	})
 
 	It("leaves a same-name claim another workload created", func() {
@@ -525,10 +567,10 @@ var _ = Describe("VMEnvironment convergence", func() {
 			"the replacement clone is created in the same pass")
 	})
 
-	It("keeps a claim that outlived its DataVolume and records no loss", func() {
+	It("refuses to clone over a claim whose DataVolume is gone", func() {
 		env := vmTestEnvironment()
 		env.Status.SystemDisk = &aiv1alpha1.VMDiskStatus{
-			Name: vmSystemDiskName, PVCName: vmRootDiskName(env), Phase: diskPhaseReady,
+			Name: vmSystemDiskName, PVCName: vmRootDiskName(env), Phase: diskPhaseReady, Provisioned: true,
 		}
 		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
@@ -541,11 +583,14 @@ var _ = Describe("VMEnvironment convergence", func() {
 		r, c, emitted := newLifecycleReconciler(claim)
 		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config)
 
-		Expect(state.phase).To(Equal(diskPhaseImporting))
+		Expect(state.phase).To(Equal(diskPhaseFailed))
+		Expect(state.message).To(ContainSubstring(vmRootDiskName(env)))
 		Consistently(emitted).ShouldNot(Receive(),
-			"the claim holds the disk's data; only its disappearance is a loss")
+			"the claim still holds the disk's data; nothing was lost and nothing is cloned over it")
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
-		Expect(c.Get(ctx, client.ObjectKeyFromObject(clone), clone)).To(Succeed())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(clone), newDataVolumeObject()))).To(BeTrue(),
+			"the claim is not overwritten by a clone")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
 	})
 
 	It("records data loss when the claim is lost after a replacement pass", func() {

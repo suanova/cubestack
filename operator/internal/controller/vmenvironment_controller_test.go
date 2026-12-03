@@ -576,7 +576,7 @@ var _ = Describe("VMEnvironment SSH password", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
 		var conflict vmNameConflict
-		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
 		Expect(conflict.name).To(Equal(name))
 	})
 
@@ -2296,9 +2296,40 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		var conflict vmNameConflict
-		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
 		Expect(conflict.kind).To(Equal("VirtualMachineInstance"))
 		Expect(conflict.name).To(Equal(env.Name))
+	})
+
+	// A claim under the derived name is only this environment's while the
+	// DataVolume that made it is there to match; cloning over it otherwise
+	// would bind whatever data it holds.
+	It("reports a same-name system disk claim no DataVolume backs as a name conflict", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-claim-conflict"
+		claim := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: vmRootDiskName(env), Namespace: testNamespace, Labels: vmLabels(env.Name),
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				VolumeMode:       ptrTo(corev1.PersistentVolumeBlock),
+				StorageClassName: ptrTo(testVMDiskStorageClass),
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(vmTestDiskSize)},
+				},
+			},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, claim)
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal("PersistentVolumeClaim"))
+		Expect(conflict.name).To(Equal(vmRootDiskName(env)))
 	})
 
 	// A minted keypair whose Secret lacks its public half blocks provisioning.

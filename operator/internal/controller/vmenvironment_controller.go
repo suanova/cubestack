@@ -401,7 +401,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
 ) (bool, error) {
 	findings := vmSpecFindings(env, image, dv)
-	conflictErr := r.checkNameConflicts(ctx, env)
+	conflictErr := r.checkNameConflicts(ctx, env, dv)
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
 	if conflictErr != nil && !conflicted {
@@ -1217,8 +1217,11 @@ type vmNameProbe struct {
 
 // checkNameConflicts refuses to adopt a same-name object that something else
 // controls. The conflict is not retryable, so it is reported as a finding
-// rather than an error.
-func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+// rather than an error. dv is the system disk's DataVolume as this pass read
+// it; the claim's provenance is checked against it.
+func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	dv *unstructured.Unstructured,
+) error {
 	// An instance is created by the VirtualMachine, not by the environment, so
 	// its owner is checked against the VM rather than the environment. One the
 	// VM did not start belongs to another workload, and a stop must never
@@ -1271,6 +1274,25 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 					probe.kind, env.Namespace, probe.name),
 			}}
 		}
+	}
+
+	// The system disk's claim is created by the clone, so its controller is the
+	// DataVolume rather than the environment. It is this environment's only
+	// while that DataVolume is there to match: a claim under the derived name
+	// with no DataVolume behind it is a leftover of an earlier incarnation or
+	// another workload's, and cloning over it would bind or overwrite its data.
+	var claim corev1.PersistentVolumeClaim
+	err = r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+	switch {
+	case apierrors.IsNotFound(err) || meta.IsNoMatchError(err):
+	case err != nil:
+		return err
+	case !vmRootDiskClaimOwnedBy(&claim, env, dv):
+		return &vmNameConflictError{conflict: vmNameConflict{
+			kind: "PersistentVolumeClaim", name: vmRootDiskName(env),
+			message: fmt.Sprintf("PersistentVolumeClaim %s/%s already exists and is not controlled by this environment",
+				env.Namespace, vmRootDiskName(env)),
+		}}
 	}
 	return nil
 }
@@ -1514,11 +1536,14 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	}
 
 	if dv == nil {
-		// The DataVolume is gone. Whether the guest's data went with it depends on
-		// the claim: CDI reclaims the pair together, so a claim still there holds
-		// the disk, and the clone below re-adopts it. The read goes through the
-		// API server, as in the ready branch: a cache that has not observed the
-		// claim yet would report a false loss.
+		// The DataVolume is gone. A claim still under the derived name cannot be
+		// shown to be this environment's: with no DataVolume there is nothing to
+		// compare the claim's controller reference against, and cloning over it
+		// would bind — or overwrite — whatever data it holds. That is a conflict
+		// for the user to resolve, not a disk to recreate. Only a claim that is
+		// gone with the DataVolume is a loss this pass accepts. The read goes
+		// through the API server: a cache that has not observed the claim yet
+		// would report a false loss.
 		var reader client.Reader = r.Client
 		if r.APIReader != nil {
 			reader = r.APIReader
@@ -1532,6 +1557,12 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 			}
 		case err != nil:
 			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		default:
+			message := fmt.Sprintf("PersistentVolumeClaim %s/%s exists without the DataVolume that created it; "+
+				"it is not adopted as the system disk", claim.Namespace, claim.Name)
+			status.Phase = diskPhaseFailed
+			status.Message = message
+			return vmSystemDiskState{phase: diskPhaseFailed, message: message}
 		}
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), cfg.DiskStorageClass)
 		// A retained disk outlives the environment. An owner reference is what

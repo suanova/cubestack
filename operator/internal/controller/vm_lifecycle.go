@@ -178,6 +178,17 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
 	}
 
+	// The launcher pod can hold the root disk as well as the address. It is
+	// waited on before the disk policy, so the disk is never deleted while a
+	// terminating pod may still be mounting its claim.
+	pods, err := r.vmLauncherPodsForEnvironment(ctx, env)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if len(pods) > 0 {
+		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
+	}
+
 	// Disk policy. A retained disk is detached rather than deleted: without an
 	// owner reference the garbage collector cannot take it once the finalizer
 	// goes, and a same-name rebuild finds it by name and label. A disk another
@@ -198,11 +209,10 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 				return false, ctrl.Result{}, err
 			}
 		}
-		// The claim is cleaned up whether or not its DataVolume was still there.
-		// CDI normally reclaims the pair together, but a deletion queued with
-		// orphan propagation, or a claim whose DataVolume a previous pass already
-		// removed, would otherwise leave the claim behind — and the finalizer
-		// would never be released with it still present.
+		// The claim is only deleted while its DataVolume is there to prove it
+		// was this environment's. CDI normally reclaims the pair together, so a
+		// claim whose DataVolume is already gone cannot be shown to be this
+		// environment's and is left in place (::deleteVMRootDiskClaim).
 		pending, err := r.deleteVMRootDiskClaim(ctx, env, disk)
 		if err != nil {
 			return false, ctrl.Result{}, err
@@ -213,16 +223,9 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 	}
 
 	// The address must not return to its pool while a launcher pod may still be
-	// using it: wait for the pod, then delete the claim. The claim's own
-	// finalizer deletes the NAD it minted and waits for that to disappear
-	// before releasing the address (design §10.4).
-	pods, err := r.vmLauncherPodsForEnvironment(ctx, env)
-	if err != nil {
-		return false, ctrl.Result{}, err
-	}
-	if len(pods) > 0 {
-		return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
-	}
+	// using it; the wait above is what enforces that. The claim's own finalizer
+	// deletes the NAD it minted and waits for that to disappear before
+	// releasing the address (design §10.4).
 	claims, err := r.deleteVMOwnedIPClaims(ctx, env)
 	if err != nil {
 		return false, ctrl.Result{}, err
@@ -297,12 +300,12 @@ func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alp
 // terminating does not hold the cleanup — its remaining finalizers are not this
 // environment's to wait on.
 //
-// A disk under the derived name that this environment does not control — a
-// retained disk from an earlier incarnation, or another workload's — keeps its
-// claim: the claim is that disk's data, and this environment's deletion policy
-// does not apply to it. A claim left after this environment's own DataVolume
-// disappeared is still retried; CDI's controller reference on the claim names
-// the derived DataVolume, and that is the evidence left.
+// A claim is only ever this environment's while the DataVolume that made it is
+// still readable: that reference is the only evidence, and the name in it is
+// reproducible by any same-name incarnation. One whose DataVolume is already
+// gone is therefore left in place too rather than risk deleting an earlier
+// incarnation's data — which is also why the environment's own claim is
+// expected to disappear with its DataVolume, as CDI reclaims the pair together.
 func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *unstructured.Unstructured,
 ) (bool, error) {
@@ -347,9 +350,9 @@ func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env
 // controller (verified against CDI v1.64.0); that reference is the provenance.
 // The labels alone are not: CDI copies them onto the claim, and a same-name
 // claim another workload labelled the same way would otherwise be deleted. The
-// reference names the derived DataVolume, so it still identifies the claim when
-// the DataVolume itself is already gone; while the DataVolume is there its UID
-// must match, which a claim from an earlier incarnation cannot.
+// reference is only trusted while the DataVolume it names is still there and
+// carries the recorded UID; without it the reference's name is all that is
+// left, and any same-name incarnation produces the same name.
 func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1.VMEnvironment,
 	disk *unstructured.Unstructured,
 ) bool {
@@ -357,7 +360,7 @@ func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1
 	if owner == nil || owner.Kind != dataVolumeGVK.Kind || owner.Name != vmRootDiskName(env) {
 		return false
 	}
-	return disk == nil || owner.UID == disk.GetUID()
+	return disk != nil && owner.UID == disk.GetUID()
 }
 
 // vmLauncherPodsForEnvironment lists the pods that may still hold the
