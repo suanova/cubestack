@@ -216,7 +216,7 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 	// using it: wait for the pod, then delete the claim. The claim's own
 	// finalizer deletes the NAD it minted and waits for that to disappear
 	// before releasing the address (design §10.4).
-	pods, err := r.vmLauncherPodsForEnvironment(ctx, env, vmi)
+	pods, err := r.vmLauncherPodsForEnvironment(ctx, env)
 	if err != nil {
 		return false, ctrl.Result{}, err
 	}
@@ -361,17 +361,17 @@ func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1
 }
 
 // vmLauncherPodsForEnvironment lists the pods that may still hold the
-// environment's address: KubeVirt launchers controlled by the environment's
-// instance. The labels only narrow the list; the controller reference is the
-// provenance, as it is for the watch (::vmEnqueueForLauncherPod). A pod that
-// carries the labels without a VirtualMachineInstance reference is not this
-// environment's launcher and must not hold the cleanup. While the instance is
-// still readable its UID must match, so a launcher from an earlier incarnation
-// does not count; once it is gone the reference's name is what remains.
-// A terminating pod is counted: the address is in use until it is actually gone.
-func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	vmi *unstructured.Unstructured,
-) ([]corev1.Pod, error) {
+// environment's address: KubeVirt launchers controlled by an instance of the
+// environment's name. The labels only narrow the list; the controller
+// reference is the provenance, as it is for the watch
+// (::vmEnqueueForLauncherPod). A pod that carries the labels without a
+// VirtualMachineInstance reference is not this environment's launcher and must
+// not hold the cleanup. The reference's UID is not compared with the instance
+// currently readable under the name: that instance can be a replacement after
+// the original disappeared, and the original's terminating launcher is exactly
+// the pod that may still hold the address. A terminating pod is counted: the
+// address is in use until it is actually gone.
+func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	err := r.List(ctx, &pods, client.InNamespace(env.Namespace), client.MatchingLabels{
 		vmEnvironmentLabelKey: env.Name,
@@ -384,13 +384,9 @@ func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Conte
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		owner := metav1.GetControllerOf(pod)
-		if owner == nil || owner.Kind != virtualMachineInstanceGVK.Kind || owner.Name != env.Name {
-			continue
+		if owner != nil && owner.Kind == virtualMachineInstanceGVK.Kind && owner.Name == env.Name {
+			owned = append(owned, *pod)
 		}
-		if vmi != nil && vmi.GetUID() != "" && owner.UID != vmi.GetUID() {
-			continue
-		}
-		owned = append(owned, *pod)
 	}
 	return owned, nil
 }

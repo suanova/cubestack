@@ -1490,6 +1490,11 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		Name:    vmSystemDiskName,
 		PVCName: vmRootDiskName(env),
 		Phase:   diskPhaseImporting,
+		// The fact that the disk held data outlives the pass that reports
+		// Importing, so a claim lost after a replacement pass still counts as
+		// data loss. A stored Ready predates the field and implies it.
+		Provisioned: env.Status.SystemDisk != nil &&
+			(env.Status.SystemDisk.Provisioned || env.Status.SystemDisk.Phase == diskPhaseReady),
 	}
 	desired.Status.SystemDisk = status
 
@@ -1522,7 +1527,7 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
 		switch {
 		case apierrors.IsNotFound(err):
-			if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
+			if status.Provisioned {
 				r.recordVMDataLost(env)
 			}
 		case err != nil:
@@ -1572,7 +1577,7 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
 		switch {
 		case apierrors.IsNotFound(err):
-			if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
+			if status.Provisioned {
 				r.recordVMDataLost(env)
 			}
 			// The finished DataVolume would never make a new claim; removing it
@@ -1590,6 +1595,7 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
 		}
 		status.Phase = diskPhaseReady
+		status.Provisioned = true
 		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
 	case diskPhaseFailed:
 		status.Phase = diskPhaseFailed
@@ -2024,8 +2030,15 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 		apiequality.Semantic.DeepEqual(existing.Annotations, desired.Annotations) {
 		return nil
 	}
-	desired.ResourceVersion = existing.ResourceVersion
-	return r.Update(ctx, desired)
+	// The update carries only the fields this controller authors. A Service
+	// carries spec settings it does not write — SessionAffinity, for one — and
+	// writing the freshly rendered object would reset them to the defaults.
+	updated := existing.DeepCopy()
+	updated.Spec.Selector = desired.Spec.Selector
+	updated.Spec.Ports = desired.Spec.Ports
+	updated.Labels = desired.GetLabels()
+	updated.Annotations = desired.GetAnnotations()
+	return r.Update(ctx, updated)
 }
 
 // quarantineVM withdraws a running workload whose spec the controller refuses.

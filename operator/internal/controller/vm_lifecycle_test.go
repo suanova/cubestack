@@ -204,6 +204,44 @@ var _ = Describe("VMEnvironment deletion", func() {
 			"without a controller reference to the environment's instance the pod is not the launcher and must not hold the address")
 	})
 
+	It("waits for the original launcher even when a same-name instance has replaced it", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-launcher-replaced")
+		// A foreign VM holds the instance slot: the original VMI is gone and this
+		// replacement exists under the same name with a different UID.
+		vm := newVirtualMachineObject()
+		vm.SetName(env.Name)
+		vm.SetNamespace(env.Namespace)
+		vm.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: aiv1alpha1.GroupVersion.String(), Kind: vmTestKind, Name: vmTestForeignName,
+			UID: types.UID(vmTestForeignName), Controller: ptrTo(true),
+		}})
+		vmi := virtualMachineInstanceFor(env)
+		vmi.SetUID(types.UID("vmi-new"))
+
+		podLabels := vmLabels(env.Name)
+		podLabels[virtLauncherLabel] = virtLauncherLabelValue
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: env.Name + "-virt-launcher", Namespace: testNamespace, Labels: podLabels,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
+				Kind:       virtualMachineInstanceGVK.Kind,
+				Name:       env.Name, UID: types.UID("vmi-old"), Controller: ptrTo(true),
+			}},
+		}}
+		claim := &ipamv1alpha1.IPClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: env.Name + "-claim", Namespace: testNamespace, Labels: vmLabels(env.Name),
+		}}
+		ownedBy(claim, env)
+
+		r, c, _ := newLifecycleReconciler(env, vm, vmi, pod, claim)
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(vmStopPollInterval),
+			"the original launcher still uses the address; the replacement's UID is not its identity")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+	})
+
 	It("deletes the system disk when it is not retained", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-disk-delete")
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
@@ -508,6 +546,28 @@ var _ = Describe("VMEnvironment convergence", func() {
 			"the claim holds the disk's data; only its disappearance is a loss")
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(clone), clone)).To(Succeed())
+	})
+
+	It("records data loss when the claim is lost after a replacement pass", func() {
+		env := vmTestEnvironment()
+		// The replacement pass already stored Importing; the fact that the disk
+		// held data must survive that write.
+		env.Status.SystemDisk = &aiv1alpha1.VMDiskStatus{
+			Name: vmSystemDiskName, PVCName: vmRootDiskName(env),
+			Phase: diskPhaseImporting, Provisioned: true,
+		}
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
+
+		r, _, emitted := newLifecycleReconciler(disk)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+
+		Expect(state.phase).To(Equal(diskPhaseImporting))
+		Eventually(emitted).Should(Receive(ContainSubstring(reasonDataLost)))
 	})
 
 	It("adopts a retained disk written before the role label existed", func() {

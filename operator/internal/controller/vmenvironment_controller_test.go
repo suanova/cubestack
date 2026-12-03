@@ -350,6 +350,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		service := newVMSSHService(env)
 		ownedBy(service, env)
 		service.SetLabels(map[string]string{"unrelated": "label"})
+		service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 
 		r, c, _ := newLifecycleReconciler(service)
 		Expect(r.applyVMSSHService(ctx, env)).To(Succeed())
@@ -360,6 +361,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 			"the teardown's lists select the Service by this label")
 		Expect(stored.GetLabels()).To(HaveKeyWithValue("unrelated", "label"),
 			"the controller keeps a label another writer added")
+		Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityClientIP),
+			"the update writes only the fields the controller authors")
 	})
 
 	It("derives a Service name the API server accepts for any object name", func() {
