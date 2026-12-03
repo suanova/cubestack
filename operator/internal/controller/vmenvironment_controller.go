@@ -10,11 +10,13 @@
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;delete
 
 package controller
 
@@ -201,6 +203,25 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// A deleting environment gets its own pass: the cleanup order, the
+	// Terminating status and the finalizer removal are driven by
+	// ::finalizeVMEnvironment, and nothing downstream may render or stop
+	// anything for a doomed object.
+	if env.DeletionTimestamp != nil {
+		return r.finalizeVMEnvironment(ctx, &env)
+	}
+	// The finalizer goes on before any derived object exists, so a delete that
+	// lands mid-pass cannot race the cleanup away.
+	if err := r.ensureVMFinalizer(ctx, &env); err != nil {
+		// A delete can land between the read above and this patch. Without the
+		// finalizer the object is then gone at once, and there is nothing left to
+		// protect: the next pass has nothing to do.
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
 	desired := env.DeepCopy()
 	desired.Status.ObservedGeneration = env.Generation
 
@@ -240,14 +261,6 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return ctrl.Result{}, err
 	}
 
-	// Deleting is the environment's last phase. Its objects go with it through
-	// their owner references; nothing new is rendered for a doomed resource.
-	if env.DeletionTimestamp != nil {
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseTerminating, "Deleting", "The environment is being deleted")
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseTerminating)
-		return ctrl.Result{}, nil
-	}
-
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
@@ -257,6 +270,13 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	if handled {
 		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+	}
+
+	// Objects the environment owns but the current spec no longer wants go
+	// before the new shape is rendered. A pass the gate stopped never reaches
+	// here, so a name conflict deletes nothing.
+	if err := r.collectVMOrphans(ctx, env); err != nil {
+		return r.recordVMStepFailure(desired, err)
 	}
 
 	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
@@ -381,7 +401,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
 ) (bool, error) {
 	findings := vmSpecFindings(env, image, dv)
-	conflictErr := r.checkNameConflicts(ctx, env)
+	conflictErr := r.checkNameConflicts(ctx, env, dv)
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
 	if conflictErr != nil && !conflicted {
@@ -393,7 +413,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		return false, nil
 	}
 
-	reason, message := "NameConflict", conflict.message
+	reason, message := vmReasonNameConflict, conflict.message
 	if len(findings) > 0 {
 		reason, message = findings[0].reason, vmFindingsMessage(findings)
 	}
@@ -1197,8 +1217,11 @@ type vmNameProbe struct {
 
 // checkNameConflicts refuses to adopt a same-name object that something else
 // controls. The conflict is not retryable, so it is reported as a finding
-// rather than an error.
-func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+// rather than an error. dv is the system disk's DataVolume as this pass read
+// it; the claim's provenance is checked against it.
+func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	dv *unstructured.Unstructured,
+) error {
 	// An instance is created by the VirtualMachine, not by the environment, so
 	// its owner is checked against the VM rather than the environment. One the
 	// VM did not start belongs to another workload, and a stop must never
@@ -1223,6 +1246,8 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
 			newObj: func() client.Object { return &corev1.Service{} }})
+		probes = append(probes, vmNameProbe{kind: "ListenerSet", name: vmListenerSetName(env),
+			newObj: func() client.Object { return &gatewayv1.ListenerSet{} }})
 		if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil {
 			probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHClientKeySecretName(env),
 				newObj: func() client.Object { return &corev1.Secret{} }})
@@ -1250,6 +1275,25 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 			}}
 		}
 	}
+
+	// The system disk's claim is created by the clone, so its controller is the
+	// DataVolume rather than the environment. It is this environment's only
+	// while that DataVolume is there to match: a claim under the derived name
+	// with no DataVolume behind it is a leftover of an earlier incarnation or
+	// another workload's, and cloning over it would bind or overwrite its data.
+	var claim corev1.PersistentVolumeClaim
+	err = r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+	switch {
+	case apierrors.IsNotFound(err) || meta.IsNoMatchError(err):
+	case err != nil:
+		return err
+	case !vmRootDiskClaimOwnedBy(&claim, env, dv):
+		return &vmNameConflictError{conflict: vmNameConflict{
+			kind: "PersistentVolumeClaim", name: vmRootDiskName(env),
+			message: fmt.Sprintf("PersistentVolumeClaim %s/%s already exists and is not controlled by this environment",
+				env.Namespace, vmRootDiskName(env)),
+		}}
+	}
 	return nil
 }
 
@@ -1258,9 +1302,20 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 // which is what keeps it out of the environment's collection, so it must also
 // be ownerless here: a disk another controller owns is a conflict whatever its
 // label says, and adopting it would mount that controller's volume.
+//
+// A disk retained before the role label existed carries none; it is accepted
+// and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
+// A different role means the object is this environment's data disk, not its
+// system disk, and is a conflict for the name.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
-	return probe.retained && env.Spec.SystemDisk.Retain &&
-		obj.GetLabels()[vmEnvironmentLabelKey] == env.Name && len(obj.GetOwnerReferences()) == 0
+	if !probe.retained || !env.Spec.SystemDisk.Retain || len(obj.GetOwnerReferences()) != 0 {
+		return false
+	}
+	if obj.GetLabels()[vmEnvironmentLabelKey] != env.Name {
+		return false
+	}
+	role, labelled := obj.GetLabels()[vmDiskRoleLabelKey]
+	return !labelled || role == vmSystemDiskRoleValue
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -1457,6 +1512,11 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		Name:    vmSystemDiskName,
 		PVCName: vmRootDiskName(env),
 		Phase:   diskPhaseImporting,
+		// The fact that the disk held data outlives the pass that reports
+		// Importing, so a claim lost after a replacement pass still counts as
+		// data loss. A stored Ready predates the field and implies it.
+		Provisioned: env.Status.SystemDisk != nil &&
+			(env.Status.SystemDisk.Provisioned || env.Status.SystemDisk.Phase == diskPhaseReady),
 	}
 	desired.Status.SystemDisk = status
 
@@ -1476,6 +1536,34 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	}
 
 	if dv == nil {
+		// The DataVolume is gone. A claim still under the derived name cannot be
+		// shown to be this environment's: with no DataVolume there is nothing to
+		// compare the claim's controller reference against, and cloning over it
+		// would bind — or overwrite — whatever data it holds. That is a conflict
+		// for the user to resolve, not a disk to recreate. Only a claim that is
+		// gone with the DataVolume is a loss this pass accepts. The read goes
+		// through the API server: a cache that has not observed the claim yet
+		// would report a false loss.
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		var claim corev1.PersistentVolumeClaim
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+		switch {
+		case apierrors.IsNotFound(err):
+			if status.Provisioned {
+				r.recordVMDataLost(env)
+			}
+		case err != nil:
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		default:
+			message := fmt.Sprintf("PersistentVolumeClaim %s/%s exists without the DataVolume that created it; "+
+				"it is not adopted as the system disk", claim.Namespace, claim.Name)
+			status.Phase = diskPhaseFailed
+			status.Message = message
+			return vmSystemDiskState{phase: diskPhaseFailed, message: message}
+		}
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), cfg.DiskStorageClass)
 		// A retained disk outlives the environment. An owner reference is what
 		// would let the garbage collector take the DataVolume — and, through
@@ -1492,11 +1580,53 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskCloningMessage}
 	}
 
+	if dv != nil && env.Spec.SystemDisk.Retain && dv.GetLabels()[vmDiskRoleLabelKey] == "" {
+		// A retained disk written before the role label existed is adopted on
+		// name and environment label alone (::vmRetainedDiskProbe); the label is
+		// added here so the identity the next deletion relies on is complete.
+		if err := r.adoptVMDiskLabels(ctx, dv); err != nil {
+			status.Phase = diskPhaseFailed
+			status.Message = err.Error()
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
+	}
+
 	state := dataVolumeState(dv)
 	status.ImportProgress = state.progress
 	switch state.phase {
 	case diskPhaseReady:
+		// A finished DataVolume promises a claim; one that is gone was deleted
+		// underneath it. The guest's data went with it, so the clone is made
+		// again from the image — this is the one place data loss is accepted.
+		// The read goes through the API server: a cache that has the finished
+		// DataVolume but not yet the claim would report a false loss.
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		var claim corev1.PersistentVolumeClaim
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+		switch {
+		case apierrors.IsNotFound(err):
+			if status.Provisioned {
+				r.recordVMDataLost(env)
+			}
+			// The finished DataVolume would never make a new claim; removing it
+			// is what sends CDI back through the clone.
+			if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
+				status.Phase = diskPhaseFailed
+				status.Message = err.Error()
+				return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+			}
+			status.Message = vmDiskLostMessage
+			return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
+		case err != nil:
+			status.Phase = diskPhaseFailed
+			status.Message = err.Error()
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
 		status.Phase = diskPhaseReady
+		status.Provisioned = true
 		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
 	case diskPhaseFailed:
 		status.Phase = diskPhaseFailed
@@ -1509,6 +1639,20 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		}
 		return vmSystemDiskState{phase: diskPhaseImporting, message: status.Message}
 	}
+}
+
+// adoptVMDiskLabels stamps the role label onto a system disk retained before
+// the label existed. Only metadata is written: the DataVolume's spec belongs to
+// the clone already under way, not to this repair.
+func (r *VMEnvironmentReconciler) adoptVMDiskLabels(ctx context.Context, disk *unstructured.Unstructured) error {
+	patch := client.MergeFrom(disk.DeepCopy())
+	labels := disk.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[vmDiskRoleLabelKey] = vmSystemDiskRoleValue
+	disk.SetLabels(labels)
+	return r.Patch(ctx, disk, patch)
 }
 
 // dataVolumeStorageSize is the size the system disk's DataVolume was created
@@ -1783,7 +1927,8 @@ func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1a
 	existing := &corev1.Secret{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, desired)
+		_, err := r.createVMObject(ctx, env, secretKind, desired, func() client.Object { return &corev1.Secret{} })
+		return err
 	}
 	if err != nil {
 		return err
@@ -1791,7 +1936,12 @@ func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1a
 	if !vmOwnedBy(existing, env) {
 		return fmt.Errorf("secret %s/%s already exists and is not controlled by this environment", env.Namespace, desired.Name)
 	}
-	if apiequality.Semantic.DeepEqual(existing.Data, desired.Data) {
+	vmMergeObjectMeta(existing, desired)
+	// The labels are part of the desired state: the environment label is what
+	// the orphan sweep and the teardown's final list select on, so a Secret that
+	// lost it must be written back even when its data is unchanged.
+	if apiequality.Semantic.DeepEqual(existing.Data, desired.Data) &&
+		apiequality.Semantic.DeepEqual(existing.Labels, desired.Labels) {
 		return nil
 	}
 	desired.ResourceVersion = existing.ResourceVersion
@@ -1807,10 +1957,13 @@ func (r *VMEnvironmentReconciler) applyVirtualMachine(ctx context.Context, env *
 		return err
 	}
 	if existing == nil {
-		if err := r.Create(ctx, desired); err != nil {
+		created, err := r.createVMObject(ctx, env, "VirtualMachine", desired, func() client.Object { return newVirtualMachineObject() })
+		if err != nil {
 			return err
 		}
-		r.recordVMCreated(env)
+		if created {
+			r.recordVMCreated(env)
+		}
 		return nil
 	}
 	if !vmOwnedBy(existing, env) {
@@ -1888,7 +2041,8 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 	existing := &corev1.Service{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, desired)
+		_, err := r.createVMObject(ctx, env, "Service", desired, func() client.Object { return &corev1.Service{} })
+		return err
 	}
 	if err != nil {
 		return err
@@ -1896,12 +2050,26 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 	if !vmOwnedBy(existing, env) {
 		return fmt.Errorf("service %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
 	}
+	vmMergeObjectMeta(existing, desired)
+	// The labels are part of the desired state: the environment label is what the
+	// teardown's lists select on, so a Service that lost it must be written back
+	// even when its selector and ports are unchanged. Annotations are compared
+	// for the same reason — a hand-removed one would otherwise never return.
 	if apiequality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) &&
-		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) {
+		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) &&
+		apiequality.Semantic.DeepEqual(existing.Labels, desired.Labels) &&
+		apiequality.Semantic.DeepEqual(existing.Annotations, desired.Annotations) {
 		return nil
 	}
-	desired.ResourceVersion = existing.ResourceVersion
-	return r.Update(ctx, desired)
+	// The update carries only the fields this controller authors. A Service
+	// carries spec settings it does not write — SessionAffinity, for one — and
+	// writing the freshly rendered object would reset them to the defaults.
+	updated := existing.DeepCopy()
+	updated.Spec.Selector = desired.Spec.Selector
+	updated.Spec.Ports = desired.Spec.Ports
+	updated.Labels = desired.GetLabels()
+	updated.Annotations = desired.GetAnnotations()
+	return r.Update(ctx, updated)
 }
 
 // quarantineVM withdraws a running workload whose spec the controller refuses.
@@ -2093,6 +2261,36 @@ func vmInstanceOwned(vmi *unstructured.Unstructured) bool {
 	}
 	owner := metav1.GetControllerOf(vmi)
 	return owner != nil && owner.Kind == virtualMachineGVK.Kind && owner.Name == vmi.GetName()
+}
+
+// vmInstanceOwnedByEnvironment is the ownership check for a stop or a kill:
+// stricter than ::vmInstanceOwned, because deletion bypasses the spec gate and
+// an unconditional delete would be irreversible. The instance's controller must
+// be the VirtualMachine carrying the environment's name, and that VM must be
+// the environment's own — a same-name VM another workload controls does not
+// make its instance this environment's. For the record-less case, the
+// environment label KubeVirt copies from the VM template is the evidence that
+// remains: an instance without it is foreign.
+//
+// The owner UID is compared only as evidence of the same incarnation. A guest
+// outliving a deleted and recreated record still carries the label this
+// environment wrote, and that is the one case a stop must still finish.
+func vmInstanceOwnedByEnvironment(vmi, vm *unstructured.Unstructured, env *aiv1alpha1.VMEnvironment) bool {
+	if vmi == nil {
+		return false
+	}
+	owner := metav1.GetControllerOf(vmi)
+	if owner == nil || owner.Kind != virtualMachineGVK.Kind || owner.Name != env.Name {
+		return false
+	}
+	labelled := vmi.GetLabels()[vmEnvironmentLabelKey] == env.Name
+	if vm == nil {
+		return labelled
+	}
+	if !vmOwnedBy(vm, env) {
+		return false
+	}
+	return owner.UID == vm.GetUID() || labelled
 }
 
 // SetupWithManager registers the environment controller. Kinds whose CRDs may

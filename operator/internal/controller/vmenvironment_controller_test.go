@@ -346,6 +346,25 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
 	})
 
+	It("writes the environment label back onto a Service that lost it", func() {
+		service := newVMSSHService(env)
+		ownedBy(service, env)
+		service.SetLabels(map[string]string{"unrelated": "label"})
+		service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
+
+		r, c, _ := newLifecycleReconciler(service)
+		Expect(r.applyVMSSHService(ctx, env)).To(Succeed())
+
+		stored := &corev1.Service{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(service), stored)).To(Succeed())
+		Expect(stored.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, env.Name),
+			"the teardown's lists select the Service by this label")
+		Expect(stored.GetLabels()).To(HaveKeyWithValue("unrelated", "label"),
+			"the controller keeps a label another writer added")
+		Expect(stored.Spec.SessionAffinity).To(Equal(corev1.ServiceAffinityClientIP),
+			"the update writes only the fields the controller authors")
+	})
+
 	It("derives a Service name the API server accepts for any object name", func() {
 		long := strings.Repeat("lab", 40)
 		names := []string{vmTestEnvName, "1" + vmTestEnvName, "lab.example", long, long + "-b"}
@@ -557,7 +576,7 @@ var _ = Describe("VMEnvironment SSH password", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
 		var conflict vmNameConflict
-		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
 		Expect(conflict.name).To(Equal(name))
 	})
 
@@ -1378,6 +1397,13 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		disk.SetOwnerReferences(nil)
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
+
+		// A disk retained before the role label existed is still adoptable; one
+		// carrying a different role is this environment's other disk.
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name})
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: "vm-data-disk"})
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 	})
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
@@ -1532,6 +1558,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 		// The clone CDI would run: envtest has no importer, so the spec writes
 		// the status the importer would.
+		ensureVMRootDiskClaim(vmLoopEnvName)
 		dv := newDataVolumeObject()
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
@@ -2269,9 +2296,40 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		var conflict vmNameConflict
-		Expect(nameConflictOf(r.checkNameConflicts(ctx, env), &conflict)).To(BeTrue())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
 		Expect(conflict.kind).To(Equal("VirtualMachineInstance"))
 		Expect(conflict.name).To(Equal(env.Name))
+	})
+
+	// A claim under the derived name is only this environment's while the
+	// DataVolume that made it is there to match; cloning over it otherwise
+	// would bind whatever data it holds.
+	It("reports a same-name system disk claim no DataVolume backs as a name conflict", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-claim-conflict"
+		claim := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: vmRootDiskName(env), Namespace: testNamespace, Labels: vmLabels(env.Name),
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				VolumeMode:       ptrTo(corev1.PersistentVolumeBlock),
+				StorageClassName: ptrTo(testVMDiskStorageClass),
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(vmTestDiskSize)},
+				},
+			},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, claim)
+		})
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal("PersistentVolumeClaim"))
+		Expect(conflict.name).To(Equal(vmRootDiskName(env)))
 	})
 
 	// A minted keypair whose Secret lacks its public half blocks provisioning.
@@ -2296,6 +2354,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			})
 
 			// envtest runs no importer, so the spec writes the clone's outcome.
+			ensureVMRootDiskClaim(name)
 			disk := newDataVolumeObject()
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKey{
@@ -2553,6 +2612,134 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: testNamespace},
 		})).To(BeEmpty())
 	})
+
+	// A conflict is not permanent: the pass that reports it creates and deletes
+	// nothing, so removing the conflicting object is all it takes to heal.
+	It("heals a name conflict once the conflicting object is gone", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-conflict-heal"
+		foreign := newVMIObject()
+		foreign.SetName(name)
+		foreign.SetNamespace(testNamespace)
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, foreign)
+		})
+
+		env := createVMLoopEnvironment(name, false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			accepted := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionAccepted)
+			g.Expect(accepted).NotTo(BeNil())
+			g.Expect(accepted.Reason).To(Equal("NameConflict"))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, newVirtualMachineObject())).
+			ToNot(Succeed(), "a conflicted pass renders no VM")
+
+		Expect(k8sClient.Delete(ctx, foreign)).To(Succeed())
+		// Advance the generation so the assertion waits for a pass that ran after
+		// the deletion: the foreign instance carried no label the watch maps back.
+		latest := &aiv1alpha1.VMEnvironment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
+		latest.Labels = map[string]string{"test-case": "healed"}
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionAccepted)).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("deletes the environment, its derived objects and a non-retained disk", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-delete"
+		env := createVMLoopEnvironment(name, false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+
+		disk := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name + vmRootDiskSuffix}, disk)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(env), &aiv1alpha1.VMEnvironment{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer holds the object until cleanup is done")
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix}, newDataVolumeObject()))).To(BeTrue())
+			// The claim's delete is requested; its removal is then the PVC
+			// protection controller's to finish, and envtest runs none.
+			claim := &corev1.PersistentVolumeClaim{}
+			err := k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix}, claim)
+			g.Expect(apierrors.IsNotFound(err) || claim.DeletionTimestamp != nil).To(BeTrue(),
+				"the claim is deleted or deleting: err=%v deletionTimestamp=%v", err, claim.DeletionTimestamp)
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: vmCloudInitSecretName(env)}, &corev1.Secret{}))).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("keeps a retained disk and adopts it when the name is reused", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-reuse"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    false,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize), Retain: true},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+
+		disk := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name + vmRootDiskSuffix}, disk)).To(Succeed())
+			g.Expect(disk.GetLabels()).To(HaveKeyWithValue(vmDiskRoleLabelKey, vmSystemDiskRoleValue))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		uid := disk.GetUID()
+
+		Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(env), &aiv1alpha1.VMEnvironment{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(disk), newDataVolumeObject())).To(Succeed(),
+			"a retained disk outlives the environment")
+
+		rebuilt := env.DeepCopy()
+		rebuilt.ResourceVersion = ""
+		rebuilt.UID = ""
+		rebuilt.DeletionTimestamp = nil
+		rebuilt.Finalizers = nil
+		Expect(k8sClient.Create(ctx, rebuilt)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rebuilt), got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionAccepted)).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		adopted := newDataVolumeObject()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(disk), adopted)).To(Succeed())
+		Expect(adopted.GetUID()).To(Equal(uid), "the retained disk is adopted, not cloned again")
+	})
 })
 
 // createStopFixture installs the VM record a stop annotates. The environment is
@@ -2599,9 +2786,46 @@ func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironmen
 	return env
 }
 
+// ensureVMRootDiskClaim creates the claim the CDI clone would leave beside a
+// Succeeded DataVolume. The controller re-clones a disk whose claim is gone, so
+// the claim must exist before the spec fakes the clone's outcome. CDI makes the
+// DataVolume the claim's controller; the teardown relies on that reference as
+// the claim's provenance, so the fixture writes it too.
+func ensureVMRootDiskClaim(name string) {
+	disk := newDataVolumeObject()
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+			Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+		}, disk)).To(Succeed())
+	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: name + vmRootDiskSuffix, Namespace: testNamespace, Labels: vmLabels(name),
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: dataVolumeGVK.GroupVersion().String(), Kind: dataVolumeGVK.Kind,
+			Name: disk.GetName(), UID: disk.GetUID(), Controller: ptrTo(true),
+		}},
+	}}
+	err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)
+	if apierrors.IsNotFound(err) {
+		claim.Spec = corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			VolumeMode:       ptrTo(corev1.PersistentVolumeBlock),
+			StorageClassName: ptrTo(testVMDiskStorageClass),
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		return
+	}
+	Expect(err).NotTo(HaveOccurred())
+}
+
 // markVMLoopDiskReady writes the status CDI's importer would, so provisioning
 // gets past the storage gate.
 func markVMLoopDiskReady(name string) {
+	ensureVMRootDiskClaim(name)
 	disk := newDataVolumeObject()
 	Eventually(func(g Gomega) {
 		g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name + vmRootDiskSuffix}, disk)).To(Succeed())
@@ -2764,6 +2988,11 @@ func deleteVMEnvironment(name string) {
 		disk.SetName(name + vmRootDiskSuffix)
 		disk.SetNamespace(testNamespace)
 		g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, disk))).To(Succeed())
+
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: name + vmRootDiskSuffix, Namespace: testNamespace,
+		}}
+		g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, claim))).To(Succeed())
 
 		// The sweep is only done when a fresh read finds nothing left.
 		leftRoutes := &gatewayv1.TCPRouteList{}

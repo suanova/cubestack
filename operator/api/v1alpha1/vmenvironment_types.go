@@ -369,6 +369,12 @@ type VMDiskStatus struct {
 	// +optional
 	ImportProgress *int32 `json:"importProgress,omitempty"`
 
+	// Provisioned records that the disk was Ready at least once. It survives
+	// the replacement pass that follows a lost claim, so a later disappearance
+	// of the guest's data is still reported as data loss.
+	// +optional
+	Provisioned bool `json:"provisioned,omitempty"`
+
 	// Message is the human-readable detail, e.g. the import failure.
 	// +optional
 	Message string `json:"message,omitempty"`
