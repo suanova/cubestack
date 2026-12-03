@@ -285,6 +285,20 @@ type PodTemplate struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// SchedulerName names the scheduler that places the role's pods, when
+	// something other than the cluster's default should, e.g. volcano. Omitted,
+	// the default scheduler places them.
+	//
+	// It decides who picks the node, not which nodes may be picked: the
+	// placement the profile states elsewhere — nodeSelector, the accelerator
+	// constraint — travels on the pod, and a scheduler that ignores it places
+	// the pods where the profile did not ask for them to be. A name nothing
+	// answers to is not an error and leaves nothing to read: no scheduler looks
+	// at the pod at all, so the service stays Pending and only the
+	// PodScheduled condition says it was never placed.
+	// +optional
+	SchedulerName string `json:"schedulerName,omitempty"`
+
 	// Ports lists the container ports.
 	// +optional
 	Ports []ContainerPort `json:"ports,omitempty"`

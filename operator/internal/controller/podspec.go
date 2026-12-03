@@ -150,6 +150,7 @@ func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.
 		ImagePullSecrets:              pt.ImagePullSecrets,
 		TerminationGracePeriodSeconds: pt.TerminationGracePeriodSeconds,
 		NodeSelector:                  pt.NodeSelector,
+		SchedulerName:                 pt.SchedulerName,
 		HostNetwork:                   pt.HostNetwork != nil && *pt.HostNetwork,
 		DNSPolicy:                     pt.DNSPolicy,
 	}
