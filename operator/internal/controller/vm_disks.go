@@ -1,0 +1,455 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+)
+
+const (
+	// diskPhasePending and diskPhaseResizing are the data disk states beyond the
+	// import vocabulary. Resizing is distinguishable from Pending because the
+	// volume is usable: only its capacity has not caught up yet.
+	diskPhasePending  = "Pending"
+	diskPhaseResizing = "Resizing"
+
+	// reasonShrinkNotSupported refuses a smaller size; the volume only grows.
+	reasonShrinkNotSupported = "ShrinkNotSupported"
+	// reasonStopRequiredForResize and reasonStopRequiredForDiskChange are the
+	// P2 rule that disk changes take effect only while the environment is
+	// stopped (design §7.2 / §7.3).
+	reasonStopRequiredForResize     = "StopRequiredForResize"
+	reasonStopRequiredForDiskChange = "StopRequiredForDiskChange"
+	reasonDiskNotBound              = "DiskNotBound"
+	reasonSharedFilesystem          = "SharedFilesystem"
+	reasonDiskNotShared             = "DiskNotShared"
+)
+
+// vmDataDiskAttachment is one spec.dataDisks entry resolved against its claim.
+// The claim's volume mode, not the disk's type, decides how the guest sees it.
+type vmDataDiskAttachment struct {
+	Name string
+	// PVCName is the attached claim: the spec's own for an external disk, the
+	// derived name for one the platform creates.
+	PVCName string
+	// VolumeMode is the claim's volume mode. A claim that does not exist yet
+	// reports the mode it will be created with.
+	VolumeMode corev1.PersistentVolumeMode
+	ReadOnly   bool
+	MountPath  string
+	// Size is the capacity of a platform-owned disk; nil for an external claim.
+	Size *resource.Quantity
+	// Owned is true when the platform creates, grows and deletes the claim.
+	Owned  bool
+	Retain bool
+	Exists bool
+	Bound  bool
+	// Requested and Capacity are the claim's requested and provisioned storage.
+	Requested   *resource.Quantity
+	Capacity    *resource.Quantity
+	AccessModes []corev1.PersistentVolumeAccessMode
+}
+
+// vmDataDiskPVCName is the claim a platform-owned data disk is created under.
+func vmDataDiskPVCName(env *aiv1alpha1.VMEnvironment, disk string) string {
+	return env.Name + vmDataDiskInfix + disk
+}
+
+// vmStorageState aggregates the system disk and the data disks into the
+// StorageReady condition and the phase derivation's input.
+type vmStorageState struct {
+	phase   string
+	message string
+	// ready is false when a disk is unusable or still being prepared.
+	ready bool
+	// resizing is true when a disk is usable but its capacity has not caught up
+	// with the spec yet; the pass has to come back and check.
+	resizing bool
+}
+
+// vmDataDiskAttachments resolves the spec's data disks against the claims they
+// name. It reads through the API server: a claim the spec references may have
+// been created just before this pass, and the cache would not know it.
+func (r *VMEnvironmentReconciler) vmDataDiskAttachments(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]vmDataDiskAttachment, error) {
+	disks := make([]vmDataDiskAttachment, 0, len(env.Spec.DataDisks))
+	for _, spec := range env.Spec.DataDisks {
+		disk := vmDataDiskAttachment{
+			Name:      spec.Name,
+			ReadOnly:  spec.ReadOnly,
+			MountPath: spec.MountPath,
+			Retain:    spec.Retain,
+			Owned:     spec.Type == aiv1alpha1.VMDataDiskBlock && spec.Size != nil,
+		}
+		if disk.Owned {
+			disk.Size = spec.Size
+			disk.PVCName = vmDataDiskPVCName(env, spec.Name)
+			disk.VolumeMode = corev1.PersistentVolumeBlock
+		} else {
+			disk.PVCName = spec.PVCName
+			// A claim the platform does not create is the usual Filesystem
+			// volume; the claim's own mode replaces this guess when it exists.
+			disk.VolumeMode = corev1.PersistentVolumeFilesystem
+		}
+		claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
+		if err != nil {
+			return nil, err
+		}
+		if claim != nil {
+			disk.Exists = true
+			if claim.Spec.VolumeMode != nil {
+				disk.VolumeMode = *claim.Spec.VolumeMode
+			}
+			disk.Bound = claim.Status.Phase == corev1.ClaimBound
+			disk.AccessModes = claim.Spec.AccessModes
+			if size, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+				requested := size
+				disk.Requested = &requested
+			}
+			if size, ok := claim.Status.Capacity[corev1.ResourceStorage]; ok {
+				capacity := size
+				disk.Capacity = &capacity
+			}
+		}
+		disks = append(disks, disk)
+	}
+	return disks, nil
+}
+
+// currentVMClaim reads one claim, nil when it does not exist. The read goes
+// through the API server: the cached client can serve the pre-write object on
+// a read right after this controller's own write (::api-reader-fresh-read-after-write).
+func (r *VMEnvironmentReconciler) currentVMClaim(ctx context.Context, namespace, name string) (*corev1.PersistentVolumeClaim, error) {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, claim)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	return claim, nil
+}
+
+// newVMDataDiskClaim renders the claim a platform-owned data disk runs on. It
+// is ReadWriteMany Block like the system disk, so a disk does not pin the guest
+// to one node.
+func newVMDataDiskClaim(env *aiv1alpha1.VMEnvironment, disk vmDataDiskAttachment, storageClass string) *corev1.PersistentVolumeClaim {
+	labels := vmLabels(env.Name)
+	labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+	mode := corev1.PersistentVolumeBlock
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        disk.PVCName,
+			Namespace:   env.Namespace,
+			Labels:      labels,
+			Annotations: map[string]string{vmRetainAnnotation: fmt.Sprintf("%t", disk.Retain)},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			VolumeMode:       &mode,
+			StorageClassName: &storageClass,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: *disk.Size},
+			},
+		},
+	}
+}
+
+// reconcileDataDisks creates the claims the spec asks for, grows them while the
+// environment is stopped, and reports every disk on status.dataDisks. It
+// returns the aggregated storage state and the resolved disks, which the
+// renderer and cloud-init need.
+func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+) (vmStorageState, []vmDataDiskAttachment, error) {
+	state := vmStorageState{phase: diskPhaseReady, ready: true}
+	statuses := make([]aiv1alpha1.VMDiskStatus, 0, len(disks))
+	// A disk that was ready once keeps saying so: the fact outlives the pass
+	// that reports it, and a claim that disappears later is data loss.
+	priorStatus := map[string]aiv1alpha1.VMDiskStatus{}
+	for _, prior := range env.Status.DataDisks {
+		priorStatus[prior.Name] = prior
+	}
+	for i := range disks {
+		disk := &disks[i]
+		if !disk.Exists && disk.Owned {
+			if err := r.createVMDataDisk(ctx, env, *disk, cfg.DiskStorageClass); err != nil {
+				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
+			}
+			// The claim exists now, unbound: the guest is rendered and the pod's
+			// scheduling binds it (WaitForFirstConsumer).
+			disk.Exists = true
+		}
+		if disk.Exists && disk.Owned {
+			if err := r.retainVMDataDisk(ctx, env, disk); err != nil {
+				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
+			}
+		}
+
+		diskState := aiv1alpha1.VMDiskStatus{
+			Name:    disk.Name,
+			PVCName: disk.PVCName,
+			Phase:   diskPhaseReady,
+		}
+		switch {
+		case !disk.Exists:
+			diskState.Phase = diskPhasePending
+			diskState.Message = fmt.Sprintf("PersistentVolumeClaim %s/%s does not exist", env.Namespace, disk.PVCName)
+			state = worseVMStorageState(state, vmStorageState{phase: diskPhasePending, message: diskState.Message})
+		case !disk.Bound:
+			diskState.Phase = diskPhasePending
+			diskState.Message = fmt.Sprintf("Waiting for PersistentVolumeClaim %s/%s to bind", env.Namespace, disk.PVCName)
+			state = worseVMStorageState(state, vmStorageState{phase: diskPhasePending, message: diskState.Message})
+		default:
+			resized, err := r.growVMDataDisk(ctx, env, disk)
+			if err != nil {
+				diskState.Phase = diskPhaseFailed
+				diskState.Message = err.Error()
+				state = worseVMStorageState(state, vmStorageState{phase: diskPhaseFailed, message: err.Error()})
+				break
+			}
+			if resized {
+				diskState.Phase = diskPhaseResizing
+				diskState.Message = fmt.Sprintf("Growing %s to %s", disk.PVCName, disk.Size.String())
+				state = worseVMStorageState(state, vmStorageState{phase: diskPhaseResizing, message: diskState.Message, ready: true, resizing: true})
+			}
+		}
+		prior := priorStatus[disk.Name]
+		diskState.Provisioned = prior.Provisioned || prior.Phase == diskPhaseReady || diskState.Phase == diskPhaseReady
+		statuses = append(statuses, diskState)
+	}
+	desired.Status.DataDisks = statuses
+	if len(disks) == 0 {
+		desired.Status.DataDisks = nil
+	}
+	return state, disks, nil
+}
+
+// createVMDataDisk creates one owned claim. A retained disk carries no owner
+// reference, which is what keeps it out of the environment's garbage
+// collection; a same-name rebuild then adopts it by name and label.
+func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	disk vmDataDiskAttachment, storageClass string,
+) error {
+	claim := newVMDataDiskClaim(env, disk, storageClass)
+	if !disk.Retain {
+		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
+			return err
+		}
+	}
+	if err := r.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return nil
+}
+
+// retainVMDataDisk keeps the claim's recorded retention in step with the spec,
+// so a disk removed from the spec still knows whether it was meant to outlive
+// the environment (::collectVMDataDiskOrphans).
+func (r *VMEnvironmentReconciler) retainVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	disk *vmDataDiskAttachment,
+) error {
+	claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
+	if err != nil || claim == nil {
+		return err
+	}
+	want := fmt.Sprintf("%t", disk.Retain)
+	if claim.Annotations[vmRetainAnnotation] == want {
+		return nil
+	}
+	patch := client.MergeFrom(claim.DeepCopy())
+	if claim.Annotations == nil {
+		claim.Annotations = map[string]string{}
+	}
+	claim.Annotations[vmRetainAnnotation] = want
+	return r.Patch(ctx, claim, patch)
+}
+
+// growVMDataDisk grows an owned claim to the spec's size and reports whether
+// the volume has not caught up yet. Shrinking was refused by the spec gate, and
+// a change is only applied while stopped, so there is nothing else to check.
+func (r *VMEnvironmentReconciler) growVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	disk *vmDataDiskAttachment,
+) (bool, error) {
+	if !disk.Owned || disk.Size == nil || disk.Requested == nil {
+		return false, nil
+	}
+	if disk.Size.Cmp(*disk.Requested) <= 0 {
+		return disk.Capacity != nil && disk.Capacity.Cmp(*disk.Size) < 0, nil
+	}
+	claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
+	if err != nil {
+		return false, err
+	}
+	if claim == nil {
+		return false, nil
+	}
+	patch := client.MergeFrom(claim.DeepCopy())
+	claim.Spec.Resources.Requests[corev1.ResourceStorage] = *disk.Size
+	if err := r.Patch(ctx, claim, patch); err != nil {
+		return false, err
+	}
+	requested := *disk.Size
+	disk.Requested = &requested
+	return true, nil
+}
+
+// worseVMStorageState keeps the most serious state: a failure outranks waiting,
+// waiting outranks resizing, and resizing outranks ready.
+func worseVMStorageState(current, next vmStorageState) vmStorageState {
+	rank := func(state vmStorageState) int {
+		switch state.phase {
+		case diskPhaseFailed:
+			return 3
+		case diskPhasePending:
+			return 2
+		case diskPhaseResizing:
+			return 1
+		}
+		return 0
+	}
+	if rank(next) > rank(current) {
+		return next
+	}
+	return current
+}
+
+// vmLiveMigratable reports whether the guest can be live-migrated with its data
+// disks. A virtiofs filesystem makes the guest immovable, and so does a Block
+// claim that is not shared between nodes (design §7.2).
+func vmLiveMigratable(disks []vmDataDiskAttachment) (bool, string, string) {
+	for _, disk := range disks {
+		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			return false, reasonSharedFilesystem,
+				fmt.Sprintf("Data disk %s is a shared filesystem, which cannot be live-migrated", disk.Name)
+		}
+	}
+	for _, disk := range disks {
+		if !disk.Exists {
+			continue
+		}
+		shared := false
+		for _, mode := range disk.AccessModes {
+			if mode == corev1.ReadWriteMany {
+				shared = true
+			}
+		}
+		if !shared {
+			return false, reasonDiskNotShared,
+				fmt.Sprintf("Data disk %s is not ReadWriteMany and cannot be live-migrated", disk.Name)
+		}
+	}
+	return true, "LiveMigratable", "The guest can be live-migrated"
+}
+
+// vmDataDiskSignature is the part of a data disk the VM object encodes: its
+// name, how it is presented, the claim it mounts and whether it is read-only.
+// It is what a running guest's disk set is compared against.
+func vmDataDiskSignature(disks []vmDataDiskAttachment) string {
+	parts := make([]string, 0, len(disks))
+	for _, disk := range disks {
+		kind := "block"
+		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			kind = "filesystem"
+		}
+		readOnly := ""
+		if disk.ReadOnly {
+			readOnly = "ro"
+		}
+		parts = append(parts, strings.Join([]string{disk.Name, kind, disk.PVCName, readOnly}, "|"))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ",")
+}
+
+// vmStoredDataDiskSignature reads the same signature back out of the
+// VirtualMachine this environment last wrote. The stored object is the record
+// of what the guest currently has.
+func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
+	if vm == nil {
+		return ""
+	}
+	disks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
+	filesystems, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "filesystems")
+	volumes, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "volumes")
+
+	claims := map[string]string{}
+	for _, raw := range volumes {
+		volume, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := volume[nameField].(string)
+		pvc, ok := volume["persistentVolumeClaim"].(map[string]any)
+		if !ok {
+			continue
+		}
+		claimName, _ := pvc[claimNameField].(string)
+		claims[name] = claimName
+	}
+	kinds := map[string]string{}
+	readOnly := map[string]bool{}
+	for _, raw := range disks {
+		disk, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := disk[nameField].(string)
+		if name == vmRootDiskDeviceName || name == vmCloudInitDeviceName {
+			continue
+		}
+		kinds[name] = "block"
+		readOnly[name], _ = disk["readOnly"].(bool)
+	}
+	for _, raw := range filesystems {
+		filesystem, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := filesystem[nameField].(string)
+		kinds[name] = "filesystem"
+	}
+
+	parts := make([]string, 0, len(kinds))
+	for name, kind := range kinds {
+		marker := ""
+		if readOnly[name] {
+			marker = "ro"
+		}
+		parts = append(parts, strings.Join([]string{name, kind, claims[name], marker}, "|"))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ",")
+}

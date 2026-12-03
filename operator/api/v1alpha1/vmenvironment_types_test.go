@@ -241,6 +241,19 @@ var _ = Describe("VMEnvironment", func() {
 			Expect(k8sClient.Delete(ctx, got)).To(Succeed())
 		})
 
+		It("accepts a Block disk attached from an existing claim", func() {
+			// Type records ownership, not presentation: naming a claim on a Block
+			// disk attaches it and leaves its formatting alone.
+			vme := validVMEnvironment("vme-external-disk")
+			vme.Spec.DataDisks = []VMDataDisk{
+				{Name: testVMData, Type: VMDataDiskBlock, PVCName: "dataset", MountPath: "/data/dataset", ReadOnly: true},
+				{Name: "second", Type: VMDataDiskShared, PVCName: "shared-data"},
+			}
+
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
+		})
+
 		It("updates status through the status subresource", func() {
 			vme := validVMEnvironment("vme-status")
 			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
@@ -298,14 +311,34 @@ var _ = Describe("VMEnvironment", func() {
 					s.DataDisks = []VMDataDisk{{Name: testVMData}}
 				},
 				"exactly one of size and pvcName"),
-			Entry("pvcName on a block disk",
-				"vme-invalid-disk-pvc-block",
+			Entry("shared disk without a pvcName",
+				"vme-invalid-disk-shared-nopvc",
 				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
 					s.DataDisks = []VMDataDisk{{
-						Name: testVMData, Type: VMDataDiskBlock, PVCName: "shared-data",
+						Name: testVMData, Type: VMDataDiskShared, Size: &size,
 					}}
 				},
-				"pvcName is only allowed for type=shared"),
+				"type=shared requires pvcName"),
+			Entry("data disk with a relative mountPath",
+				"vme-invalid-disk-relpath",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "data",
+					}}
+				},
+				"mountPath must be an absolute path other than /"),
+			Entry("data disks sharing a mountPath",
+				"vme-invalid-disk-dupmount",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{
+						{Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/one"},
+						{Name: "second", Type: VMDataDiskBlock, Size: &size, MountPath: "/data/one"},
+					}
+				},
+				"mountPath must be unique across data disks"),
 			Entry("underlay without a pool",
 				"vme-invalid-underlay",
 				func(s *VMEnvironmentSpec) {

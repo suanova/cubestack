@@ -124,10 +124,18 @@ type vmRuntimeState struct {
 	// ssh is the state of the guest's SSH channel, probed once the instance is
 	// running.
 	ssh vmSSHProbeState
-	// storagePhase is Importing, Ready or Failed, and storageMessage carries
-	// the importer's own detail on a failure.
+	// storagePhase is Importing, Pending, Resizing, Ready or Failed, and
+	// storageMessage carries the importer's own detail or the blocking disk.
 	storagePhase   string
 	storageMessage string
+	// resizing is true while a disk is usable but its capacity has not caught
+	// up with the spec; the pass must come back and check.
+	resizing bool
+	// liveMigratable is the guest's migration verdict and its reasons, derived
+	// from the attached data disks.
+	liveMigratable        bool
+	liveMigratableReason  string
+	liveMigratableMessage string
 	// platformPending and platformFatal split a failed preflight into the
 	// "wait for an install" and the "nothing will change by waiting" cases.
 	platformPending bool
@@ -165,8 +173,12 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 		}
 		return aiv1alpha1.VMPhaseFailed, reasonImportFailed, message
 	}
-	if st.storagePhase != diskPhaseReady {
-		return aiv1alpha1.VMPhasePending, diskPhaseImporting, "The system disk is being prepared"
+	if st.storagePhase != diskPhaseReady && st.storagePhase != diskPhaseResizing {
+		message := st.storageMessage
+		if message == "" {
+			message = "The environment's disks are being prepared"
+		}
+		return aiv1alpha1.VMPhasePending, diskPhaseImporting, message
 	}
 	if st.assetsBlocked != nil {
 		return aiv1alpha1.VMPhasePending, st.assetsBlocked.reason, st.assetsBlocked.message

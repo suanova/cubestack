@@ -185,7 +185,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("renders a VM whose root volume is the cloned claim and whose only network is the pod network", func() {
-		vm := newVirtualMachine(env, true)
+		vm := newVirtualMachine(env, true, nil)
 
 		Expect(vm.GetName()).To(Equal(vmTestEnvName))
 		Expect(vm.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
@@ -224,8 +224,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("records a spec hash that changes with the running state", func() {
-		running := newVirtualMachine(env, true)
-		stopped := newVirtualMachine(env, false)
+		running := newVirtualMachine(env, true, nil)
+		stopped := newVirtualMachine(env, false, nil)
 		runningHash, _, _ := unstructured.NestedString(running.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		stoppedHash, _, _ := unstructured.NestedString(stopped.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		Expect(runningHash).NotTo(BeEmpty())
@@ -236,7 +236,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		secret := newCloudInitSecret(env, []string{
 			"ssh-ed25519 AAAA team: laptop",
 			"ssh-ed25519 BBBB",
-		}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		// A key's comment that reads as a mapping has to stay a string, or
@@ -253,7 +253,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
 
@@ -274,7 +274,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("writes the sshd drop-in with password authentication off by default", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: false\n"))
@@ -291,7 +291,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		hash, err := vmPasswordHash(env, []byte(plaintext))
 		Expect(err).NotTo(HaveOccurred())
 
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
@@ -397,7 +397,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	// understands; the OpenAPI schema that release generates is then applied
 	// on top, since required fields and value constraints live only there.
 	It("renders a VirtualMachine that passes KubeVirt v1.10.0's OpenAPI schema validation", func() {
-		rendered := newVirtualMachine(vmTestEnvironment(), true)
+		rendered := newVirtualMachine(vmTestEnvironment(), true, nil)
 		payload, err := json.Marshal(rendered.Object)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -690,7 +690,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 
 	vmWith := func(running bool, annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), running)
+		vm := newVirtualMachine(vmTestEnvironment(), running, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -812,7 +812,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 
 var _ = Describe("VMEnvironment VM annotation merge", func() {
 	vmWith := func(annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), false)
+		vm := newVirtualMachine(vmTestEnvironment(), false, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -1318,11 +1318,11 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 
 	It("accepts a spec the controller can apply", func() {
-		Expect(vmSpecFindings(vmTestEnvironment(), image, nil)).To(BeEmpty())
+		Expect(vmSpecFindings(vmTestEnvironment(), image, nil, nil, nil, nil)).To(BeEmpty())
 	})
 
 	It("refuses an image that is not in the catalogue", func() {
-		findings := vmSpecFindings(vmTestEnvironment(), nil, nil)
+		findings := vmSpecFindings(vmTestEnvironment(), nil, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("ImageNotAllowed"))
 	})
@@ -1343,7 +1343,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		desired := env.DeepCopy()
-		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		Expect(desired.Status.Endpoints).To(BeEmpty(),
@@ -1357,32 +1357,87 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		deprecated := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		deprecated.Spec.Deprecated = true
 		cloned := newSystemDiskDataVolume(vmTestEnvironment(), goldenDataVolumeName(deprecated.Name), testVMDiskStorageClass)
-		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, nil)).To(HaveLen(1))
-		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, cloned)).To(BeEmpty())
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, nil, nil, nil, nil)).To(HaveLen(1))
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, cloned, nil, nil, nil)).To(BeEmpty())
 	})
 
 	It("refuses a system disk below the image's floor", func() {
 		env := vmTestEnvironment()
 		env.Spec.SystemDisk.Size = resource.MustParse("10Gi")
-		findings := vmSpecFindings(env, image, nil)
+		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("SystemDiskTooSmall"))
 	})
 
-	It("refuses a size the created disk does not have", func() {
+	It("refuses a shrink but grows only while stopped", func() {
 		env := vmTestEnvironment()
-		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		claim := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: vmRootDiskName(env), Namespace: env.Namespace},
+			Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(vmTestDiskSize)},
+			}},
+		}
+
+		env.Spec.SystemDisk.Size = resource.MustParse("20Gi")
+		findings := vmSpecFindings(env, image, nil, claim, nil, nil)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonShrinkNotSupported))
 
 		env.Spec.SystemDisk.Size = resource.MustParse("60Gi")
-		findings := vmSpecFindings(env, image, disk)
+		findings = vmSpecFindings(env, image, nil, claim, nil, nil)
 		Expect(findings).To(HaveLen(1))
-		Expect(findings[0].reason).To(Equal("SystemDiskResizeUnsupported"))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForResize))
+
+		env.Spec.Running = false
+		Expect(vmSpecFindings(env, image, nil, claim, nil, nil)).To(BeEmpty())
+	})
+
+	It("refuses a data disk change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size}}
+		vm := newVirtualMachine(env, true, attached)
+
+		Expect(vmSpecFindings(env, image, nil, nil, vm, attached)).To(BeEmpty())
+
+		// A new disk on a running guest is a hotplug this story does not do.
+		second := size.DeepCopy()
+		env.Spec.DataDisks = append(env.Spec.DataDisks, aiv1alpha1.VMDataDisk{Name: "more", Size: &second})
+		attached = []vmDataDiskAttachment{
+			attached[0],
+			{Name: "more", PVCName: vmDataDiskPVCName(env, "more"),
+				VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second},
+		}
+		findings := vmSpecFindings(env, image, nil, nil, vm, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses a data disk shrink and a grow while running", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("200Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		current := resource.MustParse("100Gi")
+		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &current}}
+
+		findings := vmSpecFindings(env, image, nil, nil, nil, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForResize))
+
+		small := resource.MustParse("50Gi")
+		attached[0].Size = &small
+		findings = vmSpecFindings(env, image, nil, nil, nil, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonShrinkNotSupported))
 	})
 
 	It("refuses an image change once the disk is cloned", func() {
 		env := vmTestEnvironment()
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName("another-image"), testVMDiskStorageClass)
-		findings := vmSpecFindings(env, image, disk)
+		findings := vmSpecFindings(env, image, disk, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("ImageChangeUnsupported"))
 	})
@@ -1392,7 +1447,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env.Spec.SystemDisk.Retain = true
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
 		disk.SetOwnerReferences([]metav1.OwnerReference{{Name: "someone-else", UID: types.UID("someone-else")}})
-		probe := vmNameProbe{kind: "DataVolume", retained: true}
+		probe := vmNameProbe{kind: "DataVolume", retained: true, role: vmSystemDiskRoleValue}
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 
 		disk.SetOwnerReferences(nil)
@@ -1402,7 +1457,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// carrying a different role is this environment's other disk.
 		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name})
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
-		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: "vm-data-disk"})
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: vmDataDiskRoleValue})
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 	})
 
@@ -1410,10 +1465,9 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env := vmTestEnvironment()
 		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
-		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: "data-disk"}}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
-		findings := vmSpecFindings(env, image, nil)
-		Expect(findings).To(HaveLen(5))
+		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
+		Expect(findings).To(HaveLen(4))
 		for _, finding := range findings {
 			Expect(finding.reason).To(Equal("NotSupported"))
 		}
@@ -1422,7 +1476,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	It("accepts password authentication now that it is implemented", func() {
 		env := vmTestEnvironment()
 		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
-		Expect(vmSpecFindings(env, image, nil)).To(BeEmpty())
+		Expect(vmSpecFindings(env, image, nil, nil, nil, nil)).To(BeEmpty())
 	})
 })
 
@@ -1854,7 +1908,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env.Spec.Running = false
 		completed := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 		requested := completed.Add(-2 * time.Minute).Format(time.RFC3339)
-		vm := newVirtualMachine(env, false)
+		vm := newVirtualMachine(env, false, nil)
 		vm.SetAnnotations(map[string]string{
 			vmStopRequestedAnnotation:        requested,
 			vmStopCompletedAnnotation:        completed.Format(time.RFC3339),
@@ -2045,7 +2099,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = true
 		env.Name = vmTestEnvName + "-restart-kill"
-		vm := newVirtualMachine(env, false)
+		vm := newVirtualMachine(env, false, nil)
 		vm.SetAnnotations(map[string]string{
 			vmForceStopRequestedAnnotation: requested,
 			vmForceStopAcceptedAnnotation:  requested,
@@ -2749,7 +2803,7 @@ func createStopFixture(name string, annotations map[string]string) (*aiv1alpha1.
 	env := vmTestEnvironment()
 	env.Name = name
 	env.Spec.Running = false
-	vm := newVirtualMachine(env, false)
+	vm := newVirtualMachine(env, false, nil)
 	vm.SetAnnotations(annotations)
 	Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 	DeferCleanup(func() {

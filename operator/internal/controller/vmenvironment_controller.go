@@ -40,7 +40,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -260,11 +259,22 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The data disks are resolved before the gate: the disk rules (shrink, a
+	// change while running) read claim sizes, and the renderer and cloud-init
+	// both need the same resolved set.
+	disks, err := r.vmDataDiskAttachments(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	systemClaim, err := r.currentVMClaim(ctx, env.Namespace, vmRootDiskName(env))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
-	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv)
+	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, systemClaim, disks)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -279,7 +289,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg)
 	if handled {
 		return result, nil
 	}
@@ -311,7 +321,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		}
 	} else {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, true, reasonReady, "The referenced credentials are available")
-		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg); err != nil {
+		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg, disks); err != nil {
 			return r.recordVMStepFailure(desired, err)
 		}
 	}
@@ -327,7 +337,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, time.Now())
 
-	vmDesired := newVirtualMachine(env, running)
+	vmDesired := newVirtualMachine(env, running, disks)
 	vmDesired.SetAnnotations(vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
 		return r.recordVMStepFailure(desired, err)
@@ -375,18 +385,23 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
 
 	// Observation and aggregation.
+	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks)
 	state := vmRuntimeState{
-		vmi:                vmi,
-		launcher:           launcher,
-		ssh:                ssh,
-		storagePhase:       storage.phase,
-		storageMessage:     storage.message,
-		platformPending:    !platform.ready && !platform.fatal,
-		platformFatal:      platform.fatal,
-		assetsBlocked:      assetsBlocked,
-		guestAgentExpected: image != nil && image.Spec.GuestAgent,
-		bootTimeout:        cfg.BootTimeout,
-		now:                now,
+		vmi:                   vmi,
+		launcher:              launcher,
+		ssh:                   ssh,
+		storagePhase:          storage.phase,
+		storageMessage:        storage.message,
+		resizing:              storage.resizing,
+		liveMigratable:        migratable,
+		liveMigratableReason:  migratableReason,
+		liveMigratableMessage: migratableMessage,
+		platformPending:       !platform.ready && !platform.fatal,
+		platformFatal:         platform.fatal,
+		assetsBlocked:         assetsBlocked,
+		guestAgentExpected:    image != nil && image.Spec.GuestAgent,
+		bootTimeout:           cfg.BootTimeout,
+		now:                   now,
 	}
 	return r.observeAndPublish(desired, env, state, route, storage.ready, stopRecorded), nil
 }
@@ -398,9 +413,10 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 // is quarantined when the spec is refused or the environment is stopped: this
 // pass returns before the lifecycle, which is what would otherwise stop it.
 func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
+	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured, systemClaim *corev1.PersistentVolumeClaim,
+	disks []vmDataDiskAttachment,
 ) (bool, error) {
-	findings := vmSpecFindings(env, image, dv)
+	findings := vmSpecFindings(env, image, dv, systemClaim, vm, disks)
 	conflictErr := r.checkNameConflicts(ctx, env, dv)
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
@@ -464,14 +480,16 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 		desired.Status.Node = vmiNode(state.vmi)
 	}
 	setGuestReadyCondition(&desired.Status, env, state.vmi, state.guestAgentExpected, state.ssh, phase)
-	// M1's guest has no passthrough device and its root disk is requested
-	// ReadWriteMany Block, so nothing blocks a live migration. The reasons that
-	// turn this False arrive with the devices and disks that cause them.
-	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable, true,
-		"LiveMigratable", "The guest can be live-migrated")
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable,
+		state.liveMigratable, state.liveMigratableReason, state.liveMigratableMessage)
 	setVMReadyCondition(&desired.Status, phase)
 	desired.Status.Endpoints = vmEndpoints(env, phase, route.address, route.listenerPort)
 
+	if state.resizing {
+		// No event announces the CSI finishing a volume expansion, so the pass
+		// that reported Resizing comes back to observe the new capacity.
+		return ctrl.Result{RequeueAfter: vmPollInterval}
+	}
 	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
@@ -536,12 +554,12 @@ func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1
 }
 
 // reconcilePlatformAndStorage checks the platform the environment needs and
-// converges its system disk, reporting both on their conditions. handled is set
-// when the pass must stop with result before any workload is rendered: an
-// unusable platform, or a clone that failed.
+// converges its disks, reporting both on their conditions. handled is set when
+// the pass must stop with result before any workload is rendered: an unusable
+// platform, or a disk that failed.
 func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig,
-) (vmPlatformState, vmSystemDiskState, ctrl.Result, bool) {
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool) {
 	platform := r.vmPlatformCheck(ctx, cfg)
 	if platform.ready {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, reasonReady, "The virtualization platform is ready")
@@ -549,24 +567,37 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, platform.reason, platform.message)
 	}
 
-	// The system disk is converged before any workload is rendered: its claim
-	// is the VM's root volume, and the clone's progress is what the user watches
-	// while the environment is still Pending. With no usable platform there is
+	// The disks are converged before any workload is rendered: their claims are
+	// the VM's volumes, and the clone's progress is what the user watches while
+	// the environment is still Pending. With no usable platform there is
 	// nothing to clone onto, and the storage condition carries the platform's
 	// own reason rather than a failure of its own.
-	storage := vmSystemDiskState{phase: platform.reason, message: platform.message}
+	storage := vmStorageState{phase: platform.reason, message: platform.message}
 	if platform.ready {
-		storage = r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg)
+		system := r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg)
+		storage = vmStorageState(system)
+		var err error
+		// A data disk whose claim the spec only references is reported but never
+		// created; an owned one is created and grown here.
+		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg)
+		if err != nil {
+			return platform, disksState, disks, ctrl.Result{}, true
+		}
+		disks = resolved
+		storage = worseVMStorageState(storage, disksState)
 	}
 	if storage.ready {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The environment's disks are ready")
 	} else {
 		// The condition speaks the design's reason vocabulary, which is not the
-		// disk's own phase token: a failed clone is ImportFailed here and
-		// Failed in status.systemDisk.
+		// disk's own phase token: a failed clone is ImportFailed here and Failed
+		// in status.systemDisk, and an unbound claim is DiskNotBound.
 		reason := storage.phase
-		if storage.phase == diskPhaseFailed {
+		switch storage.phase {
+		case diskPhaseFailed:
 			reason = reasonImportFailed
+		case diskPhasePending:
+			reason = reasonDiskNotBound
 		}
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reason, storage.message)
 	}
@@ -580,7 +611,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
 		setVMReadyCondition(&desired.Status, phase)
-		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
 
 	// A disk whose clone failed is not a workload to start: nothing below is
@@ -591,9 +622,9 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
-		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
-	return platform, storage, ctrl.Result{}, false
+	return platform, storage, disks, ctrl.Result{}, false
 }
 
 // reconcileStop drives a stop to completion. A guest still up past the
@@ -1210,9 +1241,12 @@ type vmNameProbe struct {
 	kind   string
 	name   string
 	newObj func() client.Object
-	// retained marks the system disk, which carries no owner reference when the
-	// spec keeps it out of the environment's garbage collection.
+	// retained marks a disk the spec keeps out of the environment's garbage
+	// collection, so it carries no owner reference.
 	retained bool
+	// role is the disk role a retained probe accepts; the system disk also
+	// accepts a pre-label disk (::vmRetainedDiskProbe).
+	role string
 }
 
 // checkNameConflicts refuses to adopt a same-name object that something else
@@ -1240,8 +1274,19 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 
 	probes := []vmNameProbe{
 		{kind: "VirtualMachine", name: env.Name, newObj: func() client.Object { return newVirtualMachineObject() }},
-		{kind: "DataVolume", name: vmRootDiskName(env), retained: true, newObj: func() client.Object { return newDataVolumeObject() }},
+		{kind: "DataVolume", name: vmRootDiskName(env), retained: env.Spec.SystemDisk.Retain, role: vmSystemDiskRoleValue,
+			newObj: func() client.Object { return newDataVolumeObject() }},
 		{kind: secretKind, name: vmCloudInitSecretName(env), newObj: func() client.Object { return &corev1.Secret{} }},
+	}
+	// A claim the platform creates is checked for a collision too; an external
+	// claim is the user's, and attaching whatever lives under that name is the
+	// point.
+	for _, disk := range env.Spec.DataDisks {
+		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
+			continue
+		}
+		probes = append(probes, vmNameProbe{kind: "PersistentVolumeClaim", name: vmDataDiskPVCName(env, disk.Name),
+			retained: disk.Retain, role: vmDataDiskRoleValue, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
 	}
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
@@ -1297,25 +1342,25 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	return nil
 }
 
-// vmRetainedDiskProbe reports whether a probe found a system disk this
-// environment created and retained. A retained disk carries no owner reference,
-// which is what keeps it out of the environment's collection, so it must also
-// be ownerless here: a disk another controller owns is a conflict whatever its
+// vmRetainedDiskProbe reports whether a probe found a disk this environment
+// created and retained. A retained disk carries no owner reference, which is
+// what keeps it out of the environment's collection, so it must also be
+// ownerless here: a disk another controller owns is a conflict whatever its
 // label says, and adopting it would mount that controller's volume.
 //
-// A disk retained before the role label existed carries none; it is accepted
-// and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
-// A different role means the object is this environment's data disk, not its
-// system disk, and is a conflict for the name.
+// A system disk retained before the role label existed carries none; it is
+// accepted and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
+// A different role means the object is a different disk — a data disk under the
+// system disk's name — and is a conflict for the name.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
-	if !probe.retained || !env.Spec.SystemDisk.Retain || len(obj.GetOwnerReferences()) != 0 {
+	if !probe.retained || len(obj.GetOwnerReferences()) != 0 {
 		return false
 	}
 	if obj.GetLabels()[vmEnvironmentLabelKey] != env.Name {
 		return false
 	}
 	role, labelled := obj.GetLabels()[vmDiskRoleLabelKey]
-	return !labelled || role == vmSystemDiskRoleValue
+	return !labelled || role == probe.role
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -1343,9 +1388,12 @@ type vmSpecFinding struct {
 
 // vmSpecFindings reports every spec value the controller will not apply: the
 // image must be in the catalogue (and not deprecated for a new environment),
-// the disk must meet the image's floor and be the one already created, and the
-// fields later stories own are refused rather than silently dropped.
-func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured) []vmSpecFinding {
+// the disks must meet the image's floor and be the ones already created, a disk
+// is only grown while stopped, and the fields later stories own are refused
+// rather than silently dropped.
+func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured,
+	systemClaim *corev1.PersistentVolumeClaim, vm *unstructured.Unstructured, disks []vmDataDiskAttachment,
+) []vmSpecFinding {
 	findings := []vmSpecFinding{}
 	if image == nil {
 		findings = append(findings, vmSpecFinding{reason: reasonImageNotAllowed,
@@ -1360,13 +1408,43 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 					env.Spec.SystemDisk.Size.String(), image.Spec.MinSystemDisk.String())})
 		}
 	}
-	// The disk is created once. A different size would be a resize this story
-	// does not perform, so it is refused rather than accepted as written and
-	// never applied.
-	if size := dataVolumeStorageSize(dv); size != nil && size.Cmp(env.Spec.SystemDisk.Size) != 0 {
-		findings = append(findings, vmSpecFinding{reason: "SystemDiskResizeUnsupported",
-			message: fmt.Sprintf("spec.systemDisk.size %s differs from the disk's created size %s; resizing is not supported",
-				env.Spec.SystemDisk.Size.String(), size.String())})
+	// The volume only grows, and only while the guest is down: a shrink is
+	// never possible, and a change under a running guest would ask KubeVirt to
+	// resize a volume the guest has open.
+	if systemClaim != nil {
+		if size, ok := systemClaim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+			switch {
+			case env.Spec.SystemDisk.Size.Cmp(size) < 0:
+				findings = append(findings, vmSpecFinding{reason: reasonShrinkNotSupported,
+					message: fmt.Sprintf("spec.systemDisk.size %s is below the disk's current size %s; a volume only grows",
+						env.Spec.SystemDisk.Size.String(), size.String())})
+			case env.Spec.SystemDisk.Size.Cmp(size) > 0 && env.Spec.Running:
+				findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForResize,
+					message: fmt.Sprintf("spec.systemDisk.size changed from %s to %s while the environment is running; stop it to resize",
+						size.String(), env.Spec.SystemDisk.Size.String())})
+			}
+		}
+	}
+	for _, disk := range disks {
+		if !disk.Owned || disk.Requested == nil {
+			continue
+		}
+		switch {
+		case disk.Size.Cmp(*disk.Requested) < 0:
+			findings = append(findings, vmSpecFinding{reason: reasonShrinkNotSupported,
+				message: fmt.Sprintf("data disk %s: size %s is below the disk's current size %s; a volume only grows",
+					disk.Name, disk.Size.String(), disk.Requested.String())})
+		case disk.Size.Cmp(*disk.Requested) > 0 && env.Spec.Running:
+			findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForResize,
+				message: fmt.Sprintf("data disk %s: size changed from %s to %s while the environment is running; stop it to resize",
+					disk.Name, disk.Requested.String(), disk.Size.String())})
+		}
+	}
+	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
+	// while the guest is down (design §7.2).
+	if vm != nil && env.Spec.Running && vmStoredDataDiskSignature(vm) != vmDataDiskSignature(disks) {
+		findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"})
 	}
 	// The clone is created once, from one image. A different image would leave
 	// the old disk mounted while the rest of the pass assumed the new image's
@@ -1381,10 +1459,6 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 	if env.Spec.Resources.Memory == "" {
 		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
 			message: "spec.resources.memory is required"})
-	}
-	if len(env.Spec.DataDisks) > 0 {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.dataDisks is not supported yet"})
 	}
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -1503,6 +1577,9 @@ type vmSystemDiskState struct {
 	phase   string
 	message string
 	ready   bool
+	// resizing is true when the disk is usable but its capacity has not caught
+	// up with the spec yet.
+	resizing bool
 }
 
 // reconcileSystemDisk creates the system disk's clone once the image's golden
@@ -1595,39 +1672,9 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	status.ImportProgress = state.progress
 	switch state.phase {
 	case diskPhaseReady:
-		// A finished DataVolume promises a claim; one that is gone was deleted
-		// underneath it. The guest's data went with it, so the clone is made
-		// again from the image — this is the one place data loss is accepted.
-		// The read goes through the API server: a cache that has the finished
-		// DataVolume but not yet the claim would report a false loss.
-		var reader client.Reader = r.Client
-		if r.APIReader != nil {
-			reader = r.APIReader
-		}
-		var claim corev1.PersistentVolumeClaim
-		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
-		switch {
-		case apierrors.IsNotFound(err):
-			if status.Provisioned {
-				r.recordVMDataLost(env)
-			}
-			// The finished DataVolume would never make a new claim; removing it
-			// is what sends CDI back through the clone.
-			if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
-				status.Phase = diskPhaseFailed
-				status.Message = err.Error()
-				return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
-			}
-			status.Message = vmDiskLostMessage
-			return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
-		case err != nil:
-			status.Phase = diskPhaseFailed
-			status.Message = err.Error()
-			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
-		}
-		status.Phase = diskPhaseReady
-		status.Provisioned = true
-		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
+		// A finished DataVolume promises a claim; one that has gone was deleted
+		// underneath it.
+		return r.settleSystemDisk(ctx, env, dv, status)
 	case diskPhaseFailed:
 		status.Phase = diskPhaseFailed
 		status.Message = state.message
@@ -1639,6 +1686,83 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		}
 		return vmSystemDiskState{phase: diskPhaseImporting, message: status.Message}
 	}
+}
+
+// settleSystemDisk handles a system disk whose clone has finished. A claim that
+// has gone takes the guest's data with it, so the clone is made again from the
+// image — this is the one place data loss is accepted. A claim the spec has
+// outgrown is raised instead, which is the offline grow.
+func (r *VMEnvironmentReconciler) settleSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	dv *unstructured.Unstructured, status *aiv1alpha1.VMDiskStatus,
+) vmSystemDiskState {
+	// The read goes through the API server: a cache that has the finished
+	// DataVolume but not yet the claim would report a false loss.
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var claim corev1.PersistentVolumeClaim
+	err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+	switch {
+	case apierrors.IsNotFound(err):
+		if status.Provisioned {
+			r.recordVMDataLost(env)
+		}
+		// The finished DataVolume would never make a new claim; removing it is
+		// what sends CDI back through the clone.
+		if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
+			status.Phase = diskPhaseFailed
+			status.Message = err.Error()
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
+		status.Message = vmDiskLostMessage
+		return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
+	case err != nil:
+		status.Phase = diskPhaseFailed
+		status.Message = err.Error()
+		return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+	}
+	status.Phase = diskPhaseReady
+	status.Provisioned = true
+	resizing, err := r.growVMSystemDisk(ctx, env, &claim)
+	switch {
+	case err != nil:
+		status.Phase = diskPhaseFailed
+		status.Message = err.Error()
+		return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+	case resizing:
+		status.Phase = diskPhaseResizing
+		status.Message = fmt.Sprintf("Growing %s to %s", claim.Name, env.Spec.SystemDisk.Size.String())
+		return vmSystemDiskState{phase: diskPhaseResizing, message: status.Message, ready: true, resizing: true}
+	}
+	return vmSystemDiskState{phase: diskPhaseReady, ready: true}
+}
+
+// growVMSystemDisk raises the root claim's storage request to the spec's size
+// and reports whether the volume has not reached it yet. Shrinking was refused
+// by the spec gate, and a change is only applied while stopped, so the only
+// case left is a grow: the guest's boot script then extends the filesystem.
+func (r *VMEnvironmentReconciler) growVMSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	claim *corev1.PersistentVolumeClaim,
+) (bool, error) {
+	size := env.Spec.SystemDisk.Size
+	requested, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]
+	if !ok {
+		return false, nil
+	}
+	switch size.Cmp(requested) {
+	case 1:
+		patch := client.MergeFrom(claim.DeepCopy())
+		claim.Spec.Resources.Requests[corev1.ResourceStorage] = size
+		if err := r.Patch(ctx, claim, patch); err != nil {
+			return false, err
+		}
+		return true, nil
+	case 0:
+		capacity, ok := claim.Status.Capacity[corev1.ResourceStorage]
+		return ok && capacity.Cmp(size) < 0, nil
+	}
+	return false, nil
 }
 
 // adoptVMDiskLabels stamps the role label onto a system disk retained before
@@ -1653,23 +1777,6 @@ func (r *VMEnvironmentReconciler) adoptVMDiskLabels(ctx context.Context, disk *u
 	labels[vmDiskRoleLabelKey] = vmSystemDiskRoleValue
 	disk.SetLabels(labels)
 	return r.Patch(ctx, disk, patch)
-}
-
-// dataVolumeStorageSize is the size the system disk's DataVolume was created
-// with, nil when there is no disk or it records none.
-func dataVolumeStorageSize(dv *unstructured.Unstructured) *resource.Quantity {
-	if dv == nil {
-		return nil
-	}
-	value, _, _ := unstructured.NestedString(dv.Object, specField, storageField, resourcesField, requestsField, storageField)
-	if value == "" {
-		return nil
-	}
-	size, err := resource.ParseQuantity(value)
-	if err != nil {
-		return nil
-	}
-	return &size
 }
 
 // dataVolumeCloneSource is the claim a DataVolume was cloned from, empty when
@@ -1919,8 +2026,10 @@ func generateVMSSHPassword() (string, error) {
 }
 
 // applyCloudInit creates or updates the cloud-init Secret.
-func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string, cfg VMEnvironmentControllerConfig) error {
-	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers)
+func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string,
+	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment,
+) error {
+	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, disks)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}

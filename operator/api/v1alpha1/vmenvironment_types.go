@@ -31,7 +31,9 @@ import (
 // Its vocabulary belongs to this resource alone: there is no shared phase,
 // condition or endpoint contract with the container form.
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, (has(d.size) && !has(d.pvcName)) || (!has(d.size) && has(d.pvcName)))",message="exactly one of size and pvcName is required per data disk"
-// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.pvcName) || d.type == 'shared')",message="pvcName is only allowed for type=shared"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, d.type != 'shared' || has(d.pvcName))",message="type=shared requires pvcName"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || (d.mountPath.startsWith('/') && d.mountPath != '/'))",message="mountPath must be an absolute path other than /"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || self.dataDisks.filter(e, has(e.mountPath) && e.mountPath == d.mountPath).size() == 1)",message="mountPath must be unique across data disks"
 // +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.network.underlay) || has(self.network.underlay.pool)",message="spec.network.underlay.pool is required when underlay is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || self.ssh.enabled",message="passwordAuth requires ssh.enabled"
 // +kubebuilder:validation:XValidation:rule="(has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh) && has(oldSelf.ssh.passwordAuth))",message="spec.ssh.passwordAuth is fixed at creation"
@@ -59,12 +61,13 @@ type VMEnvironmentSpec struct {
 	// SystemDisk is the guest OS disk.
 	SystemDisk VMSystemDisk `json:"systemDisk"`
 
-	// DataDisks are additional disks.
+	// DataDisks are additional disks. At most 16 are supported.
 	//
 	// Each disk is identified by its name, which must therefore be unique: a
 	// repeated one is refused by the API server.
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	DataDisks []VMDataDisk `json:"dataDisks,omitempty"`
 
@@ -99,8 +102,8 @@ type VMEnvironmentSpec struct {
 // VMSystemDisk is the guest OS disk.
 type VMSystemDisk struct {
 	// Size is the disk capacity. It must be at least the image's
-	// minSystemDisk. It is fixed once the disk is created: a change is refused
-	// rather than applied.
+	// minSystemDisk. It may be grown while the environment is stopped; a shrink
+	// is refused, and so is a change while it runs.
 	Size resource.Quantity `json:"size"`
 
 	// Retain keeps the disk when the environment is deleted. Default false:
@@ -113,14 +116,17 @@ type VMSystemDisk struct {
 	Retain bool `json:"retain,omitempty"`
 }
 
-// VMDataDiskType is the kind of data disk.
+// VMDataDiskType records how a data disk is owned. How the guest sees the disk
+// follows from the claim, not from this field: a Block claim is a raw block
+// device, a Filesystem claim a shared filesystem.
 type VMDataDiskType string
 
 const (
-	// VMDataDiskBlock is a block volume owned by this environment.
+	// VMDataDiskBlock is a disk this environment owns: Size creates the claim,
+	// and it is deleted with the environment unless Retain keeps it.
 	VMDataDiskBlock VMDataDiskType = "block"
-	// VMDataDiskShared is an existing ReadWriteMany filesystem shared between
-	// environments; the platform never deletes it.
+	// VMDataDiskShared is an existing claim shared between environments, named
+	// by PVCName; the platform never deletes it.
 	VMDataDiskShared VMDataDiskType = "shared"
 )
 
@@ -132,35 +138,43 @@ type VMDataDisk struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Type is block (default) or shared.
+	// Type records how the disk is owned: block (default) or shared. The
+	// claim's own volume mode decides how the guest sees it — a Block claim as
+	// a raw block device, a Filesystem claim as a shared filesystem.
 	// +kubebuilder:validation:Enum=block;shared
 	// +kubebuilder:default=block
 	// +optional
 	Type VMDataDiskType `json:"type,omitempty"`
 
-	// Size creates a new disk of this capacity; mutually exclusive with
-	// PVCName.
+	// Size creates a platform-owned Block claim of this capacity, named
+	// <environment>-data-<name>; mutually exclusive with PVCName. The claim is
+	// grown only while the environment is stopped, and the guest formats it on
+	// first boot when MountPath is set.
 	// +optional
 	Size *resource.Quantity `json:"size,omitempty"`
 
-	// PVCName references an existing claim in the project namespace; mutually
-	// exclusive with Size.
+	// PVCName attaches an existing claim in the project namespace; mutually
+	// exclusive with Size. The platform never formats or deletes it.
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	PVCName string `json:"pvcName,omitempty"`
 
-	// MountPath is where the guest mounts the disk. Absent leaves it attached
-	// but unmounted.
+	// MountPath is where the guest mounts the disk's filesystem. It must be an
+	// absolute path other than / and unique across the data disks. Absent
+	// leaves the disk attached but unmounted.
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
 
-	// ReadOnly mounts the disk read-only.
+	// ReadOnly attaches the disk read-only. A disk the platform owns is then
+	// not formatted.
 	// +kubebuilder:default=false
 	// +optional
 	ReadOnly bool `json:"readOnly,omitempty"`
 
-	// Retain keeps the disk when the environment is deleted. Default false. A
-	// shared disk is never deleted, whatever this says.
+	// Retain keeps a disk the platform owns when the environment is deleted, or
+	// when the disk is removed from the spec. Default false. A shared disk is
+	// never deleted, whatever this says.
 	// +kubebuilder:default=false
 	// +optional
 	Retain bool `json:"retain,omitempty"`
