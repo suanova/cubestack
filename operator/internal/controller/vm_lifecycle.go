@@ -57,6 +57,11 @@ const (
 	// vmDiskLostMessage is what the disk status says while the lost claim is
 	// re-cloned.
 	vmDiskLostMessage = "The system disk's claim was deleted; the disk is being re-cloned and the data on it is lost"
+
+	// vmReasonNameConflict is the reason a same-name object controlled by
+	// something else is reported under, both on the Accepted condition and in
+	// the warning event a cleanup records for a claim it leaves alone.
+	vmReasonNameConflict = "NameConflict"
 )
 
 // ensureVMFinalizer adds the cleanup finalizer once. It is a merge patch, not
@@ -147,9 +152,10 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 
 	// The guest goes first. Stopping through the VM record lets KubeVirt shut
 	// it down gracefully; the deletion timestamp is the clock for the kill
-	// after the configured grace. A same-name instance this environment's VM
-	// did not start is left alone.
-	if vmi != nil && vmInstanceOwned(vmi) {
+	// after the configured grace. A same-name instance that this environment's
+	// VM did not start is left alone: deletion bypasses the spec gate, so
+	// ownership is verified here too.
+	if vmi != nil && vmInstanceOwnedByEnvironment(vmi, vm, env) {
 		if err := r.stopVMForDeletion(ctx, env, vm, vmi, cfg); err != nil {
 			return false, ctrl.Result{}, err
 		}
@@ -180,21 +186,28 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 	if err != nil {
 		return false, ctrl.Result{}, err
 	}
-	if disk != nil && vmOwnedBy(disk, env) {
-		if env.Spec.SystemDisk.Retain {
+	if env.Spec.SystemDisk.Retain {
+		if disk != nil && vmOwnedBy(disk, env) {
 			if err := r.detachVMDisk(ctx, env, disk); err != nil {
 				return false, ctrl.Result{}, err
 			}
-		} else {
+		}
+	} else {
+		if disk != nil && vmOwnedBy(disk, env) {
 			if err := r.Delete(ctx, disk); err != nil && !apierrors.IsNotFound(err) {
 				return false, ctrl.Result{}, err
 			}
-			// CDI normally reclaims the claim along with its DataVolume. Deleting
-			// it here is what keeps the pair gone even where that cascade does not
-			// run (no importer, or a deletion queued with orphan propagation).
-			if err := r.deleteVMRootDiskClaim(ctx, env); err != nil {
-				return false, ctrl.Result{}, err
-			}
+		}
+		// The claim is cleaned up whether or not its DataVolume was still there.
+		// CDI normally reclaims the pair together, but a deletion queued with
+		// orphan propagation, or a claim whose DataVolume a previous pass already
+		// removed, would otherwise leave the claim behind — and the finalizer
+		// would never be released with it still present.
+		pending, err := r.deleteVMRootDiskClaim(ctx, env, disk)
+		if err != nil {
+			return false, ctrl.Result{}, err
+		}
+		if pending {
 			return false, ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
 		}
 	}
@@ -277,10 +290,15 @@ func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alp
 	return r.Update(ctx, disk)
 }
 
-// deleteVMRootDiskClaim removes the claim the system disk's clone populated.
-// The name is the derived one, so the object can only be the disk this
-// environment's contract reserves.
-func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+// deleteVMRootDiskClaim removes the claim the system disk's clone populated and
+// reports whether the delete was just issued. The name is the derived one, but
+// the name alone is not provenance: a claim another workload created under the
+// same name is left in place, with a warning that says so. A claim already
+// terminating does not hold the cleanup — its remaining finalizers are not this
+// environment's to wait on.
+func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	disk *unstructured.Unstructured,
+) (bool, error) {
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 		Name: vmRootDiskName(env), Namespace: env.Namespace,
 	}}
@@ -291,16 +309,46 @@ func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env
 		reader = r.APIReader
 	}
 	err := reader.Get(ctx, client.ObjectKeyFromObject(claim), claim)
-	if apierrors.IsNotFound(err) {
-		return nil
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, err
 	}
-	if err != nil {
-		return err
+	if !vmRootDiskClaimOwnedBy(claim, env, disk) {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, vmReasonNameConflict, vmReasonNameConflict,
+				"PersistentVolumeClaim %s/%s is not this environment's system disk and is left in place",
+				claim.Namespace, claim.Name)
+		}
+		return false, nil
+	}
+	if claim.DeletionTimestamp != nil {
+		return false, nil
 	}
 	if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
+}
+
+// vmRootDiskClaimOwnedBy reports whether the claim is the one CDI created for
+// this environment's system disk. CDI copies the DataVolume's labels onto the
+// claim and makes the DataVolume its controller (verified against CDI v1.64.0),
+// so either is evidence of provenance. The controller reference also carries
+// the UID, which a same-name claim from an earlier incarnation cannot match.
+func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1.VMEnvironment,
+	disk *unstructured.Unstructured,
+) bool {
+	if claim.GetLabels()[vmEnvironmentLabelKey] == env.Name {
+		return true
+	}
+	if disk == nil {
+		return false
+	}
+	owner := metav1.GetControllerOf(claim)
+	return owner != nil && owner.Kind == dataVolumeGVK.Kind &&
+		owner.Name == vmRootDiskName(env) && owner.UID == disk.GetUID()
 }
 
 // vmLauncherPodsForEnvironment lists the pods still carrying the environment's
@@ -473,17 +521,31 @@ func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv
 }
 
 // vmGeneratedSecretNames is the set of Secrets the current spec asks the
-// platform to keep. Everything else the environment owns is an orphan.
+// platform to keep. Everything else the environment owns is an orphan. A
+// credential the spec references by name is kept even when it happens to be the
+// name the platform mints: pointing `authorizedKeysSecret` at the minted keypair
+// is a supported way to narrow the key, and dropping the Secret would leave the
+// environment stuck on a missing credential.
 func vmGeneratedSecretNames(env *aiv1alpha1.VMEnvironment) map[string]bool {
 	names := map[string]bool{vmCloudInitSecretName(env): true}
 	if !vmSSHEnabled(env) {
 		return names
 	}
-	if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil {
+	if env.Spec.SSH == nil {
+		names[vmSSHClientKeySecretName(env)] = true
+		return names
+	}
+	if env.Spec.SSH.AuthorizedKeysSecret != nil {
+		names[env.Spec.SSH.AuthorizedKeysSecret.Name] = true
+	} else {
 		names[vmSSHClientKeySecretName(env)] = true
 	}
-	if env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil &&
-		env.Spec.SSH.PasswordAuth.PasswordSecret == nil {
+	if env.Spec.SSH.PasswordAuth == nil {
+		return names
+	}
+	if env.Spec.SSH.PasswordAuth.PasswordSecret != nil {
+		names[env.Spec.SSH.PasswordAuth.PasswordSecret.Name] = true
+	} else {
 		names[vmSSHPasswordSecretName(env)] = true
 	}
 	return names

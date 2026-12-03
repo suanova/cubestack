@@ -1378,6 +1378,13 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		disk.SetOwnerReferences(nil)
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
+
+		// A disk retained before the role label existed is still adoptable; one
+		// carrying a different role is this environment's other disk.
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name})
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: "vm-data-disk"})
+		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 	})
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
@@ -2734,7 +2741,9 @@ func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironmen
 // the claim must exist before the spec fakes the clone's outcome.
 func ensureVMRootDiskClaim(name string) {
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Name: name + vmRootDiskSuffix, Namespace: testNamespace,
+		// CDI copies the DataVolume's labels onto the claim it creates; the
+		// teardown relies on that label as the claim's provenance.
+		Name: name + vmRootDiskSuffix, Namespace: testNamespace, Labels: vmLabels(name),
 	}}
 	err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)
 	if apierrors.IsNotFound(err) {

@@ -102,6 +102,29 @@ func finalizerRemoved(c client.Client, env *aiv1alpha1.VMEnvironment) bool {
 	return !controllerutil.ContainsFinalizer(stored, vmFinalizer)
 }
 
+// virtualMachineInstanceFor builds the instance KubeVirt creates for a VM of the
+// environment's name: controlled by that VM and carrying the labels copied from
+// its template.
+func virtualMachineInstanceFor(env *aiv1alpha1.VMEnvironment) *unstructured.Unstructured {
+	vmi := &unstructured.Unstructured{Object: map[string]any{
+		apiVersionField: virtualMachineInstanceGVK.GroupVersion().String(),
+		kindField:       virtualMachineInstanceGVK.Kind,
+		metadataField: map[string]any{
+			nameField:      env.Name,
+			namespaceField: env.Namespace,
+			labelsField:    stringMap(vmLabels(env.Name)),
+		},
+	}}
+	vmi.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: virtualMachineGVK.GroupVersion().String(),
+		Kind:       virtualMachineGVK.Kind,
+		Name:       env.Name,
+		UID:        types.UID("vm-" + env.Name),
+		Controller: ptrTo(true),
+	}})
+	return vmi
+}
+
 var _ = Describe("VMEnvironment deletion", func() {
 	It("waits for the launcher pod before deleting the IPClaim", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-order")
@@ -140,7 +163,7 @@ var _ = Describe("VMEnvironment deletion", func() {
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
 		ownedBy(disk, env)
 		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-			Name: vmRootDiskName(env), Namespace: env.Namespace,
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
 		}}
 
 		r, c, _ := newLifecycleReconciler(env, disk, claim)
@@ -184,6 +207,112 @@ var _ = Describe("VMEnvironment deletion", func() {
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(disk), newDataVolumeObject())).To(Succeed())
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+	})
+
+	It("deletes the system disk's claim after its DataVolume is already gone", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-claim-only")
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+
+		r, c, _ := newLifecycleReconciler(env, claim)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue(),
+			"the claim is cleaned up even when there is no DataVolume left to cascade from")
+	})
+
+	It("leaves a same-name claim another workload created", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-claim-foreign")
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace,
+		}}
+
+		r, c, emitted := newLifecycleReconciler(env, claim)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed(),
+			"the name alone is not provenance")
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+		Eventually(emitted).Should(Receive(ContainSubstring(vmReasonNameConflict)))
+	})
+
+	It("recognises the claim CDI made for its DataVolume", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-claim-provenance")
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
+		ownedBy(disk, env)
+
+		r, c, _ := newLifecycleReconciler(env, disk)
+		stored := newDataVolumeObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(disk), stored)).To(Succeed())
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace,
+			// The controller reference is what a claim that lost its copied
+			// labels still carries (CDI makes the DataVolume its owner).
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: dataVolumeGVK.GroupVersion().String(), Kind: dataVolumeGVK.Kind,
+				Name: vmRootDiskName(env), UID: stored.GetUID(), Controller: ptrTo(true),
+			}},
+		}}
+		Expect(c.Create(ctx, claim)).To(Succeed())
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue())
+	})
+
+	It("does not stop an instance a same-name foreign VirtualMachine started", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-foreign-guest")
+		vm := newVirtualMachineObject()
+		vm.SetName(env.Name)
+		vm.SetNamespace(env.Namespace)
+		vm.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: aiv1alpha1.GroupVersion.String(), Kind: vmTestKind, Name: vmTestForeignName,
+			UID: types.UID(vmTestForeignName), Controller: ptrTo(true),
+		}})
+		Expect(unstructured.SetNestedField(vm.Object, true, specField, "running")).To(Succeed())
+		vmi := virtualMachineInstanceFor(env)
+
+		r, c, _ := newLifecycleReconciler(env, vm, vmi)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed(),
+			"the instance belongs to the foreign VM and must not be stopped")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), vm)).To(Succeed())
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+	})
+
+	It("finishes an instance that outlived its VirtualMachine record", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-orphan-guest")
+		env.DeletionTimestamp = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+		vmi := virtualMachineInstanceFor(env)
+
+		r, c, emitted := newLifecycleReconciler(env, vmi)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(vmi), vmi))).To(BeTrue())
+		Eventually(emitted).Should(Receive(ContainSubstring(reasonForceStopped)))
+	})
+
+	It("never deletes a DataVolume that is not its system disk", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-shared-dv")
+		shared := newDataVolumeObject()
+		shared.SetName(vmTestForeignName)
+		shared.SetNamespace(env.Namespace)
+		shared.SetLabels(vmLabels(env.Name))
+		ownedBy(shared, env)
+
+		r, c, _ := newLifecycleReconciler(env, shared)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(shared), shared)).To(Succeed(),
+			"the disk policy is per disk and covers only the derived system disk")
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
 	})
 
@@ -246,6 +375,46 @@ var _ = Describe("VMEnvironment convergence", func() {
 		Consistently(emitted).ShouldNot(Receive())
 	})
 
+	It("adopts a retained disk written before the role label existed", func() {
+		env := vmTestEnvironment()
+		env.Spec.SystemDisk.Retain = true
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		disk.SetLabels(vmLabels(env.Name))
+		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+
+		r, c, _ := newLifecycleReconciler(disk, claim)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+
+		Expect(state.ready).To(BeTrue())
+		stored := newDataVolumeObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(disk), stored)).To(Succeed())
+		Expect(stored.GetLabels()).To(HaveKeyWithValue(vmDiskRoleLabelKey, vmSystemDiskRoleValue))
+	})
+
+	It("repairs a cloud-init Secret that lost the environment label", func() {
+		env := vmTestEnvironment()
+		r, c, _ := newLifecycleReconciler()
+		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config)).To(Succeed())
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: vmCloudInitSecretName(env), Namespace: env.Namespace,
+		}}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+		secret.SetLabels(nil)
+		Expect(c.Update(ctx, secret)).To(Succeed())
+
+		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config)).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+		Expect(secret.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, env.Name))
+	})
+
 	It("refuses a same-name object that won the create race", func() {
 		env := vmTestEnvironment()
 		foreign := newVirtualMachineObject()
@@ -300,6 +469,35 @@ var _ = Describe("VMEnvironment convergence", func() {
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(stale), stale))).To(BeTrue(),
 			"password auth is off, so the minted password is an orphan")
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(foreign), foreign)).To(Succeed())
+	})
+
+	It("keeps a minted secret the spec references by name", func() {
+		env := vmTestEnvironment()
+		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{
+			AuthorizedKeysSecret: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: vmSSHClientKeySecretName(env)},
+			},
+			PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{
+				PasswordSecret: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: vmSSHPasswordSecretName(env)},
+				},
+			},
+		}
+		minted := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: vmSSHClientKeySecretName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		ownedBy(minted, env)
+		password := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: vmSSHPasswordSecretName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		ownedBy(password, env)
+
+		r, c, _ := newLifecycleReconciler(minted, password)
+		Expect(r.collectVMOrphans(ctx, env)).To(Succeed())
+
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(minted), minted)).To(Succeed(),
+			"the spec names the minted keypair, so reusing it is a supported narrowing")
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(password), password)).To(Succeed())
 	})
 
 	It("deletes the SSH Service once SSH is turned off", func() {
