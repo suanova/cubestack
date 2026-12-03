@@ -129,8 +129,10 @@ var _ = Describe("VMEnvironment deletion", func() {
 	It("waits for the launcher pod before deleting the IPClaim", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-order")
 
+		launcherLabels := vmLabels(env.Name)
+		launcherLabels[virtLauncherLabel] = virtLauncherLabelValue
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Name: env.Name + "-virt-launcher", Namespace: testNamespace, Labels: vmLabels(env.Name),
+			Name: env.Name + "-virt-launcher", Namespace: testNamespace, Labels: launcherLabels,
 		}}
 		claim := &ipamv1alpha1.IPClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: env.Name + "-claim", Namespace: testNamespace, Labels: vmLabels(env.Name),
@@ -156,6 +158,24 @@ var _ = Describe("VMEnvironment deletion", func() {
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
+	})
+
+	It("does not wait for a pod that only carries the environment label", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-stray-pod")
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: vmTestForeignName, Namespace: testNamespace, Labels: vmLabels(env.Name),
+		}}
+		claim := &ipamv1alpha1.IPClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: env.Name + "-claim", Namespace: testNamespace, Labels: vmLabels(env.Name),
+		}}
+		ownedBy(claim, env)
+
+		r, c, _ := newLifecycleReconciler(env, pod, claim)
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue(),
+			"without KubeVirt's virt-launcher label the pod is not the launcher and must not hold the address")
 	})
 
 	It("deletes the system disk when it is not retained", func() {

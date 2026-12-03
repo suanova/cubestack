@@ -361,13 +361,18 @@ func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1
 		owner.Name == vmRootDiskName(env) && owner.UID == disk.GetUID()
 }
 
-// vmLauncherPodsForEnvironment lists the pods still carrying the environment's
-// label — the virt-launcher pod, while it exists. A terminating pod is counted:
-// the address is in use until it is actually gone.
+// vmLauncherPodsForEnvironment lists the pods still carrying both the
+// environment's label and KubeVirt's virt-launcher label — the pair the watch
+// also uses to map a launcher pod back to its environment
+// (::vmEnqueueForLauncherPod). Requiring KubeVirt's label keeps an unrelated
+// pod that happens to carry the environment label from blocking the cleanup.
+// A terminating pod is counted: the address is in use until it is actually gone.
 func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]corev1.Pod, error) {
 	var pods corev1.PodList
-	err := r.List(ctx, &pods, client.InNamespace(env.Namespace),
-		client.MatchingLabels{vmEnvironmentLabelKey: env.Name})
+	err := r.List(ctx, &pods, client.InNamespace(env.Namespace), client.MatchingLabels{
+		vmEnvironmentLabelKey: env.Name,
+		virtLauncherLabel:     virtLauncherLabelValue,
+	})
 	if err != nil {
 		return nil, err
 	}
