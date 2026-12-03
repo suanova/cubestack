@@ -70,6 +70,27 @@ func ownedBy(obj client.Object, env *aiv1alpha1.VMEnvironment) {
 	}})
 }
 
+// launcherOwnerRef is the controller reference KubeVirt puts on a virt-launcher
+// pod: the environment's instance.
+func launcherOwnerRef(env *aiv1alpha1.VMEnvironment) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{
+		APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
+		Kind:       virtualMachineInstanceGVK.Kind,
+		Name:       env.Name,
+		UID:        types.UID("vmi-" + env.Name),
+		Controller: ptrTo(true),
+	}}
+}
+
+// cdiOwnsClaim gives the claim the controller reference CDI writes: the
+// DataVolume that made it. That reference is the claim's provenance.
+func cdiOwnsClaim(claim *corev1.PersistentVolumeClaim, disk *unstructured.Unstructured) {
+	claim.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: dataVolumeGVK.GroupVersion().String(), Kind: dataVolumeGVK.Kind,
+		Name: disk.GetName(), UID: disk.GetUID(), Controller: ptrTo(true),
+	}})
+}
+
 // newLifecycleReconciler wires a reconciler over an in-memory client. The fake
 // client answers Kind-missing lists with their empty list rather than the CRD's
 // absence, which is what the cleanup's unconditional kinds rely on.
@@ -131,8 +152,11 @@ var _ = Describe("VMEnvironment deletion", func() {
 
 		launcherLabels := vmLabels(env.Name)
 		launcherLabels[virtLauncherLabel] = virtLauncherLabelValue
+		// KubeVirt's launcher is controlled by the environment's instance; that
+		// reference, not the labels, is what identifies it.
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Name: env.Name + "-virt-launcher", Namespace: testNamespace, Labels: launcherLabels,
+			OwnerReferences: launcherOwnerRef(env),
 		}}
 		claim := &ipamv1alpha1.IPClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: env.Name + "-claim", Namespace: testNamespace, Labels: vmLabels(env.Name),
@@ -160,10 +184,12 @@ var _ = Describe("VMEnvironment deletion", func() {
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
 	})
 
-	It("does not wait for a pod that only carries the environment label", func() {
+	It("does not wait for a labelled pod no VirtualMachineInstance controls", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-stray-pod")
+		podLabels := vmLabels(env.Name)
+		podLabels[virtLauncherLabel] = virtLauncherLabelValue
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Name: vmTestForeignName, Namespace: testNamespace, Labels: vmLabels(env.Name),
+			Name: vmTestForeignName, Namespace: testNamespace, Labels: podLabels,
 		}}
 		claim := &ipamv1alpha1.IPClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: env.Name + "-claim", Namespace: testNamespace, Labels: vmLabels(env.Name),
@@ -175,16 +201,18 @@ var _ = Describe("VMEnvironment deletion", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue(),
-			"without KubeVirt's virt-launcher label the pod is not the launcher and must not hold the address")
+			"without a controller reference to the environment's instance the pod is not the launcher and must not hold the address")
 	})
 
 	It("deletes the system disk when it is not retained", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-disk-delete")
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
+		disk.SetUID(types.UID("dv-" + env.Name))
 		ownedBy(disk, env)
 		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
 		}}
+		cdiOwnsClaim(claim, disk)
 
 		r, c, _ := newLifecycleReconciler(env, disk, claim)
 
@@ -232,8 +260,14 @@ var _ = Describe("VMEnvironment deletion", func() {
 
 	It("deletes the system disk's claim after its DataVolume is already gone", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-claim-only")
+		// CDI's controller reference survives the DataVolume it names: with no
+		// DataVolume left to compare UIDs against, the reference is the evidence.
 		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: dataVolumeGVK.GroupVersion().String(), Kind: dataVolumeGVK.Kind,
+				Name: vmRootDiskName(env), UID: types.UID("dv-" + env.Name), Controller: ptrTo(true),
+			}},
 		}}
 
 		r, c, _ := newLifecycleReconciler(env, claim)
@@ -256,6 +290,24 @@ var _ = Describe("VMEnvironment deletion", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed(),
 			"the name alone is not provenance")
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+		Eventually(emitted).Should(Receive(ContainSubstring(vmReasonNameConflict)))
+	})
+
+	It("leaves a labelled claim whose DataVolume the environment never controlled", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-claim-labelled")
+		// The environment label is copied by anything that wants it; it is not
+		// what CDI writes to record which DataVolume made the claim.
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+
+		r, c, emitted := newLifecycleReconciler(env, claim)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed(),
+			"the label alone is not provenance for a claim with no DataVolume left")
 		Expect(finalizerRemoved(c, env)).To(BeTrue())
 		Eventually(emitted).Should(Receive(ContainSubstring(vmReasonNameConflict)))
 	})
@@ -433,6 +485,29 @@ var _ = Describe("VMEnvironment convergence", func() {
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(clone), clone)).To(Succeed(),
 			"the replacement clone is created in the same pass")
+	})
+
+	It("keeps a claim that outlived its DataVolume and records no loss", func() {
+		env := vmTestEnvironment()
+		env.Status.SystemDisk = &aiv1alpha1.VMDiskStatus{
+			Name: vmSystemDiskName, PVCName: vmRootDiskName(env), Phase: diskPhaseReady,
+		}
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace,
+		}}
+
+		r, c, emitted := newLifecycleReconciler(claim)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config)
+
+		Expect(state.phase).To(Equal(diskPhaseImporting))
+		Consistently(emitted).ShouldNot(Receive(),
+			"the claim holds the disk's data; only its disappearance is a loss")
+		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(clone), clone)).To(Succeed())
 	})
 
 	It("adopts a retained disk written before the role label existed", func() {

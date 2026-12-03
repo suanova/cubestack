@@ -213,6 +213,12 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The finalizer goes on before any derived object exists, so a delete that
 	// lands mid-pass cannot race the cleanup away.
 	if err := r.ensureVMFinalizer(ctx, &env); err != nil {
+		// A delete can land between the read above and this patch. Without the
+		// finalizer the object is then gone at once, and there is nothing left to
+		// protect: the next pass has nothing to do.
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -1503,11 +1509,24 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	}
 
 	if dv == nil {
-		// The DataVolume and its claim are both gone, and the last pass had
-		// seen the disk ready: the guest's data went with them. First-time
-		// provisioning has no previous ready status and stays silent.
-		if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
-			r.recordVMDataLost(env)
+		// The DataVolume is gone. Whether the guest's data went with it depends on
+		// the claim: CDI reclaims the pair together, so a claim still there holds
+		// the disk, and the clone below re-adopts it. The read goes through the
+		// API server, as in the ready branch: a cache that has not observed the
+		// claim yet would report a false loss.
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		var claim corev1.PersistentVolumeClaim
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+		switch {
+		case apierrors.IsNotFound(err):
+			if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
+				r.recordVMDataLost(env)
+			}
+		case err != nil:
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
 		}
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), cfg.DiskStorageClass)
 		// A retained disk outlives the environment. An owner reference is what
@@ -1995,8 +2014,14 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 		return fmt.Errorf("service %s/%s already exists and is not controlled by this environment", env.Namespace, env.Name)
 	}
 	vmMergeObjectMeta(existing, desired)
+	// The labels are part of the desired state: the environment label is what the
+	// teardown's lists select on, so a Service that lost it must be written back
+	// even when its selector and ports are unchanged. Annotations are compared
+	// for the same reason — a hand-removed one would otherwise never return.
 	if apiequality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) &&
-		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) {
+		apiequality.Semantic.DeepEqual(existing.Spec.Ports, desired.Spec.Ports) &&
+		apiequality.Semantic.DeepEqual(existing.Labels, desired.Labels) &&
+		apiequality.Semantic.DeepEqual(existing.Annotations, desired.Annotations) {
 		return nil
 	}
 	desired.ResourceVersion = existing.ResourceVersion

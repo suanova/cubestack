@@ -346,6 +346,22 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
 	})
 
+	It("writes the environment label back onto a Service that lost it", func() {
+		service := newVMSSHService(env)
+		ownedBy(service, env)
+		service.SetLabels(map[string]string{"unrelated": "label"})
+
+		r, c, _ := newLifecycleReconciler(service)
+		Expect(r.applyVMSSHService(ctx, env)).To(Succeed())
+
+		stored := &corev1.Service{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(service), stored)).To(Succeed())
+		Expect(stored.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, env.Name),
+			"the teardown's lists select the Service by this label")
+		Expect(stored.GetLabels()).To(HaveKeyWithValue("unrelated", "label"),
+			"the controller keeps a label another writer added")
+	})
+
 	It("derives a Service name the API server accepts for any object name", func() {
 		long := strings.Repeat("lab", 40)
 		names := []string{vmTestEnvName, "1" + vmTestEnvName, "lab.example", long, long + "-b"}
@@ -2738,12 +2754,23 @@ func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironmen
 
 // ensureVMRootDiskClaim creates the claim the CDI clone would leave beside a
 // Succeeded DataVolume. The controller re-clones a disk whose claim is gone, so
-// the claim must exist before the spec fakes the clone's outcome.
+// the claim must exist before the spec fakes the clone's outcome. CDI makes the
+// DataVolume the claim's controller; the teardown relies on that reference as
+// the claim's provenance, so the fixture writes it too.
 func ensureVMRootDiskClaim(name string) {
+	disk := newDataVolumeObject()
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+			Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+		}, disk)).To(Succeed())
+	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		// CDI copies the DataVolume's labels onto the claim it creates; the
-		// teardown relies on that label as the claim's provenance.
 		Name: name + vmRootDiskSuffix, Namespace: testNamespace, Labels: vmLabels(name),
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: dataVolumeGVK.GroupVersion().String(), Kind: dataVolumeGVK.Kind,
+			Name: disk.GetName(), UID: disk.GetUID(), Controller: ptrTo(true),
+		}},
 	}}
 	err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)
 	if apierrors.IsNotFound(err) {

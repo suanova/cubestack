@@ -216,7 +216,7 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 	// using it: wait for the pod, then delete the claim. The claim's own
 	// finalizer deletes the NAD it minted and waits for that to disappear
 	// before releasing the address (design §10.4).
-	pods, err := r.vmLauncherPodsForEnvironment(ctx, env)
+	pods, err := r.vmLauncherPodsForEnvironment(ctx, env, vmi)
 	if err != nil {
 		return false, ctrl.Result{}, err
 	}
@@ -301,8 +301,8 @@ func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alp
 // retained disk from an earlier incarnation, or another workload's — keeps its
 // claim: the claim is that disk's data, and this environment's deletion policy
 // does not apply to it. A claim left after this environment's own DataVolume
-// disappeared is still retried; there the environment label is the only
-// evidence left.
+// disappeared is still retried; CDI's controller reference on the claim names
+// the derived DataVolume, and that is the evidence left.
 func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *unstructured.Unstructured,
 ) (bool, error) {
@@ -343,31 +343,35 @@ func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env
 }
 
 // vmRootDiskClaimOwnedBy reports whether the claim is the one CDI created for
-// this environment's system disk. CDI copies the DataVolume's labels onto the
-// claim and makes the DataVolume its controller (verified against CDI v1.64.0),
-// so either is evidence of provenance. The controller reference also carries
-// the UID, which a same-name claim from an earlier incarnation cannot match.
+// this environment's system disk. CDI makes the DataVolume the claim's
+// controller (verified against CDI v1.64.0); that reference is the provenance.
+// The labels alone are not: CDI copies them onto the claim, and a same-name
+// claim another workload labelled the same way would otherwise be deleted. The
+// reference names the derived DataVolume, so it still identifies the claim when
+// the DataVolume itself is already gone; while the DataVolume is there its UID
+// must match, which a claim from an earlier incarnation cannot.
 func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1.VMEnvironment,
 	disk *unstructured.Unstructured,
 ) bool {
-	if claim.GetLabels()[vmEnvironmentLabelKey] == env.Name {
-		return true
-	}
-	if disk == nil {
+	owner := metav1.GetControllerOf(claim)
+	if owner == nil || owner.Kind != dataVolumeGVK.Kind || owner.Name != vmRootDiskName(env) {
 		return false
 	}
-	owner := metav1.GetControllerOf(claim)
-	return owner != nil && owner.Kind == dataVolumeGVK.Kind &&
-		owner.Name == vmRootDiskName(env) && owner.UID == disk.GetUID()
+	return disk == nil || owner.UID == disk.GetUID()
 }
 
-// vmLauncherPodsForEnvironment lists the pods still carrying both the
-// environment's label and KubeVirt's virt-launcher label — the pair the watch
-// also uses to map a launcher pod back to its environment
-// (::vmEnqueueForLauncherPod). Requiring KubeVirt's label keeps an unrelated
-// pod that happens to carry the environment label from blocking the cleanup.
+// vmLauncherPodsForEnvironment lists the pods that may still hold the
+// environment's address: KubeVirt launchers controlled by the environment's
+// instance. The labels only narrow the list; the controller reference is the
+// provenance, as it is for the watch (::vmEnqueueForLauncherPod). A pod that
+// carries the labels without a VirtualMachineInstance reference is not this
+// environment's launcher and must not hold the cleanup. While the instance is
+// still readable its UID must match, so a launcher from an earlier incarnation
+// does not count; once it is gone the reference's name is what remains.
 // A terminating pod is counted: the address is in use until it is actually gone.
-func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]corev1.Pod, error) {
+func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	err := r.List(ctx, &pods, client.InNamespace(env.Namespace), client.MatchingLabels{
 		vmEnvironmentLabelKey: env.Name,
@@ -376,7 +380,19 @@ func (r *VMEnvironmentReconciler) vmLauncherPodsForEnvironment(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	return pods.Items, nil
+	var owned []corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != virtualMachineInstanceGVK.Kind || owner.Name != env.Name {
+			continue
+		}
+		if vmi != nil && vmi.GetUID() != "" && owner.UID != vmi.GetUID() {
+			continue
+		}
+		owned = append(owned, *pod)
+	}
+	return owned, nil
 }
 
 // deleteVMOwnedIPClaims deletes the claims this environment controls. They are
