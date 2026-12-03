@@ -36,6 +36,9 @@ var vmenvVAPPath = filepath.Join("..", "..", "config", "vap", "vmenvironment_pol
 // used to detect whether the VMEnvironment VAP is currently enforcing.
 const vmenvVAPProbeName = "vap-probe-vmenv"
 
+// vmenvVAPDenial is the part of the VAP message every rejection carries.
+const vmenvVAPDenial = "background cascade"
+
 // probeVMEnvVAPRejects reports whether the VMEnvironment VAP is currently
 // enforcing: a foreground delete must be rejected. Returns false (and cleans
 // up) while the VAP is not yet active or already removed, since VAP
@@ -106,7 +109,7 @@ var _ = Describe("VMEnvironment L1 admission", func() {
 			err := k8sClient.Delete(ctx, vme, client.PropagationPolicy(metav1.DeletePropagationForeground))
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("background cascade"))
+			Expect(err.Error()).To(ContainSubstring(vmenvVAPDenial))
 
 			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
 		})
@@ -121,9 +124,39 @@ var _ = Describe("VMEnvironment L1 admission", func() {
 			err := k8sClient.Delete(ctx, vme, client.PropagationPolicy(metav1.DeletePropagationOrphan))
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("background cascade"))
+			Expect(err.Error()).To(ContainSubstring(vmenvVAPDenial))
 
 			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
+		})
+
+		It("rejects the legacy orphanDependents option", func() {
+			setupVMEnvVAP()
+			defer cleanupVMEnvVAP()
+
+			vme := validVMEnvironment("delete-orphan-dependents")
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+
+			err := k8sClient.Delete(ctx, vme, &client.DeleteOptions{
+				//nolint:staticcheck // The legacy option is what this case exercises; the API server still accepts it.
+				Raw: &metav1.DeleteOptions{OrphanDependents: ptrTo(true)},
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring(vmenvVAPDenial))
+
+			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
+		})
+
+		It("accepts the legacy orphanDependents=false option", func() {
+			setupVMEnvVAP()
+			defer cleanupVMEnvVAP()
+
+			vme := validVMEnvironment("delete-not-orphaned")
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, vme, &client.DeleteOptions{
+				//nolint:staticcheck // The legacy option is what this case exercises; it is the background spelling.
+				Raw: &metav1.DeleteOptions{OrphanDependents: ptrTo(false)},
+			})).To(Succeed())
 		})
 
 		It("accepts a background delete", func() {

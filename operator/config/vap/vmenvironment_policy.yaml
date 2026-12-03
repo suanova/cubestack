@@ -21,6 +21,12 @@ spec:
   - expression: "!has(request.options) || !has(request.options.propagationPolicy) || request.options.propagationPolicy == 'Background'"
     message: "VMEnvironment deletion must use the default background cascade; a foreground or orphan delete bypasses the cleanup order"
     reason: Invalid
+  # The legacy orphanDependents option is converted to a propagation policy
+  # only after admission, so it would otherwise select orphan propagation
+  # without appearing in propagationPolicy. Explicit false is background.
+  - expression: "!has(request.options) || !has(request.options.orphanDependents) || request.options.orphanDependents == false"
+    message: "VMEnvironment deletion must use the default background cascade; the legacy orphanDependents option bypasses the cleanup order"
+    reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
