@@ -1503,6 +1503,12 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	}
 
 	if dv == nil {
+		// The DataVolume and its claim are both gone, and the last pass had
+		// seen the disk ready: the guest's data went with them. First-time
+		// provisioning has no previous ready status and stays silent.
+		if env.Status.SystemDisk != nil && env.Status.SystemDisk.Phase == diskPhaseReady {
+			r.recordVMDataLost(env)
+		}
 		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), cfg.DiskStorageClass)
 		// A retained disk outlives the environment. An owner reference is what
 		// would let the garbage collector take the DataVolume — and, through

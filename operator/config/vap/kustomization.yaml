@@ -4,3 +4,4 @@ resources:
 - inferenceservice_policy.yaml
 - inferenceruntimeprofile_policy.yaml
 - modelversion_policy.yaml
+- vmenvironment_policy.yaml

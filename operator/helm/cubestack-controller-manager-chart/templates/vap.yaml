@@ -220,3 +220,35 @@ metadata:
 spec:
   policyName: inferenceservices-ai-cubestack-io
   validationActions: [Deny]
+---
+# L1 validation for VMEnvironment (issue #516): deletion must use the default
+# background cascade. The cleanup finalizer drains the guest, the routes, the
+# VirtualMachine, the disk and the IPClaim in a fixed order; a foreground
+# delete makes the garbage collector remove the dependent objects while the
+# guest is still running, and an orphan delete leaves them behind. The rule
+# constrains the delete request rather than the object, so it cannot be
+# expressed in the CRD schema and lives here instead.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vmenvironments-ai-cubestack-io
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["ai.cubestack.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["DELETE"]
+      resources: ["vmenvironments"]
+  validations:
+  - expression: "!has(request.options) || !has(request.options.propagationPolicy) || request.options.propagationPolicy == 'Background'"
+    message: "VMEnvironment deletion must use the default background cascade; a foreground or orphan delete bypasses the cleanup order"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vmenvironments-ai-cubestack-io-binding
+spec:
+  policyName: vmenvironments-ai-cubestack-io
+  validationActions: [Deny]

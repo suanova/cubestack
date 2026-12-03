@@ -299,6 +299,26 @@ var _ = Describe("VMEnvironment deletion", func() {
 		Eventually(emitted).Should(Receive(ContainSubstring(reasonForceStopped)))
 	})
 
+	It("preserves the claim of a retained disk a same-name environment did not create", func() {
+		env := deletingEnvironment(vmLoopEnvName + "-retained-claim")
+		// The disk outlived the environment that retained it: same name and
+		// label, no owner reference — and this environment asks for retain=false,
+		// so cleanup must not apply its disk policy to someone else's data.
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+
+		r, c, _ := newLifecycleReconciler(env, disk, claim)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(disk), newDataVolumeObject())).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed(),
+			"the claim is the retained disk's data; the name label alone does not make it this environment's")
+		Expect(finalizerRemoved(c, env)).To(BeTrue())
+	})
+
 	It("never deletes a DataVolume that is not its system disk", func() {
 		env := deletingEnvironment(vmLoopEnvName + "-shared-dv")
 		shared := newDataVolumeObject()
@@ -373,6 +393,26 @@ var _ = Describe("VMEnvironment convergence", func() {
 
 		Expect(state.phase).To(Equal(diskPhaseImporting))
 		Consistently(emitted).ShouldNot(Receive())
+	})
+
+	It("records data loss when a ready disk vanished before the replacement pass", func() {
+		env := vmTestEnvironment()
+		env.Status.SystemDisk = &aiv1alpha1.VMDiskStatus{
+			Name: vmSystemDiskName, PVCName: vmRootDiskName(env), Phase: diskPhaseReady,
+		}
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+
+		r, c, emitted := newLifecycleReconciler()
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config)
+
+		Expect(state.phase).To(Equal(diskPhaseImporting))
+		Eventually(emitted).Should(Receive(ContainSubstring(reasonDataLost)))
+		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(clone), clone)).To(Succeed(),
+			"the replacement clone is created in the same pass")
 	})
 
 	It("adopts a retained disk written before the role label existed", func() {

@@ -296,9 +296,19 @@ func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alp
 // same name is left in place, with a warning that says so. A claim already
 // terminating does not hold the cleanup — its remaining finalizers are not this
 // environment's to wait on.
+//
+// A disk under the derived name that this environment does not control — a
+// retained disk from an earlier incarnation, or another workload's — keeps its
+// claim: the claim is that disk's data, and this environment's deletion policy
+// does not apply to it. A claim left after this environment's own DataVolume
+// disappeared is still retried; there the environment label is the only
+// evidence left.
 func (r *VMEnvironmentReconciler) deleteVMRootDiskClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *unstructured.Unstructured,
 ) (bool, error) {
+	if disk != nil && !vmOwnedBy(disk, env) {
+		return false, nil
+	}
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 		Name: vmRootDiskName(env), Namespace: env.Namespace,
 	}}
