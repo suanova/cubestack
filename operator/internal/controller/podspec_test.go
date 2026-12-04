@@ -107,6 +107,18 @@ var _ = Describe("buildPodSpec", func() {
 		Expect(c.Resources.Limits.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
 	})
 
+	It("passes the declared scheduler name through to the pod spec", func() {
+		pt := aiv1alpha1.PodTemplate{Image: testEngineImage, SchedulerName: testSchedulerName}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		Expect(spec.SchedulerName).To(Equal(testSchedulerName))
+	})
+
+	It("leaves the scheduler name empty when the profile declares none", func() {
+		pt := aiv1alpha1.PodTemplate{Image: testEngineImage}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		Expect(spec.SchedulerName).To(BeEmpty())
+	})
+
 	It("renders an exec readiness probe", func() {
 		pt := aiv1alpha1.PodTemplate{
 			Image: testEngineImage,
