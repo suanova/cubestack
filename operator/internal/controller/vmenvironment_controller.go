@@ -605,11 +605,12 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg, guestRunning)
 		switch {
 		case errors.Is(err, errVMDataDiskRace):
-			// The claim appeared after this pass resolved the disks, so the spec
-			// gate above saw none and never checked its volume mode, access modes
-			// or retention record. Nothing is adopted, grown or rendered on this
-			// pass's guess: the retry resolves the stored claim and runs the gate
-			// over it. A stop still proceeds, since it needs no storage.
+			// The claim appeared or was replaced after this pass resolved the
+			// disks, so the spec gate above saw a different object and never
+			// checked its volume mode, access modes or retention record. Nothing
+			// is adopted, grown or rendered on this pass's guess: the retry
+			// resolves the stored claim and runs the gate over it. A stop still
+			// proceeds, since it needs no storage.
 			storage = disksState
 			if env.Spec.Running {
 				setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reasonDiskNotBound, err.Error())

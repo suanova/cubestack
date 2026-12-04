@@ -99,6 +99,10 @@ type vmDataDiskAttachment struct {
 	RetainKnown bool
 	Exists      bool
 	Bound       bool
+	// ClaimUID is the identity of the claim the attachment was resolved from.
+	// Adoption compares it against a fresh read, so a claim replaced since this
+	// pass resolved it is never given a reference built on the old one's record.
+	ClaimUID types.UID
 	// Requested and Capacity are the claim's requested and provisioned storage.
 	Requested   *resource.Quantity
 	Capacity    *resource.Quantity
@@ -175,6 +179,7 @@ func (r *VMEnvironmentReconciler) vmDataDiskAttachments(ctx context.Context, env
 // and the sizes.
 func applyVMClaim(disk *vmDataDiskAttachment, claim *corev1.PersistentVolumeClaim) {
 	disk.Exists = true
+	disk.ClaimUID = claim.UID
 	if claim.Spec.VolumeMode != nil {
 		disk.VolumeMode = *claim.Spec.VolumeMode
 	}
@@ -274,7 +279,11 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 		}
 		if disk.Exists && disk.Owned {
 			if err := r.ownVMDataDisk(ctx, env, disk); err != nil {
-				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
+				phase := diskPhaseFailed
+				if errors.Is(err, errVMDataDiskRace) {
+					phase = diskPhasePending
+				}
+				return vmStorageState{phase: phase, message: err.Error()}, disks, err
 			}
 		}
 
@@ -317,13 +326,14 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 	return state, disks, nil
 }
 
-// errVMDataDiskRace reports that a claim appeared between this pass's read and
-// its Create. The stored claim is not the object this pass rendered, and the
-// spec gate that already ran saw no claim at all: its volume mode, access modes
-// and retention record were never checked. The pass adopts nothing from it; the
-// caller retries, and the next pass resolves the stored claim and runs the gate
-// over it.
-var errVMDataDiskRace = errors.New("a data disk claim appeared while it was being created")
+// errVMDataDiskRace reports that the stored claim is not the one this pass
+// resolved: it appeared between the read and the Create, or it was replaced
+// between the resolution and the adoption. The spec gate that already ran never
+// checked that object — its volume mode, access modes and retention record were
+// never resolved — so this pass adopts nothing from it and makes no ownership
+// decision. The caller retries, and the next pass resolves the stored claim and
+// runs the gate over it.
+var errVMDataDiskRace = errors.New("a data disk claim changed while the pass was resolving it")
 
 // createVMDataDisk creates one owned claim. A retained disk carries no owner
 // reference, which is what keeps it out of the environment's garbage
@@ -357,13 +367,24 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 // reference, so a later deletion still deletes it. Only a claim carrying this
 // environment's labels is adopted: a claim another object controls, or one this
 // platform did not create, is never touched — that is a conflict the spec gate
-// reports.
+// reports. The claim must also be the object the pass resolved, and the
+// reference is written under an optimistic lock, so a replacement is never
+// given a reference built on its predecessor's record.
 func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
 	claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
 	if err != nil || claim == nil {
 		return err
+	}
+	// The claim the pass resolved is the one the spec gate checked. A different
+	// UID means it was deleted and recreated since, so the retention record this
+	// attachment carries belongs to a claim that no longer exists: returning a
+	// race makes the caller retry, and the retry resolves and checks the
+	// replacement before touching it.
+	if claim.UID != disk.ClaimUID {
+		return fmt.Errorf("%w: PersistentVolumeClaim %s/%s was replaced", errVMDataDiskRace,
+			claim.Namespace, claim.Name)
 	}
 	retain := disk.Retain
 	if disk.RetainKnown {
@@ -388,7 +409,7 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 					claim.Namespace, claim.Name),
 			}}
 		}
-		patch := client.MergeFrom(claim.DeepCopy())
+		patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
 			return err
 		}

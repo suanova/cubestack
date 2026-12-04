@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -541,6 +542,30 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(storedStray.OwnerReferences).To(BeEmpty())
 	})
 
+	It("refuses to adopt a claim replaced since the pass resolved it", func() {
+		env := vmTestEnvironment()
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			Owned: true, Exists: true, ClaimUID: types.UID("resolved-uid"),
+		}
+		// The replacement carries this environment's labels and a retained
+		// record, while the attachment still holds the non-retained decision
+		// resolved from its predecessor: an owner reference added here would make
+		// the garbage collector delete a disk that is meant to outlive the
+		// environment.
+		replacement := vmTestOwnedClaim(env, disk.PVCName, vmTestDataDiskSize, vmTestDataDiskSize)
+		replacement.UID = types.UID("replacement-uid")
+		replacement.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		r, c, _ := newLifecycleReconciler(replacement)
+
+		err := r.ownVMDataDisk(ctx, env, &disk)
+		Expect(errors.Is(err, errVMDataDiskRace)).To(BeTrue())
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(replacement), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
+	})
+
 	It("refuses to adopt a claim that won an AlreadyExists race", func() {
 		env := vmTestEnvironment()
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
@@ -624,6 +649,9 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 	It("keeps the refusal latch while a referenced claim is unresolved", func() {
 		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
+			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
+		}}
 		vm := newVirtualMachine(env, false, nil)
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		annotations := vm.GetAnnotations()
@@ -634,16 +662,39 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		// The referenced claim does not exist, so its volume mode is unknown
 		// and the signatures cannot be compared: the claim's absence is not
 		// evidence that the user reverted the change.
-		disks := []vmDataDiskAttachment{{
-			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
-			VolumeMode: corev1.PersistentVolumeFilesystem,
-		}}
+		disks, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(disks).To(HaveLen(1))
+		Expect(disks[0].Exists).To(BeFalse())
 
 		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, disks)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeFalse())
 
 		stored := newVirtualMachineObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
+
+		// Restoring the claim does not lift the refusal by itself: its mode is
+		// now known and the signature still differs from the one the stored VM
+		// was rendered with, so the change — and the latch — stay refused.
+		mode := corev1.PersistentVolumeFilesystem
+		claim := vmTestBoundClaim(vmTestSharedClaim, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.Spec.VolumeMode = &mode
+		Expect(c.Create(ctx, claim)).To(Succeed())
+		disks, err = r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(disks[0].Exists).To(BeTrue())
+
+		desired := env.DeepCopy()
+		handled, err = r.vmSpecGate(ctx, env, desired, image, vm, nil, nil, disks)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeTrue())
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
 		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
 	})
