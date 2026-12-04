@@ -320,7 +320,7 @@ gpuTypes:
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(want))
 		},
-		Entry("missing the catalog key", map[string]string{"other": "x"}, gpuCatalogKey),
+		Entry("missing the catalog key", map[string]string{"unrelated": "x"}, gpuCatalogKey),
 		Entry("an empty document", map[string]string{gpuCatalogKey: ""}, "neither builds nor gpuTypes"),
 		Entry("a misspelled top-level key", map[string]string{gpuCatalogKey: "build:\n  sglang-0.5.14:\n    engine: sglang\n"}, "unknown field"),
 		Entry("invalid YAML", map[string]string{gpuCatalogKey: "builds: [unterminated"}, "parsing GPU catalog"),
