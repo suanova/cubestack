@@ -76,9 +76,11 @@ spec:
                     mountPath:
                       description: |-
                         MountPath is where the guest mounts the disk's filesystem. It must be an
-                        absolute path other than / and unique across the data disks. Absent
-                        leaves the disk attached but unmounted.
+                        absolute path other than /, use only letters, digits, '.', '_' and '-' in
+                        its segments, and be unique across the data disks. Absent leaves the disk
+                        attached but unmounted.
                       maxLength: 255
+                      pattern: ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
                       type: string
                     name:
                       description: Name identifies the disk.
@@ -476,6 +478,9 @@ spec:
             - message: type=shared requires pvcName
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, d.type != ''shared''
                 || has(d.pvcName))'
+            - message: data disk name must not be rootdisk or cloudinit
+              rule: '!has(self.dataDisks) || self.dataDisks.all(d, d.name != ''rootdisk''
+                && d.name != ''cloudinit'')'
             - message: mountPath must be an absolute path other than /
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath)
                 || (d.mountPath.startsWith(''/'') && d.mountPath != ''/''))'

@@ -436,17 +436,12 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 			fmt.Fprintf(&b, "    - %s\n", server)
 		}
 	}
-	// The disks' first-boot steps run once, like the rest of this document; the
-	// capacity step has to run on every boot, which is what bootcmd is for.
+	// The disk steps are idempotent and run on every boot, which is what
+	// bootcmd is for: a disk can be added or grown while the environment is
+	// stopped, and cloud-init's one-shot steps would never see it.
 	if boot := vmDiskBootCommands(disks); len(boot) > 0 {
 		b.WriteString("bootcmd:\n")
 		for _, command := range boot {
-			writeYAMLBlockScalar(&b, command)
-		}
-	}
-	if run := vmDiskRunCommands(disks); len(run) > 0 {
-		b.WriteString("runcmd:\n")
-		for _, command := range run {
 			writeYAMLBlockScalar(&b, command)
 		}
 	}
@@ -474,80 +469,87 @@ func vmDiskDevicePath(name string) string {
 	return "/dev/disk/by-id/virtio-" + name
 }
 
-// vmDiskBootCommands renders the per-boot capacity steps. Growing the system
-// disk or an owned data disk while the environment is stopped only grows the
-// volume; the filesystem has to be grown on the next boot, and doing it here
-// keeps the step idempotent across reboots.
+// vmDiskBootCommands renders the per-boot disk steps: format an owned empty
+// disk, grow the root filesystem and the owned data disks, and mount what the
+// spec asks for. They run on every boot rather than once per instance, because
+// a disk can be added or grown while the environment is stopped and a one-shot
+// step would never see it (design §7.3). Every block is guarded on its own
+// device and every step is safe to repeat: cloud-init runs all entries of the
+// list as one script, so an unguarded exit would skip the rest.
 func vmDiskBootCommands(disks []vmDataDiskAttachment) []string {
 	commands := []string{strings.Join([]string{
 		"root=" + vmDiskDevicePath(vmRootDiskDeviceName),
-		`[ -e "$root" ] || exit 0`,
-		`growpart "$root" 1 >/dev/null 2>&1 || true`,
-		`part="$root"`,
-		`[ -e "$root-part1" ] && part="$root-part1"`,
-		`fstype=$(blkid -s TYPE -o value "$part" 2>/dev/null)`,
-		`case "$fstype" in`,
-		`  ext*) resize2fs "$part" >/dev/null 2>&1 || true ;;`,
-		`  xfs) xfs_growfs / >/dev/null 2>&1 || true ;;`,
-		`esac`,
+		`if [ -e "$root" ]; then`,
+		`  growpart "$root" 1 >/dev/null 2>&1 || true`,
+		`  part="$root"`,
+		`  [ -e "$root-part1" ] && part="$root-part1"`,
+		`  fstype=$(blkid -s TYPE -o value "$part" 2>/dev/null)`,
+		`  case "$fstype" in`,
+		`    ext*) resize2fs "$part" >/dev/null 2>&1 || true ;;`,
+		`    xfs) xfs_growfs / >/dev/null 2>&1 || true ;;`,
+		`  esac`,
+		`fi`,
 	}, "\n")}
+	mounted := false
 	for _, disk := range disks {
-		if !disk.Owned || disk.ReadOnly || disk.MountPath == "" {
-			// Only a disk the platform formatted can be grown from the guest.
+		block := vmDiskBootBlock(disk)
+		if block == "" {
 			continue
 		}
-		commands = append(commands, strings.Join([]string{
-			"dev=" + vmDiskDevicePath(disk.Name),
-			`[ -e "$dev" ] || exit 0`,
-			`resize2fs "$dev" >/dev/null 2>&1 || true`,
-		}, "\n"))
+		commands = append(commands, block)
+		mounted = mounted || disk.MountPath != ""
+	}
+	if mounted {
+		// A filesystem first mounted by this pass is not in systemd's fstab
+		// view yet; an already-mounted one is skipped.
+		commands = append(commands, "mount -a || true")
 	}
 	return commands
 }
 
-// vmDiskRunCommands renders the first-boot disk setup. An owned block disk is
-// formatted only when it carries no filesystem, so a reboot or a recreated
-// cloud-init Secret never wipes data; an external claim is never formatted —
-// its filesystem is the user's. The fstab entry is keyed by UUID, because the
-// kernel's device names are not stable, and by tag for a virtiofs disk.
-func vmDiskRunCommands(disks []vmDataDiskAttachment) []string {
-	var commands []string
-	for _, disk := range disks {
-		if disk.MountPath == "" {
-			continue
-		}
-		options := "defaults,nofail"
-		if disk.ReadOnly {
-			options = "ro,nofail"
-		}
-		var lines []string
-		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
-			lines = []string{
-				"mkdir -p " + disk.MountPath,
-				fmt.Sprintf(`grep -q '^%s %s ' /etc/fstab || echo '%s %s virtiofs %s 0 0' >> /etc/fstab`,
-					disk.Name, disk.MountPath, disk.Name, disk.MountPath, options),
-				"mount -a || true",
-			}
-		} else {
-			dev := vmDiskDevicePath(disk.Name)
-			lines = []string{"dev=" + dev}
-			if disk.Owned && !disk.ReadOnly {
-				lines = append(lines,
-					`if [ -z "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" ]; then mkfs.ext4 -F -L `+disk.Name+` "$dev"; fi`)
-			}
-			lines = append(lines,
-				`uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null)`,
-				`if [ -n "$uuid" ]; then`,
-				"  mkdir -p "+disk.MountPath,
-				fmt.Sprintf(`  grep -q "UUID=$uuid %s " /etc/fstab || echo "UUID=$uuid %s %s %s 0 2" >> /etc/fstab`,
-					disk.MountPath, disk.MountPath, vmDiskFSType(disk), options),
-				"  mount -a || true",
-				"fi",
-			)
-		}
-		commands = append(commands, strings.Join(lines, "\n"))
+// vmDiskBootBlock is one disk's per-boot steps. An external claim is never
+// formatted or grown — its filesystem is the user's — and a read-only one only
+// ever gets its fstab entry.
+func vmDiskBootBlock(disk vmDataDiskAttachment) string {
+	options := "defaults,nofail"
+	if disk.ReadOnly {
+		options = "ro,nofail"
 	}
-	return commands
+	if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+		if disk.MountPath == "" {
+			return ""
+		}
+		return strings.Join([]string{
+			"mkdir -p " + disk.MountPath,
+			fmt.Sprintf(`grep -q '^%s %s ' /etc/fstab || echo '%s %s virtiofs %s 0 0' >> /etc/fstab`,
+				disk.Name, disk.MountPath, disk.Name, disk.MountPath, options),
+		}, "\n")
+	}
+	dev := vmDiskDevicePath(disk.Name)
+	lines := []string{"dev=" + dev, `if [ -e "$dev" ]; then`}
+	if disk.Owned && !disk.ReadOnly && disk.MountPath != "" {
+		// The guard is what makes a reboot, a recreated cloud-init Secret and a
+		// same-name rebuild all non-destructive. An unmounted disk is never
+		// touched, whatever owns it.
+		lines = append(lines,
+			`  if [ -z "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" ]; then mkfs.ext4 -F -L `+disk.Name+` "$dev"; fi`,
+			`  resize2fs "$dev" >/dev/null 2>&1 || true`)
+	}
+	if disk.MountPath != "" {
+		lines = append(lines,
+			`  uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null)`,
+			`  if [ -n "$uuid" ]; then`,
+			"    mkdir -p "+disk.MountPath,
+			fmt.Sprintf(`    grep -q "UUID=$uuid %s " /etc/fstab || echo "UUID=$uuid %s %s %s 0 2" >> /etc/fstab`,
+				disk.MountPath, disk.MountPath, vmDiskFSType(disk), options),
+			`  fi`)
+	}
+	lines = append(lines, "fi")
+	if len(lines) == 3 {
+		// Only the presence guard: an unmounted external disk has nothing to do.
+		return ""
+	}
+	return strings.Join(lines, "\n")
 }
 
 // vmDiskFSType is the filesystem an owned disk is formatted with. An external
@@ -595,7 +597,11 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 	}
 
 	deviceDisks := []any{
-		map[string]any{nameField: vmRootDiskDeviceName, diskField: map[string]any{busField: virtioBusValue}},
+		// The serial is what udev turns into /dev/disk/by-id/virtio-rootdisk,
+		// which is how the guest's boot script finds the root device instead of
+		// trusting the kernel's vdX ordering.
+		map[string]any{nameField: vmRootDiskDeviceName, "serial": vmRootDiskDeviceName,
+			diskField: map[string]any{busField: virtioBusValue}},
 		map[string]any{nameField: vmCloudInitDeviceName, diskField: map[string]any{busField: virtioBusValue}},
 	}
 	var filesystems []any
@@ -644,6 +650,14 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 		devices["filesystems"] = filesystems
 	}
 
+	// A guest a data disk makes immovable must not hold a node that is being
+	// drained: the migration is attempted, and the guest is shut down instead.
+	// With no such disk the system disk's ReadWriteMany claim keeps the guest
+	// movable, and a drain migrates it.
+	eviction := "LiveMigrate"
+	if migratable, _, _ := vmLiveMigratable(disks); !migratable {
+		eviction = "LiveMigrateIfPossible"
+	}
 	templateSpec := map[string]any{
 		"domain": map[string]any{
 			resourcesField: map[string]any{requestsField: requests},
@@ -652,10 +666,8 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 		"networks": []any{
 			map[string]any{nameField: "default", "pod": map[string]any{}},
 		},
-		"volumes": volumes,
-		// The system disk is ReadWriteMany, so the guest can be moved off a
-		// node that is about to go away instead of being killed with it.
-		"evictionStrategy": "LiveMigrate",
+		"volumes":          volumes,
+		"evictionStrategy": eviction,
 	}
 	if len(env.Spec.NodeSelector) > 0 {
 		templateSpec["nodeSelector"] = stringMap(env.Spec.NodeSelector)

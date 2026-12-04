@@ -320,6 +320,15 @@ var _ = Describe("VMEnvironment", func() {
 					}}
 				},
 				"type=shared requires pvcName"),
+			Entry("data disk named like a platform device",
+				"vme-invalid-disk-reserved",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: "rootdisk", Type: VMDataDiskBlock, Size: &size,
+					}}
+				},
+				"data disk name must not be rootdisk or cloudinit"),
 			Entry("data disk with a relative mountPath",
 				"vme-invalid-disk-relpath",
 				func(s *VMEnvironmentSpec) {
@@ -329,6 +338,24 @@ var _ = Describe("VMEnvironment", func() {
 					}}
 				},
 				"mountPath must be an absolute path other than /"),
+			Entry("data disk with a mountPath shell would split",
+				"vme-invalid-disk-mountchars",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/my disk",
+					}}
+				},
+				"mountPath in body should match"),
+			Entry("data disk with a trailing slash",
+				"vme-invalid-disk-mountslash",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/",
+					}}
+				},
+				"mountPath in body should match"),
 			Entry("data disks sharing a mountPath",
 				"vme-invalid-disk-dupmount",
 				func(s *VMEnvironmentSpec) {

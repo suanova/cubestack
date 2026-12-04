@@ -289,7 +289,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg)
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
 		return result, nil
 	}
@@ -559,6 +559,7 @@ func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1
 // platform, or a disk that failed.
 func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	guestRunning bool,
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool) {
 	platform := r.vmPlatformCheck(ctx, cfg)
 	if platform.ready {
@@ -574,17 +575,19 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 	// own reason rather than a failure of its own.
 	storage := vmStorageState{phase: platform.reason, message: platform.message}
 	if platform.ready {
-		system := r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg)
+		system := r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg, guestRunning)
 		storage = vmStorageState(system)
-		var err error
 		// A data disk whose claim the spec only references is reported but never
-		// created; an owned one is created and grown here.
-		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg)
+		// created; an owned one is created and grown here. A failure is carried
+		// into storage rather than returned: the disk branch below reports it on
+		// the conditions and the phase, and requeues the pass.
+		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg, guestRunning)
 		if err != nil {
-			return platform, disksState, disks, ctrl.Result{}, true
+			storage = disksState
+		} else {
+			disks = resolved
+			storage = worseVMStorageState(storage, disksState)
 		}
-		disks = resolved
-		storage = worseVMStorageState(storage, disksState)
 	}
 	if storage.ready {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The environment's disks are ready")
@@ -1280,13 +1283,15 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	}
 	// A claim the platform creates is checked for a collision too; an external
 	// claim is the user's, and attaching whatever lives under that name is the
-	// point.
+	// point. A data disk's claim is accepted while ownerless whatever the current
+	// retain says: a same-name rebuild adopts one an earlier incarnation retained,
+	// and ownVMDataDisk then attaches or drops the reference to match the spec.
 	for _, disk := range env.Spec.DataDisks {
 		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
 			continue
 		}
 		probes = append(probes, vmNameProbe{kind: "PersistentVolumeClaim", name: vmDataDiskPVCName(env, disk.Name),
-			retained: disk.Retain, role: vmDataDiskRoleValue, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
+			retained: true, role: vmDataDiskRoleValue, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
 	}
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
@@ -1584,7 +1589,7 @@ type vmSystemDiskState struct {
 
 // reconcileSystemDisk creates the system disk's clone once the image's golden
 // disk is usable, and reports the clone's progress on status.systemDisk.
-func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig) vmSystemDiskState {
+func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, guestRunning bool) vmSystemDiskState {
 	status := &aiv1alpha1.VMDiskStatus{
 		Name:    vmSystemDiskName,
 		PVCName: vmRootDiskName(env),
@@ -1674,7 +1679,7 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	case diskPhaseReady:
 		// A finished DataVolume promises a claim; one that has gone was deleted
 		// underneath it.
-		return r.settleSystemDisk(ctx, env, dv, status)
+		return r.settleSystemDisk(ctx, env, dv, status, guestRunning)
 	case diskPhaseFailed:
 		status.Phase = diskPhaseFailed
 		status.Message = state.message
@@ -1693,7 +1698,7 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 // image — this is the one place data loss is accepted. A claim the spec has
 // outgrown is raised instead, which is the offline grow.
 func (r *VMEnvironmentReconciler) settleSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	dv *unstructured.Unstructured, status *aiv1alpha1.VMDiskStatus,
+	dv *unstructured.Unstructured, status *aiv1alpha1.VMDiskStatus, guestRunning bool,
 ) vmSystemDiskState {
 	// The read goes through the API server: a cache that has the finished
 	// DataVolume but not yet the claim would report a false loss.
@@ -1724,7 +1729,7 @@ func (r *VMEnvironmentReconciler) settleSystemDisk(ctx context.Context, env *aiv
 	}
 	status.Phase = diskPhaseReady
 	status.Provisioned = true
-	resizing, err := r.growVMSystemDisk(ctx, env, &claim)
+	resizing, err := r.growVMSystemDisk(ctx, env, &claim, guestRunning)
 	switch {
 	case err != nil:
 		status.Phase = diskPhaseFailed
@@ -1741,9 +1746,11 @@ func (r *VMEnvironmentReconciler) settleSystemDisk(ctx context.Context, env *aiv
 // growVMSystemDisk raises the root claim's storage request to the spec's size
 // and reports whether the volume has not reached it yet. Shrinking was refused
 // by the spec gate, and a change is only applied while stopped, so the only
-// case left is a grow: the guest's boot script then extends the filesystem.
+// case left is a grow: the guest's boot script then extends the filesystem. A
+// guest that is still shutting down keeps its claim open, so the growth waits
+// for the pass after it is gone.
 func (r *VMEnvironmentReconciler) growVMSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	claim *corev1.PersistentVolumeClaim,
+	claim *corev1.PersistentVolumeClaim, guestRunning bool,
 ) (bool, error) {
 	size := env.Spec.SystemDisk.Size
 	requested, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]
@@ -1752,6 +1759,9 @@ func (r *VMEnvironmentReconciler) growVMSystemDisk(ctx context.Context, env *aiv
 	}
 	switch size.Cmp(requested) {
 	case 1:
+		if guestRunning {
+			return false, nil
+		}
 		patch := client.MergeFrom(claim.DeepCopy())
 		claim.Spec.Resources.Requests[corev1.ResourceStorage] = size
 		if err := r.Patch(ctx, claim, patch); err != nil {

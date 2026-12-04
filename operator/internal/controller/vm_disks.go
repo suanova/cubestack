@@ -190,9 +190,10 @@ func newVMDataDiskClaim(env *aiv1alpha1.VMEnvironment, disk vmDataDiskAttachment
 // reconcileDataDisks creates the claims the spec asks for, grows them while the
 // environment is stopped, and reports every disk on status.dataDisks. It
 // returns the aggregated storage state and the resolved disks, which the
-// renderer and cloud-init need.
+// renderer and cloud-init need. guestRunning defers a growth that would touch a
+// claim the guest still has open.
 func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, guestRunning bool,
 ) (vmStorageState, []vmDataDiskAttachment, error) {
 	state := vmStorageState{phase: diskPhaseReady, ready: true}
 	statuses := make([]aiv1alpha1.VMDiskStatus, 0, len(disks))
@@ -213,7 +214,7 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 			disk.Exists = true
 		}
 		if disk.Exists && disk.Owned {
-			if err := r.retainVMDataDisk(ctx, env, disk); err != nil {
+			if err := r.ownVMDataDisk(ctx, env, disk); err != nil {
 				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
 			}
 		}
@@ -233,7 +234,7 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 			diskState.Message = fmt.Sprintf("Waiting for PersistentVolumeClaim %s/%s to bind", env.Namespace, disk.PVCName)
 			state = worseVMStorageState(state, vmStorageState{phase: diskPhasePending, message: diskState.Message})
 		default:
-			resized, err := r.growVMDataDisk(ctx, env, disk)
+			resized, err := r.growVMDataDisk(ctx, env, disk, guestRunning)
 			if err != nil {
 				diskState.Phase = diskPhaseFailed
 				diskState.Message = err.Error()
@@ -275,39 +276,66 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 	return nil
 }
 
-// retainVMDataDisk keeps the claim's recorded retention in step with the spec,
-// so a disk removed from the spec still knows whether it was meant to outlive
-// the environment (::collectVMDataDiskOrphans).
-func (r *VMEnvironmentReconciler) retainVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+// ownVMDataDisk keeps a platform-owned claim in step with the spec: the
+// retention annotation, and the controller reference that decides whether the
+// claim is deleted with the environment. An ownerless claim adopted by a
+// same-name rebuild gains this environment's reference when it is not retained,
+// so a later deletion still deletes it; flipping retain to true takes the
+// reference off, so the claim outlives the environment. A claim another object
+// controls is never touched: that is a conflict the spec gate reports.
+func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
 	claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
 	if err != nil || claim == nil {
 		return err
 	}
+	patch := client.MergeFrom(claim.DeepCopy())
+	changed := false
 	want := fmt.Sprintf("%t", disk.Retain)
-	if claim.Annotations[vmRetainAnnotation] == want {
+	if claim.Annotations[vmRetainAnnotation] != want {
+		if claim.Annotations == nil {
+			claim.Annotations = map[string]string{}
+		}
+		claim.Annotations[vmRetainAnnotation] = want
+		changed = true
+	}
+	owner := metav1.GetControllerOf(claim)
+	switch {
+	case owner != nil && owner.UID != env.UID:
+		return fmt.Errorf("PersistentVolumeClaim %s/%s is controlled by %s %q, not by this environment",
+			claim.Namespace, claim.Name, owner.Kind, owner.Name)
+	case disk.Retain && owner != nil:
+		claim.SetOwnerReferences(withoutVMOwnerRef(claim.GetOwnerReferences(), env.UID))
+		changed = true
+	case !disk.Retain && owner == nil:
+		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	patch := client.MergeFrom(claim.DeepCopy())
-	if claim.Annotations == nil {
-		claim.Annotations = map[string]string{}
-	}
-	claim.Annotations[vmRetainAnnotation] = want
 	return r.Patch(ctx, claim, patch)
 }
 
 // growVMDataDisk grows an owned claim to the spec's size and reports whether
 // the volume has not caught up yet. Shrinking was refused by the spec gate, and
-// a change is only applied while stopped, so there is nothing else to check.
+// a change is only applied while stopped, so there is nothing else to check —
+// but a guest that is still shutting down keeps its claim open, and the growth
+// waits for the pass after it is gone.
 func (r *VMEnvironmentReconciler) growVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	disk *vmDataDiskAttachment,
+	disk *vmDataDiskAttachment, guestRunning bool,
 ) (bool, error) {
 	if !disk.Owned || disk.Size == nil || disk.Requested == nil {
 		return false, nil
 	}
 	if disk.Size.Cmp(*disk.Requested) <= 0 {
 		return disk.Capacity != nil && disk.Capacity.Cmp(*disk.Size) < 0, nil
+	}
+	if guestRunning {
+		return false, nil
 	}
 	claim, err := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
 	if err != nil {

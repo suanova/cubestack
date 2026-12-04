@@ -526,7 +526,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
 
 		r, c, emitted := newLifecycleReconciler(disk)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseImporting))
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(disk), disk))).To(BeTrue(),
@@ -544,7 +544,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
 
 		r, _, emitted := newLifecycleReconciler(disk)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseImporting))
 		Consistently(emitted).ShouldNot(Receive())
@@ -561,7 +561,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		})
 
 		r, c, emitted := newLifecycleReconciler()
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseImporting))
 		Eventually(emitted).Should(Receive(ContainSubstring(reasonDataLost)))
@@ -584,7 +584,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		}}
 
 		r, c, emitted := newLifecycleReconciler(claim)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, nil, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseFailed))
 		Expect(state.message).To(ContainSubstring(vmRootDiskName(env)))
@@ -612,7 +612,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
 
 		r, _, emitted := newLifecycleReconciler(disk)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseImporting))
 		Eventually(emitted).Should(Receive(ContainSubstring(reasonDataLost)))
@@ -633,7 +633,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		}}
 
 		r, c, _ := newLifecycleReconciler(disk, claim)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.ready).To(BeTrue())
 		stored := newDataVolumeObject()
@@ -655,7 +655,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 
 		r, c, _ := newLifecycleReconciler(disk, claim)
 		desired := env.DeepCopy()
-		state := r.reconcileSystemDisk(ctx, env, desired, image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, desired, image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseResizing))
 		Expect(state.ready).To(BeTrue(), "the old capacity is still usable")
@@ -681,10 +681,33 @@ var _ = Describe("VMEnvironment convergence", func() {
 		claim := vmTestBoundClaim(vmRootDiskName(env), env.Namespace, vmTestDiskGrownSize, vmTestDiskSize)
 
 		r, _, _ := newLifecycleReconciler(disk, claim)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseResizing))
 		Expect(state.resizing).To(BeTrue())
+	})
+
+	It("defers growing the system disk while the guest is still shutting down", func() {
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		env.Spec.SystemDisk.Size = resource.MustParse(vmTestDiskGrownSize)
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		Expect(unstructured.SetNestedField(disk.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
+		claim := vmTestBoundClaim(vmRootDiskName(env), env.Namespace, vmTestDiskSize, vmTestDiskSize)
+
+		r, c, _ := newLifecycleReconciler(disk, claim)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, true)
+
+		Expect(state.phase).To(Equal(diskPhaseReady))
+		Expect(state.resizing).To(BeFalse(),
+			"a growth is deferred, not reported, until the instance that holds the claim is gone")
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDiskSize)))
 	})
 
 	It("leaves a system disk larger than the spec alone", func() {
@@ -700,7 +723,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		claim := vmTestBoundClaim(vmRootDiskName(env), env.Namespace, vmTestDiskGrownSize, vmTestDiskGrownSize)
 
 		r, c, _ := newLifecycleReconciler(disk, claim)
-		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config)
+		state := r.reconcileSystemDisk(ctx, env, env.DeepCopy(), image, disk, r.Config, false)
 
 		Expect(state.phase).To(Equal(diskPhaseReady))
 		Expect(state.resizing).To(BeFalse())

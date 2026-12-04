@@ -294,17 +294,23 @@ func (r *VMEnvironmentReconciler) stopVMForDeletion(ctx context.Context, env *ai
 // it (::vmRetainedDiskProbe).
 func (r *VMEnvironmentReconciler) detachVMDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment, disk *unstructured.Unstructured) error {
 	owners := disk.GetOwnerReferences()
-	kept := make([]metav1.OwnerReference, 0, len(owners))
-	for _, owner := range owners {
-		if owner.UID != env.UID {
-			kept = append(kept, owner)
-		}
-	}
+	kept := withoutVMOwnerRef(owners, env.UID)
 	if len(kept) == len(owners) {
 		return nil
 	}
 	disk.SetOwnerReferences(kept)
 	return r.Update(ctx, disk)
+}
+
+// withoutVMOwnerRef drops this environment's owner reference from a list.
+func withoutVMOwnerRef(owners []metav1.OwnerReference, uid types.UID) []metav1.OwnerReference {
+	kept := make([]metav1.OwnerReference, 0, len(owners))
+	for _, owner := range owners {
+		if owner.UID != uid {
+			kept = append(kept, owner)
+		}
+	}
+	return kept
 }
 
 // deleteVMRootDiskClaim removes the claim the system disk's clone populated and
@@ -392,21 +398,24 @@ func (r *VMEnvironmentReconciler) vmDataDiskClaims(ctx context.Context, env *aiv
 }
 
 // deleteVMDataDisks applies the disk policy to the claims this environment
-// created: a retained one is detached so a same-name rebuild can adopt it, any
-// other is deleted with the environment. A claim without this environment's
-// owner reference is left alone — a retained disk is already detached, and an
-// external claim is the user's.
+// created: a retained one is detached so a same-name rebuild can adopt it, and
+// so is one the spec now attaches as an external volume — switching an entry
+// from `type: block` to `pvcName` hands the claim to the user. Any other is
+// deleted with the environment. A claim without this environment's owner
+// reference is left alone: a retained disk is already detached, and an external
+// claim is the user's.
 func (r *VMEnvironmentReconciler) deleteVMDataDisks(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
 	claims, err := r.vmDataDiskClaims(ctx, env)
 	if err != nil {
 		return err
 	}
+	external := externalVMDataDiskClaims(env)
 	for i := range claims {
 		claim := &claims[i]
 		if !vmOwnedBy(claim, env) {
 			continue
 		}
-		if r.dataDiskRetained(env, claim) {
+		if external[claim.Name] || r.dataDiskRetained(env, claim) {
 			if err := r.detachVMClaim(ctx, env, claim); err != nil {
 				return err
 			}
@@ -419,10 +428,29 @@ func (r *VMEnvironmentReconciler) deleteVMDataDisks(ctx context.Context, env *ai
 	return nil
 }
 
+// externalVMDataDiskClaims is the set of claims the current spec attaches as
+// external volumes: never created, grown or deleted by the platform. A name can
+// appear here for a claim the environment owned earlier — the entry was
+// switched from `type: block` to `pvcName` — so it is the name that counts, not
+// which shape the entry had when the claim was made.
+func externalVMDataDiskClaims(env *aiv1alpha1.VMEnvironment) map[string]bool {
+	names := map[string]bool{}
+	for _, disk := range env.Spec.DataDisks {
+		if disk.Type == aiv1alpha1.VMDataDiskBlock && disk.Size != nil {
+			continue
+		}
+		if disk.PVCName != "" {
+			names[disk.PVCName] = true
+		}
+	}
+	return names
+}
+
 // collectVMDataDiskOrphans deletes the claims a spec change stopped asking for.
 // A disk removed while the spec said retain keeps its claim, detached so a
 // later re-add finds it by name (the claim's own annotation is the only record
-// left of the decision, since the spec no longer has the entry).
+// left of the decision, since the spec no longer has the entry). A claim the
+// spec now references as an external volume is detached too: it is the user's.
 func (r *VMEnvironmentReconciler) collectVMDataDiskOrphans(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
 	desired := map[string]bool{}
 	for _, disk := range env.Spec.DataDisks {
@@ -434,9 +462,16 @@ func (r *VMEnvironmentReconciler) collectVMDataDiskOrphans(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	external := externalVMDataDiskClaims(env)
 	for i := range claims {
 		claim := &claims[i]
 		if desired[claim.Name] || !vmOwnedBy(claim, env) {
+			continue
+		}
+		if external[claim.Name] {
+			if err := r.detachVMClaim(ctx, env, claim); err != nil {
+				return err
+			}
 			continue
 		}
 		if retained, _ := strconv.ParseBool(claim.Annotations[vmRetainAnnotation]); retained {
@@ -467,20 +502,23 @@ func (r *VMEnvironmentReconciler) dataDiskRetained(env *aiv1alpha1.VMEnvironment
 }
 
 // detachVMClaim drops this environment's owner reference from a claim it wants
-// to keep, so the garbage collector cannot take it with the environment.
+// to keep, so the garbage collector cannot take it with the environment. The
+// claim is read fresh through the API server — the caller holds a copy from a
+// cached list — and a merge patch leaves every other field that a binding or
+// resize wrote in the meantime alone.
 func (r *VMEnvironmentReconciler) detachVMClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment, claim *corev1.PersistentVolumeClaim) error {
-	owners := claim.GetOwnerReferences()
-	kept := make([]metav1.OwnerReference, 0, len(owners))
-	for _, owner := range owners {
-		if owner.UID != env.UID {
-			kept = append(kept, owner)
-		}
+	fresh, err := r.currentVMClaim(ctx, claim.Namespace, claim.Name)
+	if err != nil || fresh == nil || !vmOwnedBy(fresh, env) {
+		return err
 	}
+	owners := fresh.GetOwnerReferences()
+	kept := withoutVMOwnerRef(owners, env.UID)
 	if len(kept) == len(owners) {
 		return nil
 	}
-	claim.SetOwnerReferences(kept)
-	return r.Update(ctx, claim)
+	patch := client.MergeFrom(fresh.DeepCopy())
+	fresh.SetOwnerReferences(kept)
+	return r.Patch(ctx, fresh, patch)
 }
 
 // vmLauncherPodsForEnvironment lists the pods that may still hold the

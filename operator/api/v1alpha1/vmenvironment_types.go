@@ -32,6 +32,7 @@ import (
 // condition or endpoint contract with the container form.
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, (has(d.size) && !has(d.pvcName)) || (!has(d.size) && has(d.pvcName)))",message="exactly one of size and pvcName is required per data disk"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, d.type != 'shared' || has(d.pvcName))",message="type=shared requires pvcName"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, d.name != 'rootdisk' && d.name != 'cloudinit')",message="data disk name must not be rootdisk or cloudinit"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || (d.mountPath.startsWith('/') && d.mountPath != '/'))",message="mountPath must be an absolute path other than /"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || self.dataDisks.filter(e, has(e.mountPath) && e.mountPath == d.mountPath).size() == 1)",message="mountPath must be unique across data disks"
 // +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.network.underlay) || has(self.network.underlay.pool)",message="spec.network.underlay.pool is required when underlay is set"
@@ -160,9 +161,11 @@ type VMDataDisk struct {
 	PVCName string `json:"pvcName,omitempty"`
 
 	// MountPath is where the guest mounts the disk's filesystem. It must be an
-	// absolute path other than / and unique across the data disks. Absent
-	// leaves the disk attached but unmounted.
+	// absolute path other than /, use only letters, digits, '.', '_' and '-' in
+	// its segments, and be unique across the data disks. Absent leaves the disk
+	// attached but unmounted.
 	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
 

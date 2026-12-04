@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
@@ -51,6 +52,8 @@ const (
 	// resize specs move between.
 	vmTestDataDiskSize  = "100Gi"
 	vmTestDataDiskGrown = "200Gi"
+	// vmTestRetainedValue is the retention annotation's recorded value.
+	vmTestRetainedValue = "true"
 )
 
 // vmTestDataDisk is one spec entry the storage specs resolve.
@@ -145,27 +148,63 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		Expect(claim.Name).To(Equal(vmTestEnvName + "-data-" + vmTestDataDiskName))
 		Expect(claim.Labels).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
 		Expect(claim.Labels).To(HaveKeyWithValue(vmDiskRoleLabelKey, vmDataDiskRoleValue))
-		Expect(claim.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, "true"))
+		Expect(claim.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, vmTestRetainedValue))
 		Expect(claim.Spec.AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}))
 		Expect(*claim.Spec.VolumeMode).To(Equal(corev1.PersistentVolumeBlock))
 		Expect(*claim.Spec.StorageClassName).To(Equal(testVMDiskStorageClass))
 		Expect(claim.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskSize)))
+	})
+
+	It("gives the root device a serial so the boot script can find it", func() {
+		vm := newVirtualMachine(env, true, nil)
+
+		deviceDisks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
+		Expect(deviceDisks).To(HaveLen(2))
+		Expect(deviceDisks[0]).To(HaveKeyWithValue(nameField, vmRootDiskDeviceName))
+		Expect(deviceDisks[0]).To(HaveKeyWithValue("serial", vmRootDiskDeviceName))
+		// The cloud-init drive has no filesystem to find, so it needs no serial.
+		Expect(deviceDisks[1]).NotTo(HaveKey("serial"))
+	})
+
+	It("keeps LiveMigrate while every disk can move with the guest", func() {
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+		}}
+		vm := newVirtualMachine(env, true, disks)
+
+		strategy, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "evictionStrategy")
+		Expect(strategy).To(Equal("LiveMigrate"))
+	})
+
+	It("falls back to best-effort eviction when a disk blocks live migration", func() {
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		vm := newVirtualMachine(env, true, disks)
+
+		strategy, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "evictionStrategy")
+		Expect(strategy).To(Equal("LiveMigrateIfPossible"))
 	})
 })
 
 var _ = Describe("VMEnvironment data disk cloud-init", func() {
 	env := vmTestEnvironment()
 
-	// vmDiskScripts parses the two command lists back out of userdata, which
-	// also pins that the blocks are valid YAML.
-	vmDiskScripts := func(disks []vmDataDiskAttachment) (boot, run []string) {
+	// vmDiskScripts parses the boot script back out of userdata, which also pins
+	// that the block is valid YAML. The disk steps run on every boot, so there is
+	// no runcmd to find.
+	vmDiskScripts := func(disks []vmDataDiskAttachment) []string {
 		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, disks)
 		var parsed struct {
 			Bootcmd []string `json:"bootcmd"`
 			Runcmd  []string `json:"runcmd"`
 		}
 		Expect(yaml.Unmarshal(secret.Data[vmCloudInitUserDataKey], &parsed)).To(Succeed())
-		return parsed.Bootcmd, parsed.Runcmd
+		Expect(parsed.Runcmd).To(BeEmpty())
+		return parsed.Bootcmd
 	}
 
 	It("formats an owned disk only when it carries no filesystem, and mounts it by UUID", func() {
@@ -177,20 +216,34 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 			Owned:      true,
 			Size:       vmTestQuantity(vmTestDataDiskSize),
 		}}
-		boot, run := vmDiskScripts(disks)
+		boot := vmDiskScripts(disks)
 
-		Expect(run).To(HaveLen(1))
-		Expect(run[0]).To(ContainSubstring("dev=" + vmDiskDevicePath(vmTestDataDiskName)))
-		Expect(run[0]).To(ContainSubstring(`if [ -z "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" ]; then mkfs.ext4 -F -L ` +
-			vmTestDataDiskName))
-		Expect(run[0]).To(ContainSubstring(`grep -q "UUID=$uuid ` + vmTestDataDiskPath + ` " /etc/fstab`))
-		Expect(run[0]).To(ContainSubstring("mount -a || true"))
-
-		// The capacity step runs on every boot: growing the volume while the
-		// guest is stopped only enlarges it.
-		Expect(boot).To(HaveLen(2))
+		// The root filesystem is grown on every boot, behind a guard of its own.
+		Expect(boot[0]).To(ContainSubstring("root=" + vmDiskDevicePath(vmRootDiskDeviceName)))
+		Expect(boot[0]).To(ContainSubstring(`if [ -e "$root" ]; then`))
 		Expect(boot[0]).To(ContainSubstring(`growpart "$root" 1`))
+		Expect(boot[0]).To(ContainSubstring(`resize2fs "$part"`))
+		Expect(boot[0]).To(ContainSubstring("xfs_growfs /"))
+
+		// The disk's own block is guarded on its device, so a boot without it
+		// skips only that block.
+		Expect(boot[1]).To(ContainSubstring("dev=" + vmDiskDevicePath(vmTestDataDiskName)))
+		Expect(boot[1]).To(ContainSubstring(`if [ -e "$dev" ]; then`))
+		Expect(boot[1]).To(ContainSubstring(`if [ -z "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" ]; then mkfs.ext4 -F -L ` +
+			vmTestDataDiskName))
 		Expect(boot[1]).To(ContainSubstring(`resize2fs "$dev"`))
+		Expect(boot[1]).To(ContainSubstring(`grep -q "UUID=$uuid ` + vmTestDataDiskPath + ` " /etc/fstab`))
+		Expect(boot[1]).To(ContainSubstring("defaults,nofail"))
+
+		// One mount at the end covers every fstab entry this boot added.
+		Expect(boot).To(HaveLen(3))
+		Expect(boot[2]).To(Equal("mount -a || true\n"))
+
+		// cloud-init runs the list as one script: an exit would skip every block
+		// after it, and a boot without the root device would end the whole script.
+		for _, script := range boot {
+			Expect(script).NotTo(MatchRegexp(`(?m)^\s*exit\b`))
+		}
 	})
 
 	It("never formats a read-only or an external disk", func() {
@@ -211,16 +264,18 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 				MountPath:  "/data/external",
 			},
 		}
-		boot, run := vmDiskScripts(disks)
+		boot := vmDiskScripts(disks)
 
-		Expect(run).To(HaveLen(2))
-		Expect(run[0]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(run[0]).To(ContainSubstring("ro,nofail"))
-		Expect(run[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(run[1]).To(ContainSubstring("auto defaults,nofail"))
+		Expect(boot).To(HaveLen(4))
+		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
+		Expect(boot[1]).To(ContainSubstring("ro,nofail"))
+		Expect(boot[2]).NotTo(ContainSubstring(vmTestMkfsCommand))
+		Expect(boot[2]).To(ContainSubstring("defaults,nofail"))
+		Expect(boot[3]).To(Equal("mount -a || true\n"))
 
-		// A read-only or external disk is not resized from the guest.
-		Expect(boot).To(HaveLen(1))
+		// A read-only or external disk is not resized from the guest either.
+		Expect(boot[1]).NotTo(ContainSubstring(`resize2fs "$dev"`))
+		Expect(boot[2]).NotTo(ContainSubstring(`resize2fs "$dev"`))
 	})
 
 	It("mounts a Filesystem claim by its virtiofs tag", func() {
@@ -230,13 +285,14 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 			VolumeMode: corev1.PersistentVolumeFilesystem,
 			MountPath:  vmTestDataDiskPath,
 		}}
-		boot, run := vmDiskScripts(disks)
+		boot := vmDiskScripts(disks)
 
-		Expect(run).To(HaveLen(1))
-		Expect(run[0]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
-		Expect(run[0]).To(ContainSubstring("echo '" + vmTestDataDiskName + " " + vmTestDataDiskPath + " virtiofs defaults,nofail 0 0'"))
-		Expect(run[0]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(boot).To(HaveLen(1))
+		Expect(boot).To(HaveLen(3))
+		Expect(boot[1]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
+		Expect(boot[1]).To(ContainSubstring(`grep -q '^` + vmTestDataDiskName + " " + vmTestDataDiskPath + ` ' /etc/fstab`))
+		Expect(boot[1]).To(ContainSubstring("echo '" + vmTestDataDiskName + " " + vmTestDataDiskPath + " virtiofs defaults,nofail 0 0'"))
+		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
+		Expect(boot[2]).To(Equal("mount -a || true\n"))
 	})
 
 	It("leaves a disk without a mount path attached but unmounted", func() {
@@ -247,10 +303,12 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 			Owned:      true,
 			Size:       vmTestQuantity(vmTestDataDiskSize),
 		}}
-		boot, run := vmDiskScripts(disks)
+		boot := vmDiskScripts(disks)
 
-		Expect(run).To(BeEmpty())
+		// Only the root block is left: the disk has nothing to do at boot, and
+		// the platform never formats a disk it was not asked to mount.
 		Expect(boot).To(HaveLen(1))
+		Expect(boot[0]).NotTo(ContainSubstring(vmTestDataDiskName))
 	})
 })
 
@@ -267,7 +325,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		desired := env.DeepCopy()
-		state, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		state, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.phase).To(Equal(diskPhasePending))
 		// An unbound disk holds the guest: StorageReady is false until it binds.
@@ -295,7 +353,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		desired := env.DeepCopy()
-		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.phase).To(Equal(diskPhaseReady))
 		Expect(state.resizing).To(BeFalse())
@@ -316,7 +374,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		desired := env.DeepCopy()
-		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.phase).To(Equal(diskPhasePending))
 		Expect(desired.Status.DataDisks[0].Provisioned).To(BeTrue())
@@ -334,7 +392,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		desired := env.DeepCopy()
-		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.phase).To(Equal(diskPhaseResizing))
 		// The disk is usable; only its capacity has not caught up.
@@ -359,14 +417,104 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskGrown),
 			Capacity: vmTestQuantity(vmTestDataDiskSize),
 		}
-		resizing, err := r.growVMDataDisk(ctx, env, &disk)
+		resizing, err := r.growVMDataDisk(ctx, env, &disk, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resizing).To(BeTrue())
 
 		disk.Capacity = vmTestQuantity(vmTestDataDiskGrown)
-		resizing, err = r.growVMDataDisk(ctx, env, &disk)
+		resizing, err = r.growVMDataDisk(ctx, env, &disk, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resizing).To(BeFalse())
+	})
+
+	It("defers a growth while the guest still has the claim open", func() {
+		env := vmTestEnvironment()
+		name := vmDataDiskPVCName(env, vmTestDataDiskName)
+		claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		r, c, _ := newLifecycleReconciler(claim)
+
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: name, VolumeMode: corev1.PersistentVolumeBlock,
+			Owned: true, Exists: true, Bound: true,
+			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskSize),
+			Capacity: vmTestQuantity(vmTestDataDiskSize),
+		}
+		resizing, err := r.growVMDataDisk(ctx, env, &disk, true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resizing).To(BeFalse())
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskSize)))
+	})
+
+	It("takes over an ownerless retained claim when the spec no longer retains it", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.Labels = vmLabels(env.Name)
+		claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		r, c, _ := newLifecycleReconciler(claim)
+		disks, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+
+		desired := env.DeepCopy()
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state.phase).To(Equal(diskPhaseReady))
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(HaveLen(1))
+		Expect(stored.OwnerReferences[0].UID).To(Equal(env.UID))
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, "false"))
+	})
+
+	It("takes the reference off a disk whose retain is turned on", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			{Name: vmTestDataDiskName, Type: aiv1alpha1.VMDataDiskBlock, Size: vmTestQuantity(vmTestDataDiskSize), Retain: true},
+		}
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.Labels = vmLabels(env.Name)
+		claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+		Expect(controllerutil.SetControllerReference(env, claim, testScheme)).To(Succeed())
+		r, c, _ := newLifecycleReconciler(claim)
+		disks, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+
+		desired := env.DeepCopy()
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state.phase).To(Equal(diskPhaseReady))
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, vmTestRetainedValue))
+	})
+
+	It("refuses a claim another controller owns", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		foreign := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: "foreign-claim", Namespace: env.Namespace, UID: types.UID("foreign-uid"),
+		}}
+		Expect(controllerutil.SetControllerReference(foreign, claim, testScheme)).To(Succeed())
+		r, _, _ := newLifecycleReconciler(claim)
+		disks, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+
+		desired := env.DeepCopy()
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
+		Expect(err).To(HaveOccurred())
+		Expect(state.phase).To(Equal(diskPhaseFailed))
 	})
 
 	It("never creates or grows an external claim", func() {
@@ -379,7 +527,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		desired := env.DeepCopy()
-		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.phase).To(Equal(diskPhasePending))
 		Expect(desired.Status.DataDisks[0].Provisioned).To(BeFalse())
@@ -396,7 +544,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 		desired := env.DeepCopy()
 		desired.Status.DataDisks = []aiv1alpha1.VMDiskStatus{{Name: "stale", Phase: diskPhaseReady}}
-		_, _, err = r.reconcileDataDisks(ctx, env, desired, disks, r.Config)
+		_, _, err = r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(desired.Status.DataDisks).To(BeNil())
 	})
@@ -517,7 +665,7 @@ var _ = Describe("VMEnvironment data disk deletion", func() {
 	It("collects the claim of a disk removed from the spec unless it was retained", func() {
 		env := vmTestEnvironment()
 		keep := vmOwnedDataDiskClaim(env, vmTestKeptDiskName, true)
-		keep.Annotations[vmRetainAnnotation] = "true"
+		keep.Annotations[vmRetainAnnotation] = vmTestRetainedValue
 		drop := vmOwnedDataDiskClaim(env, vmTestDroppedDiskName, false)
 		r, c, _ := newLifecycleReconciler(keep, drop)
 
@@ -538,5 +686,40 @@ var _ = Describe("VMEnvironment data disk deletion", func() {
 
 		Expect(r.collectVMDataDiskOrphans(ctx, env)).To(Succeed())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), &corev1.PersistentVolumeClaim{})).To(Succeed())
+	})
+
+	// vmExternalSwitchSpec names the platform's own former claim as an external
+	// volume, which hands it to the user.
+	vmExternalSwitchSpec := func(env *aiv1alpha1.VMEnvironment) []aiv1alpha1.VMDataDisk {
+		return []aiv1alpha1.VMDataDisk{{
+			Name: vmTestDataDiskName, Type: aiv1alpha1.VMDataDiskShared,
+			PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+		}}
+	}
+
+	It("detaches a claim the spec switched from owned to external on deletion", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = vmExternalSwitchSpec(env)
+		claim := vmOwnedDataDiskClaim(env, vmTestDataDiskName, false)
+		r, c, _ := newLifecycleReconciler(claim)
+
+		Expect(r.deleteVMDataDisks(ctx, env)).To(Succeed())
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
+	})
+
+	It("detaches a claim the spec switched from owned to external", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = vmExternalSwitchSpec(env)
+		claim := vmOwnedDataDiskClaim(env, vmTestDataDiskName, false)
+		r, c, _ := newLifecycleReconciler(claim)
+
+		Expect(r.collectVMDataDiskOrphans(ctx, env)).To(Succeed())
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
 	})
 })
