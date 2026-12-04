@@ -415,13 +415,7 @@ func (r *VMEnvironmentReconciler) deleteVMDataDisks(ctx context.Context, env *ai
 		if !vmOwnedBy(claim, env) {
 			continue
 		}
-		if external[claim.Name] || r.dataDiskRetained(env, claim) {
-			if err := r.detachVMClaim(ctx, env, claim); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.deleteOrDetachVMDataDisk(ctx, env, claim, external); err != nil {
 			return err
 		}
 	}
@@ -465,26 +459,37 @@ func (r *VMEnvironmentReconciler) collectVMDataDiskOrphans(ctx context.Context, 
 	external := externalVMDataDiskClaims(env)
 	for i := range claims {
 		claim := &claims[i]
-		if desired[claim.Name] || !vmOwnedBy(claim, env) {
+		if desired[claim.Name] {
 			continue
 		}
-		if external[claim.Name] {
-			if err := r.detachVMClaim(ctx, env, claim); err != nil {
-				return err
-			}
-			continue
-		}
-		if retained, _ := strconv.ParseBool(claim.Annotations[vmRetainAnnotation]); retained {
-			if err := r.detachVMClaim(ctx, env, claim); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := r.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.deleteOrDetachVMDataDisk(ctx, env, claim, external); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// deleteOrDetachVMDataDisk applies the disk policy to one claim from a fresh
+// read. The cached list the caller iterated can predate the retention patch or
+// the owner-reference removal ownVMDataDisk just wrote, and deleting on that
+// state would take a disk the user asked to keep. A retained claim is detached;
+// one the spec now references as an external volume is detached too; any other
+// is deleted, conditioned on the object still being the one the fresh read saw.
+func (r *VMEnvironmentReconciler) deleteOrDetachVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	claim *corev1.PersistentVolumeClaim, external map[string]bool,
+) error {
+	fresh, err := r.currentVMClaim(ctx, claim.Namespace, claim.Name)
+	if err != nil || fresh == nil || !vmOwnedBy(fresh, env) {
+		return err
+	}
+	if external[fresh.Name] || r.dataDiskRetained(env, fresh) {
+		return r.detachVMClaim(ctx, env, fresh)
+	}
+	err = r.Delete(ctx, fresh, client.Preconditions{UID: &fresh.UID, ResourceVersion: &fresh.ResourceVersion})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // dataDiskRetained reports whether this environment's claim is meant to outlive

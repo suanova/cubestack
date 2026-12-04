@@ -51,6 +51,14 @@ const (
 	reasonDiskNotBound              = "DiskNotBound"
 	reasonSharedFilesystem          = "SharedFilesystem"
 	reasonDiskNotShared             = "DiskNotShared"
+	// reasonReadOnlyFilesystem refuses a combination KubeVirt cannot render:
+	// virtiofs has no read-only setting.
+	reasonReadOnlyFilesystem = "ReadOnlyFilesystemNotSupported"
+
+	// vmDiskKindBlock and vmDiskKindFilesystem are the two ways a claim reaches
+	// the guest, as they appear in a data disk's signature.
+	vmDiskKindBlock      = "block"
+	vmDiskKindFilesystem = "filesystem"
 )
 
 // vmDataDiskAttachment is one spec.dataDisks entry resolved against its claim.
@@ -402,18 +410,34 @@ func vmLiveMigratable(disks []vmDataDiskAttachment) (bool, string, string) {
 	return true, "LiveMigratable", "The guest can be live-migrated"
 }
 
+// missingExternalVMDataDisk is the first claim the spec references by name that
+// does not exist yet, "" when every one is present. An owned claim is created
+// in the same pass, so it is never missing by the time the caller asks. Until a
+// referenced claim exists, its volume mode is a guess: rendering with it would
+// store a device shape the claim may contradict when it appears.
+func missingExternalVMDataDisk(disks []vmDataDiskAttachment) string {
+	for _, disk := range disks {
+		if !disk.Owned && !disk.Exists {
+			return disk.PVCName
+		}
+	}
+	return ""
+}
+
 // vmDataDiskSignature is the part of a data disk the VM object encodes: its
 // name, how it is presented, the claim it mounts and whether it is read-only.
 // It is what a running guest's disk set is compared against.
 func vmDataDiskSignature(disks []vmDataDiskAttachment) string {
 	parts := make([]string, 0, len(disks))
 	for _, disk := range disks {
-		kind := "block"
+		kind := vmDiskKindBlock
 		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
-			kind = "filesystem"
+			kind = vmDiskKindFilesystem
 		}
+		// Only the virtio-blk device can be attached read-only; a read-only
+		// Filesystem claim is refused by the spec gate.
 		readOnly := ""
-		if disk.ReadOnly {
+		if disk.ReadOnly && kind == vmDiskKindBlock {
 			readOnly = "ro"
 		}
 		parts = append(parts, strings.Join([]string{disk.Name, kind, disk.PVCName, readOnly}, "|"))
@@ -458,8 +482,11 @@ func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
 		if name == vmRootDiskDeviceName || name == vmCloudInitDeviceName {
 			continue
 		}
-		kinds[name] = "block"
-		readOnly[name], _ = disk["readOnly"].(bool)
+		kinds[name] = vmDiskKindBlock
+		// KubeVirt's DiskTarget carries the flag, nested under the device type;
+		// a top-level field would be pruned by the API server.
+		target, _ := disk[diskField].(map[string]any)
+		readOnly[name], _ = target["readonly"].(bool)
 	}
 	for _, raw := range filesystems {
 		filesystem, ok := raw.(map[string]any)
@@ -467,7 +494,7 @@ func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
 			continue
 		}
 		name, _ := filesystem[nameField].(string)
-		kinds[name] = "filesystem"
+		kinds[name] = vmDiskKindFilesystem
 	}
 
 	parts := make([]string, 0, len(kinds))

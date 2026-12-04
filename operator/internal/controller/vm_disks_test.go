@@ -41,6 +41,8 @@ const (
 	vmTestDataDiskPath = "/data/bulk"
 	// vmTestSharedClaim is the external claim a shared disk attaches.
 	vmTestSharedClaim = "team-dataset"
+	// vmTestSharedDiskName is the name the Filesystem claim attaches under.
+	vmTestSharedDiskName = "dataset"
 	// vmTestKeptDiskName and vmTestDroppedDiskName are the two owned disks the
 	// deletion specs keep and drop.
 	vmTestKeptDiskName    = "keep"
@@ -102,7 +104,10 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		attached := deviceDisks[2].(map[string]any)
 		Expect(attached).To(HaveKeyWithValue(nameField, vmTestDataDiskName))
 		Expect(attached).To(HaveKeyWithValue("serial", vmTestDataDiskName))
-		Expect(attached).To(HaveKeyWithValue("readOnly", true))
+		// KubeVirt's read-only flag is DiskTarget's, nested under the device
+		// type; an entry-level field would be pruned by the API server.
+		Expect(attached).To(HaveKeyWithValue(diskField, HaveKeyWithValue("readonly", true)))
+		Expect(attached).NotTo(HaveKey("readOnly"))
 
 		filesystems, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "filesystems")
 		Expect(filesystems).To(BeEmpty())
@@ -111,6 +116,59 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		Expect(volumes).To(HaveLen(3))
 		claim, _, _ := unstructured.NestedStringMap(volumes[2].(map[string]any), "persistentVolumeClaim")
 		Expect(claim).To(Equal(map[string]string{claimNameField: vmDataDiskPVCName(env, vmTestDataDiskName)}))
+	})
+
+	It("reads the rendered disk signature back out of the VM", func() {
+		disks := []vmDataDiskAttachment{
+			{
+				Name:       vmTestDataDiskName,
+				PVCName:    vmDataDiskPVCName(env, vmTestDataDiskName),
+				VolumeMode: corev1.PersistentVolumeBlock,
+				ReadOnly:   true,
+			},
+			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
+		}
+		vm := newVirtualMachine(env, true, disks)
+
+		// The stored signature is what a later pass compares the spec against;
+		// a field the renderer writes under the wrong name would surface here as
+		// a spurious StopRequiredForDiskChange.
+		Expect(vmStoredDataDiskSignature(vm)).To(Equal(vmDataDiskSignature(disks)))
+	})
+
+	It("bounds a long disk name's serial without colliding", func() {
+		// Two accepted names that share their first 20 characters must still
+		// reach the guest as two distinct devices.
+		first := "aaaaaaaaaaaaaaaaaaaa-one"
+		second := "aaaaaaaaaaaaaaaaaaaa-two"
+
+		Expect(len(vmDiskSerial(first))).To(BeNumerically("<=", vmDiskSerialMaxLength))
+		Expect(len(vmDiskSerial(second))).To(BeNumerically("<=", vmDiskSerialMaxLength))
+		Expect(vmDiskSerial(first)).NotTo(Equal(vmDiskSerial(second)))
+		// A name that fits is passed through unchanged.
+		Expect(vmDiskSerial(vmTestDataDiskName)).To(Equal(vmTestDataDiskName))
+	})
+
+	It("changes the firmware UUID when the disk boot script changes", func() {
+		plain := newVirtualMachine(env, true, nil)
+		mounted := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+			Name:       vmTestDataDiskName,
+			PVCName:    vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock,
+			MountPath:  vmTestDataDiskPath,
+		}})
+
+		firmwareUUID := func(vm *unstructured.Unstructured) string {
+			uuid, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "domain", "firmware", "uuid")
+			return uuid
+		}
+		// cloud-init's instance-id is this UUID: leaving it unchanged would keep
+		// the first boot's user-data and the new disk block would never run.
+		Expect(firmwareUUID(plain)).NotTo(Equal(firmwareUUID(mounted)))
+		Expect(firmwareUUID(plain)).To(MatchRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`))
+		// The same spec renders the same identity, so a stop and start alone
+		// does not re-apply cloud-init.
+		Expect(firmwareUUID(newVirtualMachine(env, true, nil))).To(Equal(firmwareUUID(plain)))
 	})
 
 	It("presents a Filesystem claim as a virtiofs filesystem", func() {
@@ -207,7 +265,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		return parsed.Bootcmd
 	}
 
-	It("formats an owned disk only when it carries no filesystem, and mounts it by UUID", func() {
+	It("formats an owned disk only when it is positively blank, and mounts it by UUID", func() {
 		disks := []vmDataDiskAttachment{{
 			Name:       vmTestDataDiskName,
 			PVCName:    vmDataDiskPVCName(env, vmTestDataDiskName),
@@ -226,21 +284,31 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		Expect(boot[0]).To(ContainSubstring("xfs_growfs /"))
 
 		// The disk's own block is guarded on its device, so a boot without it
-		// skips only that block.
+		// skips only that block. Only a probe that finds nothing at all formats
+		// the disk: a whole-device TYPE is empty for a partitioned disk too.
 		Expect(boot[1]).To(ContainSubstring("dev=" + vmDiskDevicePath(vmTestDataDiskName)))
 		Expect(boot[1]).To(ContainSubstring(`if [ -e "$dev" ]; then`))
-		Expect(boot[1]).To(ContainSubstring(`if [ -z "$(blkid -s TYPE -o value "$dev" 2>/dev/null)" ]; then mkfs.ext4 -F -L ` +
+		Expect(boot[1]).To(ContainSubstring(`blank=$(wipefs -n "$dev" 2>/dev/null)`))
+		Expect(boot[1]).To(ContainSubstring(`if [ $? -eq 0 ] && [ -z "$blank" ]; then mkfs.ext4 -F -L ` +
 			vmTestDataDiskName))
+		Expect(boot[1]).NotTo(ContainSubstring("blkid -s TYPE"))
 		Expect(boot[1]).To(ContainSubstring(`resize2fs "$dev"`))
-		Expect(boot[1]).To(ContainSubstring(`grep -q "UUID=$uuid ` + vmTestDataDiskPath + ` " /etc/fstab`))
-		Expect(boot[1]).To(ContainSubstring("defaults,nofail"))
+		Expect(boot[1]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
 
-		// One mount at the end covers every fstab entry this boot added.
+		// One fstab step rebuilds the platform section from the current disks,
+		// so an entry the spec no longer asks for cannot linger.
 		Expect(boot).To(HaveLen(3))
-		Expect(boot[2]).To(Equal("mount -a || true\n"))
+		Expect(boot[2]).To(ContainSubstring(`sed '/^# BEGIN cubestack-disks$/,/^# END cubestack-disks$/d' /etc/fstab`))
+		Expect(boot[2]).To(ContainSubstring(`echo '# BEGIN cubestack-disks'`))
+		Expect(boot[2]).To(ContainSubstring(`uuid=$(blkid -s UUID -o value ` + vmDiskDevicePath(vmTestDataDiskName)))
+		Expect(boot[2]).To(ContainSubstring(`echo "UUID=$uuid ` + vmTestDataDiskPath + ` ext4 defaults,nofail 0 2"`))
+		Expect(boot[2]).To(ContainSubstring(`echo '# END cubestack-disks'`))
+		Expect(boot[2]).To(ContainSubstring("mount -a || true"))
+		// Appending with a grep guard is what left a removed mount path behind.
+		Expect(boot[2]).NotTo(ContainSubstring("grep -q"))
 
-		// cloud-init runs the list as one script: an exit would skip every block
-		// after it, and a boot without the root device would end the whole script.
+		// No block ends with an exit: a boot without one device must end that
+		// entry cleanly rather than fail the bootcmd stage.
 		for _, script := range boot {
 			Expect(script).NotTo(MatchRegexp(`(?m)^\s*exit\b`))
 		}
@@ -268,10 +336,10 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 
 		Expect(boot).To(HaveLen(4))
 		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(boot[1]).To(ContainSubstring("ro,nofail"))
 		Expect(boot[2]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(boot[2]).To(ContainSubstring("defaults,nofail"))
-		Expect(boot[3]).To(Equal("mount -a || true\n"))
+		Expect(boot[3]).To(ContainSubstring("ro,nofail"))
+		Expect(boot[3]).To(ContainSubstring("defaults,nofail"))
+		Expect(boot[3]).To(ContainSubstring("mount -a || true"))
 
 		// A read-only or external disk is not resized from the guest either.
 		Expect(boot[1]).NotTo(ContainSubstring(`resize2fs "$dev"`))
@@ -289,10 +357,9 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 
 		Expect(boot).To(HaveLen(3))
 		Expect(boot[1]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
-		Expect(boot[1]).To(ContainSubstring(`grep -q '^` + vmTestDataDiskName + " " + vmTestDataDiskPath + ` ' /etc/fstab`))
-		Expect(boot[1]).To(ContainSubstring("echo '" + vmTestDataDiskName + " " + vmTestDataDiskPath + " virtiofs defaults,nofail 0 0'"))
 		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
-		Expect(boot[2]).To(Equal("mount -a || true\n"))
+		Expect(boot[2]).To(ContainSubstring(
+			`echo '` + vmTestDataDiskName + " " + vmTestDataDiskPath + " virtiofs defaults,nofail 0 0'"))
 	})
 
 	It("leaves a disk without a mount path attached but unmounted", func() {
@@ -305,10 +372,13 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		}}
 		boot := vmDiskScripts(disks)
 
-		// Only the root block is left: the disk has nothing to do at boot, and
-		// the platform never formats a disk it was not asked to mount.
-		Expect(boot).To(HaveLen(1))
-		Expect(boot[0]).NotTo(ContainSubstring(vmTestDataDiskName))
+		// Only the root block and the (empty) managed fstab section are left:
+		// the disk has nothing to do at boot, and the platform never formats a
+		// disk it was not asked to mount.
+		Expect(boot).To(HaveLen(2))
+		Expect(boot[1]).To(ContainSubstring(vmFstabBeginMarker))
+		Expect(boot[1]).NotTo(ContainSubstring(vmTestDataDiskName))
+		Expect(boot[1]).To(ContainSubstring("mount -a || true"))
 	})
 })
 

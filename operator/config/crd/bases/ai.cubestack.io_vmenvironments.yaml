@@ -77,8 +77,8 @@ spec:
                       description: |-
                         MountPath is where the guest mounts the disk's filesystem. It must be an
                         absolute path other than /, use only letters, digits, '.', '_' and '-' in
-                        its segments, and be unique across the data disks. Absent leaves the disk
-                        attached but unmounted.
+                        its segments, with no segment that is just '.' or '..', and be unique
+                        across the data disks. Absent leaves the disk attached but unmounted.
                       maxLength: 255
                       pattern: ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$
                       type: string
@@ -98,7 +98,8 @@ spec:
                       default: false
                       description: |-
                         ReadOnly attaches the disk read-only. A disk the platform owns is then
-                        not formatted.
+                        not formatted. A Filesystem claim cannot be attached read-only and is
+                        refused.
                       type: boolean
                     retain:
                       default: false
@@ -484,6 +485,9 @@ spec:
             - message: mountPath must be an absolute path other than /
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath)
                 || (d.mountPath.startsWith(''/'') && d.mountPath != ''/''))'
+            - message: mountPath segments must not be . or ..
+              rule: '!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath)
+                || d.mountPath.split(''/'').all(s, s != ''.'' && s != ''..''))'
             - message: mountPath must be unique across data disks
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath)
                 || self.dataDisks.filter(e, has(e.mountPath) && e.mountPath == d.mountPath).size()

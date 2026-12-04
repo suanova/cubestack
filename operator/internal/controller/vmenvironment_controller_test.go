@@ -1415,6 +1415,48 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
 	})
 
+	It("does not mistake a missing claim's provisional mode for a disk edit", func() {
+		env := vmTestEnvironment()
+		stored := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeBlock,
+		}})
+		// The claim has not been created yet, so the resolver can only guess
+		// Filesystem while the stored VM says Block: not a change the user made.
+		missing := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		Expect(vmSpecFindings(env, image, nil, nil, stored, missing)).To(BeEmpty())
+
+		// Once the claim exists its real mode is compared, and a real change is
+		// still refused under a running guest.
+		missing[0].Exists = true
+		findings := vmSpecFindings(env, image, nil, nil, stored, missing)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses a read-only Filesystem claim", func() {
+		env := vmTestEnvironment()
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeFilesystem, ReadOnly: true, Exists: true,
+		}}
+
+		findings := vmSpecFindings(env, image, nil, nil, nil, disks)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonReadOnlyFilesystem))
+
+		// A Block claim can be read-only, and a writable Filesystem claim stays
+		// supported.
+		disks[0].VolumeMode = corev1.PersistentVolumeBlock
+		Expect(vmSpecFindings(env, image, nil, nil, nil, disks)).To(BeEmpty())
+		disks[0].VolumeMode = corev1.PersistentVolumeFilesystem
+		disks[0].ReadOnly = false
+		Expect(vmSpecFindings(env, image, nil, nil, nil, disks)).To(BeEmpty())
+	})
+
 	It("refuses a data disk shrink and a grow while running", func() {
 		env := vmTestEnvironment()
 		size := resource.MustParse("200Gi")
@@ -1752,6 +1794,47 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(storage).NotTo(BeNil())
 			g.Expect(storage.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(storage.Reason).To(Equal(reasonImportFailed))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("keeps a stopped environment stopped when its system disk cannot be imported", func() {
+		// A failed clone blocks a start, but it must not skip a stop: the
+		// failure is reported on StorageReady and the environment still
+		// reports the phase its lifecycle is in.
+		ensureLoopImage()
+		name := vmLoopEnvName + "-stop-import-failed"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    false,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		disk := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+			}, disk)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		disk.Object[statusField] = map[string]any{phaseField: cdiPhaseFailed}
+		Expect(k8sClient.Status().Update(ctx, disk)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			storage := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionStorageReady)
+			g.Expect(storage).NotTo(BeNil())
+			g.Expect(storage.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(storage.Reason).To(Equal(reasonImportFailed))
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 

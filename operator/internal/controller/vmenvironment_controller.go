@@ -619,12 +619,27 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 
 	// A disk whose clone failed is not a workload to start: nothing below is
 	// rendered until the disk is re-created (the spec change that does so is the
-	// user's).
+	// user's). A stop still proceeds, though: taking a guest down needs no
+	// storage, and leaving it up would keep a disk failure from being acted on.
 	if storage.phase == diskPhaseFailed {
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ImportFailed", storage.message)
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
+		if env.Spec.Running {
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ImportFailed", storage.message)
+			desired.Status.Endpoints = nil
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		}
+	}
+	// A claim the spec references that does not exist yet has no resolved volume
+	// mode: rendering it with the Filesystem guess would record a device shape
+	// the claim may contradict when it appears. Wait for it, and keep a stop
+	// allowed for the same reason as above.
+	if missing := missingExternalVMDataDisk(disks); missing != "" && env.Spec.Running {
+		message := fmt.Sprintf("PersistentVolumeClaim %s/%s does not exist", env.Namespace, missing)
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reasonDiskNotBound, message)
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
 		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
 	return platform, storage, disks, ctrl.Result{}, false
@@ -1431,6 +1446,14 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		}
 	}
 	for _, disk := range disks {
+		// virtiofs has no read-only setting: the flag would be accepted and
+		// silently ignored, and the guest would see a writable share. Refuse the
+		// combination rather than render a disk that does not match the spec.
+		if disk.ReadOnly && disk.Exists && disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			findings = append(findings, vmSpecFinding{reason: reasonReadOnlyFilesystem,
+				message: fmt.Sprintf("data disk %s: readOnly is not supported for a Filesystem claim; attach it as a Block claim or drop readOnly",
+					disk.Name)})
+		}
 		if !disk.Owned || disk.Requested == nil {
 			continue
 		}
@@ -1446,8 +1469,11 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		}
 	}
 	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
-	// while the guest is down (design §7.2).
-	if vm != nil && env.Spec.Running && vmStoredDataDiskSignature(vm) != vmDataDiskSignature(disks) {
+	// while the guest is down (design §7.2). A claim that does not exist yet has
+	// no resolved volume mode, so it cannot be compared: the provisional
+	// Filesystem guess is not a change the user made.
+	if vm != nil && env.Spec.Running && missingExternalVMDataDisk(disks) == "" &&
+		vmStoredDataDiskSignature(vm) != vmDataDiskSignature(disks) {
 		findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForDiskChange,
 			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"})
 	}
@@ -1461,6 +1487,15 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 					env.Spec.Image)})
 		}
 	}
+	findings = append(findings, vmReservedFieldFindings(env)...)
+	return findings
+}
+
+// vmReservedFieldFindings reports the spec fields a later story owns. They are
+// refused rather than silently dropped, so a spec never claims what the
+// platform did not apply.
+func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
+	findings := []vmSpecFinding{}
 	if env.Spec.Resources.Memory == "" {
 		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
 			message: "spec.resources.memory is required"})

@@ -248,6 +248,8 @@ var _ = Describe("VMEnvironment", func() {
 			vme.Spec.DataDisks = []VMDataDisk{
 				{Name: testVMData, Type: VMDataDiskBlock, PVCName: "dataset", MountPath: "/data/dataset", ReadOnly: true},
 				{Name: "second", Type: VMDataDiskShared, PVCName: "shared-data"},
+				// A dot inside a segment is an ordinary name, not a traversal.
+				{Name: "dotted", Type: VMDataDiskShared, PVCName: "dotted-data", MountPath: "/data.v2"},
 			}
 
 			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
@@ -356,6 +358,33 @@ var _ = Describe("VMEnvironment", func() {
 					}}
 				},
 				"mountPath in body should match"),
+			Entry("data disk mounted on the current directory",
+				"vme-invalid-disk-mountdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/.",
+					}}
+				},
+				"mountPath segments must not be . or .."),
+			Entry("data disk mounted on the parent directory",
+				"vme-invalid-disk-mountdotdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/..",
+					}}
+				},
+				"mountPath segments must not be . or .."),
+			Entry("data disk mounted on the root through a dot",
+				"vme-invalid-disk-mountrootdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/.",
+					}}
+				},
+				"mountPath segments must not be . or .."),
 			Entry("data disks sharing a mountPath",
 				"vme-invalid-disk-dupmount",
 				func(s *VMEnvironmentSpec) {
