@@ -15,9 +15,6 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.accelerator.vendor
-      name: Vendor
-      type: string
     - jsonPath: .spec.engine.name
       name: Engine
       type: string
@@ -47,30 +44,6 @@ spec:
           spec:
             description: spec defines the desired state of InferenceRuntimeProfile
             properties:
-              accelerator:
-                description: Accelerator specifies the GPU vendor and the allowed
-                  GPU models.
-                properties:
-                  models:
-                    description: |-
-                      Models restricts the schedulable GPU models, e.g. MXC500. The controller
-                      injects node selection constraints based on the declared models.
-                    items:
-                      type: string
-                    minItems: 1
-                    type: array
-                  vendor:
-                    description: |-
-                      Vendor is the GPU vendor, mapped to a Kubernetes GPU extended resource
-                      name, e.g. metax -> metax-tech.com/gpu, nvidia -> nvidia.com/gpu.
-                    enum:
-                    - metax
-                    - nvidia
-                    type: string
-                required:
-                - models
-                - vendor
-                type: object
               assets:
                 description: Assets lists the ConfigMap templates used by the profile.
                 items:
@@ -80,7 +53,9 @@ spec:
                     <isvc>-<name> in the service namespace.
                   properties:
                     configMapRef:
-                      description: ConfigMapRef names the source ConfigMap.
+                      description: |-
+                        ConfigMapRef names the source ConfigMap. Absent means the slot source is
+                        resolved per service from the GPU catalog's engine build entrypoints.
                       properties:
                         name:
                           description: |-
@@ -120,7 +95,6 @@ spec:
                       minLength: 1
                       type: string
                   required:
-                  - configMapRef
                   - name
                   type: object
                   x-kubernetes-validations:
@@ -153,12 +127,14 @@ spec:
                     minLength: 1
                     type: string
                   version:
-                    description: Version is the validated engine version, e.g. vendor-0.5.12-rc1.
+                    description: |-
+                      Version is the engine build line, e.g. 0.5.14 or 0.5.12-h3-patch; it
+                      carries no MACA or vendor information. Absent means the version follows
+                      the GPU catalog.
                     minLength: 1
                     type: string
                 required:
                 - name
-                - version
                 type: object
               modelRequirements:
                 description: ModelRequirements declares the supported model architectures
@@ -199,7 +175,7 @@ spec:
                   profile: a site that splits its nodes into pools names the pool itself,
                   whereas the keys of podTemplate.nodeSelector are fixed by the profile
                   author. The pairs are merged into every role's nodeSelector — a plain AND
-                  with the accelerator model pin, which they must not contradict — and an
+                  with the per-role GPU type pin, which they must not contradict — and an
                   empty value adds no selector at all, which is what every profile that
                   leaves the field unset does. A role's own nodeSelector merges after this
                   one, so it wins on a shared key.
@@ -308,33 +284,6 @@ spec:
                     <isvc>-<role>; the role name is the reference anchor for endpoint.role,
                     dependsOn and templates.
                   properties:
-                    accelerator:
-                      description: |-
-                        Accelerator overrides the profile-level accelerator for this role: a
-                        complete {vendor, models} replacement for heterogeneous profiles (design
-                        §3.2 roles[].accelerator). A role declaring it must declare
-                        podTemplate.resources.gpuPerPod (L1).
-                      properties:
-                        models:
-                          description: |-
-                            Models restricts the schedulable GPU models, e.g. MXC500. The controller
-                            injects node selection constraints based on the declared models.
-                          items:
-                            type: string
-                          minItems: 1
-                          type: array
-                        vendor:
-                          description: |-
-                            Vendor is the GPU vendor, mapped to a Kubernetes GPU extended resource
-                            name, e.g. metax -> metax-tech.com/gpu, nvidia -> nvidia.com/gpu.
-                          enum:
-                          - metax
-                          - nvidia
-                          type: string
-                      required:
-                      - models
-                      - vendor
-                      type: object
                     dependsOn:
                       description: |-
                         DependsOn lists roles that must be ready before this one is created,
@@ -441,7 +390,9 @@ spec:
                             backfills ports[].containerPort as hostPort.
                           type: boolean
                         image:
-                          description: Image is the container image.
+                          description: |-
+                            Image is the container image. Empty means the GPU catalog injects the
+                            image per role according to its GPU type.
                           minLength: 1
                           type: string
                         imagePullPolicy:
@@ -895,8 +846,6 @@ spec:
                         workingDir:
                           description: WorkingDir is the container working directory.
                           type: string
-                      required:
-                      - image
                       type: object
                     service:
                       description: Service defines the role's Kubernetes Service.
@@ -992,7 +941,6 @@ spec:
                   as {{ profile.vars.<key> }}.
                 type: object
             required:
-            - accelerator
             - endpoint
             - engine
             - modelRequirements
@@ -1007,7 +955,8 @@ spec:
                   Each condition has a unique type and reflects the status of a specific aspect of the resource.
 
                   Standard condition types include (see conditions.go for the constants):
-                  - ConditionAssetsResolved: all assets[].configMapRef.name exist in cubestack-system
+                  - ConditionAssetsResolved: explicit assets[].configMapRef.name exist in cubestack-system
+                    (catalog slot assets resolve per service through the GPU catalog)
                   - ConditionInUse: the InferenceRuntimeProfile is referenced by at least one InferenceService
 
                   The status of each condition is one of True, False, or Unknown.

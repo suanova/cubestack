@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -73,8 +74,8 @@ const (
 func validResolveProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	irp := validInferenceRuntimeProfile(name)
 	irp.Spec.Assets = []aiv1alpha1.Asset{
-		{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-a"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
-		{Name: testRuntimeConfig, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-b"}, EnvFrom: ptrTo(true)},
+		{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-a"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
+		{Name: testRuntimeConfig, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm-b"}, EnvFrom: ptrTo(true)},
 	}
 	for _, cmName := range []string{name + "-cm-a", name + "-cm-b"} {
 		cm := &corev1.ConfigMap{
@@ -101,7 +102,7 @@ func validRenderProfile(name string) *aiv1alpha1.InferenceRuntimeProfile {
 	irp := validInferenceRuntimeProfile(name)
 	irp.Spec.Vars = map[string]string{"launcher": testLauncher}
 	irp.Spec.Assets = []aiv1alpha1.Asset{
-		{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, EnvFrom: ptrTo(true)},
+		{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, EnvFrom: ptrTo(true)},
 	}
 	irp.Spec.Overrides = []aiv1alpha1.Override{
 		{Name: testOverridePrefillReplicas, Type: aiv1alpha1.OverrideTypeInteger, Min: ptrTo[int64](1), Max: ptrTo[int64](8), Default: &apiextensionsv1.JSON{Raw: []byte("1")}},
@@ -311,7 +312,7 @@ var _ = Describe("InferenceService controller", func() {
 			// the asset check precedes the Static storage gate.
 			irp := validResolveProfile("isvc-resolve-order")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-order-missing-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-order-missing-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -423,7 +424,7 @@ var _ = Describe("InferenceService controller", func() {
 		It("marks Resolved false with AssetNotFound when a source ConfigMap is missing", func() {
 			irp := validResolveProfile("isvc-resolve-noasset")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-noasset-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-noasset-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -500,7 +501,7 @@ var _ = Describe("InferenceService controller", func() {
 		It("flips to true when a source ConfigMap is created", func() {
 			irp := validResolveProfile("isvc-resolve-late-cm")
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-late-cm"}, EnvFrom: ptrTo(true)},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "isvc-resolve-late-cm"}, EnvFrom: ptrTo(true)},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
@@ -1615,7 +1616,7 @@ var _ = Describe("InferenceService controller", func() {
 			name := "isvc-mount-asset"
 			irp := validRenderProfile(name)
 			irp.Spec.Assets = []aiv1alpha1.Asset{
-				{Name: testAssetName, ConfigMapRef: aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
+				{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: name + "-cm"}, Mount: &aiv1alpha1.AssetMount{Path: testBootstrapMountPath, Mode: 0755}},
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			mv := validModelVersion(name + "-mv")
@@ -1835,5 +1836,113 @@ var _ = Describe("InferenceService controller", func() {
 		It("hashes asset data without k=v collision", func() {
 			Expect(assetDataHash(map[string]string{"a": "x\nb=y"})).NotTo(Equal(assetDataHash(map[string]string{"a": "x", "b": "y"})))
 		})
+	})
+})
+
+// sourceWatchReconciler returns a reconciler whose client is the manager's
+// cache-backed client: the source-ConfigMap map function lists through the
+// cache indexes, which the direct k8sClient does not serve.
+func sourceWatchReconciler() *InferenceServiceReconciler {
+	return &InferenceServiceReconciler{Client: testMgr.GetClient(), Scheme: testScheme}
+}
+
+// requestCounts tallies the map function's requests by namespace/name, so a
+// spec can assert membership and absence of duplicates in one map.
+func requestCounts(reqs []reconcile.Request) map[string]int {
+	counts := make(map[string]int, len(reqs))
+	for _, req := range reqs {
+		counts[req.Namespace+"/"+req.Name]++
+	}
+	return counts
+}
+
+var _ = Describe("enqueueForSourceConfigMap", func() {
+	// The GPU-catalog and entrypoint fixtures live in cubestack-system, which
+	// envtest does not create: a focused run of this container must create it
+	// itself instead of relying on another container having run first.
+	BeforeEach(ensureSystemNamespace)
+
+	It("enqueues every service when the GPU catalog changes", func() {
+		first := validProfileRefService("src-watch-catalog-a", testWatchProfile)
+		second := validProfileRefService("src-watch-catalog-b", testWatchProfile)
+		Expect(k8sClient.Create(ctx, first)).To(Succeed())
+		Expect(k8sClient.Create(ctx, second)).To(Succeed())
+		defer func() {
+			_ = k8sClient.Delete(ctx, first)
+			_ = k8sClient.Delete(ctx, second)
+		}()
+
+		r := sourceWatchReconciler()
+		// The catalog feeds every service's runtime resolution, so its change
+		// re-runs all of them; D12 keeps unaffected services from rolling
+		// because their rendered hashes do not change. The cache lags the
+		// direct client, hence Eventually.
+		Eventually(func(g Gomega) {
+			counts := requestCounts(r.enqueueForSourceConfigMap(ctx, gpuCatalogConfigMap()))
+			g.Expect(counts).To(HaveKeyWithValue(testNamespace+"/"+first.Name, 1))
+			g.Expect(counts).To(HaveKeyWithValue(testNamespace+"/"+second.Name, 1))
+		}, "5s", "100ms").Should(Succeed())
+
+		// A ConfigMap outside cubestack-system is never a source, whatever its
+		// name.
+		foreign := gpuCatalogConfigMap()
+		foreign.Namespace = "another-namespace"
+		Expect(r.enqueueForSourceConfigMap(ctx, foreign)).To(BeEmpty())
+	})
+
+	It("enqueues a service when an entrypoint ConfigMap recorded in status.assets[].source changes", func() {
+		profile := gpuCatalogProfile("src-watch-slot-prof")
+		mv := validModelVersion("src-watch-slot-mv")
+		isvc := gpuCatalogService("src-watch-slot", profile.Name, mv.Name)
+		createGPUCatalog()
+		createEntrypointSource()
+		createGPUResolveFixture(mv, profile, isvc)
+
+		r := sourceWatchReconciler()
+		// The catalog slot's source exists only in the service's status: no
+		// profile names the entrypoint ConfigMap, so only the status index can
+		// find the service.
+		Eventually(func(g Gomega) {
+			var list aiv1alpha1.InferenceServiceList
+			g.Expect(r.List(ctx, &list, client.MatchingFields{assetSourceStatusIndexKey: runtimeEntrypointCM})).To(Succeed())
+			g.Expect(hasISVC(list.Items, isvc.Name)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
+
+		entrypoint := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: runtimeEntrypointCM, Namespace: systemNamespace}}
+		Expect(requestCounts(r.enqueueForSourceConfigMap(ctx, entrypoint))).To(HaveKeyWithValue(testNamespace+"/"+isvc.Name, 1))
+	})
+
+	It("merges the status and profile lookups without duplicate requests", func() {
+		name := "src-watch-dedupe"
+		irp := validRenderProfile(name)
+		Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+		mv := validModelVersion(name + "-mv")
+		Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-cm", Namespace: systemNamespace},
+			Immutable:  ptrTo(true),
+			Data:       map[string]string{testConfigMapDataKey: testConfigMapDataValue},
+		}
+		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+		isvc := validInferenceService(name, mv.Name)
+		isvc.Spec.ProfileRef = irp.Name
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		defer func() {
+			_ = k8sClient.Delete(ctx, isvc)
+			_ = k8sClient.Delete(ctx, mv)
+			_ = k8sClient.Delete(ctx, irp)
+			_ = k8sClient.Delete(ctx, cm)
+		}()
+
+		r := sourceWatchReconciler()
+		// The explicit source reaches the service through both the status index
+		// and its profile's asset reference; it must be requested once.
+		Eventually(func(g Gomega) {
+			var list aiv1alpha1.InferenceServiceList
+			g.Expect(r.List(ctx, &list, client.MatchingFields{assetSourceStatusIndexKey: cm.Name})).To(Succeed())
+			g.Expect(hasISVC(list.Items, isvc.Name)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
+
+		Expect(requestCounts(r.enqueueForSourceConfigMap(ctx, cm))).To(HaveKeyWithValue(testNamespace+"/"+isvc.Name, 1))
 	})
 })

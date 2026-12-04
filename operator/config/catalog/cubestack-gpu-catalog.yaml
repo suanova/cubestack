@@ -1,0 +1,61 @@
+# Example GPU catalog (design §4.4). The controller reads this ConfigMap as
+# cubestack-system/cubestack-gpu-catalog, key catalog.yaml; the platform
+# installer creates it and writes the platform's real catalog. This file is a
+# community example only — neither config/default nor the helm chart installs
+# it (see operator/config/catalog/kustomization.yaml).
+#
+# The entrypoint ConfigMaps named under builds[*].entrypoints are NOT shipped
+# here: they carry the engine launcher scripts and belong to the platform
+# installer (or the model bundle that owns the engine build). Install them in
+# cubestack-system — before, or with, the catalog — or services using the
+# catalog fail resolution with EntrypointNotFound / AssetNotFound.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gpu-catalog
+data:
+  catalog.yaml: |
+    builds:
+      sglang-0.5.14-maca-3.8.2.122:
+        engine: sglang
+        version: "0.5.14"              # build line, matches profile engine.version
+        image: harbor.isuanova.com/suanova/sglang:0.5.14-maca.ai3.8.2.122-torch2.10-py312-ubuntu22.04-amd64
+        kvInteropGroup: metax-maca-3.8   # optional; checked across PD roles
+        entrypoints:
+          entrypoint: sglang-0.5.14-tp-entrypoint
+          prefill: sglang-0.5.14-pd-prefill-entrypoint
+          decode: sglang-0.5.14-pd-decode-entrypoint
+          router: sglang-0.5.14-pd-router-entrypoint
+      sglang-0.5.12-h3-maca-3.8.2.7:
+        engine: sglang
+        version: "0.5.12-h3-patch"
+        image: harbor.isuanova.com/suanova/sglang:0.5.12-maca.ai3.8.2.7-torch2.10-py312-ubuntu22.04-amd64-h3-patch
+        entrypoints:
+          entrypoint: sglang-0.5.12-h3-tp-entrypoint
+      vllm-0.27.0-maca-3.8.2.302:
+        engine: vllm
+        version: "0.27.0"
+        image: harbor.isuanova.com/suanova/vllm-metax:0.27.0-maca.ai3.8.2.302-torch2.10-py312-ubuntu22.04-amd64
+        entrypoints:
+          entrypoint: vllm-0.27.0-tp-entrypoint
+          prefill: vllm-0.27.0-pd-prefill-entrypoint
+          decode: vllm-0.27.0-pd-decode-entrypoint
+          router: vllm-0.27.0-pd-router-entrypoint
+    gpuTypes:
+    - pattern: "MXC5*"          # glob, matched against the product label value
+      vendor: metax
+      engines:
+        sglang:
+          default: "0.5.14"          # used when engine.version is omitted
+          versions:
+            "0.5.14": sglang-0.5.14-maca-3.8.2.122
+            "0.5.12-h3-patch": sglang-0.5.12-h3-maca-3.8.2.7
+        vllm:
+          versions:
+            "0.27.0": vllm-0.27.0-maca-3.8.2.302
+    - pattern: "MXC550-PL"      # exact entries win over globs
+      vendor: metax
+      engines:
+        sglang:
+          versions:
+            "0.5.14": sglang-0.5.14-maca-3.8.2.122

@@ -162,6 +162,15 @@ type InferenceServiceSpec struct {
 	// Route defines the public gateway route of the service.
 	// +optional
 	Route *RouteSpec `json:"route,omitempty"`
+
+	// GpuTypes maps a role name to the GPU product type that role runs on. Keys
+	// must equal the set of roles in the resolved profile that request GPUs
+	// (podTemplate.resources.gpuPerPod is set); missing or extra keys fail
+	// resolution. Values are concrete product types (e.g. MXC550), never
+	// patterns, and must resolve through the platform GPU catalog.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=16
+	GpuTypes map[string]string `json:"gpuTypes,omitempty"`
 }
 
 // UserEnvVar is a user-supplied environment variable applied to the listed
@@ -222,6 +231,22 @@ type ModelCredentialsStatus struct {
 	ResourceVersion string `json:"resourceVersion"`
 }
 
+// RuntimeStatus echoes the engine runtime resolved through the GPU catalog.
+// Build and Image are only set when every GPU role resolves to the same build;
+// with heterogeneous roles roles[].image is authoritative.
+type RuntimeStatus struct {
+	// Engine is the profile's engine name.
+	Engine string `json:"engine"`
+
+	// Build is the catalog build ID, e.g. sglang-0.5.14-maca-3.8.2.122.
+	// +optional
+	Build string `json:"build,omitempty"`
+
+	// Image is the engine image of the resolved build.
+	// +optional
+	Image string `json:"image,omitempty"`
+}
+
 // RoleStatus reports the resolved topology of one role, for billing and quota.
 type RoleStatus struct {
 	// Name is the role name.
@@ -251,6 +276,14 @@ type RoleStatus struct {
 
 	// Ready summarizes whether the role is ready.
 	Ready bool `json:"ready"`
+
+	// GPUType is the resolved GPU product type of the role; empty for CPU-only roles.
+	// +optional
+	GPUType string `json:"gpuType,omitempty"`
+
+	// Image is the role's effective container image.
+	// +optional
+	Image string `json:"image,omitempty"`
 }
 
 // EndpointStatus reports the service endpoints.
@@ -344,6 +377,10 @@ type InferenceServiceStatus struct {
 	// Model echoes the resolved ModelVersion.
 	// +optional
 	Model *ModelStatus `json:"model,omitempty"`
+
+	// Runtime echoes the engine runtime resolved through the GPU catalog.
+	// +optional
+	Runtime *RuntimeStatus `json:"runtime,omitempty"`
 
 	// conditions represent the current state of the InferenceService resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.

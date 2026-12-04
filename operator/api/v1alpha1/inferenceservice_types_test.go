@@ -33,7 +33,7 @@ const (
 	testDecodeRole   = "decode"
 	testNamespace    = "default"
 	testModelRef     = "deepseek-v4-flash-w8a8-v1"
-	testProfileRef   = "metax-sglang-dsv4-pd"
+	testProfileRef   = "sglang-dsv4-pd"
 )
 
 func validInferenceService(name string) *InferenceService {
@@ -189,7 +189,7 @@ var _ = Describe("InferenceService", func() {
 			}
 			isvc.Status.Assets = []AssetStatus{{
 				Name:   "runtime-config",
-				Source: "metax-dsv4-runtime-v0.5.12-rc1",
+				Source: testRuntimeConfigMapName,
 				Hash:   "sha256:9f2c",
 			}}
 			Expect(k8sClient.Status().Update(ctx, isvc)).To(Succeed())

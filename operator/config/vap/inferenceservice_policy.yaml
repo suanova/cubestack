@@ -2,9 +2,13 @@
 # - route.modelName is required when route.aigatewayRouter is set (CREATE and UPDATE)
 # - spec.env must not use platform-reserved prefixes or code-loading variables
 # - spec.env must not repeat a variable name for the same role
+# - spec.gpuTypes must map role names to non-empty concrete product types
+#   (no wildcards)
 #
 # Reference existence (modelRef/profileRef), override values and modelName
 # uniqueness are validated by the controller at L2 (Resolved/Rendered/RouteReady).
+# The gpuTypes roles are checked against the resolved profile at L2 as well: the
+# VAP cannot resolve profileRef.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -29,6 +33,11 @@ spec:
   # Every role may name a variable once; disjoint role sets may repeat a name.
   - expression: "!has(object.spec.env) || object.spec.env.all(e, e.roles.all(r, object.spec.env.exists_one(f, f.name == e.name && f.roles.exists(rr, rr == r))))"
     message: "spec.env must not repeat a variable name for the same role"
+    reason: Invalid
+  # Keys and values must contain a non-whitespace character: size() alone would
+  # admit a value like "   " that can never match a catalog entry.
+  - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.matches('.*[^[:space:]].*') && object.spec.gpuTypes[k].matches('.*[^[:space:]].*') && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
+    message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

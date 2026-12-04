@@ -27,7 +27,7 @@ const (
 )
 
 // Vendor product labels, written by the vendor device plugin to every GPU
-// node and used as the fact source of the accelerator.models scheduling
+// node and used as the fact source of the per-role GPU type scheduling
 // constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
 // nvidia nvidia.com/gpu.product=H200.
 const (
@@ -36,14 +36,22 @@ const (
 )
 
 // Result is the outcome of a full render: resolved overrides, per-role
-// workload structure and rendered pod templates, and rendered asset data.
-// Errors is empty when the render succeeds; any error means the Rendered
-// condition is False with the first error's reason.
+// workload structure and rendered pod templates, rendered asset data, and the
+// resolved source ConfigMap of every asset. Errors is empty when the render
+// succeeds; any error means the Rendered condition is False with the first
+// error's reason.
 type Result struct {
 	Overrides map[string]string
 	Roles     []RenderedRole
 	Assets    map[string]map[string]string
 	Errors    []Error
+
+	// AssetSources is the source ConfigMap name of every asset, keyed by asset
+	// name. It is the controller-resolved source (an explicit configMapRef or a
+	// catalog entrypoint slot) and is hashed into the pod template so a catalog
+	// repoint to a different source rolls the workload even when the rendered
+	// content is identical.
+	AssetSources map[string]string
 
 	// PodAntiAffinityPolicy is the rendered placement policy of the profile's
 	// podAntiAffinity (design §3.2): "required", "preferred" or "none". It is
@@ -66,12 +74,6 @@ type RenderedRole struct {
 	// volume only into these roles (design §4.5).
 	UsesCredentials bool
 
-	// ModelNodeAffinity constrains scheduling when the profile declares more
-	// than one accelerator model (design §3.2): the controller renders a
-	// required nodeAffinity In term on the vendor product label. Nil when a
-	// single model is declared — that case is injected as a nodeSelector.
-	ModelNodeAffinity *ModelNodeAffinity
-
 	// NodeAffinityRequirements are the multi-value node selections resolved
 	// from the service-level and role-level nodeSelector templates: the
 	// controller renders each as a required nodeAffinity In term. A selection
@@ -93,24 +95,18 @@ type NodeAffinityRequirement struct {
 	Values []string
 }
 
-// ModelNodeAffinity is the multi-model scheduling constraint resolved from
-// the profile accelerator (design §3.2): the platform node label that records
-// the GPU model and the models the node must offer.
-type ModelNodeAffinity struct {
-	// Label is the vendor product label of the accelerator vendor.
-	Label string
-	// Models are the declared accelerator models, all required via In.
-	Models []string
-}
-
 // Render renders the full profile for one InferenceService: validates and
 // resolves the overrides, resolves the workload structure (replicas, group
 // size), renders the pod template templated fields, and renders the asset
-// data in the service-level context.
-func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string) Result {
+// data in the service-level context. runtimes is the controller's resolved
+// per-role runtime (vendor, GPU type and effective image); assetSources is the
+// resolved source ConfigMap of every asset, echoed into Result for the
+// controller's hashing.
+func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
 	res := Result{
-		Overrides: map[string]string{},
-		Assets:    make(map[string]map[string]string),
+		Overrides:    map[string]string{},
+		Assets:       make(map[string]map[string]string),
+		AssetSources: assetSources,
 	}
 
 	overrides, errs := ResolveOverrides(profile.Spec.Overrides, isvc.Spec.Overrides)
@@ -158,6 +154,12 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 	for i := range profile.Spec.Roles {
 		role := profile.Spec.Roles[i]
 		rr := RenderedRole{Name: role.Name, PodTemplate: role.PodTemplate}
+		// The runtime's effective image is the controller's decision: when it
+		// resolved one it wins over the profile's declared image.
+		rt := runtimes[role.Name]
+		if rt.Image != "" {
+			rr.PodTemplate.Image = rt.Image
+		}
 		rr.Replicas, res.Errors = resolveReplicas(ctx, role.Name, role.Workload.Replicas, res.Errors)
 
 		roleV := &roleVars{name: role.Name}
@@ -203,17 +205,16 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		var roleSelector nodeSelection
 		roleSelector, res.Errors = resolveNodeSelector(ctx, role.Name, role.NodeSelector, res.Errors)
 		selector := mergeNodeSelections(serviceSelector, roleSelector)
-		accel := role.EffectiveAccelerator(profile.Spec.Accelerator)
-		res.Errors = injectModelSelector(&rr, accel, selector, res.Errors)
+		res.Errors = injectModelSelector(&rr, rt.Vendor, rt.GPUType, selector, res.Errors)
 		// A multi-value selection replaces any podTemplate entry for the same
 		// key: keeping it would AND an equality with the In term, which no node
-		// can satisfy. The accelerator pin is the exception — it is what keeps a
-		// single-model role on its model when the selection spans several.
+		// can satisfy. The gpuType pin is the exception — it is what keeps the
+		// role on its GPU type when the selection spans several.
 		modelPinLabel := ""
 		if rr.PodTemplate.Resources != nil &&
 			rr.PodTemplate.Resources.GPUPerPod != nil &&
-			len(accel.Models) == 1 {
-			modelPinLabel = productLabel(accel.Vendor)
+			rt.GPUType != "" {
+			modelPinLabel = productLabel(rt.Vendor)
 		}
 		for label, values := range selector {
 			if len(values) > 1 && label != modelPinLabel {
@@ -363,7 +364,7 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 }
 
 // productLabel is the node label the accelerator vendor's device plugin writes
-// the GPU model to (design §3.2); the model constraint is injected through it.
+// the GPU model to (design §3.2); the resolved GPU type is injected through it.
 func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 	if vendor == aiv1alpha1.AcceleratorVendorNvidia {
 		return nvidiaProductLabel
@@ -371,18 +372,18 @@ func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 	return metaxProductLabel
 }
 
-// injectModelSelector constrains the role's scheduling to its effective
-// accelerator models (design §3.2: the role's own accelerator when declared,
-// the profile-level value otherwise): one model merges into the pod template
-// nodeSelector, several models produce a required nodeAffinity In term on the
-// vendor product label (recorded in the rendered role for the controller).
-// A node selector pinning the vendor label to a value outside the declared
-// models is a ModelSchedulingConflict: the merge would render a pod that can
-// never be scheduled, and the immutable profile must fail at the Rendered stage.
-// The pin may be the role's own podTemplate.nodeSelector, the service-level or
-// role-level nodeSelector template (single value or a multi-value selection).
-func injectModelSelector(rr *RenderedRole, accel aiv1alpha1.Accelerator, sel nodeSelection, errs []Error) []Error {
-	if len(accel.Models) == 0 {
+// injectModelSelector pins the role's scheduling to its resolved GPU type
+// (design §3.2/§5.2: the gpuType is the single product value the catalog
+// resolved): it merges a nodeSelector entry on the vendor product label into
+// the pod template. A node selector pinning the vendor label to another value
+// is a ModelSchedulingConflict: the merge would render a pod that can never be
+// scheduled, and the immutable profile must fail at the Rendered stage. The
+// pin may be the role's own podTemplate.nodeSelector, the service-level or
+// role-level nodeSelector template (single value or a multi-value selection,
+// whose In term is AND-combined with the pin). A CPU-only role (no gpuPerPod or
+// no resolved GPU type) is left unconstrained.
+func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, gpuType string, sel nodeSelection, errs []Error) []Error {
+	if gpuType == "" {
 		return errs
 	}
 	// Only roles that request GPUs are constrained to GPU-model nodes. A
@@ -392,50 +393,42 @@ func injectModelSelector(rr *RenderedRole, accel aiv1alpha1.Accelerator, sel nod
 	if rr.PodTemplate.Resources == nil || rr.PodTemplate.Resources.GPUPerPod == nil {
 		return errs
 	}
-	label := productLabel(accel.Vendor)
+	label := productLabel(vendor)
 
-	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok {
-		if !slices.Contains(accel.Models, pinned) {
-			return append(errs, Error{
-				Reason: ReasonModelSchedulingConflict,
-				Msg: fmt.Sprintf("role %q node selector pins %q to %q, which contradicts the declared accelerator models %v",
-					rr.Name, label, pinned, accel.Models),
-			})
-		}
-		// An identical pin is consistent: the merge below is a no-op for the
-		// single-model case, the nodeAffinity term stays satisfiable otherwise.
+	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok && pinned != gpuType {
+		return append(errs, Error{
+			Reason: ReasonModelSchedulingConflict,
+			Msg: fmt.Sprintf("role %q node selector pins %q to %q, which contradicts the resolved GPU type %q",
+				rr.Name, label, pinned, gpuType),
+		})
 	}
 
 	// A selection on the product label is either a map pin (one value, checked
 	// above after materialization) or a nodeAffinity In term (several values).
-	// The term is AND-combined with the accelerator constraint, so it must
-	// intersect the declared models or the pod could never be scheduled.
+	// The term is AND-combined with the GPU type pin, so it must contain the
+	// gpuType or the pod could never be scheduled.
 	if selected, ok := sel[label]; ok {
 		if len(selected) == 1 {
-			if !slices.Contains(accel.Models, selected[0]) {
+			if selected[0] != gpuType {
 				return append(errs, Error{
 					Reason: ReasonModelSchedulingConflict,
-					Msg: fmt.Sprintf("role %q node selector pins %q to %q, which contradicts the declared accelerator models %v",
-						rr.Name, label, selected[0], accel.Models),
+					Msg: fmt.Sprintf("role %q node selector pins %q to %q, which contradicts the resolved GPU type %q",
+						rr.Name, label, selected[0], gpuType),
 				})
 			}
-		} else if !slices.ContainsFunc(selected, func(v string) bool { return slices.Contains(accel.Models, v) }) {
+		} else if !slices.Contains(selected, gpuType) {
 			return append(errs, Error{
 				Reason: ReasonModelSchedulingConflict,
-				Msg: fmt.Sprintf("role %q node selector restricts %q to %v, none of which is one of the declared accelerator models %v",
-					rr.Name, label, selected, accel.Models),
+				Msg: fmt.Sprintf("role %q node selector restricts %q to %v, none of which is the resolved GPU type %q",
+					rr.Name, label, selected, gpuType),
 			})
 		}
 	}
 
-	if len(accel.Models) == 1 {
-		if rr.PodTemplate.NodeSelector == nil {
-			rr.PodTemplate.NodeSelector = map[string]string{}
-		}
-		rr.PodTemplate.NodeSelector[label] = accel.Models[0]
-		return errs
+	if rr.PodTemplate.NodeSelector == nil {
+		rr.PodTemplate.NodeSelector = map[string]string{}
 	}
-	rr.ModelNodeAffinity = &ModelNodeAffinity{Label: label, Models: accel.Models}
+	rr.PodTemplate.NodeSelector[label] = gpuType
 	return errs
 }
 
@@ -719,9 +712,8 @@ type nodeSelection map[string][]string
 // that cannot be a node selector fails the render with InvalidOverride, so a
 // typo surfaces on the Rendered condition instead of leaving every replica
 // Pending on a node that can never match. That the key exists on some node is
-// not checked here or anywhere else — the profile's accelerator.models
-// constraint is matched by the scheduler too, not by the operator, which reads
-// no Node.
+// not checked here or anywhere else — the per-role GPU type constraint is
+// matched by the scheduler too, not by the operator, which reads no Node.
 func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Error) (nodeSelection, []Error) {
 	if field == "" {
 		return nil, errs

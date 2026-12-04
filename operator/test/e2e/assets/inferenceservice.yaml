@@ -5,6 +5,6 @@ metadata:
   namespace: demo
 spec:
   modelRef: e2e-model-v1
-  profileRef: nvidia-echo-e2e
+  profileRef: echo-e2e
   overrides:
     verbosity: 9

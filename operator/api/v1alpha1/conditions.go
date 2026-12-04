@@ -30,8 +30,10 @@ const (
 	// HostPath — always True. (ModelVersion)
 	ConditionStorageResolved ConditionType = "StorageResolved"
 
-	// ConditionAssetsResolved indicates that all assets[].configMapRef.name
-	// exist in cubestack-system. (InferenceRuntimeProfile)
+	// ConditionAssetsResolved indicates that every explicitly sourced asset
+	// (assets[].configMapRef.name) exists in cubestack-system. An asset without
+	// a configMapRef is a catalog slot, resolved per service through the GPU
+	// catalog. (InferenceRuntimeProfile)
 	ConditionAssetsResolved ConditionType = "AssetsResolved"
 
 	// ConditionInUse indicates that the object is referenced by at least one

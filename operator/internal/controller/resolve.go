@@ -29,26 +29,56 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+	"github.com/suanova/cubestack/internal/renderer"
 )
 
 // resolveResult carries the referenced objects and the outcome of the Resolved
 // checks. failures is non-empty when the service does not resolve; reason is
 // the first failing check's reason (see design §3.3).
 type resolveResult struct {
-	profile  *aiv1alpha1.InferenceRuntimeProfile
-	model    *aiv1alpha1.ModelVersion
-	assets   map[string]map[string]string // asset name → source ConfigMap data
-	failures []string
-	reason   string
+	profile      *aiv1alpha1.InferenceRuntimeProfile
+	model        *aiv1alpha1.ModelVersion
+	assets       map[string]map[string]string // asset name → source ConfigMap data
+	assetSources map[string]string            // asset name → source ConfigMap name
+	runtimes     map[string]renderer.RoleRuntime
+	buildID      string           // set only when every GPU role agrees on one build
+	build        *gpuCatalogBuild // set only when every GPU role agrees on one build
+	// slotSourceMissing records that an asset source resolved from a catalog
+	// slot (no explicit configMapRef) points at a ConfigMap that does not
+	// exist. Unlike an explicit source, no profile index maps that ConfigMap to
+	// the service, and the unresolved status clears status.assets (the
+	// source-status index), so only a poll can notice its recreation.
+	slotSourceMissing bool
+	failures          []string
+	reason            string
 }
 
 // resolved reports whether all reference checks passed.
 func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 
 // resolve runs the Resolved checks in order: profile exists, model exists and
-// is compatible, all asset sources exist in cubestack-system, and Static model
-// storage is resolved. All checks run so the message aggregates every failure;
+// is compatible, the model storage is compatible with the profile's consumption
+// mode, the runtime resolves through the GPU catalog, every resolved asset
+// source exists in cubestack-system, and Static/S3 model storage is resolved.
+// All checks that can run do so and the message aggregates every failure;
 // reason is the first one (design §3.3).
+//
+// The effective reason priority for combined failures follows that execution
+// order: ProfileNotFound → ModelNotFound → ModelIncompatible →
+// ModelStorageIncompatible → resolveRuntimes' own stage order → AssetNotFound
+// → ModelStorageUnresolved. The resolver's stages, short-circuiting between
+// them (runtime_resolve.go), record:
+//
+//	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid (catalog missing or
+//	unparsable) → GPUTypeNotFound → build resolution, in the order the GPU
+//	roles are visited (PDVersionUnverified, then resolveBuild's return order:
+//	EngineUnavailable, EngineVersionRequired, EngineVersionUnavailable,
+//	CatalogInvalid) → asset sources (EntrypointNotFound,
+//	GPUInteropUnsupported) → images (EntrypointBuildMismatch, ImageAmbiguous)
+//	→ PD validation (PDVersionMismatch, GPUInteropUnsupported).
+//
+// Its first recorded failure is therefore the reason reported when several of
+// its checks would fail.
 func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alpha1.InferenceService) (*resolveResult, error) {
 	rr := &resolveResult{assets: map[string]map[string]string{}}
 
@@ -110,11 +140,37 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	if rr.profile != nil {
+		// Runtime resolution precedes the asset reads: the asset source of a
+		// catalog slot comes from the resolved build, and the resolver's
+		// failures take precedence over AssetNotFound (see the priority list
+		// in the function comment). A missing model does not block runtime
+		// resolution.
+		if err := r.resolveRuntime(ctx, isvc, rr); err != nil {
+			return nil, err
+		}
+	}
+
+	if rr.profile != nil {
 		for _, asset := range rr.profile.Spec.Assets {
+			source := rr.assetSources[asset.Name]
+			if source == "" {
+				// An unresolved catalog slot: the runtime resolution already
+				// recorded why no source was available.
+				continue
+			}
 			cm := &corev1.ConfigMap{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: asset.ConfigMapRef.Name}, cm); err != nil {
+			if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: source}, cm); err != nil {
 				if apierrors.IsNotFound(err) {
-					rr.failures = append(rr.failures, fmt.Sprintf("Asset source ConfigMap %q not found in %s", asset.ConfigMapRef.Name, systemNamespace))
+					origin := fmt.Sprintf("catalog entrypoint of asset %q", asset.Name)
+					if asset.ConfigMapRef != nil {
+						origin = fmt.Sprintf("configMapRef of asset %q", asset.Name)
+					} else {
+						// A catalog slot source: no index maps its recreation to
+						// the service, so Reconcile must poll for it.
+						rr.slotSourceMissing = true
+					}
+					rr.failures = append(rr.failures, fmt.Sprintf(
+						"Asset source ConfigMap %q (%s) not found in %s", source, origin, systemNamespace))
 					if rr.reason == "" {
 						rr.reason = "AssetNotFound"
 					}
@@ -131,8 +187,8 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	// (the storage unit resolved by the storage-side integration or patched
 	// manually; design §3.3 Resolved). This check runs last so the reason
 	// priority follows the documented order: ProfileNotFound → ModelNotFound
-	// → ModelIncompatible → ModelStorageIncompatible → AssetNotFound →
-	// ModelStorageUnresolved.
+	// → ModelIncompatible → ModelStorageIncompatible → the GPU runtime
+	// reasons → AssetNotFound → ModelStorageUnresolved.
 	if rr.model != nil && (rr.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyStatic ||
 		rr.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3) {
 		if !meta.IsStatusConditionTrue(rr.model.Status.Conditions, aiv1alpha1.ConditionStorageResolved) {
@@ -146,6 +202,55 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	return rr, nil
+}
+
+// resolveRuntime merges the per-role runtime resolution into rr. The GPU
+// catalog is read only when the profile has a GPU role: an all-CPU profile with
+// explicit images and sources resolves without one (design §4.2), so a
+// transient catalog read failure must not delay it. For profiles that need the
+// catalog, a transient read failure is returned so Reconcile retries with
+// backoff; a missing or structurally invalid catalog is recorded by the
+// resolver as a Resolved failure (CatalogInvalid).
+func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *aiv1alpha1.InferenceService, rr *resolveResult) error {
+	var catalog *gpuCatalog
+	var catalogErr error
+	if profileRequestsGPU(rr.profile) {
+		catalog, catalogErr = r.loadGPUCatalog(ctx)
+		if catalogErr != nil && !isCatalogParseError(catalogErr) {
+			return catalogErr
+		}
+	}
+	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
+	rr.assetSources = resolved.assetSources
+	rr.runtimes = resolved.runtimes
+	rr.buildID = resolved.buildID
+	rr.build = resolved.build
+	rr.failures = append(rr.failures, resolved.failures...)
+	if rr.reason == "" {
+		rr.reason = resolved.reason
+	}
+	return nil
+}
+
+// loadGPUCatalog reads and parses the platform GPU catalog ConfigMap
+// cubestack-system/cubestack-gpu-catalog. A missing ConfigMap is (nil, nil):
+// only profiles with GPU roles require the catalog, so its absence is not an
+// error here. A ConfigMap that exists but cannot be parsed is (nil,
+// *catalogParseError), which resolveRuntimes reports as CatalogInvalid; any
+// other error is a transient read failure the caller returns for a retry.
+func (r *InferenceServiceReconciler) loadGPUCatalog(ctx context.Context) (*gpuCatalog, error) {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: gpuCatalogName}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	catalog, err := parseGPUCatalog(cm.Data)
+	if err != nil {
+		return nil, &catalogParseError{err: err}
+	}
+	return catalog, nil
 }
 
 // setResolvedCondition sets the Resolved condition from the resolve outcome.

@@ -1,0 +1,14 @@
+# Example platform runtime catalog (design §4.4): GPU type patterns, engine
+# builds and their entrypoint slots. This is a standalone example, not part of
+# config/default or the helm chart: the platform installer owns
+# cubestack-system/cubestack-gpu-catalog and writes the cluster's real catalog.
+# Apply the example with:
+#
+#   kubectl apply -k operator/config/catalog
+#
+# The controller only reads the ConfigMap; without one, profiles that request
+# GPUs fail resolution with CatalogInvalid.
+namespace: cubestack-system
+namePrefix: cubestack-
+resources:
+- cubestack-gpu-catalog.yaml

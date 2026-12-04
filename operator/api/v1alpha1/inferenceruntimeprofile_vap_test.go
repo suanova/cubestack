@@ -35,8 +35,8 @@ import (
 var irpVAPPath = filepath.Join("..", "..", "config", "vap", "inferenceruntimeprofile_policy.yaml")
 
 // irpVAPProbeName is an InferenceRuntimeProfile whose name intentionally does
-// not carry the <vendor>-<engine>- prefix, used to detect whether the IRP VAP
-// is currently enforcing.
+// not carry the <engine>- prefix, used to detect whether the IRP VAP is
+// currently enforcing.
 const irpVAPProbeName = "vap-probe-irp"
 
 const (
@@ -47,7 +47,7 @@ const (
 
 // probeIRPVAPRejects reports whether the InferenceRuntimeProfile VAP is
 // currently enforcing: it creates an IRP with a name that violates the
-// <vendor>-<engine>- prefix rule, which the VAP must reject. Returns false
+// <engine>- prefix rule, which the VAP must reject. Returns false
 // (and cleans up) while the VAP is not yet active or already removed, since
 // VAP enforcement is registered asynchronously by the apiserver.
 func probeIRPVAPRejects() bool {
@@ -96,32 +96,56 @@ func cleanupIRPVAP() {
 }
 
 // validIRPWithMatchingName returns a valid InferenceRuntimeProfile whose name
-// carries the <vendor>-<engine>- prefix required by the VAP.
+// carries the <engine>- prefix required by the VAP.
 func validIRPWithMatchingName() *InferenceRuntimeProfile {
-	return validInferenceRuntimeProfile("metax-sglang-dsv4-pd")
+	return validInferenceRuntimeProfile("sglang-dsv4-pd")
 }
 
 var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 	Context("name binding", func() {
-		It("rejects an InferenceRuntimeProfile whose name does not start with <vendor>-<engine>-", func() {
-			setupIRPVAP()
-			defer cleanupIRPVAP()
+		DescribeTable("the name must start with <engine>-",
+			func(name string, accepted bool) {
+				setupIRPVAP()
+				defer cleanupIRPVAP()
 
-			irp := validInferenceRuntimeProfile("mismatched-name")
-			err := k8sClient.Create(ctx, irp)
-			Expect(err).To(HaveOccurred())
-			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("metadata.name must start with"))
-		})
+				irp := validInferenceRuntimeProfile(name)
+				if accepted {
+					Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+					return
+				}
+				err := k8sClient.Create(ctx, irp)
+				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("metadata.name must start with <engine>-"))
+			},
+			Entry("name carries the engine prefix", "sglang-dsv4", true),
+			Entry("name lacks the engine prefix", "metax-sglang-dsv4", false),
+			Entry("name is unrelated to the engine", "mismatched-name", false),
+		)
+	})
 
-		It("accepts an InferenceRuntimeProfile whose name starts with <vendor>-<engine>-", func() {
-			setupIRPVAP()
-			defer cleanupIRPVAP()
+	Context("engine version", func() {
+		DescribeTable("version must be a build line without vendor tokens",
+			func(version string, accepted bool) {
+				setupIRPVAP()
+				defer cleanupIRPVAP()
 
-			irp := validIRPWithMatchingName()
-			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
-			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
-		})
+				irp := validInferenceRuntimeProfile("sglang-build-line")
+				irp.Spec.Engine.Version = version
+				if accepted {
+					Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+					return
+				}
+				err := k8sClient.Create(ctx, irp)
+				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("engine.version must be a build line"))
+			},
+			Entry("version is a build line", "0.5.12-h3-patch", true),
+			Entry("version carries a vendor token", "0.5.13-maca.ai3.8.1.3", false),
+		)
 	})
 
 	Context("spec immutability", func() {
@@ -133,7 +157,7 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
-			irp.Spec.Engine.Version = "vendor-0.6.0"
+			irp.Spec.Engine.Version = "0.6.0"
 			err := k8sClient.Update(ctx, irp)
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
@@ -166,7 +190,7 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			irp.Annotations = map[string]string{testAnnotationKey: testMaintenanceAnnotation}
 			Expect(k8sClient.Update(ctx, irp)).To(Succeed())
 
-			irp.Spec.Engine.Version = "vendor-0.6.0"
+			irp.Spec.Engine.Version = "0.6.0"
 			err := k8sClient.Update(ctx, irp)
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
@@ -191,7 +215,7 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			irp := validIRPWithMatchingName()
 			irp.Spec.Assets = append(irp.Spec.Assets, Asset{
 				Name:         "bootstrap",
-				ConfigMapRef: AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
+				ConfigMapRef: &AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
 				EnvFrom:      ptrTo(true),
 			})
 			err := k8sClient.Create(ctx, irp)
@@ -210,6 +234,18 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("versioned name"))
+		})
+		It("accepts an asset without configMapRef as a catalog slot", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Assets = append(irp.Spec.Assets, Asset{
+				Name:  "entrypoint",
+				Mount: &AssetMount{Path: "/opt/entrypoint", Mode: 0755},
+			})
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
 	})
 
@@ -319,31 +355,6 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("dependsOn must reference an existing role"))
-		})
-
-		It("rejects a role declaring accelerator without gpuPerPod", func() {
-			setupIRPVAP()
-			defer cleanupIRPVAP()
-
-			irp := validIRPWithMatchingName()
-			// roles[0] is the CPU-only router: an accelerator cannot steer it.
-			irp.Spec.Roles[0].Accelerator = &Accelerator{Vendor: AcceleratorVendorNvidia, Models: []string{testModelH200}}
-			err := k8sClient.Create(ctx, irp)
-			Expect(err).To(HaveOccurred())
-			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("must declare podTemplate.resources.gpuPerPod"))
-		})
-
-		It("accepts a role-level accelerator overriding the profile vendor", func() {
-			setupIRPVAP()
-			defer cleanupIRPVAP()
-
-			irp := validIRPWithMatchingName()
-			// roles[1] (prefill) declares gpuPerPod; a cross-vendor override is
-			// legal even though the name prefix binds the profile-level metax.
-			irp.Spec.Roles[1].Accelerator = &Accelerator{Vendor: AcceleratorVendorNvidia, Models: []string{testModelH200}}
-			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
-			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
 	})
 

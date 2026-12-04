@@ -8,11 +8,14 @@ metadata:
   namespace: project-a
 spec:
   modelRef: deepseek-v4-flash-w8a8-v1
-  profileRef: metax-sglang-dsv4-pd
+  profileRef: sglang-dsv4-pd
+  # Each GPU role's card type; values must match the platform GPU catalog.
+  gpuTypes:
+    prefill: MXC550
+    decode: MXC550
   overrides:
     prefillReplicas: 1
     decodeReplicas: 2
-    maxModelLen: 131072
   route:
     aigatewayRouter: cubestack-ai-gateway  # or cubestack-ai-gateway-private
     modelName: dsv4-flash      # catalog model name: clients send it as the request body's `model`

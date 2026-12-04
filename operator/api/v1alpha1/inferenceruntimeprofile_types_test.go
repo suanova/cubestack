@@ -38,10 +38,13 @@ const (
 	testModelArchitecture = "deepseek_v4"
 	testQuantization      = "w8a8"
 	testModelMXC500       = "MXC500"
-	testModelH200         = "H200"
 	testEndpointPortName  = "http"
 	testRefNamespace      = "project-a"
 	testRefServiceName    = "dsv4-flash-pd"
+
+	// testRuntimeConfigMapName is the source ConfigMap of the runtime-config
+	// asset in the shared valid profile.
+	testRuntimeConfigMapName = "metax-dsv4-runtime-v0.5.12-rc1"
 
 	testVolumeShmName  = "shm"
 	testMemoryMedium   = "Memory"
@@ -58,13 +61,9 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 	return &InferenceRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: InferenceRuntimeProfileSpec{
-			Accelerator: Accelerator{
-				Vendor: AcceleratorVendorMetax,
-				Models: []string{testModelMXC500},
-			},
 			Engine: Engine{
 				Name:    "sglang",
-				Version: "vendor-0.5.12-rc1",
+				Version: "0.5.12",
 			},
 			ModelRequirements: ModelRequirements{
 				Architectures: []string{testModelArchitecture},
@@ -74,12 +73,12 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 			Assets: []Asset{
 				{
 					Name:         "bootstrap",
-					ConfigMapRef: AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
+					ConfigMapRef: &AssetConfigMapRef{Name: "metax-c500-bootstrap-v0.5.12-rc1"},
 					Mount:        &AssetMount{Path: "/opt/cubestack-bootstrap", Mode: 0755},
 				},
 				{
 					Name:         "runtime-config",
-					ConfigMapRef: AssetConfigMapRef{Name: "metax-dsv4-runtime-v0.5.12-rc1"},
+					ConfigMapRef: &AssetConfigMapRef{Name: testRuntimeConfigMapName},
 					EnvFrom:      ptrTo(true),
 				},
 			},
@@ -208,6 +207,26 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 			irp.Spec.ReadinessPolicy = nil
 
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+
+		It("accepts a profile with omitted engine version, pod image and asset source", func() {
+			irp := validInferenceRuntimeProfile("irp-optional-fields")
+			irp.Spec.Engine.Version = ""
+			for i := range irp.Spec.Roles {
+				irp.Spec.Roles[i].PodTemplate.Image = ""
+			}
+			irp.Spec.Assets[0].ConfigMapRef = nil
+
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+
+			got := &InferenceRuntimeProfile{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: irp.Name}, got)).To(Succeed())
+			Expect(got.Spec.Engine.Version).To(BeEmpty())
+			Expect(got.Spec.Roles[0].PodTemplate.Image).To(BeEmpty())
+			Expect(got.Spec.Assets[0].ConfigMapRef).To(BeNil())
+			Expect(got.Spec.Assets[1].ConfigMapRef).To(Equal(&AssetConfigMapRef{Name: testRuntimeConfigMapName}))
+
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
 
@@ -351,26 +370,10 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 					Expect(err.Error()).To(ContainSubstring(wantMessage))
 				}
 			},
-			Entry("missing accelerator.vendor",
-				"irp-invalid-missing-vendor",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Vendor = "" },
-				"spec.accelerator.vendor"),
-			Entry("unsupported accelerator.vendor",
-				"irp-invalid-vendor",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Vendor = "amd" },
-				"Unsupported value"),
-			Entry("empty accelerator.models",
-				"irp-invalid-empty-models",
-				func(s *InferenceRuntimeProfileSpec) { s.Accelerator.Models = []string{} },
-				"spec.accelerator.models"),
 			Entry("missing engine.name",
 				"irp-invalid-missing-engine-name",
 				func(s *InferenceRuntimeProfileSpec) { s.Engine.Name = "" },
 				"spec.engine.name"),
-			Entry("missing engine.version",
-				"irp-invalid-missing-engine-version",
-				func(s *InferenceRuntimeProfileSpec) { s.Engine.Version = "" },
-				"spec.engine.version"),
 			Entry("empty modelRequirements.architectures",
 				"irp-invalid-empty-architectures",
 				func(s *InferenceRuntimeProfileSpec) { s.ModelRequirements.Architectures = []string{} },
@@ -403,10 +406,6 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 				"irp-invalid-missing-role-name",
 				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].Name = "" },
 				"spec.roles[0].name"),
-			Entry("missing podTemplate.image",
-				"irp-invalid-missing-image",
-				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].PodTemplate.Image = "" },
-				"spec.roles[0].podTemplate.image"),
 			Entry("missing endpoint.role",
 				"irp-invalid-missing-endpoint-role",
 				func(s *InferenceRuntimeProfileSpec) { s.Endpoint.Role = "" },
@@ -599,18 +598,5 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 				func(s *InferenceRuntimeProfileSpec) { s.Roles[0].Service.Ports[0].Port = 70000 },
 				"spec.roles[0].service.ports[0].port"),
 		)
-	})
-})
-
-var _ = Describe("Role.EffectiveAccelerator", func() {
-	It("returns the role's own accelerator when declared", func() {
-		role := &Role{Accelerator: &Accelerator{Vendor: AcceleratorVendorNvidia, Models: []string{testModelH200}}}
-		profileAccel := Accelerator{Vendor: AcceleratorVendorMetax, Models: []string{testModelMXC500}}
-		Expect(role.EffectiveAccelerator(profileAccel)).To(Equal(*role.Accelerator))
-	})
-
-	It("falls back to the profile-level accelerator when not declared", func() {
-		profileAccel := Accelerator{Vendor: AcceleratorVendorMetax, Models: []string{testModelMXC500}}
-		Expect((&Role{}).EffectiveAccelerator(profileAccel)).To(Equal(profileAccel))
 	})
 })

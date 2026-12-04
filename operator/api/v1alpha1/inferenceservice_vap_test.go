@@ -192,4 +192,52 @@ var _ = Describe("InferenceService L1 admission", func() {
 			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
 		})
 	})
+
+	Context("gpuTypes", func() {
+		It("accepts a concrete product type per role", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			isvc := validInferenceService("gpu-types-concrete")
+			isvc.Spec.GpuTypes = map[string]string{
+				testPrefillRole: testModelMXC500,
+				testDecodeRole:  testModelMXC500,
+			}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+		})
+
+		It("rejects a wildcard product type", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			for i, pattern := range []string{"MXC5*", "MXC5?", "MXC5[0-9]"} {
+				isvc := validInferenceService(fmt.Sprintf("gpu-types-pattern-%d", i))
+				isvc.Spec.GpuTypes = map[string]string{testPrefillRole: pattern}
+				err := k8sClient.Create(ctx, isvc)
+				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
+			}
+		})
+
+		It("rejects whitespace-only role names and product types", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			blankKey := validInferenceService("gpu-types-blank-key")
+			blankKey.Spec.GpuTypes = map[string]string{"  ": testModelMXC500}
+			err := k8sClient.Create(ctx, blankKey)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
+
+			blankValue := validInferenceService("gpu-types-blank-value")
+			blankValue.Spec.GpuTypes = map[string]string{testPrefillRole: "   "}
+			err = k8sClient.Create(ctx, blankValue)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
+		})
+	})
 })

@@ -315,15 +315,33 @@ chmod 0440 "$SUDOERS_DIR/20-cubestack"
 // model-<key> (design §4.5, v1alpha1 fixes the key to main).
 const modelKeyMain = "main"
 
+// assetSourceName returns the explicit source ConfigMap name of an asset, or
+// "" when the asset is a catalog slot.
+func assetSourceName(a aiv1alpha1.Asset) string {
+	if a.ConfigMapRef == nil {
+		return ""
+	}
+	return a.ConfigMapRef.Name
+}
+
 // provisionAssets creates or updates the rendered asset ConfigMaps in the
 // service namespace, deletes copies whose asset is no longer declared, and
-// returns the audit statuses. A copy whose rendered data hash changed is
-// updated; an unchanged copy is left alone.
-func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result) ([]aiv1alpha1.AssetStatus, error) {
+// returns the audit statuses. assetSources is the resolved source ConfigMap of
+// every asset (an explicit configMapRef or a catalog build entrypoint): an
+// asset without one has no source to copy and is skipped. A copy whose
+// rendered data hash changed is updated; an unchanged copy is left alone.
+func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, assetSources map[string]string) ([]aiv1alpha1.AssetStatus, error) {
 	desired := make(map[string]bool, len(profile.Spec.Assets))
 	var statuses []aiv1alpha1.AssetStatus
 
 	for _, asset := range profile.Spec.Assets {
+		source := assetSources[asset.Name]
+		if source == "" {
+			// Unresolved slot: there is no source to copy. A resolved service
+			// always has a source for every asset, so this only guards a
+			// partially resolved declaration.
+			continue
+		}
 		desired[asset.Name] = true
 		data := rendered.Assets[asset.Name]
 		cm := &corev1.ConfigMap{
@@ -337,7 +355,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 					managedByLabelKey:        managedByValue,
 				},
 				Annotations: map[string]string{
-					assetSourceAnnotationKey: asset.ConfigMapRef.Name,
+					assetSourceAnnotationKey: source,
 					assetHashAnnotationKey:   assetDataHash(data),
 				},
 			},
@@ -354,7 +372,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 				// Fresh copy created with the rendered data: nothing to sync.
 				statuses = append(statuses, aiv1alpha1.AssetStatus{
 					Name:   asset.Name,
-					Source: asset.ConfigMapRef.Name,
+					Source: source,
 					Hash:   cm.Annotations[assetHashAnnotationKey],
 				})
 				continue
@@ -373,9 +391,13 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 
 		// Compare the copy's actual data, not the stored hash annotation: an
 		// in-place edit of the data leaves the annotation untouched and must
-		// still be repaired. A same-name foreign ConfigMap must not be
-		// overwritten — only a copy owned by this service may be updated.
-		if assetDataHash(existing.Data) != assetDataHash(cm.Data) {
+		// still be repaired. The recorded source participates too: a catalog
+		// retarget from source A to source B with identical data must update
+		// the annotation, or the copy's audit trail contradicts status.assets.
+		// A same-name foreign ConfigMap must not be overwritten — only a copy
+		// owned by this service may be updated.
+		if assetDataHash(existing.Data) != assetDataHash(cm.Data) ||
+			existing.Annotations[assetSourceAnnotationKey] != cm.Annotations[assetSourceAnnotationKey] {
 			if err := ensureOwned(existing, isvc.UID); err != nil {
 				return nil, err
 			}
@@ -387,7 +409,7 @@ func (r *InferenceServiceReconciler) provisionAssets(ctx context.Context, isvc *
 
 		statuses = append(statuses, aiv1alpha1.AssetStatus{
 			Name:   asset.Name,
-			Source: asset.ConfigMapRef.Name,
+			Source: source,
 			Hash:   cm.Annotations[assetHashAnnotationKey],
 		})
 	}

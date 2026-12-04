@@ -190,6 +190,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	setResolvedCondition(&desired.Status.Conditions, resolved)
 	setProfileEcho(desired, &isvc, resolved.profile)
 	setModelEcho(desired, resolved.model)
+	setRuntimeEcho(desired, resolved)
 	setCustomizedCondition(&desired.Status.Conditions, desired.Spec.Env)
 
 	// Every status write goes through here. The phase is a summary of the
@@ -216,10 +217,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
 		// Nothing is being applied: a stale True/Rollout must not linger.
 		setProgressingCondition(&desired.Status.Conditions, nil, "")
-		return ctrl.Result{}, writeStatus()
+		return unresolvedRequeue(resolved), writeStatus()
 	}
 
-	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets)
+	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.assetSources)
 	setRenderedCondition(&desired.Status.Conditions, &rendered)
 
 	rev := revisionHash(resolved.profile, resolved.assets)
@@ -231,7 +232,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// asset ConfigMaps.
 	res := ctrl.Result{}
 	if len(rendered.Errors) == 0 {
-		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered)
+		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered, resolved.assetSources)
 		if err != nil {
 			setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
 			statusErr := writeStatus()
@@ -276,7 +277,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
@@ -348,19 +349,49 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
 		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
 	} else {
-		// A stale Provisioned — and the applied-result conditions, whose steps
-		// only run on a successful render+apply — must not persist when the
-		// current spec no longer renders. Ready is kept: it reflects the
-		// running deployment (design §3.3 "Ready 继续反映当前部署的实际状态"),
-		// and Progressing is set to Converged — nothing is being applied.
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-		setProgressingCondition(&desired.Status.Conditions, nil, "")
+		markRenderFailed(desired, resolved.profile, &res)
 	}
 
 	return res, writeStatus()
+}
+
+// markRenderFailed records a pass whose render failed: the applied-result
+// conditions are removed, Progressing reads Converged, and a slot-bearing
+// profile polls its catalog sources — a failed render clears status.assets, so
+// no watch maps a corrected slot source back to the service.
+func markRenderFailed(desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, res *ctrl.Result) {
+	// Ready is kept: it reflects the running deployment (design §3.3 "Ready
+	// 继续反映当前部署的实际状态"), and Progressing is set to Converged —
+	// nothing is being applied.
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	setProgressingCondition(&desired.Status.Conditions, nil, "")
+	if hasCatalogSlot(profile) {
+		res.RequeueAfter = slotSourceRetryInterval
+	}
+}
+
+// hasCatalogSlot reports whether the profile declares an asset whose source is
+// resolved per service from the GPU catalog (no explicit configMapRef).
+func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
+	return slices.ContainsFunc(profile.Spec.Assets, func(a aiv1alpha1.Asset) bool {
+		return a.ConfigMapRef == nil
+	})
+}
+
+// unresolvedRequeue is the requeue of a service that does not resolve. A
+// missing catalog slot source is polled: the pass cleared status.assets, which
+// drops the source-status index entry, so a recreated source ConfigMap is
+// attributable to no service and no watch can requeue it. Every other
+// unresolved failure is re-checked by its own object's watch and needs no
+// timer.
+func unresolvedRequeue(rr *resolveResult) ctrl.Result {
+	if rr.slotSourceMissing {
+		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
+	}
+	return ctrl.Result{}
 }
 
 // finalizeCatalogRule removes the catalog finalizer from a service that is
@@ -442,6 +473,24 @@ func setModelEcho(desired *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelV
 	desired.Status.Model = nil
 }
 
+// setRuntimeEcho fills the runtime status echo from the resolved runtime: the
+// profile's engine is echoed whenever a profile resolved, while the catalog
+// build and its image are echoed only when every GPU role agreed on one build
+// (heterogeneous roles carry their image in status.roles instead). With no
+// resolved profile the echo is cleared.
+func setRuntimeEcho(desired *aiv1alpha1.InferenceService, rr *resolveResult) {
+	if rr.profile == nil {
+		desired.Status.Runtime = nil
+		return
+	}
+	echo := &aiv1alpha1.RuntimeStatus{Engine: rr.profile.Spec.Engine.Name}
+	if rr.build != nil {
+		echo.Build = rr.buildID
+		echo.Image = rr.build.Image
+	}
+	desired.Status.Runtime = echo
+}
+
 // updateStatusIfChanged writes the desired status only when it differs from
 // the observed one.
 func (r *InferenceServiceReconciler) updateStatusIfChanged(ctx context.Context, isvc *aiv1alpha1.InferenceService, desired *aiv1alpha1.InferenceService) error {
@@ -452,8 +501,9 @@ func (r *InferenceServiceReconciler) updateStatusIfChanged(ctx context.Context, 
 }
 
 // SetupWithManager registers the InferenceService watch and the ModelVersion,
-// InferenceRuntimeProfile and source-ConfigMap watches mapped back through the
-// shared cache indexes.
+// InferenceRuntimeProfile and source-ConfigMap watches. The source-ConfigMap
+// map lists through the shared cache indexes, except for the GPU catalog,
+// whose change re-runs every service.
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
@@ -618,22 +668,53 @@ func (r *InferenceServiceReconciler) enqueueForCatalogRoute(ctx context.Context,
 }
 
 // enqueueForSourceConfigMap maps a ConfigMap in cubestack-system to the
-// services whose profile references it as an asset source. Unrelated
-// ConfigMaps short-circuit cheaply.
+// services it feeds. The GPU catalog changes what every service can resolve —
+// images and entrypoint sources — so its change re-runs all of them; D12 keeps
+// unaffected services from rolling because their rendered hashes do not
+// change. Any other ConfigMap maps to the services whose status records it as
+// an asset source (catalog-resolved entrypoints included) plus the services
+// whose profile references it as an asset source; the two lookups are merged
+// and deduplicated. Unrelated ConfigMaps short-circuit cheaply.
 func (r *InferenceServiceReconciler) enqueueForSourceConfigMap(ctx context.Context, obj client.Object) []reconcile.Request {
 	cm := obj.(*corev1.ConfigMap)
 	if cm.Namespace != systemNamespace {
 		return nil
 	}
+	if cm.Name == gpuCatalogName {
+		var list aiv1alpha1.InferenceServiceList
+		if err := r.List(ctx, &list); err != nil {
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(list.Items))
+		for i := range list.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: list.Items[i].Namespace,
+				Name:      list.Items[i].Name,
+			}})
+		}
+		return requests
+	}
+	requests := r.referencingServices(ctx, assetSourceStatusIndexKey, cm.Name)
 	irpList := &aiv1alpha1.InferenceRuntimeProfileList{}
 	if err := r.List(ctx, irpList, client.MatchingFields{assetConfigMapRefIndexKey: cm.Name}); err != nil {
-		return nil
+		// A failed profile lookup keeps the status-index hits: the service's own
+		// record of the source is enough to re-run it.
+		return requests
 	}
-	var reqs []reconcile.Request
-	for _, irp := range irpList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, profileRefIndexKey, irp.Name)...)
+	seen := make(map[types.NamespacedName]struct{}, len(requests))
+	for _, req := range requests {
+		seen[req.NamespacedName] = struct{}{}
 	}
-	return reqs
+	for i := range irpList.Items {
+		for _, req := range r.referencingServices(ctx, profileRefIndexKey, irpList.Items[i].Name) {
+			if _, ok := seen[req.NamespacedName]; ok {
+				continue
+			}
+			seen[req.NamespacedName] = struct{}{}
+			requests = append(requests, req)
+		}
+	}
+	return requests
 }
 
 // enqueueForSourceCredentialsSecret maps a Secret in cubestack-system to the

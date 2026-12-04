@@ -211,6 +211,26 @@ prereq of `helm-package` and `helm-e2e-install`, so packaged charts and the
 helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system --create-namespace
 ```
 
+The platform GPU catalog is not part of the chart. The controller reads
+`cubestack-system/cubestack-gpu-catalog` (key `catalog.yaml`) and treats it as
+platform data owned by the installer: the installer creates it with the
+platform's GPU types, engine builds and entrypoint mappings, and owns its
+lifecycle across upgrades. Without it, services whose profiles request GPUs
+fail resolution with `CatalogInvalid` ("GPU catalog ConfigMap
+cubestack-system/cubestack-gpu-catalog not found").
+
+`operator/config/catalog/` carries a minimal example for clusters without an
+installer: `kubectl apply -k operator/config/catalog`. Copy its shape into the
+installer's own source of truth rather than editing the cluster object.
+
+The catalog only names the engine entrypoint ConfigMaps
+(`builds[*].entrypoints`); the chart does not ship those ConfigMaps either. The
+platform installer — or the model bundle that owns the engine build — must
+create them in `cubestack-system` before services resolve through the catalog.
+Installing them after the catalog is safe with the current controller (missing
+slot sources are polled), but ordering them first avoids a transient
+resolution failure on rollout.
+
 ### Install from the OCI registry
 
 The chart is published to the team's Harbor registry as an OCI artifact. The
