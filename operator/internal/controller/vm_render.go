@@ -55,6 +55,19 @@ const (
 	// vm-data-disk (design §4.5).
 	vmSystemDiskRoleValue = "vm-system-disk"
 
+	// vmDataDiskRoleValue marks a data disk's claim.
+	vmDataDiskRoleValue = "vm-data-disk"
+
+	// vmRetainAnnotation records, on a claim the platform created, whether the
+	// spec asked for it to outlive the environment. A data disk removed from the
+	// spec can no longer be looked up there, so the claim carries the decision
+	// itself.
+	vmRetainAnnotation = "ai.cubestack.io/retain"
+
+	// vmDataDiskInfix separates the environment name from the disk name in a
+	// claim the platform creates (design §7.4).
+	vmDataDiskInfix = "-data-"
+
 	// vmSystemDiskName is the name status.systemDisk uses for the one disk the
 	// environment does not name itself.
 	vmSystemDiskName = "system"
@@ -124,6 +137,26 @@ const (
 	// controller does not write, so the object is compared by this hash rather
 	// than by DeepEqual.
 	vmSpecHashAnnotation = "ai.cubestack.io/vm-spec-hash"
+
+	// vmDataDiskSignatureAnnotation records the data disks the VM was rendered
+	// with (::vmDataDiskSignature). A mount path reaches the guest through
+	// cloud-init rather than the VM template, so this is how a later pass knows
+	// what the guest was configured with.
+	vmDataDiskSignatureAnnotation = "ai.cubestack.io/data-disk-signature"
+
+	// vmDiskChangeRefusedAnnotation latches a data disk change the spec gate
+	// refused under a running guest. ::quarantineVM stops the VM to enforce that
+	// refusal, so the stored running flag no longer says the guest had the old
+	// template: without the latch the next pass would take the stopped VM as
+	// permission to apply the change and restart the guest with disks the user
+	// never stopped it for. The refusal holds until the user reverts the change
+	// (the signatures match again) or stops the environment, which lets a
+	// stopped pass apply the template.
+	vmDiskChangeRefusedAnnotation = "ai.cubestack.io/disk-change-refused"
+
+	// vmDiskChangeRefusedValue is the latch annotation's value. The presence of
+	// the annotation is the latch; the value only makes it readable.
+	vmDiskChangeRefusedValue = "true"
 
 	// vmRestartRequestedAnnotation is the user's request to restart the guest.
 	// Its value is an RFC 3339 timestamp; the VM carries the timestamp it has
@@ -199,6 +232,22 @@ const (
 	phaseField       = "phase"
 	resourcesField   = "resources"
 	requestsField    = "requests"
+	busField         = "bus"
+	diskField        = "disk"
+	claimNameField   = "claimName"
+
+	// virtioBusValue and the two device names are what KubeVirt's renderer
+	// always writes for the root disk and the cloud-init seed; the data disk
+	// signature reads them back.
+	virtioBusValue        = "virtio"
+	vmRootDiskDeviceName  = "rootdisk"
+	vmCloudInitDeviceName = "cloudinit"
+
+	// vmFstabBeginMarker and vmFstabEndMarker delimit the platform-managed
+	// section of the guest's /etc/fstab. The boot script rebuilds everything
+	// between them and leaves the user's own entries alone.
+	vmFstabBeginMarker = "# BEGIN cubestack-disks"
+	vmFstabEndMarker   = "# END cubestack-disks"
 )
 
 // virtualMachineGVK is KubeVirt's VirtualMachine. The operator writes it as an
@@ -328,7 +377,9 @@ func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageCl
 // keys and, when passwordHash is set, its password; netplan configuration goes
 // in networkdata, because userdata's network section only ever yields DHCP
 // without DNS (design §7.6).
-func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers []string) *corev1.Secret {
+func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers []string,
+	disks []vmDataDiskAttachment,
+) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      vmCloudInitSecretName(env),
@@ -337,21 +388,26 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
-			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers)),
+			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers, disks)),
 			vmCloudInitNetworkDataKey: []byte(vmNetworkData(dnsServers)),
 		},
 	}
 }
 
-// vmUserData renders cloud-config for the guest's first boot. It is applied
-// once: cloud-init's instance-id comes from the VM's firmware UUID, so a stop
-// or restart does not re-run it — only a recreated system disk does.
+// vmUserData renders cloud-config for the guest. cloud-init applies it once per
+// instance, and KubeVirt derives the instance-id from the VM's firmware UUID;
+// ::vmFirmwareUUID changes that UUID whenever the disk boot script changes, so
+// a disk added, removed or re-mounted while the environment is stopped is
+// picked up on the next boot while an unchanged spec keeps the guest's
+// identity.
 //
 // Password auth is driven by two separate entries because the image decides
 // both independently: ssh_pwauth and chpasswd set the account up, while the
 // sshd drop-in decides whether sshd accepts it. The drop-in is written in both
 // states so the choice is the platform's, never the image's.
-func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, ntpServers []string) string {
+func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, ntpServers []string,
+	disks []vmDataDiskAttachment,
+) string {
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
 	fmt.Fprintf(&b, "hostname: %s\n", env.Name)
@@ -409,7 +465,222 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 			fmt.Fprintf(&b, "    - %s\n", server)
 		}
 	}
+	// The guest steps are idempotent and repeat on every boot, which is what
+	// bootcmd is for. The script that reaches the guest is the one cloud-init
+	// applied for its instance-id, so a changed disk set also changes that
+	// identity (::vmFirmwareUUID) and the new seed is read on the next boot.
+	if boot := vmBootCommands(disks); len(boot) > 0 {
+		b.WriteString("bootcmd:\n")
+		for _, command := range boot {
+			writeYAMLBlockScalar(&b, command)
+		}
+	}
+	// The host-key step has to run after cloud-init's ssh module, which is what
+	// deletes and regenerates the keys for a new instance-id. Under the default
+	// cloud.cfg that module runs in cloud_init_modules, while runcmd's module
+	// only writes its script; scripts-user executes that script in
+	// cloud_final_modules, after ssh, so runcmd is where the restore belongs.
+	b.WriteString("runcmd:\n")
+	writeYAMLBlockScalar(&b, vmSSHHostKeyCommand())
 	return b.String()
+}
+
+// writeYAMLBlockScalar writes one shell script as a literal block in a
+// two-space-indented list.
+func writeYAMLBlockScalar(b *strings.Builder, command string) {
+	b.WriteString("  - |\n")
+	for line := range strings.SplitSeq(command, "\n") {
+		if line == "" {
+			b.WriteString("\n")
+			continue
+		}
+		b.WriteString("    " + line + "\n")
+	}
+}
+
+// vmDiskSerialMaxLength is the most bytes virtio-blk reports to the guest
+// (VIRTIO_BLK_ID_BYTES). A longer serial is truncated by the device, and udev
+// then names the disk after the truncated value.
+const vmDiskSerialMaxLength = 20
+
+// vmDiskSerial is the virtio-blk serial the guest sees. A name that fits is
+// used as is; a longer one is replaced by a digest of the whole name, not a
+// prefix: two accepted names can share their first 20 characters, and a
+// truncated serial would give two disks the same guest identity.
+func vmDiskSerial(name string) string {
+	if len(name) <= vmDiskSerialMaxLength {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "cs" + hex.EncodeToString(sum[:9])
+}
+
+// vmDiskDevicePath is where a disk's serial shows up in the guest. KubeVirt
+// exposes the serial as a virtio-blk serial, and udev's persistent-storage
+// rules turn it into this stable name, which is why the controller never keys
+// a mount on the kernel's own vdX ordering.
+func vmDiskDevicePath(serial string) string {
+	return "/dev/disk/by-id/virtio-" + serial
+}
+
+// vmFirmwareUUID is the guest's SMBIOS UUID, which KubeVirt hands to cloud-init
+// as the instance-id. It must change when the disk boot script does: cloud-init
+// applies user-data once per instance, so without this a disk added, removed or
+// re-mounted while the environment is stopped would never reach the guest.
+// Hashing the environment and the script keeps the identity stable for an
+// unchanged spec, including across a stop and start.
+func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) string {
+	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n")))
+	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+// vmBootCommands renders the per-boot guest steps: format an owned empty disk,
+// grow the root filesystem and the owned data disks, and mount what the spec
+// asks for. They repeat on every boot, because a disk can be added or grown
+// while the environment is stopped and a one-shot step would never see it
+// (design §7.3). Every block is guarded on its own device and every step is safe
+// to repeat. The fstab entries are written as one managed section that is
+// rebuilt each boot, so a mount path the spec no longer has cannot linger. The
+// SSH host-key step runs later, in runcmd (::vmSSHHostKeyCommand).
+func vmBootCommands(disks []vmDataDiskAttachment) []string {
+	commands := []string{strings.Join([]string{
+		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
+		"root=" + vmDiskDevicePath(vmRootDiskDeviceName),
+		`if [ -e "$root" ]; then`,
+		`  growpart "$root" 1 >/dev/null 2>&1 || true`,
+		`  part="$root"`,
+		`  [ -e "$root-part1" ] && part="$root-part1"`,
+		`  fstype=$(blkid -s TYPE -o value "$part" 2>/dev/null)`,
+		`  case "$fstype" in`,
+		`    ext*) resize2fs "$part" >/dev/null 2>&1 || true ;;`,
+		`    xfs) xfs_growfs / >/dev/null 2>&1 || true ;;`,
+		`  esac`,
+		`fi`,
+	}, "\n")}
+	for _, disk := range disks {
+		if block := vmDiskBootBlock(disk); block != "" {
+			commands = append(commands, block)
+		}
+	}
+	return append(commands, vmDiskFstabCommand(disks))
+}
+
+// vmDiskBootBlock is one disk's per-boot preparation: it creates the mount
+// point and, for an owned writable disk, formats and grows it. An external
+// claim is never formatted or grown — its filesystem is the user's. The fstab
+// entry is written by ::vmDiskFstabCommand once every device is ready.
+func vmDiskBootBlock(disk vmDataDiskAttachment) string {
+	if disk.MountPath == "" {
+		return ""
+	}
+	mkdir := "mkdir -p " + disk.MountPath
+	if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+		return mkdir
+	}
+	dev := vmDiskDevicePath(vmDiskSerial(disk.Name))
+	// cloud-init does not order bootcmd after udev, and the by-id link exists
+	// only once udev has processed the virtio device. The settle waits for it,
+	// bounded. A device that is still missing leaves a mount path the previous
+	// boot's directory may still hold on the root filesystem, where applications
+	// would write silently: the path is removed, or made unwritable when it has
+	// content, and the condition is reported on stderr.
+	lines := []string{
+		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
+		"dev=" + dev, `if [ -e "$dev" ]; then`}
+	if disk.Owned && !disk.ReadOnly {
+		// Only a probe that positively finds nothing on the whole device
+		// formats it. A partition table (as a whole-device TYPE would report
+		// as empty) and an unreadable disk are both left alone, so a disk the
+		// user laid out outside the platform is never wiped. The filesystem
+		// carries no label: ext4 limits one to 16 bytes and a disk name may be
+		// 32, and nothing keys on it — the fstab row uses the UUID.
+		lines = append(lines,
+			`  blank=$(wipefs -n "$dev" 2>/dev/null)`,
+			`  if [ $? -eq 0 ] && [ -z "$blank" ]; then mkfs.ext4 -F "$dev"; fi`,
+			`  resize2fs "$dev" >/dev/null 2>&1 || true`)
+	}
+	lines = append(lines,
+		"  "+mkdir,
+		"else",
+		`  echo "cubestack: `+dev+` is absent; `+disk.MountPath+` is not a mount point" >&2`,
+		`  rmdir `+disk.MountPath+` >/dev/null 2>&1 || chmod 000 `+disk.MountPath+` >/dev/null 2>&1 || true`,
+		"fi")
+	return strings.Join(lines, "\n")
+}
+
+// vmDiskFstabCommand rebuilds the platform-managed section of /etc/fstab from
+// the disks the spec has now, leaving every entry outside the markers alone. It
+// runs even when the section is empty, so clearing the last mountPath removes
+// the rows the previous boot wrote. The section is replaced rather than edited
+// in place: appending would keep a mount path the spec no longer has.
+func vmDiskFstabCommand(disks []vmDataDiskAttachment) string {
+	lines := []string{
+		fmt.Sprintf(`sed '/^%s$/,/^%s$/d' /etc/fstab > /etc/fstab.cubestack`, vmFstabBeginMarker, vmFstabEndMarker),
+		`echo '` + vmFstabBeginMarker + `' >> /etc/fstab.cubestack`,
+	}
+	for _, disk := range disks {
+		if disk.MountPath == "" {
+			continue
+		}
+		options := "defaults,nofail"
+		if disk.ReadOnly {
+			options = "ro,nofail"
+		}
+		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			lines = append(lines, fmt.Sprintf(`echo '%s %s virtiofs %s 0 0' >> /etc/fstab.cubestack`,
+				disk.Name, disk.MountPath, options))
+			continue
+		}
+		// The UUID exists only once the device is attached, so the row is built
+		// at boot; a disk missing this boot is simply left out.
+		dev := vmDiskDevicePath(vmDiskSerial(disk.Name))
+		lines = append(lines,
+			`uuid=$(blkid -s UUID -o value `+dev+` 2>/dev/null)`,
+			fmt.Sprintf(`if [ -n "$uuid" ]; then echo "UUID=$uuid %s %s %s 0 2" >> /etc/fstab.cubestack; fi`,
+				disk.MountPath, vmDiskFSType(disk), options))
+	}
+	lines = append(lines,
+		`echo '`+vmFstabEndMarker+`' >> /etc/fstab.cubestack`,
+		`cat /etc/fstab.cubestack > /etc/fstab`,
+		`rm -f /etc/fstab.cubestack`,
+		// A filesystem first mounted by this boot is not in systemd's fstab
+		// view yet; an already-mounted one is skipped.
+		`mount -a || true`)
+	return strings.Join(lines, "\n")
+}
+
+// vmSSHHostKeyCommand keeps the environment's own SSH host keys across a disk
+// change. cloud-init's ssh module deletes them whenever it applies user-data
+// for a new instance-id (::vmFirmwareUUID changes with the disk set). Under the
+// default cloud.cfg that module runs in cloud_init_modules, before scripts-user
+// executes the runcmd script in cloud_final_modules, where this step lives.
+// The first boot copies the keys the module generated aside, so two
+// environments from the same image never share one and no key the image shipped
+// survives; a later boot restores the snapshot over the keys that boot
+// generated and reloads sshd, because the restored files replace the ones it
+// started with.
+func vmSSHHostKeyCommand() string {
+	return strings.Join([]string{
+		"mkdir -p /var/lib/cubestack",
+		"if ls /var/lib/cubestack/ssh_host_* >/dev/null 2>&1; then",
+		"  cp -p /var/lib/cubestack/ssh_host_* /etc/ssh/ 2>/dev/null || true",
+		"  systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true",
+		"elif ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then",
+		"  cp -p /etc/ssh/ssh_host_* /var/lib/cubestack/ 2>/dev/null || true",
+		"fi",
+	}, "\n")
+}
+
+// vmDiskFSType is the filesystem an owned disk is formatted with. An external
+// claim's filesystem is the user's, so it is left to the kernel's detection.
+func vmDiskFSType(disk vmDataDiskAttachment) string {
+	if disk.Owned {
+		return "ext4"
+	}
+	return "auto"
 }
 
 // vmNetworkData renders netplan for the guest's pod-network interface. The
@@ -436,49 +707,95 @@ func vmNetworkData(dnsServers []string) string {
 }
 
 // newVirtualMachine renders the VirtualMachine that runs the guest. Its system
-// disk is the DataVolume's claim, and its only interface is the pod network:
-// data disks, underlay, RDMA and passthrough devices belong to later stories
-// and are refused by the spec gate until then.
-func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool) *unstructured.Unstructured {
+// disk is the DataVolume's claim; each data disk is attached from its claim and
+// presented the way that claim's volume mode allows — a Block claim as a raw
+// virtio-blk disk, a Filesystem claim as a virtiofs filesystem. Underlay, RDMA
+// and passthrough devices belong to later stories and are refused by the spec
+// gate until then.
+func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
 	}
 
+	deviceDisks := []any{
+		// The serial is what udev turns into /dev/disk/by-id/virtio-rootdisk,
+		// which is how the guest's boot script finds the root device instead of
+		// trusting the kernel's vdX ordering.
+		map[string]any{nameField: vmRootDiskDeviceName, "serial": vmRootDiskDeviceName,
+			diskField: map[string]any{busField: virtioBusValue}},
+		map[string]any{nameField: vmCloudInitDeviceName, diskField: map[string]any{busField: virtioBusValue}},
+	}
+	var filesystems []any
+	volumes := []any{
+		map[string]any{
+			nameField: vmRootDiskDeviceName,
+			"persistentVolumeClaim": map[string]any{
+				claimNameField: vmRootDiskName(env),
+			},
+		},
+		map[string]any{
+			nameField: vmCloudInitDeviceName,
+			"cloudInitNoCloud": map[string]any{
+				"secretRef":            map[string]any{nameField: vmCloudInitSecretName(env)},
+				"networkDataSecretRef": map[string]any{nameField: vmCloudInitSecretName(env)},
+			},
+		},
+	}
+	for _, disk := range disks {
+		volumes = append(volumes, map[string]any{
+			nameField: disk.Name,
+			"persistentVolumeClaim": map[string]any{
+				claimNameField: disk.PVCName,
+			},
+		})
+		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			filesystems = append(filesystems, map[string]any{nameField: disk.Name, "virtiofs": map[string]any{}})
+			continue
+		}
+		// The serial is the guest's stable identity for the disk; without it the
+		// mount would follow the kernel's vdX ordering. The read-only flag
+		// belongs to KubeVirt's DiskTarget, which is the nested disk object.
+		target := map[string]any{busField: virtioBusValue}
+		if disk.ReadOnly {
+			target["readonly"] = true
+		}
+		entry := map[string]any{nameField: disk.Name, "serial": vmDiskSerial(disk.Name), diskField: target}
+		deviceDisks = append(deviceDisks, entry)
+	}
+
+	devices := map[string]any{
+		"disks": deviceDisks,
+		"interfaces": []any{
+			map[string]any{nameField: "default", "masquerade": map[string]any{}},
+		},
+	}
+	if len(filesystems) > 0 {
+		devices["filesystems"] = filesystems
+	}
+
+	// A guest a data disk makes immovable must not hold a node that is being
+	// drained: the migration is attempted, and the guest is shut down instead.
+	// With no such disk the system disk's ReadWriteMany claim keeps the guest
+	// movable, and a drain migrates it.
+	eviction := "LiveMigrate"
+	if migratable, _, _ := vmLiveMigratable(disks); !migratable {
+		eviction = "LiveMigrateIfPossible"
+	}
 	templateSpec := map[string]any{
 		"domain": map[string]any{
+			// The firmware UUID is also the cloud-init instance-id. Deriving it
+			// from the disk boot script is what makes a changed script reach the
+			// guest on its next boot (::vmFirmwareUUID).
+			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks)},
 			resourcesField: map[string]any{requestsField: requests},
-			"devices": map[string]any{
-				"disks": []any{
-					map[string]any{nameField: "rootdisk", "disk": map[string]any{"bus": "virtio"}},
-					map[string]any{nameField: "cloudinit", "disk": map[string]any{"bus": "virtio"}},
-				},
-				"interfaces": []any{
-					map[string]any{nameField: "default", "masquerade": map[string]any{}},
-				},
-			},
+			"devices":      devices,
 		},
 		"networks": []any{
 			map[string]any{nameField: "default", "pod": map[string]any{}},
 		},
-		"volumes": []any{
-			map[string]any{
-				nameField: "rootdisk",
-				"persistentVolumeClaim": map[string]any{
-					"claimName": vmRootDiskName(env),
-				},
-			},
-			map[string]any{
-				nameField: "cloudinit",
-				"cloudInitNoCloud": map[string]any{
-					"secretRef":            map[string]any{nameField: vmCloudInitSecretName(env)},
-					"networkDataSecretRef": map[string]any{nameField: vmCloudInitSecretName(env)},
-				},
-			},
-		},
-		// The system disk is ReadWriteMany, so the guest can be moved off a
-		// node that is about to go away instead of being killed with it.
-		"evictionStrategy": "LiveMigrate",
+		"volumes":          volumes,
+		"evictionStrategy": eviction,
 	}
 	if len(env.Spec.NodeSelector) > 0 {
 		templateSpec["nodeSelector"] = stringMap(env.Spec.NodeSelector)
@@ -495,7 +812,8 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool) *unstructure
 			namespaceField: env.Namespace,
 			labelsField:    stringMap(vmLabels(env.Name)),
 			annotationsField: map[string]any{
-				vmSpecHashAnnotation: vmSpecHash(templateSpec, running),
+				vmSpecHashAnnotation:          vmSpecHash(templateSpec, running),
+				vmDataDiskSignatureAnnotation: vmDataDiskSignature(disks),
 			},
 		},
 		specField: map[string]any{
