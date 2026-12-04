@@ -138,6 +138,12 @@ const (
 	// than by DeepEqual.
 	vmSpecHashAnnotation = "ai.cubestack.io/vm-spec-hash"
 
+	// vmDataDiskSignatureAnnotation records the data disks the VM was rendered
+	// with (::vmDataDiskSignature). A mount path reaches the guest through
+	// cloud-init rather than the VM template, so this is how a later pass knows
+	// what the guest was configured with.
+	vmDataDiskSignatureAnnotation = "ai.cubestack.io/data-disk-signature"
+
 	// vmRestartRequestedAnnotation is the user's request to restart the guest.
 	// Its value is an RFC 3339 timestamp; the VM carries the timestamp it has
 	// already processed, which is what makes a repeated reconcile a no-op.
@@ -455,6 +461,12 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 			writeYAMLBlockScalar(&b, command)
 		}
 	}
+	// The host-key step has to run after cloud-init's ssh module, which is what
+	// deletes and regenerates the keys for a new instance-id. Under the default
+	// cloud.cfg that module is in cloud_init_modules and runs before
+	// cloud_final_modules' runcmd, so runcmd is where the restore belongs.
+	b.WriteString("runcmd:\n")
+	writeYAMLBlockScalar(&b, vmSSHHostKeyCommand())
 	return b.String()
 }
 
@@ -511,13 +523,13 @@ func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment)
 }
 
 // vmBootCommands renders the per-boot guest steps: format an owned empty disk,
-// grow the root filesystem and the owned data disks, mount what the spec asks
-// for, and keep the guest's SSH host keys. They repeat on every boot, because a
-// disk can be added or grown while the environment is stopped and a one-shot
-// step would never see it (design §7.3). Every block is guarded on its own
-// device and every step is safe to repeat. The fstab entries are written as one
-// managed section that is rebuilt each boot, so a mount path the spec no longer
-// has cannot linger.
+// grow the root filesystem and the owned data disks, and mount what the spec
+// asks for. They repeat on every boot, because a disk can be added or grown
+// while the environment is stopped and a one-shot step would never see it
+// (design §7.3). Every block is guarded on its own device and every step is safe
+// to repeat. The fstab entries are written as one managed section that is
+// rebuilt each boot, so a mount path the spec no longer has cannot linger. The
+// SSH host-key step runs later, in runcmd (::vmSSHHostKeyCommand).
 func vmBootCommands(disks []vmDataDiskAttachment) []string {
 	commands := []string{strings.Join([]string{
 		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
@@ -538,7 +550,7 @@ func vmBootCommands(disks []vmDataDiskAttachment) []string {
 			commands = append(commands, block)
 		}
 	}
-	return append(commands, vmDiskFstabCommand(disks), vmSSHHostKeyCommand())
+	return append(commands, vmDiskFstabCommand(disks))
 }
 
 // vmDiskBootBlock is one disk's per-boot preparation: it creates the mount
@@ -556,9 +568,10 @@ func vmDiskBootBlock(disk vmDataDiskAttachment) string {
 	dev := vmDiskDevicePath(vmDiskSerial(disk.Name))
 	// cloud-init does not order bootcmd after udev, and the by-id link exists
 	// only once udev has processed the virtio device. The settle waits for it,
-	// bounded: a device that is still missing is reported rather than skipped,
-	// because the guest would otherwise write into the root filesystem under
-	// the mount path.
+	// bounded. A device that is still missing leaves a mount path the previous
+	// boot's directory may still hold on the root filesystem, where applications
+	// would write silently: the path is removed, or made unwritable when it has
+	// content, and the condition is reported on stderr.
 	lines := []string{
 		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
 		"dev=" + dev, `if [ -e "$dev" ]; then`}
@@ -577,7 +590,8 @@ func vmDiskBootBlock(disk vmDataDiskAttachment) string {
 	lines = append(lines,
 		"  "+mkdir,
 		"else",
-		`  echo "cubestack: `+dev+` is absent; `+disk.MountPath+` is left unprepared" >&2`,
+		`  echo "cubestack: `+dev+` is absent; `+disk.MountPath+` is not a mount point" >&2`,
+		`  rmdir `+disk.MountPath+` >/dev/null 2>&1 || chmod 000 `+disk.MountPath+` >/dev/null 2>&1 || true`,
 		"fi")
 	return strings.Join(lines, "\n")
 }
@@ -625,12 +639,13 @@ func vmDiskFstabCommand(disks []vmDataDiskAttachment) string {
 
 // vmSSHHostKeyCommand keeps the environment's own SSH host keys across a disk
 // change. cloud-init's ssh module deletes them whenever it applies user-data
-// for a new instance-id (::vmFirmwareUUID changes with the disk set), and it
-// has already run by the time bootcmd does, so the keys are copied aside on the
-// first boot and restored over whatever that boot generated. The copy is taken
-// after the module replaced the image's own keys, so two environments from the
-// same image never share one. sshd is reloaded because the restored files
-// replace the ones it started with.
+// for a new instance-id (::vmFirmwareUUID changes with the disk set), and under
+// the default cloud.cfg that module runs before runcmd, where this step lives.
+// The first boot copies the keys the module generated aside, so two
+// environments from the same image never share one and no key the image shipped
+// survives; a later boot restores the snapshot over the keys that boot
+// generated and reloads sshd, because the restored files replace the ones it
+// started with.
 func vmSSHHostKeyCommand() string {
 	return strings.Join([]string{
 		"mkdir -p /var/lib/cubestack",
@@ -781,7 +796,8 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 			namespaceField: env.Namespace,
 			labelsField:    stringMap(vmLabels(env.Name)),
 			annotationsField: map[string]any{
-				vmSpecHashAnnotation: vmSpecHash(templateSpec, running),
+				vmSpecHashAnnotation:          vmSpecHash(templateSpec, running),
+				vmDataDiskSignatureAnnotation: vmDataDiskSignature(disks),
 			},
 		},
 		specField: map[string]any{

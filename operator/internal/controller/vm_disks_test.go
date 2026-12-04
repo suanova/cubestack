@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -135,6 +136,21 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		// a field the renderer writes under the wrong name would surface here as
 		// a spurious StopRequiredForDiskChange.
 		Expect(vmStoredDataDiskSignature(vm)).To(Equal(vmDataDiskSignature(disks)))
+	})
+
+	It("records the rendered disk signature on the VM", func() {
+		disks := []vmDataDiskAttachment{{
+			Name:       vmTestDataDiskName,
+			PVCName:    vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock,
+			MountPath:  vmTestDataDiskPath,
+		}}
+		vm := newVirtualMachine(env, true, disks)
+
+		// A mount path reaches the guest through cloud-init, not the VM template,
+		// so the annotation is the only record a later pass can compare against.
+		Expect(vm.GetAnnotations()).To(HaveKeyWithValue(vmDataDiskSignatureAnnotation, vmDataDiskSignature(disks)))
+		Expect(vmDataDiskSignature(disks)).To(ContainSubstring(vmTestDataDiskPath))
 	})
 
 	It("bounds a long disk name's serial without colliding", func() {
@@ -253,8 +269,9 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 	env := vmTestEnvironment()
 
 	// vmDiskScripts parses the boot script back out of userdata, which also pins
-	// that the block is valid YAML. The disk steps run on every boot, so there is
-	// no runcmd to find.
+	// that the block is valid YAML. The disk steps run on every boot through
+	// bootcmd; the host-key step is the one runcmd entry, so it runs after
+	// cloud-init's ssh module.
 	vmDiskScripts := func(disks []vmDataDiskAttachment) []string {
 		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, disks)
 		var parsed struct {
@@ -262,7 +279,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 			Runcmd  []string `json:"runcmd"`
 		}
 		Expect(yaml.Unmarshal(secret.Data[vmCloudInitUserDataKey], &parsed)).To(Succeed())
-		Expect(parsed.Runcmd).To(BeEmpty())
+		Expect(parsed.Runcmd).To(HaveLen(1))
 		return parsed.Bootcmd
 	}
 
@@ -298,13 +315,17 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		Expect(boot[1]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
 
 		// cloud-init does not order bootcmd after udev, so each device is waited
-		// for; one that is still missing is reported rather than skipped.
+		// for; one that is still missing is reported rather than skipped, and the
+		// mount path is removed or locked so nothing can write to the root
+		// filesystem in its place.
 		Expect(boot[1]).To(ContainSubstring(`udevadm settle --timeout=30`))
-		Expect(boot[1]).To(ContainSubstring("is absent; " + vmTestDataDiskPath + " is left unprepared"))
+		Expect(boot[1]).To(ContainSubstring("is absent; " + vmTestDataDiskPath + " is not a mount point"))
+		Expect(boot[1]).To(ContainSubstring("rmdir " + vmTestDataDiskPath))
+		Expect(boot[1]).To(ContainSubstring("chmod 000 " + vmTestDataDiskPath))
 
 		// One fstab step rebuilds the platform section from the current disks,
 		// so an entry the spec no longer asks for cannot linger.
-		Expect(boot).To(HaveLen(4))
+		Expect(boot).To(HaveLen(3))
 		Expect(boot[2]).To(ContainSubstring(`sed '/^# BEGIN cubestack-disks$/,/^# END cubestack-disks$/d' /etc/fstab`))
 		Expect(boot[2]).To(ContainSubstring(`echo '# BEGIN cubestack-disks'`))
 		Expect(boot[2]).To(ContainSubstring(`uuid=$(blkid -s UUID -o value ` + vmDiskDevicePath(vmTestDataDiskName)))
@@ -314,17 +335,30 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		// Appending with a grep guard is what left a removed mount path behind.
 		Expect(boot[2]).NotTo(ContainSubstring("grep -q"))
 
-		// A disk change changes the instance-id, so cloud-init's ssh module
-		// regenerates the host keys. The step keeps the environment's own: the
-		// first boot copies them aside, a later one restores them.
-		Expect(boot[3]).To(ContainSubstring(`cp -p /etc/ssh/ssh_host_* /var/lib/cubestack/`))
-		Expect(boot[3]).To(ContainSubstring(`cp -p /var/lib/cubestack/ssh_host_* /etc/ssh/`))
-		Expect(boot[3]).To(ContainSubstring("systemctl reload ssh"))
-
 		// No block ends with an exit: a boot without one device must end that
 		// entry cleanly rather than fail the bootcmd stage.
 		for _, script := range boot {
 			Expect(script).NotTo(MatchRegexp(`(?m)^\s*exit\b`))
+		}
+	})
+
+	It("restores the guest's own host keys after cloud-init's ssh module has run", func() {
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, nil)
+		var parsed struct {
+			Bootcmd []string `json:"bootcmd"`
+			Runcmd  []string `json:"runcmd"`
+		}
+		Expect(yaml.Unmarshal(secret.Data[vmCloudInitUserDataKey], &parsed)).To(Succeed())
+
+		// runcmd is in cloud_final_modules and the ssh module is in
+		// cloud_init_modules, so runcmd is the first stage that sees the keys the
+		// module just made for a new instance-id.
+		Expect(parsed.Runcmd).To(HaveLen(1))
+		Expect(parsed.Runcmd[0]).To(ContainSubstring(`cp -p /etc/ssh/ssh_host_* /var/lib/cubestack/`))
+		Expect(parsed.Runcmd[0]).To(ContainSubstring(`cp -p /var/lib/cubestack/ssh_host_* /etc/ssh/`))
+		Expect(parsed.Runcmd[0]).To(ContainSubstring("systemctl reload ssh"))
+		for _, script := range parsed.Bootcmd {
+			Expect(script).NotTo(ContainSubstring("ssh_host_"))
 		}
 	})
 
@@ -348,7 +382,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		}
 		boot := vmDiskScripts(disks)
 
-		Expect(boot).To(HaveLen(5))
+		Expect(boot).To(HaveLen(4))
 		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
 		Expect(boot[2]).NotTo(ContainSubstring(vmTestMkfsCommand))
 		Expect(boot[3]).To(ContainSubstring("ro,nofail"))
@@ -369,7 +403,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		}}
 		boot := vmDiskScripts(disks)
 
-		Expect(boot).To(HaveLen(4))
+		Expect(boot).To(HaveLen(3))
 		Expect(boot[1]).To(ContainSubstring("mkdir -p " + vmTestDataDiskPath))
 		Expect(boot[1]).NotTo(ContainSubstring(vmTestMkfsCommand))
 		Expect(boot[2]).To(ContainSubstring(
@@ -386,10 +420,10 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		}}
 		boot := vmDiskScripts(disks)
 
-		// Only the root block, the (empty) managed fstab section and the SSH
-		// host-key step are left: the disk has nothing to do at boot, and the
-		// platform never formats a disk it was not asked to mount.
-		Expect(boot).To(HaveLen(3))
+		// Only the root block and the (empty) managed fstab section are left: the
+		// disk has nothing to do at boot, and the platform never formats a disk
+		// it was not asked to mount.
+		Expect(boot).To(HaveLen(2))
 		Expect(boot[1]).To(ContainSubstring(vmFstabBeginMarker))
 		Expect(boot[1]).NotTo(ContainSubstring(vmTestDataDiskName))
 		Expect(boot[1]).To(ContainSubstring("mount -a || true"))
@@ -465,6 +499,30 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(desired.Status.DataDisks).To(HaveLen(1))
 		Expect(desired.Status.DataDisks[0].Phase).To(Equal(diskPhasePending))
 		Expect(desired.Status.DataDisks[0].PVCName).To(Equal(claim.Name))
+	})
+
+	It("renders from the claim that won an AlreadyExists race", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		// The claim appears after the resolver read the namespace but before the
+		// create runs. It is ownerless and ReadWriteOnce, unlike the constructed
+		// ReadWriteMany claim that loses the race.
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		r, _, _ := newLifecycleReconciler(claim)
+		resolvedBefore := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true,
+			Size: vmTestQuantity(vmTestDataDiskSize),
+		}}
+
+		desired := env.DeepCopy()
+		_, resolved, err := r.reconcileDataDisks(ctx, env, desired, resolvedBefore, r.Config, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resolved[0].AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}),
+			"the render must see the access modes of the claim that exists, not of the one that lost the race")
 	})
 
 	It("reports a bound disk whose volume matches the spec as ready", func() {
@@ -573,7 +631,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskSize)))
 	})
 
-	It("takes over an ownerless retained claim when the spec no longer retains it", func() {
+	It("never rewrites the retention decision recorded on a claim", func() {
 		env := vmTestEnvironment()
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
 			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
@@ -585,7 +643,13 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		r, c, _ := newLifecycleReconciler(claim)
 		disks, err := r.vmDataDiskAttachments(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(disks[0].RetainKnown).To(BeTrue())
+		Expect(disks[0].Retained).To(BeTrue())
 
+		// The spec says the disk is not retained, but the claim was created
+		// retained. Reconciling must not record the new decision: a disk removed
+		// and re-added with the other value would otherwise be made deletable.
+		// The gate refuses the mismatch instead.
 		desired := env.DeepCopy()
 		state, _, err := r.reconcileDataDisks(ctx, env, desired, disks, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
@@ -593,9 +657,10 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 		stored := &corev1.PersistentVolumeClaim{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
-		Expect(stored.OwnerReferences).To(HaveLen(1))
-		Expect(stored.OwnerReferences[0].UID).To(Equal(env.UID))
-		Expect(stored.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, "false"))
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, vmTestRetainedValue),
+			"the creation-time record is authoritative")
+		Expect(stored.OwnerReferences).To(BeEmpty(),
+			"a retained claim stays detached so a same-name rebuild can adopt it")
 	})
 
 	It("refuses a claim another controller owns", func() {
@@ -787,6 +852,22 @@ var _ = Describe("VMEnvironment data disk deletion", func() {
 
 		Expect(r.collectVMDataDiskOrphans(ctx, env)).To(Succeed())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), &corev1.PersistentVolumeClaim{})).To(Succeed())
+	})
+
+	It("defers a removed disk's claim while a VMI is still shutting down", func() {
+		env := vmTestEnvironment()
+		drop := vmOwnedDataDiskClaim(env, vmTestDroppedDiskName, false)
+		r, c, _ := newLifecycleReconciler(drop)
+
+		// spec.running=false asks for a stop, but the VMI outlives the edit: the
+		// guest still holds its claim, so the delete waits for the VMI to go
+		// rather than racing the volume's protection finalizer.
+		Expect(r.collectVMOrphans(ctx, env, true)).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(drop), &corev1.PersistentVolumeClaim{})).To(Succeed())
+
+		// The stop is not blocked, and once the VMI is gone the claim goes.
+		Expect(r.collectVMOrphans(ctx, env, false)).To(Succeed())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(drop), &corev1.PersistentVolumeClaim{}))).To(BeTrue())
 	})
 
 	// vmExternalSwitchSpec names the platform's own former claim as an external

@@ -684,8 +684,10 @@ func (r *VMEnvironmentReconciler) vmCleanupPending(ctx context.Context, env *aiv
 // collectVMOrphans deletes the objects this environment owns but the current
 // spec no longer asks for: the minted credential Secrets a spec change stopped
 // using, and the SSH Service when SSH is turned off. It runs only on a pass the
-// spec gate let through, so a name conflict deletes nothing.
-func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+// spec gate let through, so a name conflict deletes nothing. guestPresent is
+// whether a VMI still exists: its claim must not be taken away while the guest
+// that holds it is shutting down.
+func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv1alpha1.VMEnvironment, guestPresent bool) error {
 	desired := vmGeneratedSecretNames(env)
 	var secrets corev1.SecretList
 	if err := r.List(ctx, &secrets, client.InNamespace(env.Namespace),
@@ -703,9 +705,14 @@ func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv
 	}
 
 	// A data disk removed from the spec takes its owned claim with it, unless
-	// the disk was retained.
-	if err := r.collectVMDataDiskOrphans(ctx, env); err != nil {
-		return err
+	// the disk was retained. A VMI can outlive spec.running=false by the length
+	// of a graceful stop, and its claim is still open: the delete waits for the
+	// pass after the VMI is gone rather than racing the volume's protection
+	// finalizer. The stop itself is not blocked — nothing below needs the disk.
+	if !guestPresent {
+		if err := r.collectVMDataDiskOrphans(ctx, env); err != nil {
+			return err
+		}
 	}
 
 	if vmSSHEnabled(env) {

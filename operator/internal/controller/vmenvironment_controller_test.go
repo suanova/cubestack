@@ -922,6 +922,16 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 		Expect(reason).To(Equal(diskPhaseImporting))
 	})
 
+	It("reports a waiting claim with the storage reason, not an import", func() {
+		// A claim that has not bound is a different cause from a clone still
+		// importing: StorageReady already says DiskNotBound for it.
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
+			storagePhase: diskPhasePending, storageMessage: "Waiting for PersistentVolumeClaim team/bulk to bind", now: now,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(reason).To(Equal(reasonDiskNotBound))
+	})
+
 	It("reports an import failure with the importer's own message", func() {
 		phase, reason, message := deriveVMPhase(env, vmRuntimeState{
 			storagePhase: diskPhaseFailed, storageMessage: "no space left", now: now,
@@ -1479,6 +1489,40 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		disks[0].VolumeMode = corev1.PersistentVolumeFilesystem
 		disks[0].ReadOnly = false
 		Expect(vmSpecFindings(env, image, nil, nil, nil, disks)).To(BeEmpty())
+	})
+
+	It("refuses a data disk mount path change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size, MountPath: "/data/one"}
+		vm := newVirtualMachine(env, true, []vmDataDiskAttachment{disk})
+		Expect(vmSpecFindings(env, image, nil, nil, vm, []vmDataDiskAttachment{disk})).To(BeEmpty())
+
+		// The mount path reaches the guest only through cloud-init, which a new
+		// instance-id re-reads on the next boot: under a running guest the change
+		// would be recorded and never applied, so it is refused until stopped.
+		moved := []vmDataDiskAttachment{disk}
+		moved[0].MountPath = "/data/two"
+		findings := vmSpecFindings(env, image, nil, nil, vm, moved)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses a re-added disk whose retention differs from its claim's record", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Exists: true, Size: &size, Requested: &size,
+			Retained: true, RetainKnown: true}
+		findings := vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{disk})
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonRetainFixed))
+
+		// A record that matches the spec is the normal pass.
+		disk.Retained = false
+		Expect(vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{disk})).To(BeEmpty())
 	})
 
 	It("refuses a data disk shrink and a grow while running", func() {

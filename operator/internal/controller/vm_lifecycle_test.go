@@ -796,7 +796,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		}}
 
 		r, c, _ := newLifecycleReconciler(minted, stale, foreign)
-		Expect(r.collectVMOrphans(ctx, env)).To(Succeed())
+		Expect(r.collectVMOrphans(ctx, env, false)).To(Succeed())
 
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(minted), minted)).To(Succeed(),
 			"the minted keypair is still how the user's keys are distributed")
@@ -827,7 +827,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		ownedBy(password, env)
 
 		r, c, _ := newLifecycleReconciler(minted, password)
-		Expect(r.collectVMOrphans(ctx, env)).To(Succeed())
+		Expect(r.collectVMOrphans(ctx, env, false)).To(Succeed())
 
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(minted), minted)).To(Succeed(),
 			"the spec names the minted keypair, so reusing it is a supported narrowing")
@@ -842,7 +842,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		ownedBy(service, env)
 
 		r, c, _ := newLifecycleReconciler(service)
-		Expect(r.collectVMOrphans(ctx, env)).To(Succeed())
+		Expect(r.collectVMOrphans(ctx, env, false)).To(Succeed())
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(service), service))).To(BeTrue())
 	})
 })

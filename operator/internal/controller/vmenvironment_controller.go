@@ -284,8 +284,9 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 
 	// Objects the environment owns but the current spec no longer wants go
 	// before the new shape is rendered. A pass the gate stopped never reaches
-	// here, so a name conflict deletes nothing.
-	if err := r.collectVMOrphans(ctx, env); err != nil {
+	// here, so a name conflict deletes nothing. A data disk's claim is deferred
+	// while a VMI still exists: the guest may be shutting down and still hold it.
+	if err := r.collectVMOrphans(ctx, env, vmi != nil); err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
 
@@ -1446,6 +1447,16 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		}
 	}
 	for _, disk := range disks {
+		// Retention is decided when the platform creates the claim and is
+		// recorded on it. A disk removed and re-added with the other value would
+		// otherwise turn a retained disk deletable (or the reverse), so the
+		// record is authoritative and the mismatch is refused. Removing the disk
+		// or matching the record is what fixes it.
+		if disk.RetainKnown && disk.Retained != disk.Retain {
+			findings = append(findings, vmSpecFinding{reason: reasonRetainFixed,
+				message: fmt.Sprintf("data disk %s: retain is fixed at creation; the disk's claim was created with retain=%t",
+					disk.Name, disk.Retained)})
+		}
 		// virtiofs has no read-only setting: the flag would be accepted and
 		// silently ignored, and the guest would see a writable share. Refuse the
 		// combination rather than render a disk that does not match the spec.

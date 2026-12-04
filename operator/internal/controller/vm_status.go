@@ -178,7 +178,13 @@ func deriveVMPhase(env *aiv1alpha1.VMEnvironment, st vmRuntimeState) (aiv1alpha1
 		if message == "" {
 			message = "The environment's disks are being prepared"
 		}
-		return aiv1alpha1.VMPhasePending, diskPhaseImporting, message
+		// A claim waiting to bind is a different cause from a clone still
+		// importing; the phase speaks the same vocabulary as StorageReady.
+		reason := diskPhaseImporting
+		if st.storagePhase == diskPhasePending {
+			reason = reasonDiskNotBound
+		}
+		return aiv1alpha1.VMPhasePending, reason, message
 	}
 	if st.assetsBlocked != nil {
 		return aiv1alpha1.VMPhasePending, st.assetsBlocked.reason, st.assetsBlocked.message

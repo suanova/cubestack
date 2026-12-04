@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -45,6 +46,9 @@ const (
 
 	// reasonShrinkNotSupported refuses a smaller size; the volume only grows.
 	reasonShrinkNotSupported = "ShrinkNotSupported"
+	// reasonRetainFixed refuses a spec whose retention differs from the one
+	// recorded on the claim when it was created.
+	reasonRetainFixed = "RetainFixedAtCreation"
 	// reasonStopRequiredForResize and reasonStopRequiredForDiskChange are the
 	// P2 rule that disk changes take effect only while the environment is
 	// stopped (design §7.2 / §7.3).
@@ -84,8 +88,13 @@ type vmDataDiskAttachment struct {
 	// Owned is true when the platform creates, grows and deletes the claim.
 	Owned  bool
 	Retain bool
-	Exists bool
-	Bound  bool
+	// Retained and RetainKnown are the retention decision recorded on the
+	// claim when the platform created it. A claim that predates the record has
+	// RetainKnown false.
+	Retained    bool
+	RetainKnown bool
+	Exists      bool
+	Bound       bool
 	// Requested and Capacity are the claim's requested and provisioned storage.
 	Requested   *resource.Quantity
 	Capacity    *resource.Quantity
@@ -155,6 +164,11 @@ func (r *VMEnvironmentReconciler) vmDataDiskAttachments(ctx context.Context, env
 			}
 			disk.Bound = claim.Status.Phase == corev1.ClaimBound
 			disk.AccessModes = claim.Spec.AccessModes
+			if raw, ok := claim.Annotations[vmRetainAnnotation]; ok {
+				if retained, parseErr := strconv.ParseBool(raw); parseErr == nil {
+					disk.Retained, disk.RetainKnown = retained, true
+				}
+			}
 			if size, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
 				requested := size
 				disk.Requested = &requested
@@ -300,20 +314,35 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 			return nil, err
 		}
 	}
-	if err := r.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, err
+	if err := r.Create(ctx, claim); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return nil, err
+		}
+		// Something created this claim between the caller's read and this
+		// Create. The render decides live migration from the claim's access
+		// modes, and the object that lost the race is not the one stored, so
+		// the existing claim is read back and returned instead.
+		existing, readErr := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if existing != nil {
+			return existing, nil
+		}
 	}
 	return claim, nil
 }
 
 // ownVMDataDisk keeps a platform-owned claim in step with the spec: the
-// retention annotation, and the controller reference that decides whether the
-// claim is deleted with the environment. An ownerless claim adopted by a
-// same-name rebuild gains this environment's reference when it is not retained,
-// so a later deletion still deletes it. Retain is fixed at creation
-// (spec.dataDisks[].retain), so a claim this environment owns is never taken
-// back off it. A claim another object controls is never touched: that is a
-// conflict the spec gate reports.
+// controller reference that decides whether the claim is deleted with the
+// environment. The retention annotation is the decision recorded when the claim
+// was created and is never rewritten here: a disk removed and re-added with the
+// other value would otherwise turn a retained disk deletable, or the reverse.
+// The spec gate refuses a spec that disagrees with the record
+// (spec.dataDisks[].retain). An ownerless claim whose record says it is not
+// retained — one adopted by a same-name rebuild — gains this environment's
+// reference, so a later deletion still deletes it. A claim another object
+// controls is never touched: that is a conflict the spec gate reports.
 func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
@@ -321,31 +350,23 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 	if err != nil || claim == nil {
 		return err
 	}
-	patch := client.MergeFrom(claim.DeepCopy())
-	changed := false
-	want := fmt.Sprintf("%t", disk.Retain)
-	if claim.Annotations[vmRetainAnnotation] != want {
-		if claim.Annotations == nil {
-			claim.Annotations = map[string]string{}
-		}
-		claim.Annotations[vmRetainAnnotation] = want
-		changed = true
+	retain := disk.Retain
+	if disk.RetainKnown {
+		retain = disk.Retained
 	}
 	owner := metav1.GetControllerOf(claim)
 	switch {
 	case owner != nil && owner.UID != env.UID:
 		return fmt.Errorf("PersistentVolumeClaim %s/%s is controlled by %s %q, not by this environment",
 			claim.Namespace, claim.Name, owner.Kind, owner.Name)
-	case !disk.Retain && owner == nil:
+	case !retain && owner == nil:
+		patch := client.MergeFrom(claim.DeepCopy())
 		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
 			return err
 		}
-		changed = true
+		return r.Patch(ctx, claim, patch)
 	}
-	if !changed {
-		return nil
-	}
-	return r.Patch(ctx, claim, patch)
+	return nil
 }
 
 // growVMDataDisk grows an owned claim to the spec's size and reports whether
@@ -453,9 +474,11 @@ func missingExternalVMDataDisk(disks []vmDataDiskAttachment) string {
 	return ""
 }
 
-// vmDataDiskSignature is the part of a data disk the VM object encodes: its
-// name, how it is presented, the claim it mounts and whether it is read-only.
-// It is what a running guest's disk set is compared against.
+// vmDataDiskSignature is the part of a data disk that shapes the guest: its
+// name, how it is presented, the claim it mounts, the path it mounts at and
+// whether it is read-only. It is what a running guest's disk set is compared
+// against. The VM template does not carry a mount path — cloud-init does — so
+// the render also records the signature on the VM (::vmDataDiskSignatureAnnotation).
 func vmDataDiskSignature(disks []vmDataDiskAttachment) string {
 	parts := make([]string, 0, len(disks))
 	for _, disk := range disks {
@@ -469,7 +492,7 @@ func vmDataDiskSignature(disks []vmDataDiskAttachment) string {
 		if disk.ReadOnly && kind == vmDiskKindBlock {
 			readOnly = "ro"
 		}
-		parts = append(parts, strings.Join([]string{disk.Name, kind, disk.PVCName, readOnly}, "|"))
+		parts = append(parts, strings.Join([]string{disk.Name, kind, disk.PVCName, disk.MountPath, readOnly}, "|"))
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, ",")
@@ -486,12 +509,15 @@ func vmStoredRunning(vm *unstructured.Unstructured) bool {
 	return running
 }
 
-// vmStoredDataDiskSignature reads the same signature back out of the
-// VirtualMachine this environment last wrote. The stored object is the record
-// of what the guest currently has.
+// vmStoredDataDiskSignature reads the signature the last render recorded on the
+// VirtualMachine. The annotation is the record; a VM that predates it is read
+// back from its template, which does not carry a mount path.
 func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
 	if vm == nil {
 		return ""
+	}
+	if signature, ok := vm.GetAnnotations()[vmDataDiskSignatureAnnotation]; ok {
+		return signature
 	}
 	disks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
 	filesystems, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "filesystems")
