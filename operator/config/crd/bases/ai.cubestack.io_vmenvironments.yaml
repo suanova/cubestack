@@ -91,7 +91,8 @@ spec:
                     pvcName:
                       description: |-
                         PVCName attaches an existing claim in the project namespace; mutually
-                        exclusive with Size. The platform never formats or deletes it.
+                        exclusive with Size, and only allowed on a shared disk. The platform never
+                        formats or deletes it.
                       minLength: 1
                       type: string
                     readOnly:
@@ -106,7 +107,9 @@ spec:
                       description: |-
                         Retain keeps a disk the platform owns when the environment is deleted, or
                         when the disk is removed from the spec. Default false. A shared disk is
-                        never deleted, whatever this says.
+                        never deleted, whatever this says. The choice is made when the disk is
+                        created: the field cannot be changed afterwards, so removing the disk
+                        cannot race a retention decision that has not reached the claim yet.
                       type: boolean
                     size:
                       anyOf:
@@ -479,6 +482,9 @@ spec:
             - message: type=shared requires pvcName
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, d.type != ''shared''
                 || has(d.pvcName))'
+            - message: pvcName is only allowed for type=shared
+              rule: '!has(self.dataDisks) || self.dataDisks.all(d, !has(d.pvcName)
+                || d.type == ''shared'')'
             - message: data disk name must not be rootdisk or cloudinit
               rule: '!has(self.dataDisks) || self.dataDisks.all(d, d.name != ''rootdisk''
                 && d.name != ''cloudinit'')'
@@ -506,6 +512,9 @@ spec:
                 && has(oldSelf.ssh.passwordAuth.passwordSecret) && self.ssh.passwordAuth.passwordSecret.name
                 == oldSelf.ssh.passwordAuth.passwordSecret.name && self.ssh.passwordAuth.passwordSecret.key
                 == oldSelf.ssh.passwordAuth.passwordSecret.key)'
+            - message: dataDisks[].retain is fixed at creation
+              rule: '!has(self.dataDisks) || !has(oldSelf.dataDisks) || self.dataDisks.all(d,
+                !oldSelf.dataDisks.exists(o, o.name == d.name && o.retain != d.retain))'
           status:
             description: status defines the observed state of VMEnvironment
             properties:

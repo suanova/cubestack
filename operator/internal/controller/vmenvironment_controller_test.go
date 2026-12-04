@@ -59,6 +59,9 @@ const (
 	// vmTestImageName is the catalogue entry every spec references.
 	vmTestImageName = "ubuntu-22.04-server"
 
+	// vmTestSecondDiskName is a second data disk in the disk-change specs.
+	vmTestSecondDiskName = "more"
+
 	// vmNotInCatalogue is an image reference the catalogue does not hold, so
 	// the spec gate refuses it.
 	vmNotInCatalogue = "not-in-the-catalogue"
@@ -1404,15 +1407,36 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		// A new disk on a running guest is a hotplug this story does not do.
 		second := size.DeepCopy()
-		env.Spec.DataDisks = append(env.Spec.DataDisks, aiv1alpha1.VMDataDisk{Name: "more", Size: &second})
+		env.Spec.DataDisks = append(env.Spec.DataDisks, aiv1alpha1.VMDataDisk{Name: vmTestSecondDiskName, Size: &second})
 		attached = []vmDataDiskAttachment{
 			attached[0],
-			{Name: "more", PVCName: vmDataDiskPVCName(env, "more"),
+			{Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
 				VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second},
 		}
 		findings := vmSpecFindings(env, image, nil, nil, vm, attached)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("does not mistake a stopped VM for a disk change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		attached := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		// The stored VM is stopped, so no guest is attached to a disk set: a
+		// change and the start can arrive in one edit, and the render pass
+		// writes the new template before it starts the VM.
+		stopped := newVirtualMachine(env, false, attached)
+		second := size.DeepCopy()
+		added := []vmDataDiskAttachment{
+			attached[0],
+			{Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+				VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second},
+		}
+
+		Expect(vmSpecFindings(env, image, nil, nil, stopped, added)).To(BeEmpty())
 	})
 
 	It("does not mistake a missing claim's provisional mode for a disk edit", func() {

@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -59,6 +61,10 @@ const (
 	// the guest, as they appear in a data disk's signature.
 	vmDiskKindBlock      = "block"
 	vmDiskKindFilesystem = "filesystem"
+
+	// vmObjectNameMaxLength is the DNS-1123 subdomain limit a
+	// PersistentVolumeClaim name must satisfy.
+	vmObjectNameMaxLength = 253
 )
 
 // vmDataDiskAttachment is one spec.dataDisks entry resolved against its claim.
@@ -87,8 +93,20 @@ type vmDataDiskAttachment struct {
 }
 
 // vmDataDiskPVCName is the claim a platform-owned data disk is created under.
+// An environment name may use the full 253 characters and a disk name 32 more,
+// so a name that would overflow is shortened the way ::ipam.DefaultNADName does
+// it: the environment prefix is truncated and a digest of the environment name
+// appended, so two environments sharing a prefix still get distinct claims.
 func vmDataDiskPVCName(env *aiv1alpha1.VMEnvironment, disk string) string {
-	return env.Name + vmDataDiskInfix + disk
+	suffix := vmDataDiskInfix + disk
+	if len(env.Name)+len(suffix) <= vmObjectNameMaxLength {
+		return env.Name + suffix
+	}
+	sum := sha256.Sum256([]byte(env.Name))
+	digest := hex.EncodeToString(sum[:4])
+	keep := vmObjectNameMaxLength - len(suffix) - 1 - len(digest)
+	prefix := strings.TrimRight(env.Name[:keep], "-.")
+	return prefix + "-" + digest + suffix
 }
 
 // vmStorageState aggregates the system disk and the data disks into the
@@ -214,12 +232,16 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 	for i := range disks {
 		disk := &disks[i]
 		if !disk.Exists && disk.Owned {
-			if err := r.createVMDataDisk(ctx, env, *disk, cfg.DiskStorageClass); err != nil {
+			claim, err := r.createVMDataDisk(ctx, env, *disk, cfg.DiskStorageClass)
+			if err != nil {
 				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
 			}
 			// The claim exists now, unbound: the guest is rendered and the pod's
-			// scheduling binds it (WaitForFirstConsumer).
+			// scheduling binds it (WaitForFirstConsumer). Its access modes are
+			// the ones the render pass has to see, so a first pass decides
+			// migration the same way every later one does.
 			disk.Exists = true
+			disk.AccessModes = claim.Spec.AccessModes
 		}
 		if disk.Exists && disk.Owned {
 			if err := r.ownVMDataDisk(ctx, env, disk); err != nil {
@@ -271,26 +293,27 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 // collection; a same-name rebuild then adopts it by name and label.
 func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk vmDataDiskAttachment, storageClass string,
-) error {
+) (*corev1.PersistentVolumeClaim, error) {
 	claim := newVMDataDiskClaim(env, disk, storageClass)
 	if !disk.Retain {
 		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := r.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
+		return nil, err
 	}
-	return nil
+	return claim, nil
 }
 
 // ownVMDataDisk keeps a platform-owned claim in step with the spec: the
 // retention annotation, and the controller reference that decides whether the
 // claim is deleted with the environment. An ownerless claim adopted by a
 // same-name rebuild gains this environment's reference when it is not retained,
-// so a later deletion still deletes it; flipping retain to true takes the
-// reference off, so the claim outlives the environment. A claim another object
-// controls is never touched: that is a conflict the spec gate reports.
+// so a later deletion still deletes it. Retain is fixed at creation
+// (spec.dataDisks[].retain), so a claim this environment owns is never taken
+// back off it. A claim another object controls is never touched: that is a
+// conflict the spec gate reports.
 func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
@@ -313,9 +336,6 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 	case owner != nil && owner.UID != env.UID:
 		return fmt.Errorf("PersistentVolumeClaim %s/%s is controlled by %s %q, not by this environment",
 			claim.Namespace, claim.Name, owner.Kind, owner.Name)
-	case disk.Retain && owner != nil:
-		claim.SetOwnerReferences(withoutVMOwnerRef(claim.GetOwnerReferences(), env.UID))
-		changed = true
 	case !disk.Retain && owner == nil:
 		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
 			return err
@@ -363,8 +383,17 @@ func (r *VMEnvironmentReconciler) growVMDataDisk(ctx context.Context, env *aiv1a
 }
 
 // worseVMStorageState keeps the most serious state: a failure outranks waiting,
-// waiting outranks resizing, and resizing outranks ready.
+// waiting outranks resizing, and resizing outranks ready. Readiness is compared
+// before the phase, because Resizing is usable (ready) while a system disk that
+// is still importing is not: taking the Resizing state would erase the import
+// and StorageReady would call the environment's disks ready.
 func worseVMStorageState(current, next vmStorageState) vmStorageState {
+	if next.ready != current.ready {
+		if next.ready {
+			return current
+		}
+		return next
+	}
 	rank := func(state vmStorageState) int {
 		switch state.phase {
 		case diskPhaseFailed:
@@ -444,6 +473,17 @@ func vmDataDiskSignature(disks []vmDataDiskAttachment) string {
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, ",")
+}
+
+// vmStoredRunning reports whether the stored VM asks for a running guest. It is
+// what the disk signature is compared against: a VM written with running=false
+// has no guest to change, whatever the spec says by the time the change lands.
+func vmStoredRunning(vm *unstructured.Unstructured) bool {
+	if vm == nil {
+		return false
+	}
+	running, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
+	return running
 }
 
 // vmStoredDataDiskSignature reads the same signature back out of the

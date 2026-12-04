@@ -1469,10 +1469,13 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		}
 	}
 	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
-	// while the guest is down (design §7.2). A claim that does not exist yet has
-	// no resolved volume mode, so it cannot be compared: the provisional
-	// Filesystem guess is not a change the user made.
-	if vm != nil && env.Spec.Running && missingExternalVMDataDisk(disks) == "" &&
+	// while the guest is down (design §7.2). The stored VM is what decides that,
+	// not the spec: a stop and a disk change in one edit leaves nothing to
+	// change, and the render pass writes the new template before it starts the
+	// VM again. A claim that does not exist yet has no resolved volume mode, so
+	// it cannot be compared: the provisional Filesystem guess is not a change
+	// the user made.
+	if vmStoredRunning(vm) && env.Spec.Running && missingExternalVMDataDisk(disks) == "" &&
 		vmStoredDataDiskSignature(vm) != vmDataDiskSignature(disks) {
 		findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForDiskChange,
 			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"})

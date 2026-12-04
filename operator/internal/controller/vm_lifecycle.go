@@ -385,10 +385,17 @@ func vmRootDiskClaimOwnedBy(claim *corev1.PersistentVolumeClaim, env *aiv1alpha1
 
 // vmDataDiskClaims lists the claims this environment's data disks were created
 // under. External claims never carry these labels and are therefore never
-// selected.
+// selected. The list goes through the API server: the finalizer path uses it,
+// and a claim the cache has not observed yet would otherwise be left behind
+// holding this environment's owner reference, for the garbage collector to take
+// with it.
 func (r *VMEnvironmentReconciler) vmDataDiskClaims(ctx context.Context, env *aiv1alpha1.VMEnvironment) ([]corev1.PersistentVolumeClaim, error) {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
 	var claims corev1.PersistentVolumeClaimList
-	if err := r.List(ctx, &claims, client.InNamespace(env.Namespace), client.MatchingLabels{
+	if err := reader.List(ctx, &claims, client.InNamespace(env.Namespace), client.MatchingLabels{
 		vmEnvironmentLabelKey: env.Name,
 		vmDiskRoleLabelKey:    vmDataDiskRoleValue,
 	}); err != nil {
@@ -443,8 +450,10 @@ func externalVMDataDiskClaims(env *aiv1alpha1.VMEnvironment) map[string]bool {
 // collectVMDataDiskOrphans deletes the claims a spec change stopped asking for.
 // A disk removed while the spec said retain keeps its claim, detached so a
 // later re-add finds it by name (the claim's own annotation is the only record
-// left of the decision, since the spec no longer has the entry). A claim the
-// spec now references as an external volume is detached too: it is the user's.
+// left of the decision, since the spec no longer has the entry). That record
+// was written when the claim was created, and retain is fixed from then on
+// (spec.dataDisks[].retain), so it cannot be behind a removal. A claim the spec
+// now references as an external volume is detached too: it is the user's.
 func (r *VMEnvironmentReconciler) collectVMDataDiskOrphans(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
 	desired := map[string]bool{}
 	for _, disk := range env.Spec.DataDisks {

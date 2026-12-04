@@ -32,6 +32,7 @@ import (
 // condition or endpoint contract with the container form.
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, (has(d.size) && !has(d.pvcName)) || (!has(d.size) && has(d.pvcName)))",message="exactly one of size and pvcName is required per data disk"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, d.type != 'shared' || has(d.pvcName))",message="type=shared requires pvcName"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.pvcName) || d.type == 'shared')",message="pvcName is only allowed for type=shared"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, d.name != 'rootdisk' && d.name != 'cloudinit')",message="data disk name must not be rootdisk or cloudinit"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || (d.mountPath.startsWith('/') && d.mountPath != '/'))",message="mountPath must be an absolute path other than /"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || d.mountPath.split('/').all(s, s != '.' && s != '..'))",message="mountPath segments must not be . or .."
@@ -40,6 +41,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || self.ssh.enabled",message="passwordAuth requires ssh.enabled"
 // +kubebuilder:validation:XValidation:rule="(has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh) && has(oldSelf.ssh.passwordAuth))",message="spec.ssh.passwordAuth is fixed at creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || !has(oldSelf.ssh) || !has(oldSelf.ssh.passwordAuth) || (!has(self.ssh.passwordAuth.passwordSecret) && !has(oldSelf.ssh.passwordAuth.passwordSecret)) || (has(self.ssh.passwordAuth.passwordSecret) && has(oldSelf.ssh.passwordAuth.passwordSecret) && self.ssh.passwordAuth.passwordSecret.name == oldSelf.ssh.passwordAuth.passwordSecret.name && self.ssh.passwordAuth.passwordSecret.key == oldSelf.ssh.passwordAuth.passwordSecret.key)",message="spec.ssh.passwordAuth is fixed at creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || !has(oldSelf.dataDisks) || self.dataDisks.all(d, !oldSelf.dataDisks.exists(o, o.name == d.name && o.retain != d.retain))",message="dataDisks[].retain is fixed at creation"
 type VMEnvironmentSpec struct {
 	// Image is the name of a VMImage in the platform catalogue. Only
 	// catalogued images are accepted: this is not a container image reference,
@@ -156,7 +158,8 @@ type VMDataDisk struct {
 	Size *resource.Quantity `json:"size,omitempty"`
 
 	// PVCName attaches an existing claim in the project namespace; mutually
-	// exclusive with Size. The platform never formats or deletes it.
+	// exclusive with Size, and only allowed on a shared disk. The platform never
+	// formats or deletes it.
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	PVCName string `json:"pvcName,omitempty"`
@@ -179,7 +182,9 @@ type VMDataDisk struct {
 
 	// Retain keeps a disk the platform owns when the environment is deleted, or
 	// when the disk is removed from the spec. Default false. A shared disk is
-	// never deleted, whatever this says.
+	// never deleted, whatever this says. The choice is made when the disk is
+	// created: the field cannot be changed afterwards, so removing the disk
+	// cannot race a retention decision that has not reached the claim yet.
 	// +kubebuilder:default=false
 	// +optional
 	Retain bool `json:"retain,omitempty"`

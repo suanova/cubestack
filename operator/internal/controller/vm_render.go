@@ -445,11 +445,11 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 			fmt.Fprintf(&b, "    - %s\n", server)
 		}
 	}
-	// The disk steps are idempotent and repeat on every boot, which is what
+	// The guest steps are idempotent and repeat on every boot, which is what
 	// bootcmd is for. The script that reaches the guest is the one cloud-init
 	// applied for its instance-id, so a changed disk set also changes that
 	// identity (::vmFirmwareUUID) and the new seed is read on the next boot.
-	if boot := vmDiskBootCommands(disks); len(boot) > 0 {
+	if boot := vmBootCommands(disks); len(boot) > 0 {
 		b.WriteString("bootcmd:\n")
 		for _, command := range boot {
 			writeYAMLBlockScalar(&b, command)
@@ -503,22 +503,24 @@ func vmDiskDevicePath(serial string) string {
 // Hashing the environment and the script keeps the identity stable for an
 // unchanged spec, including across a stop and start.
 func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) string {
-	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmDiskBootCommands(disks), "\n")))
+	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n")))
 	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
 	sum[6] = (sum[6] & 0x0f) | 0x50
 	sum[8] = (sum[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }
 
-// vmDiskBootCommands renders the per-boot disk steps: format an owned empty
-// disk, grow the root filesystem and the owned data disks, and mount what the
-// spec asks for. They repeat on every boot, because a disk can be added or
-// grown while the environment is stopped and a one-shot step would never see it
-// (design §7.3). Every block is guarded on its own device and every step is
-// safe to repeat. The fstab entries are written as one managed section that is
-// rebuilt each boot, so a mount path the spec no longer has cannot linger.
-func vmDiskBootCommands(disks []vmDataDiskAttachment) []string {
+// vmBootCommands renders the per-boot guest steps: format an owned empty disk,
+// grow the root filesystem and the owned data disks, mount what the spec asks
+// for, and keep the guest's SSH host keys. They repeat on every boot, because a
+// disk can be added or grown while the environment is stopped and a one-shot
+// step would never see it (design §7.3). Every block is guarded on its own
+// device and every step is safe to repeat. The fstab entries are written as one
+// managed section that is rebuilt each boot, so a mount path the spec no longer
+// has cannot linger.
+func vmBootCommands(disks []vmDataDiskAttachment) []string {
 	commands := []string{strings.Join([]string{
+		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
 		"root=" + vmDiskDevicePath(vmRootDiskDeviceName),
 		`if [ -e "$root" ]; then`,
 		`  growpart "$root" 1 >/dev/null 2>&1 || true`,
@@ -536,7 +538,7 @@ func vmDiskBootCommands(disks []vmDataDiskAttachment) []string {
 			commands = append(commands, block)
 		}
 	}
-	return append(commands, vmDiskFstabCommand(disks))
+	return append(commands, vmDiskFstabCommand(disks), vmSSHHostKeyCommand())
 }
 
 // vmDiskBootBlock is one disk's per-boot preparation: it creates the mount
@@ -552,18 +554,31 @@ func vmDiskBootBlock(disk vmDataDiskAttachment) string {
 		return mkdir
 	}
 	dev := vmDiskDevicePath(vmDiskSerial(disk.Name))
-	lines := []string{"dev=" + dev, `if [ -e "$dev" ]; then`}
+	// cloud-init does not order bootcmd after udev, and the by-id link exists
+	// only once udev has processed the virtio device. The settle waits for it,
+	// bounded: a device that is still missing is reported rather than skipped,
+	// because the guest would otherwise write into the root filesystem under
+	// the mount path.
+	lines := []string{
+		`udevadm settle --timeout=30 >/dev/null 2>&1 || true`,
+		"dev=" + dev, `if [ -e "$dev" ]; then`}
 	if disk.Owned && !disk.ReadOnly {
 		// Only a probe that positively finds nothing on the whole device
 		// formats it. A partition table (as a whole-device TYPE would report
 		// as empty) and an unreadable disk are both left alone, so a disk the
-		// user laid out outside the platform is never wiped.
+		// user laid out outside the platform is never wiped. The filesystem
+		// carries no label: ext4 limits one to 16 bytes and a disk name may be
+		// 32, and nothing keys on it — the fstab row uses the UUID.
 		lines = append(lines,
 			`  blank=$(wipefs -n "$dev" 2>/dev/null)`,
-			`  if [ $? -eq 0 ] && [ -z "$blank" ]; then mkfs.ext4 -F -L `+disk.Name+` "$dev"; fi`,
+			`  if [ $? -eq 0 ] && [ -z "$blank" ]; then mkfs.ext4 -F "$dev"; fi`,
 			`  resize2fs "$dev" >/dev/null 2>&1 || true`)
 	}
-	lines = append(lines, "  "+mkdir, "fi")
+	lines = append(lines,
+		"  "+mkdir,
+		"else",
+		`  echo "cubestack: `+dev+` is absent; `+disk.MountPath+` is left unprepared" >&2`,
+		"fi")
 	return strings.Join(lines, "\n")
 }
 
@@ -606,6 +621,26 @@ func vmDiskFstabCommand(disks []vmDataDiskAttachment) string {
 		// view yet; an already-mounted one is skipped.
 		`mount -a || true`)
 	return strings.Join(lines, "\n")
+}
+
+// vmSSHHostKeyCommand keeps the environment's own SSH host keys across a disk
+// change. cloud-init's ssh module deletes them whenever it applies user-data
+// for a new instance-id (::vmFirmwareUUID changes with the disk set), and it
+// has already run by the time bootcmd does, so the keys are copied aside on the
+// first boot and restored over whatever that boot generated. The copy is taken
+// after the module replaced the image's own keys, so two environments from the
+// same image never share one. sshd is reloaded because the restored files
+// replace the ones it started with.
+func vmSSHHostKeyCommand() string {
+	return strings.Join([]string{
+		"mkdir -p /var/lib/cubestack",
+		"if ls /var/lib/cubestack/ssh_host_* >/dev/null 2>&1; then",
+		"  cp -p /var/lib/cubestack/ssh_host_* /etc/ssh/ 2>/dev/null || true",
+		"  systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true",
+		"elif ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then",
+		"  cp -p /etc/ssh/ssh_host_* /var/lib/cubestack/ 2>/dev/null || true",
+		"fi",
+	}, "\n")
 }
 
 // vmDiskFSType is the filesystem an owned disk is formatted with. An external
