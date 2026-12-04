@@ -2490,7 +2490,8 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret)).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService))
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim))
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
@@ -2550,6 +2551,24 @@ func vmEnqueueForLauncherPod(_ context.Context, obj client.Object) []reconcile.R
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{
 		Namespace: pod.Namespace, Name: owner.Name}}}
+}
+
+// vmEnqueueForDataDiskClaim maps a data disk's claim to its environment, so a
+// claim that binds or finishes expanding is seen at once rather than at the
+// next poll. The role label keeps out claims this controller does not manage:
+// the system disk's claim is watched through its DataVolume. A retained claim
+// carries the environment label even though it has no owner reference, which is
+// why this is a mapping watch rather than ::Owns.
+func vmEnqueueForDataDiskClaim(_ context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetLabels()[vmDiskRoleLabelKey] != vmDataDiskRoleValue {
+		return nil
+	}
+	envName := obj.GetLabels()[vmEnvironmentLabelKey]
+	if envName == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{
+		Namespace: obj.GetNamespace(), Name: envName}}}
 }
 
 // enqueueForVMEnvironmentSecret maps a Secret to the environments that name it

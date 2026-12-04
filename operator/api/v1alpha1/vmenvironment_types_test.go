@@ -249,7 +249,7 @@ var _ = Describe("VMEnvironment", func() {
 			vme := validVMEnvironment("vme-external-disk")
 			vme.Spec.DataDisks = []VMDataDisk{
 				{Name: testVMData, Type: VMDataDiskShared, PVCName: "dataset", MountPath: "/data/dataset", ReadOnly: true},
-				{Name: "second", Type: VMDataDiskShared, PVCName: "shared-data"},
+				{Name: "second", Type: VMDataDiskShared, PVCName: "shared-data", MountPath: "/data/other"},
 				// A dot inside a segment is an ordinary name, not a traversal.
 				{Name: "dotted", Type: VMDataDiskShared, PVCName: "dotted-data", MountPath: "/data.v2"},
 			}
@@ -407,6 +407,16 @@ var _ = Describe("VMEnvironment", func() {
 					}
 				},
 				"mountPath must be unique across data disks"),
+			Entry("data disks with a nested mountPath",
+				"vme-invalid-disk-nestedmount",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{
+						{Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data"},
+						{Name: testVMDataSecond, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/nested"},
+					}
+				},
+				"mountPath must not be nested inside another data disk's mountPath"),
 			Entry("underlay without a pool",
 				"vme-invalid-underlay",
 				func(s *VMEnvironmentSpec) {

@@ -463,8 +463,9 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 	}
 	// The host-key step has to run after cloud-init's ssh module, which is what
 	// deletes and regenerates the keys for a new instance-id. Under the default
-	// cloud.cfg that module is in cloud_init_modules and runs before
-	// cloud_final_modules' runcmd, so runcmd is where the restore belongs.
+	// cloud.cfg that module runs in cloud_init_modules, while runcmd's module
+	// only writes its script; scripts-user executes that script in
+	// cloud_final_modules, after ssh, so runcmd is where the restore belongs.
 	b.WriteString("runcmd:\n")
 	writeYAMLBlockScalar(&b, vmSSHHostKeyCommand())
 	return b.String()
@@ -639,8 +640,9 @@ func vmDiskFstabCommand(disks []vmDataDiskAttachment) string {
 
 // vmSSHHostKeyCommand keeps the environment's own SSH host keys across a disk
 // change. cloud-init's ssh module deletes them whenever it applies user-data
-// for a new instance-id (::vmFirmwareUUID changes with the disk set), and under
-// the default cloud.cfg that module runs before runcmd, where this step lives.
+// for a new instance-id (::vmFirmwareUUID changes with the disk set). Under the
+// default cloud.cfg that module runs in cloud_init_modules, before scripts-user
+// executes the runcmd script in cloud_final_modules, where this step lives.
 // The first boot copies the keys the module generated aside, so two
 // environments from the same image never share one and no key the image shipped
 // survives; a later boot restores the snapshot over the keys that boot

@@ -501,25 +501,35 @@ func (r *VMEnvironmentReconciler) deleteOrDetachVMDataDisk(ctx context.Context, 
 	return err
 }
 
-// dataDiskRetained reports whether this environment's claim is meant to outlive
-// it. The spec is authoritative while the disk is still listed; the claim's own
-// annotation covers one that was removed from the spec.
+// dataDiskRetained reports whether this environment's claim is meant to
+// outlive it. The claim's own annotation is the decision recorded when the
+// claim was created, and it is authoritative: the spec cannot change it
+// (spec.dataDisks[].retain), so a listed entry only supplies the answer for a
+// claim that predates the record. A listed entry that disagrees is reported by
+// the spec gate on the reconcile path; finalization must not depend on that
+// gate having run, because a deletion can arrive before the mismatch is seen.
 func (r *VMEnvironmentReconciler) dataDiskRetained(env *aiv1alpha1.VMEnvironment, claim *corev1.PersistentVolumeClaim) bool {
+	if raw, ok := claim.Annotations[vmRetainAnnotation]; ok {
+		if retained, err := strconv.ParseBool(raw); err == nil {
+			return retained
+		}
+	}
 	for _, disk := range env.Spec.DataDisks {
 		if disk.Type == aiv1alpha1.VMDataDiskBlock && disk.Size != nil &&
 			vmDataDiskPVCName(env, disk.Name) == claim.Name {
 			return disk.Retain
 		}
 	}
-	retained, _ := strconv.ParseBool(claim.Annotations[vmRetainAnnotation])
-	return retained
+	return false
 }
 
 // detachVMClaim drops this environment's owner reference from a claim it wants
 // to keep, so the garbage collector cannot take it with the environment. The
 // claim is read fresh through the API server — the caller holds a copy from a
 // cached list — and a merge patch leaves every other field that a binding or
-// resize wrote in the meantime alone.
+// resize wrote in the meantime alone. The patch carries the resourceVersion it
+// was built from, so a concurrent metadata write fails it instead of being
+// silently replaced, and the pass retries from a fresh read.
 func (r *VMEnvironmentReconciler) detachVMClaim(ctx context.Context, env *aiv1alpha1.VMEnvironment, claim *corev1.PersistentVolumeClaim) error {
 	fresh, err := r.currentVMClaim(ctx, claim.Namespace, claim.Name)
 	if err != nil || fresh == nil || !vmOwnedBy(fresh, env) {
@@ -530,7 +540,7 @@ func (r *VMEnvironmentReconciler) detachVMClaim(ctx context.Context, env *aiv1al
 	if len(kept) == len(owners) {
 		return nil
 	}
-	patch := client.MergeFrom(fresh.DeepCopy())
+	patch := client.MergeFromWithOptions(fresh.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	fresh.SetOwnerReferences(kept)
 	return r.Patch(ctx, fresh, patch)
 }

@@ -158,29 +158,39 @@ func (r *VMEnvironmentReconciler) vmDataDiskAttachments(ctx context.Context, env
 			return nil, err
 		}
 		if claim != nil {
-			disk.Exists = true
-			if claim.Spec.VolumeMode != nil {
-				disk.VolumeMode = *claim.Spec.VolumeMode
-			}
-			disk.Bound = claim.Status.Phase == corev1.ClaimBound
-			disk.AccessModes = claim.Spec.AccessModes
-			if raw, ok := claim.Annotations[vmRetainAnnotation]; ok {
-				if retained, parseErr := strconv.ParseBool(raw); parseErr == nil {
-					disk.Retained, disk.RetainKnown = retained, true
-				}
-			}
-			if size, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
-				requested := size
-				disk.Requested = &requested
-			}
-			if size, ok := claim.Status.Capacity[corev1.ResourceStorage]; ok {
-				capacity := size
-				disk.Capacity = &capacity
-			}
+			applyVMClaim(&disk, claim)
 		}
 		disks = append(disks, disk)
 	}
 	return disks, nil
+}
+
+// applyVMClaim fills the attachment from the stored claim: its real volume mode
+// (a Filesystem claim is attached as virtiofs), binding, access modes (the
+// render's live-migration input), the retention decision recorded at creation,
+// and the sizes. Both the resolver and the path that loses a create race use
+// it, so a claim that appears mid-pass is adopted on its own terms and the two
+// paths cannot disagree.
+func applyVMClaim(disk *vmDataDiskAttachment, claim *corev1.PersistentVolumeClaim) {
+	disk.Exists = true
+	if claim.Spec.VolumeMode != nil {
+		disk.VolumeMode = *claim.Spec.VolumeMode
+	}
+	disk.Bound = claim.Status.Phase == corev1.ClaimBound
+	disk.AccessModes = claim.Spec.AccessModes
+	if raw, ok := claim.Annotations[vmRetainAnnotation]; ok {
+		if retained, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			disk.Retained, disk.RetainKnown = retained, true
+		}
+	}
+	if size, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+		requested := size
+		disk.Requested = &requested
+	}
+	if size, ok := claim.Status.Capacity[corev1.ResourceStorage]; ok {
+		capacity := size
+		disk.Capacity = &capacity
+	}
 }
 
 // currentVMClaim reads one claim, nil when it does not exist. The read goes
@@ -251,11 +261,12 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
 			}
 			// The claim exists now, unbound: the guest is rendered and the pod's
-			// scheduling binds it (WaitForFirstConsumer). Its access modes are
-			// the ones the render pass has to see, so a first pass decides
-			// migration the same way every later one does.
-			disk.Exists = true
-			disk.AccessModes = claim.Spec.AccessModes
+			// scheduling binds it (WaitForFirstConsumer). Every field the render
+			// and the ownership decision read comes from the stored claim, so a
+			// claim that won an AlreadyExists race is adopted on its own terms
+			// (its volume mode, access modes and retention record) rather than on
+			// the resolver's guesses.
+			applyVMClaim(disk, claim)
 		}
 		if disk.Exists && disk.Owned {
 			if err := r.ownVMDataDisk(ctx, env, disk); err != nil {
@@ -319,9 +330,10 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 			return nil, err
 		}
 		// Something created this claim between the caller's read and this
-		// Create. The render decides live migration from the claim's access
-		// modes, and the object that lost the race is not the one stored, so
-		// the existing claim is read back and returned instead.
+		// Create. The object that lost the race is not the one stored, so the
+		// existing claim is read back and returned; the caller fills the
+		// attachment from it, and the render and ownership decisions use the
+		// claim that exists rather than this pass's guesses about it.
 		existing, readErr := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
 		if readErr != nil {
 			return nil, readErr

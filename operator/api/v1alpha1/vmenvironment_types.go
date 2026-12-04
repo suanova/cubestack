@@ -37,6 +37,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || (d.mountPath.startsWith('/') && d.mountPath != '/'))",message="mountPath must be an absolute path other than /"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || d.mountPath.split('/').all(s, s != '.' && s != '..'))",message="mountPath segments must not be . or .."
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || self.dataDisks.filter(e, has(e.mountPath) && e.mountPath == d.mountPath).size() == 1)",message="mountPath must be unique across data disks"
+// +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || self.dataDisks.all(d, !has(d.mountPath) || !self.dataDisks.exists(e, e.name != d.name && has(e.mountPath) && e.mountPath.startsWith(d.mountPath + '/')))",message="mountPath must not be nested inside another data disk's mountPath"
 // +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.network.underlay) || has(self.network.underlay.pool)",message="spec.network.underlay.pool is required when underlay is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || self.ssh.enabled",message="passwordAuth requires ssh.enabled"
 // +kubebuilder:validation:XValidation:rule="(has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh) && has(oldSelf.ssh.passwordAuth))",message="spec.ssh.passwordAuth is fixed at creation"
@@ -166,8 +167,9 @@ type VMDataDisk struct {
 
 	// MountPath is where the guest mounts the disk's filesystem. It must be an
 	// absolute path other than /, use only letters, digits, '.', '_' and '-' in
-	// its segments, with no segment that is just '.' or '..', and be unique
-	// across the data disks. Absent leaves the disk attached but unmounted.
+	// its segments, with no segment that is just '.' or '..', be unique across
+	// the data disks, and not lie inside another disk's mount path. Absent
+	// leaves the disk attached but unmounted.
 	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:Pattern=`^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`
 	// +optional

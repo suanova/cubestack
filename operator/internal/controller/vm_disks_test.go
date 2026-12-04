@@ -270,8 +270,8 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 
 	// vmDiskScripts parses the boot script back out of userdata, which also pins
 	// that the block is valid YAML. The disk steps run on every boot through
-	// bootcmd; the host-key step is the one runcmd entry, so it runs after
-	// cloud-init's ssh module.
+	// bootcmd; the host-key step is the one runcmd entry, which scripts-user
+	// runs after cloud-init's ssh module.
 	vmDiskScripts := func(disks []vmDataDiskAttachment) []string {
 		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, disks)
 		var parsed struct {
@@ -350,9 +350,9 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 		}
 		Expect(yaml.Unmarshal(secret.Data[vmCloudInitUserDataKey], &parsed)).To(Succeed())
 
-		// runcmd is in cloud_final_modules and the ssh module is in
-		// cloud_init_modules, so runcmd is the first stage that sees the keys the
-		// module just made for a new instance-id.
+		// runcmd's script is executed by scripts-user in cloud_final_modules, and
+		// the ssh module runs in cloud_init_modules, so this step is the first
+		// that sees the keys the module just made for a new instance-id.
 		Expect(parsed.Runcmd).To(HaveLen(1))
 		Expect(parsed.Runcmd[0]).To(ContainSubstring(`cp -p /etc/ssh/ssh_host_* /var/lib/cubestack/`))
 		Expect(parsed.Runcmd[0]).To(ContainSubstring(`cp -p /var/lib/cubestack/ssh_host_* /etc/ssh/`))
@@ -501,17 +501,21 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(desired.Status.DataDisks[0].PVCName).To(Equal(claim.Name))
 	})
 
-	It("renders from the claim that won an AlreadyExists race", func() {
+	It("adopts a claim that won an AlreadyExists race on its own terms", func() {
 		env := vmTestEnvironment()
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
 			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
 		}
 		// The claim appears after the resolver read the namespace but before the
-		// create runs. It is ownerless and ReadWriteOnce, unlike the constructed
-		// ReadWriteMany claim that loses the race.
+		// create runs, and it contradicts every guess the resolver made: ownerless
+		// and retained, ReadWriteOnce, and a Filesystem volume where the spec
+		// asked for a platform-owned block disk.
 		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
 		claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-		r, _, _ := newLifecycleReconciler(claim)
+		mode := corev1.PersistentVolumeFilesystem
+		claim.Spec.VolumeMode = &mode
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		r, c, _ := newLifecycleReconciler(claim)
 		resolvedBefore := []vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true,
@@ -521,8 +525,19 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		desired := env.DeepCopy()
 		_, resolved, err := r.reconcileDataDisks(ctx, env, desired, resolvedBefore, r.Config, false)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(resolved[0].VolumeMode).To(Equal(mode),
+			"a Filesystem claim is attached as virtiofs, not as the block device the spec expected")
 		Expect(resolved[0].AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}),
 			"the render must see the access modes of the claim that exists, not of the one that lost the race")
+		Expect(resolved[0].Retained).To(BeTrue())
+		Expect(resolved[0].RetainKnown).To(BeTrue())
+
+		// The claim's record says retained, so adoption must not attach this
+		// environment's reference: the garbage collector would take the disk
+		// with it.
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
 	})
 
 	It("reports a bound disk whose volume matches the spec as ready", func() {
@@ -828,6 +843,26 @@ var _ = Describe("VMEnvironment data disk deletion", func() {
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(external), &corev1.PersistentVolumeClaim{})).To(Succeed())
 	})
 
+	It("deletes a listed disk whose claim recorded a deletable fate", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			{Name: vmTestDataDiskName, Type: aiv1alpha1.VMDataDiskBlock,
+				Size: vmTestQuantity(vmTestDataDiskSize), Retain: true},
+		}
+		// The spec now says retained, but the disk was created deletable and
+		// retain cannot change afterwards (spec.dataDisks[].retain). Finalization
+		// must follow the record, not a spec value the gate would have refused:
+		// the deletion can arrive before that gate runs.
+		claim := vmOwnedDataDiskClaim(env, vmTestDataDiskName, false)
+		Expect(claim.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, "false"))
+		r, c, _ := newLifecycleReconciler(claim)
+
+		Expect(r.deleteVMDataDisks(ctx, env)).To(Succeed())
+
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim),
+			&corev1.PersistentVolumeClaim{}))).To(BeTrue())
+	})
+
 	It("collects the claim of a disk removed from the spec unless it was retained", func() {
 		env := vmTestEnvironment()
 		keep := vmOwnedDataDiskClaim(env, vmTestKeptDiskName, true)
@@ -903,5 +938,27 @@ var _ = Describe("VMEnvironment data disk deletion", func() {
 		stored := &corev1.PersistentVolumeClaim{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
 		Expect(stored.OwnerReferences).To(BeEmpty())
+	})
+})
+
+var _ = Describe("VMEnvironment data disk watch", func() {
+	It("maps a data disk's claim to its environment and ignores other claims", func() {
+		env := vmTestEnvironment()
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name:      vmDataDiskPVCName(env, vmTestDataDiskName),
+			Namespace: env.Namespace,
+			Labels:    vmLabels(env.Name),
+		}}
+		claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+
+		requests := vmEnqueueForDataDiskClaim(context.Background(), claim)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: env.Namespace, Name: env.Name}))
+
+		// A claim without the data-disk role is not this watch's; the system
+		// disk's claim is watched through its DataVolume.
+		other := claim.DeepCopy()
+		delete(other.Labels, vmDiskRoleLabelKey)
+		Expect(vmEnqueueForDataDiskClaim(context.Background(), other)).To(BeEmpty())
 	})
 })
