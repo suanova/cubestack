@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -501,7 +502,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(desired.Status.DataDisks[0].PVCName).To(Equal(claim.Name))
 	})
 
-	It("adopts a claim that won an AlreadyExists race on its own terms", func() {
+	It("refuses to adopt a claim that won an AlreadyExists race", func() {
 		env := vmTestEnvironment()
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
 			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
@@ -523,21 +524,63 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		}}
 
 		desired := env.DeepCopy()
-		_, resolved, err := r.reconcileDataDisks(ctx, env, desired, resolvedBefore, r.Config, false)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved[0].VolumeMode).To(Equal(mode),
-			"a Filesystem claim is attached as virtiofs, not as the block device the spec expected")
-		Expect(resolved[0].AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}),
-			"the render must see the access modes of the claim that exists, not of the one that lost the race")
-		Expect(resolved[0].Retained).To(BeTrue())
-		Expect(resolved[0].RetainKnown).To(BeTrue())
+		state, resolved, err := r.reconcileDataDisks(ctx, env, desired, resolvedBefore, r.Config, false)
+		Expect(errors.Is(err, errVMDataDiskRace)).To(BeTrue())
+		// Waiting on the stored claim, not failing: it is a race, not a fault.
+		Expect(state.phase).To(Equal(diskPhasePending))
+		// The pass fills nothing from a claim the spec gate never checked, so no
+		// render or ownership decision is made on its shape.
+		Expect(resolved[0].VolumeMode).To(Equal(corev1.PersistentVolumeBlock))
+		Expect(resolved[0].AccessModes).To(BeEmpty())
 
-		// The claim's record says retained, so adoption must not attach this
-		// environment's reference: the garbage collector would take the disk
-		// with it.
+		// The stored claim keeps its own record: no reference is added, so the
+		// garbage collector never takes a disk this environment did not create.
 		stored := &corev1.PersistentVolumeClaim{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
 		Expect(stored.OwnerReferences).To(BeEmpty())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRetainAnnotation, vmTestRetainedValue))
+	})
+
+	It("latches a refused disk change on the VM it stops", func() {
+		env := vmTestEnvironment()
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Exists: true,
+			Size: vmTestQuantity(vmTestDataDiskSize), Requested: vmTestQuantity(vmTestDataDiskSize),
+		}}
+		vm := newVirtualMachine(env, true, disks)
+		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
+		r, c, _ := newLifecycleReconciler(vm)
+
+		Expect(r.quarantineVM(ctx, env, vm, true)).To(Succeed())
+
+		stored := newVirtualMachineObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
+		Expect(vmStoredRunning(stored)).To(BeFalse())
+		// The stop is the enforcement of the refusal, so the refusal must
+		// outlive it: the stopped flag alone would let the next pass restart the
+		// guest with the disks the user never stopped it for.
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
+		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmSpecHashAnnotation))
+	})
+
+	It("clears the refusal latch once the change no longer applies", func() {
+		env := vmTestEnvironment()
+		vm := newVirtualMachine(env, true, nil)
+		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
+		annotations := vm.GetAnnotations()
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		vm.SetAnnotations(annotations)
+		r, c, _ := newLifecycleReconciler(vm)
+		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+
+		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeFalse())
+
+		stored := newVirtualMachineObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDiskChangeRefusedAnnotation))
 	})
 
 	It("reports a bound disk whose volume matches the spec as ready", func() {

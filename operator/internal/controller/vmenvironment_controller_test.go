@@ -1447,6 +1447,17 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		}
 
 		Expect(vmSpecFindings(env, image, nil, nil, stopped, added)).To(BeEmpty())
+
+		// A refusal the gate issued is latched on the VM, and the stop it
+		// enforced is not permission to apply the change: the latched refusal
+		// holds until the user reverts the change or stops the environment.
+		latched := stopped.DeepCopy()
+		annotations := latched.GetAnnotations()
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		latched.SetAnnotations(annotations)
+		findings := vmSpecFindings(env, image, nil, nil, latched, added)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
 	})
 
 	It("does not mistake a missing claim's provisional mode for a disk edit", func() {
@@ -1523,6 +1534,13 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// A record that matches the spec is the normal pass.
 		disk.Retained = false
 		Expect(vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{disk})).To(BeEmpty())
+
+		// A claim the platform does not own is not governed by its record: the
+		// annotation may have been written for whatever created the claim.
+		external := disk
+		external.Owned = false
+		external.Retained = true
+		Expect(vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{external})).To(BeEmpty())
 	})
 
 	It("refuses a data disk shrink and a grow while running", func() {

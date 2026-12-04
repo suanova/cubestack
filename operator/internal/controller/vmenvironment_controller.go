@@ -427,6 +427,15 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	if len(findings) == 0 && !conflicted {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
 			"Accepted", "The spec is applied as written")
+		// The refusal no longer applies — the disks were reverted or the
+		// environment stopped — and this pass applies the template that lifts
+		// it. Clearing the latch here keeps it from refusing a later
+		// stopped-to-running disk edit.
+		if vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" {
+			if err := r.clearVMAnnotations(ctx, vm, vmDiskChangeRefusedAnnotation); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 
@@ -449,13 +458,24 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	// The pass stops here, before the lifecycle, so a guest still marked running
 	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
 	// this environment does not own is left alone — the conflict path is what
-	// reports it.
+	// reports it. A refused disk change is latched: the stop this does is what
+	// would otherwise erase the evidence that the guest ran the old disks.
 	if len(findings) > 0 || !env.Spec.Running {
-		if err := r.quarantineVM(ctx, env, vm); err != nil {
+		if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange)); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
+}
+
+// hasVMFinding reports whether the findings include the given reason.
+func hasVMFinding(findings []vmSpecFinding, reason string) bool {
+	for _, finding := range findings {
+		if finding.reason == reason {
+			return true
+		}
+	}
+	return false
 }
 
 // observeAndPublish derives the phase from the objects below the environment,
@@ -583,9 +603,25 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		// into storage rather than returned: the disk branch below reports it on
 		// the conditions and the phase, and requeues the pass.
 		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg, guestRunning)
-		if err != nil {
+		switch {
+		case errors.Is(err, errVMDataDiskRace):
+			// The claim appeared after this pass resolved the disks, so the spec
+			// gate above saw none and never checked its volume mode, access modes
+			// or retention record. Nothing is adopted, grown or rendered on this
+			// pass's guess: the retry resolves the stored claim and runs the gate
+			// over it. A stop still proceeds, since it needs no storage.
 			storage = disksState
-		} else {
+			if env.Spec.Running {
+				setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reasonDiskNotBound, err.Error())
+				setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
+				setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reasonDiskNotBound, err.Error())
+				desired.Status.Endpoints = nil
+				setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+				return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
+			}
+		case err != nil:
+			storage = disksState
+		default:
 			disks = resolved
 			storage = worseVMStorageState(storage, disksState)
 		}
@@ -1451,8 +1487,10 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		// recorded on it. A disk removed and re-added with the other value would
 		// otherwise turn a retained disk deletable (or the reverse), so the
 		// record is authoritative and the mismatch is refused. Removing the disk
-		// or matching the record is what fixes it.
-		if disk.RetainKnown && disk.Retained != disk.Retain {
+		// or matching the record is what fixes it. Only a claim this disk owns is
+		// governed by the record: a referenced claim carries whatever annotation
+		// its creator left on it.
+		if disk.Owned && disk.RetainKnown && disk.Retained != disk.Retain {
 			findings = append(findings, vmSpecFinding{reason: reasonRetainFixed,
 				message: fmt.Sprintf("data disk %s: retain is fixed at creation; the disk's claim was created with retain=%t",
 					disk.Name, disk.Retained)})
@@ -1480,16 +1518,9 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 		}
 	}
 	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
-	// while the guest is down (design §7.2). The stored VM is what decides that,
-	// not the spec: a stop and a disk change in one edit leaves nothing to
-	// change, and the render pass writes the new template before it starts the
-	// VM again. A claim that does not exist yet has no resolved volume mode, so
-	// it cannot be compared: the provisional Filesystem guess is not a change
-	// the user made.
-	if vmStoredRunning(vm) && env.Spec.Running && missingExternalVMDataDisk(disks) == "" &&
-		vmStoredDataDiskSignature(vm) != vmDataDiskSignature(disks) {
-		findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForDiskChange,
-			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"})
+	// while the guest is down (design §7.2).
+	if finding, found := vmDiskChangeFinding(env, vm, disks); found {
+		findings = append(findings, finding)
 	}
 	// The clone is created once, from one image. A different image would leave
 	// the old disk mounted while the rest of the pass assumed the new image's
@@ -1503,6 +1534,33 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 	}
 	findings = append(findings, vmReservedFieldFindings(env)...)
 	return findings
+}
+
+// vmDiskChangeFinding reports a data disk set the stored template does not
+// carry while the environment asks for a running guest. The stored VM is what
+// decides that, not the spec: a stop and a disk change in one edit leaves
+// nothing to change, and the render pass writes the new template before it
+// starts the VM again. A claim that does not exist yet has no resolved volume
+// mode, so it cannot be compared: the provisional Filesystem guess is not a
+// change the user made. A change refused while the guest ran is latched on the
+// VM (::quarantineVM), because stopping the guest is how the refusal is
+// enforced and the running flag it replaces was the evidence that the guest
+// had the old template.
+func vmDiskChangeFinding(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured,
+	disks []vmDataDiskAttachment,
+) (vmSpecFinding, bool) {
+	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
+	if !vmStoredRunning(vm) && !refused {
+		return vmSpecFinding{}, false
+	}
+	if !env.Spec.Running || missingExternalVMDataDisk(disks) != "" {
+		return vmSpecFinding{}, false
+	}
+	if vmStoredDataDiskSignature(vm) == vmDataDiskSignature(disks) {
+		return vmSpecFinding{}, false
+	}
+	return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+		message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
 }
 
 // vmReservedFieldFindings reports the spec fields a later story owns. They are
@@ -2242,16 +2300,20 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 
 // quarantineVM withdraws a running workload whose spec the controller refuses.
 // The user's spec is untouched; the derived VM is stopped so the phase Failed
-// reflects that nothing is running.
-func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured) error {
+// reflects that nothing is running. A refused disk change is latched on the VM
+// in the same write: the stop is what enforces the refusal, and the running
+// flag it clears is what told the next pass the guest had the old template.
+func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vm *unstructured.Unstructured, refuseDiskChange bool,
+) error {
 	if vm == nil {
 		return nil
 	}
 	if !vmOwnedBy(vm, env) {
 		return nil // the conflict path reports the foreign object; do not touch it
 	}
-	running, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
-	if !running {
+	latch := refuseDiskChange && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] == ""
+	if !latch && !vmStoredRunning(vm) {
 		return nil
 	}
 	latest := newVirtualMachineObject()
@@ -2265,17 +2327,29 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 	if !vmOwnedBy(latest, env) {
 		return nil
 	}
-	running, _, _ = unstructured.NestedBool(latest.Object, specField, "running")
-	if !running {
+	changed := false
+	if latch && latest.GetAnnotations()[vmDiskChangeRefusedAnnotation] == "" {
+		annotations := latest.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		latest.SetAnnotations(annotations)
+		changed = true
+	}
+	if vmStoredRunning(latest) {
+		if err := unstructured.SetNestedField(latest.Object, false, specField, "running"); err != nil {
+			return err
+		}
+		// The hash described the spec before this write. Dropping it makes the next
+		// pass re-apply the desired spec once the user clears the finding, instead
+		// of matching a hash that still says running=true over a VM that is stopped.
+		unstructured.RemoveNestedField(latest.Object, metadataField, annotationsField, vmSpecHashAnnotation)
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	if err := unstructured.SetNestedField(latest.Object, false, specField, "running"); err != nil {
-		return err
-	}
-	// The hash described the spec before this write. Dropping it makes the next
-	// pass re-apply the desired spec once the user clears the finding, instead
-	// of matching a hash that still says running=true over a VM that is stopped.
-	unstructured.RemoveNestedField(latest.Object, metadataField, annotationsField, vmSpecHashAnnotation)
 	return r.Update(ctx, latest)
 }
 

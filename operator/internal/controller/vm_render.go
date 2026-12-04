@@ -144,6 +144,20 @@ const (
 	// what the guest was configured with.
 	vmDataDiskSignatureAnnotation = "ai.cubestack.io/data-disk-signature"
 
+	// vmDiskChangeRefusedAnnotation latches a data disk change the spec gate
+	// refused under a running guest. ::quarantineVM stops the VM to enforce that
+	// refusal, so the stored running flag no longer says the guest had the old
+	// template: without the latch the next pass would take the stopped VM as
+	// permission to apply the change and restart the guest with disks the user
+	// never stopped it for. The refusal holds until the user reverts the change
+	// (the signatures match again) or stops the environment, which lets a
+	// stopped pass apply the template.
+	vmDiskChangeRefusedAnnotation = "ai.cubestack.io/disk-change-refused"
+
+	// vmDiskChangeRefusedValue is the latch annotation's value. The presence of
+	// the annotation is the latch; the value only makes it readable.
+	vmDiskChangeRefusedValue = "true"
+
 	// vmRestartRequestedAnnotation is the user's request to restart the guest.
 	// Its value is an RFC 3339 timestamp; the VM carries the timestamp it has
 	// already processed, which is what makes a repeated reconcile a no-op.

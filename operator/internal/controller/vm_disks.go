@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -168,9 +169,7 @@ func (r *VMEnvironmentReconciler) vmDataDiskAttachments(ctx context.Context, env
 // applyVMClaim fills the attachment from the stored claim: its real volume mode
 // (a Filesystem claim is attached as virtiofs), binding, access modes (the
 // render's live-migration input), the retention decision recorded at creation,
-// and the sizes. Both the resolver and the path that loses a create race use
-// it, so a claim that appears mid-pass is adopted on its own terms and the two
-// paths cannot disagree.
+// and the sizes.
 func applyVMClaim(disk *vmDataDiskAttachment, claim *corev1.PersistentVolumeClaim) {
 	disk.Exists = true
 	if claim.Spec.VolumeMode != nil {
@@ -258,14 +257,16 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 		if !disk.Exists && disk.Owned {
 			claim, err := r.createVMDataDisk(ctx, env, *disk, cfg.DiskStorageClass)
 			if err != nil {
-				return vmStorageState{phase: diskPhaseFailed, message: err.Error()}, disks, err
+				phase := diskPhaseFailed
+				if errors.Is(err, errVMDataDiskRace) {
+					phase = diskPhasePending
+				}
+				return vmStorageState{phase: phase, message: err.Error()}, disks, err
 			}
 			// The claim exists now, unbound: the guest is rendered and the pod's
-			// scheduling binds it (WaitForFirstConsumer). Every field the render
-			// and the ownership decision read comes from the stored claim, so a
-			// claim that won an AlreadyExists race is adopted on its own terms
-			// (its volume mode, access modes and retention record) rather than on
-			// the resolver's guesses.
+			// scheduling binds it (WaitForFirstConsumer). The attachment is filled
+			// from the stored claim, so every field the render and the ownership
+			// decision read is the claim's own.
 			applyVMClaim(disk, claim)
 		}
 		if disk.Exists && disk.Owned {
@@ -313,6 +314,14 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 	return state, disks, nil
 }
 
+// errVMDataDiskRace reports that a claim appeared between this pass's read and
+// its Create. The stored claim is not the object this pass rendered, and the
+// spec gate that already ran saw no claim at all: its volume mode, access modes
+// and retention record were never checked. The pass adopts nothing from it; the
+// caller retries, and the next pass resolves the stored claim and runs the gate
+// over it.
+var errVMDataDiskRace = errors.New("a data disk claim appeared while it was being created")
+
 // createVMDataDisk creates one owned claim. A retained disk carries no owner
 // reference, which is what keeps it out of the environment's garbage
 // collection; a same-name rebuild then adopts it by name and label.
@@ -326,21 +335,10 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 		}
 	}
 	if err := r.Create(ctx, claim); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return nil, err
+		if apierrors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("%w: PersistentVolumeClaim %s/%s", errVMDataDiskRace, env.Namespace, disk.PVCName)
 		}
-		// Something created this claim between the caller's read and this
-		// Create. The object that lost the race is not the one stored, so the
-		// existing claim is read back and returned; the caller fills the
-		// attachment from it, and the render and ownership decisions use the
-		// claim that exists rather than this pass's guesses about it.
-		existing, readErr := r.currentVMClaim(ctx, env.Namespace, disk.PVCName)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if existing != nil {
-			return existing, nil
-		}
+		return nil, err
 	}
 	return claim, nil
 }
