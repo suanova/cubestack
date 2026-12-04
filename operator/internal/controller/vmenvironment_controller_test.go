@@ -2555,6 +2555,31 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(conflict.name).To(Equal(vmRootDiskName(env)))
 	})
 
+	// A data-disk claim is adopted by reference, so the conflict check must see
+	// it as it is: a cache that has not yet observed a newly appeared foreign
+	// claim would let the pass add this environment's reference to it.
+	It("checks a data-disk claim through the API reader, not the cache", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-data-claim-cache"
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, claim)
+		})
+
+		// An empty cached client is a cache that has not observed the claim; the
+		// API reader is the one that has it.
+		r, _, _ := newLifecycleReconciler()
+		r.APIReader = k8sClient
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal("PersistentVolumeClaim"))
+		Expect(conflict.name).To(Equal(vmDataDiskPVCName(env, vmTestDataDiskName)))
+	})
+
 	// A minted keypair whose Secret lacks its public half blocks provisioning.
 	// The message has to name that Secret; reading the (absent) selector would
 	// take the reconcile down before it could report anything.

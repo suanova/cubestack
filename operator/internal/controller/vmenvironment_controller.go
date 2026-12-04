@@ -430,8 +430,8 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		// The refusal no longer applies — the disks were reverted or the
 		// environment stopped — and this pass applies the template that lifts
 		// it. Clearing the latch here keeps it from refusing a later
-		// stopped-to-running disk edit.
-		if vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" {
+		// stopped-to-running disk edit (::vmRefusalLifted).
+		if vmRefusalLifted(env, vm, disks) {
 			if err := r.clearVMAnnotations(ctx, vm, vmDiskChangeRefusedAnnotation); err != nil {
 				return false, err
 			}
@@ -1302,6 +1302,11 @@ type vmNameProbe struct {
 	// role is the disk role a retained probe accepts; the system disk also
 	// accepts a pre-label disk (::vmRetainedDiskProbe).
 	role string
+	// fresh reads the object through the API reader rather than the cache. A
+	// data-disk claim is set here because the pass may adopt it: the cache can
+	// lag behind a claim that has just appeared, and adopting one this pass
+	// never checked would hand a foreign claim to the garbage collector.
+	fresh bool
 }
 
 // checkNameConflicts refuses to adopt a same-name object that something else
@@ -1342,8 +1347,8 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
 			continue
 		}
-		probes = append(probes, vmNameProbe{kind: "PersistentVolumeClaim", name: vmDataDiskPVCName(env, disk.Name),
-			retained: true, role: vmDataDiskRoleValue, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
+		probes = append(probes, vmNameProbe{kind: persistentVolumeClaimKind, name: vmDataDiskPVCName(env, disk.Name),
+			retained: true, role: vmDataDiskRoleValue, fresh: true, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
 	}
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
@@ -1362,7 +1367,11 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	}
 	for _, probe := range probes {
 		existing := probe.newObj()
-		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: probe.name}, existing)
+		var reader client.Reader = r.Client
+		if probe.fresh && r.APIReader != nil {
+			reader = r.APIReader
+		}
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: probe.name}, existing)
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			continue
 		}
@@ -1391,7 +1400,7 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 		return err
 	case !vmRootDiskClaimOwnedBy(&claim, env, dv):
 		return &vmNameConflictError{conflict: vmNameConflict{
-			kind: "PersistentVolumeClaim", name: vmRootDiskName(env),
+			kind: persistentVolumeClaimKind, name: vmRootDiskName(env),
 			message: fmt.Sprintf("PersistentVolumeClaim %s/%s already exists and is not controlled by this environment",
 				env.Namespace, vmRootDiskName(env)),
 		}}
@@ -1561,6 +1570,21 @@ func vmDiskChangeFinding(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstruc
 	}
 	return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
 		message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
+}
+
+// vmRefusalLifted reports whether a latched disk-change refusal no longer
+// applies: the user stopped the environment, or the stored signature matches
+// the spec. A referenced claim that does not exist yet has no resolved volume
+// mode, so the signatures cannot be compared and its return is not evidence of
+// a revert: the latch is kept until the claim is back (::vmDiskChangeFinding).
+func vmRefusalLifted(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured, disks []vmDataDiskAttachment) bool {
+	if vm == nil || vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] == "" {
+		return false
+	}
+	if !env.Spec.Running {
+		return true
+	}
+	return missingExternalVMDataDisk(disks) == "" && vmStoredDataDiskSignature(vm) == vmDataDiskSignature(disks)
 }
 
 // vmReservedFieldFindings reports the spec fields a later story owns. They are

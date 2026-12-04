@@ -70,6 +70,9 @@ const (
 	// vmObjectNameMaxLength is the DNS-1123 subdomain limit a
 	// PersistentVolumeClaim name must satisfy.
 	vmObjectNameMaxLength = 253
+
+	// persistentVolumeClaimKind is the kind a claim conflict or probe reports.
+	persistentVolumeClaimKind = "PersistentVolumeClaim"
 )
 
 // vmDataDiskAttachment is one spec.dataDisks entry resolved against its claim.
@@ -351,8 +354,10 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 // The spec gate refuses a spec that disagrees with the record
 // (spec.dataDisks[].retain). An ownerless claim whose record says it is not
 // retained — one adopted by a same-name rebuild — gains this environment's
-// reference, so a later deletion still deletes it. A claim another object
-// controls is never touched: that is a conflict the spec gate reports.
+// reference, so a later deletion still deletes it. Only a claim carrying this
+// environment's labels is adopted: a claim another object controls, or one this
+// platform did not create, is never touched — that is a conflict the spec gate
+// reports.
 func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
@@ -370,6 +375,19 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 		return fmt.Errorf("PersistentVolumeClaim %s/%s is controlled by %s %q, not by this environment",
 			claim.Namespace, claim.Name, owner.Kind, owner.Name)
 	case !retain && owner == nil:
+		// Only a claim this platform created is adopted: it carries this
+		// environment's labels. A claim that does not is someone else's, and a
+		// reference here would hand it to the garbage collector when the
+		// environment is deleted. The spec gate reports that as a name
+		// conflict; this repeats the check on the fresh read taken above, for a
+		// claim that appeared after the gate ran.
+		if claim.Labels[vmEnvironmentLabelKey] != env.Name || claim.Labels[vmDiskRoleLabelKey] != vmDataDiskRoleValue {
+			return &vmNameConflictError{conflict: vmNameConflict{
+				kind: persistentVolumeClaimKind, name: claim.Name,
+				message: fmt.Sprintf("PersistentVolumeClaim %s/%s already exists and is not controlled by this environment",
+					claim.Namespace, claim.Name),
+			}}
+		}
 		patch := client.MergeFrom(claim.DeepCopy())
 		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
 			return err
