@@ -45,6 +45,9 @@ const (
 	vmTestDataDiskPath = "/data/bulk"
 	// vmTestSharedClaim is the external claim a shared disk attaches.
 	vmTestSharedClaim = "team-dataset"
+	// vmTestMissingClaim is an external claim no spec creates: the attachment
+	// resolving it stays unresolved, which is what defers a disk-change verdict.
+	vmTestMissingClaim = "missing-shared-claim"
 	// vmTestSharedDiskName is the name the Filesystem claim attaches under.
 	vmTestSharedDiskName = "dataset"
 	// vmTestKeptDiskName and vmTestDroppedDiskName are the two owned disks the
@@ -72,10 +75,11 @@ func vmTestQuantity(value string) *resource.Quantity {
 	return &quantity
 }
 
-// vmTestOwnedClaim is a bound claim the platform created for env. It carries
-// the labels that mark provenance, which is what lets the controller adopt it.
-func vmTestOwnedClaim(env *aiv1alpha1.VMEnvironment, name, requested, capacity string) *corev1.PersistentVolumeClaim {
-	claim := vmTestBoundClaim(name, env.Namespace, requested, capacity)
+// vmTestOwnedClaim is a bound claim the platform created for env, at the size
+// the suite's data disks use. It carries the labels that mark provenance, which
+// is what lets the controller adopt it.
+func vmTestOwnedClaim(env *aiv1alpha1.VMEnvironment, name string) *corev1.PersistentVolumeClaim {
+	claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
 	claim.Labels = vmLabels(env.Name)
 	claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
 	return claim
@@ -520,20 +524,21 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 			Name: vmTestDataDiskName, PVCName: disk.PVCName, Size: vmTestQuantity(vmTestDataDiskSize),
 		}, testVMDiskStorageClass)
 		stray := vmTestBoundClaim(disk.PVCName+"-stray", env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		mine.UID = types.UID("mine-data-uid")
 		r, c, _ := newLifecycleReconciler(mine, stray)
-
-		// A retained claim from a same-name rebuild carries this environment's
-		// labels and is adopted by name.
+		disk.ClaimUID = mine.UID
 		Expect(r.ownVMDataDisk(ctx, env, &disk)).To(Succeed())
 		stored := &corev1.PersistentVolumeClaim{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(mine), stored)).To(Succeed())
-		Expect(stored.OwnerReferences).To(HaveLen(1))
+		Expect(metav1.GetControllerOf(stored)).NotTo(BeNil())
+		Expect(metav1.GetControllerOf(stored).UID).To(Equal(env.UID))
 
 		// A claim this environment did not create is never adopted: a reference
 		// here would hand it to the garbage collector when the environment is
 		// deleted.
 		strayDisk := disk
 		strayDisk.PVCName = stray.Name
+		strayDisk.ClaimUID = stray.UID
 		err := r.ownVMDataDisk(ctx, env, &strayDisk)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("not controlled by this environment"))
@@ -546,14 +551,14 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		env := vmTestEnvironment()
 		disk := vmDataDiskAttachment{
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
-			Owned: true, Exists: true, ClaimUID: types.UID("resolved-uid"),
+			Owned: true, Exists: true,
 		}
 		// The replacement carries this environment's labels and a retained
 		// record, while the attachment still holds the non-retained decision
 		// resolved from its predecessor: an owner reference added here would make
 		// the garbage collector delete a disk that is meant to outlive the
 		// environment.
-		replacement := vmTestOwnedClaim(env, disk.PVCName, vmTestDataDiskSize, vmTestDataDiskSize)
+		replacement := vmTestOwnedClaim(env, disk.PVCName)
 		replacement.UID = types.UID("replacement-uid")
 		replacement.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
 		r, c, _ := newLifecycleReconciler(replacement)
@@ -563,6 +568,44 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 		stored := &corev1.PersistentVolumeClaim{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(replacement), stored)).To(Succeed())
+		Expect(stored.OwnerReferences).To(BeEmpty())
+	})
+
+	It("refuses a retained ownerless claim without the data-disk role label", func() {
+		env := vmTestEnvironment()
+		name := vmDataDiskPVCName(env, vmTestDataDiskName)
+		claim := vmTestOwnedClaim(env, name)
+		delete(claim.Labels, vmDiskRoleLabelKey)
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		r, _, _ := newLifecycleReconciler(claim)
+		disks, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(disks).To(BeEmpty())
+
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: name, Owned: true, Exists: true,
+			ClaimUID: claim.UID, Retain: true, Retained: true, RetainKnown: true,
+		}
+		err = r.ownVMDataDisk(ctx, env, &disk)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("not controlled by this environment"))
+	})
+
+	It("reuses a retained ownerless data claim only when both provenance labels match", func() {
+		env := vmTestEnvironment()
+		name := vmDataDiskPVCName(env, vmTestDataDiskName)
+		claim := vmTestOwnedClaim(env, name)
+		claim.UID = types.UID("retained-data-disk-uid")
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		r, c, _ := newLifecycleReconciler(claim)
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: name, Owned: true, Exists: true,
+			ClaimUID: claim.UID, Retain: true, Retained: true, RetainKnown: true,
+		}
+
+		Expect(r.ownVMDataDisk(ctx, env, &disk)).To(Succeed())
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
 		Expect(stored.OwnerReferences).To(BeEmpty())
 	})
 
@@ -638,7 +681,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		r, c, _ := newLifecycleReconciler(vm)
 		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 
-		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeFalse())
 
@@ -652,7 +695,9 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
 			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
 		}}
-		vm := newVirtualMachine(env, false, nil)
+		vm := newVirtualMachine(env, false, []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
+		}})
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		annotations := vm.GetAnnotations()
 		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
@@ -667,9 +712,9 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(disks).To(HaveLen(1))
 		Expect(disks[0].Exists).To(BeFalse())
 
-		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, disks)
+		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, disks)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(handled).To(BeFalse())
+		Expect(handled).To(BeTrue())
 
 		stored := newVirtualMachineObject()
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
@@ -687,7 +732,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(disks[0].Exists).To(BeTrue())
 
 		desired := env.DeepCopy()
-		handled, err = r.vmSpecGate(ctx, env, desired, image, vm, nil, nil, disks)
+		handled, err = r.vmSpecGate(ctx, env, desired, image, vm, nil, nil, nil, disks)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
@@ -704,7 +749,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
 			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
 		}
-		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName), vmTestDataDiskSize, vmTestDataDiskSize)
+		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName))
 		r, _, _ := newLifecycleReconciler(claim)
 		disks, err := r.vmDataDiskAttachments(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
@@ -743,7 +788,8 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
 			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskGrown)),
 		}
-		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName), vmTestDataDiskSize, vmTestDataDiskSize)
+		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName))
+		claim.UID = types.UID("resolved-data-disk-uid")
 		r, c, _ := newLifecycleReconciler(claim)
 		disks, err := r.vmDataDiskAttachments(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
@@ -765,18 +811,23 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 	It("keeps reporting resizing after the request is raised but the capacity has not", func() {
 		env := vmTestEnvironment()
 		name := vmDataDiskPVCName(env, vmTestDataDiskName)
-		claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskGrown, vmTestDataDiskSize)
-		r, _, _ := newLifecycleReconciler(claim)
+		claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.UID = types.UID("resolved-resize-uid")
+		r, c, _ := newLifecycleReconciler(claim)
 
 		disk := vmDataDiskAttachment{
 			Name: vmTestDataDiskName, PVCName: name, VolumeMode: corev1.PersistentVolumeBlock,
-			Owned: true, Exists: true, Bound: true,
-			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskGrown),
+			Owned: true, Exists: true, Bound: true, ClaimUID: claim.UID,
+			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskSize),
 			Capacity: vmTestQuantity(vmTestDataDiskSize),
 		}
 		resizing, err := r.growVMDataDisk(ctx, env, &disk, false)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resizing).To(BeTrue())
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskGrown)))
 
 		disk.Capacity = vmTestQuantity(vmTestDataDiskGrown)
 		resizing, err = r.growVMDataDisk(ctx, env, &disk, false)
@@ -784,15 +835,65 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(resizing).To(BeFalse())
 	})
 
-	It("defers a growth while the guest still has the claim open", func() {
+	It("retries rather than resizing a same-name replacement claim", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskGrown)),
+		}
+		name := vmDataDiskPVCName(env, vmTestDataDiskName)
+		replacement := vmTestOwnedClaim(env, name)
+		replacement.UID = types.UID("replacement-resize-uid")
+		r, c, _ := newLifecycleReconciler(replacement)
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: name, VolumeMode: corev1.PersistentVolumeBlock,
+			Owned: true, Exists: true, Bound: true, ClaimUID: types.UID("resolved-resize-uid"),
+			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskSize),
+			Capacity: vmTestQuantity(vmTestDataDiskSize),
+		}
+
+		resizing, err := r.growVMDataDisk(ctx, env, &disk, false)
+		Expect(errors.Is(err, errVMDataDiskRace)).To(BeTrue())
+		Expect(resizing).To(BeFalse())
+		state, _, err := r.reconcileDataDisks(ctx, env, env.DeepCopy(), []vmDataDiskAttachment{disk}, r.Config, false)
+		Expect(errors.Is(err, errVMDataDiskRace)).To(BeTrue())
+		Expect(state.phase).To(Equal(diskPhasePending))
+
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(replacement), stored)).To(Succeed())
+		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskSize)))
+	})
+
+	It("retries if the fresh PVC request no longer matches the resolved request", func() {
+		env := vmTestEnvironment()
+		name := vmDataDiskPVCName(env, vmTestDataDiskName)
+		claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskGrown, vmTestDataDiskSize)
+		claim.UID = types.UID("stable-resize-uid")
+		r, c, _ := newLifecycleReconciler(claim)
+		disk := vmDataDiskAttachment{
+			Name: vmTestDataDiskName, PVCName: name, VolumeMode: corev1.PersistentVolumeBlock,
+			Owned: true, Exists: true, Bound: true, ClaimUID: claim.UID,
+			Size: vmTestQuantity("300Gi"), Requested: vmTestQuantity(vmTestDataDiskSize),
+			Capacity: vmTestQuantity(vmTestDataDiskSize),
+		}
+
+		resizing, err := r.growVMDataDisk(ctx, env, &disk, false)
+		Expect(errors.Is(err, errVMDataDiskRace)).To(BeTrue())
+		Expect(resizing).To(BeFalse())
+		stored := &corev1.PersistentVolumeClaim{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(claim), stored)).To(Succeed())
+		Expect(stored.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(resource.MustParse(vmTestDataDiskGrown)))
+	})
+
+	It("leaves a stopped guest's disk claim unchanged", func() {
 		env := vmTestEnvironment()
 		name := vmDataDiskPVCName(env, vmTestDataDiskName)
 		claim := vmTestBoundClaim(name, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		claim.UID = types.UID("resolved-open-disk-uid")
 		r, c, _ := newLifecycleReconciler(claim)
 
 		disk := vmDataDiskAttachment{
 			Name: vmTestDataDiskName, PVCName: name, VolumeMode: corev1.PersistentVolumeBlock,
-			Owned: true, Exists: true, Bound: true,
+			Owned: true, Exists: true, Bound: true, ClaimUID: claim.UID,
 			Size: vmTestQuantity(vmTestDataDiskGrown), Requested: vmTestQuantity(vmTestDataDiskSize),
 			Capacity: vmTestQuantity(vmTestDataDiskSize),
 		}

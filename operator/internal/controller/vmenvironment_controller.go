@@ -274,7 +274,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
-	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, systemClaim, disks)
+	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, vmi, systemClaim, disks)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -414,10 +414,10 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 // is quarantined when the spec is refused or the environment is stopped: this
 // pass returns before the lifecycle, which is what would otherwise stop it.
 func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured, systemClaim *corev1.PersistentVolumeClaim,
+	image *aiv1alpha1.VMImage, vm, dv, vmi *unstructured.Unstructured, systemClaim *corev1.PersistentVolumeClaim,
 	disks []vmDataDiskAttachment,
 ) (bool, error) {
-	findings := vmSpecFindings(env, image, dv, systemClaim, vm, disks)
+	findings := vmSpecFindingsWithGuest(env, image, dv, systemClaim, vm, disks, vmi)
 	conflictErr := r.checkNameConflicts(ctx, env, dv)
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
@@ -1341,9 +1341,8 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	}
 	// A claim the platform creates is checked for a collision too; an external
 	// claim is the user's, and attaching whatever lives under that name is the
-	// point. A data disk's claim is accepted while ownerless whatever the current
-	// retain says: a same-name rebuild adopts one an earlier incarnation retained,
-	// and ownVMDataDisk then attaches or drops the reference to match the spec.
+	// point. A retained data claim must carry both provenance labels before it can
+	// be re-used under the same name.
 	for _, disk := range env.Spec.DataDisks {
 		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
 			continue
@@ -1417,8 +1416,8 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 //
 // A system disk retained before the role label existed carries none; it is
 // accepted and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
-// A different role means the object is a different disk — a data disk under the
-// system disk's name — and is a conflict for the name.
+// A data disk must always carry its role label: otherwise the name and
+// environment label alone cannot establish that this platform created it.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
 	if !probe.retained || len(obj.GetOwnerReferences()) != 0 {
 		return false
@@ -1427,7 +1426,10 @@ func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.V
 		return false
 	}
 	role, labelled := obj.GetLabels()[vmDiskRoleLabelKey]
-	return !labelled || role == probe.role
+	if probe.role == vmSystemDiskRoleValue {
+		return !labelled || role == probe.role
+	}
+	return labelled && role == probe.role
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -1460,6 +1462,13 @@ type vmSpecFinding struct {
 // rather than silently dropped.
 func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured,
 	systemClaim *corev1.PersistentVolumeClaim, vm *unstructured.Unstructured, disks []vmDataDiskAttachment,
+) []vmSpecFinding {
+	return vmSpecFindingsWithGuest(env, image, dv, systemClaim, vm, disks, nil)
+}
+
+func vmSpecFindingsWithGuest(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured,
+	systemClaim *corev1.PersistentVolumeClaim, vm *unstructured.Unstructured, disks []vmDataDiskAttachment,
+	vmi *unstructured.Unstructured,
 ) []vmSpecFinding {
 	findings := []vmSpecFinding{}
 	if image == nil {
@@ -1529,7 +1538,7 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 	}
 	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
 	// while the guest is down (design §7.2).
-	if finding, found := vmDiskChangeFinding(env, vm, disks); found {
+	if finding, found := vmDiskChangeFindingForGuest(env, vm, disks, vmInstanceOwned(vmi)); found {
 		findings = append(findings, finding)
 	}
 	// The clone is created once, from one image. A different image would leave
@@ -1560,17 +1569,61 @@ func vmDiskChangeFinding(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstruc
 	disks []vmDataDiskAttachment,
 ) (vmSpecFinding, bool) {
 	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
-	if !vmStoredRunning(vm) && !refused {
+	return vmDiskChangeFindingForGuest(env, vm, disks, refused)
+}
+
+func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured,
+	disks []vmDataDiskAttachment, guestPresent bool,
+) (vmSpecFinding, bool) {
+	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
+	if !vmStoredRunning(vm) && !guestPresent && !refused {
 		return vmSpecFinding{}, false
 	}
-	if !env.Spec.Running || missingExternalVMDataDisk(disks) != "" {
+	if !env.Spec.Running {
 		return vmSpecFinding{}, false
 	}
-	if vmStoredDataDiskSignature(vm) == vmDataDiskSignature(disks) {
-		return vmSpecFinding{}, false
+	storedSignature := vmStoredDataDiskSignature(vm)
+	knownDisks := make([]vmDataDiskAttachment, len(disks))
+	copy(knownDisks, disks)
+	for i := range knownDisks {
+		disk := &knownDisks[i]
+		if disk.Owned || disk.Exists {
+			continue
+		}
+		if mode, ok := vmStoredDataDiskMode(storedSignature, disk.Name, disk.PVCName); ok {
+			disk.VolumeMode = mode
+		}
 	}
-	return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
-		message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
+	if storedSignature != vmDataDiskSignature(knownDisks) {
+		return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
+	}
+	if refused {
+		if missing := missingExternalVMDataDisk(disks); missing != "" {
+			return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+				message: fmt.Sprintf("the refused data disk change cannot be verified while PersistentVolumeClaim %s/%s is missing",
+					env.Namespace, missing)}, true
+		}
+	}
+	return vmSpecFinding{}, false
+}
+
+// vmStoredDataDiskMode returns the mode recorded for this named claim so an
+// unresolved external PVC does not make an unchanged disk look reshaped.
+func vmStoredDataDiskMode(signature, name, pvcName string) (corev1.PersistentVolumeMode, bool) {
+	for entry := range strings.SplitSeq(signature, ",") {
+		fields := strings.Split(entry, "|")
+		if len(fields) < 3 || fields[0] != name || fields[2] != pvcName {
+			continue
+		}
+		switch fields[1] {
+		case vmDiskKindBlock:
+			return corev1.PersistentVolumeBlock, true
+		case vmDiskKindFilesystem:
+			return corev1.PersistentVolumeFilesystem, true
+		}
+	}
+	return "", false
 }
 
 // vmRefusalLifted reports whether a latched disk-change refusal no longer

@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
@@ -547,10 +548,7 @@ var _ = Describe("VMEnvironment SSH password", func() {
 				Data:       map[string][]byte{vmSSHPasswordKey: []byte(password)},
 			}
 			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, secret))).To(Succeed())
-			DeferCleanup(func() {
-				_ = k8sClient.Delete(ctx, secret)
-			})
-
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
 			_, _, blocked, err := resolve(env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(blocked).NotTo(BeNil())
@@ -1356,7 +1354,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		desired := env.DeepCopy()
-		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		Expect(desired.Status.Endpoints).To(BeEmpty(),
@@ -1458,6 +1456,112 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		findings := vmSpecFindings(env, image, nil, nil, latched, added)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses disk edits while the old owned VMI remains during restart's stop half", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse(vmTestDataDiskSize)
+		attached := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		stoppingVM := newVirtualMachine(env, false, attached)
+		second := size.DeepCopy()
+		changed := append(append([]vmDataDiskAttachment(nil), attached...), vmDataDiskAttachment{
+			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second,
+		})
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		ownVMI(vmi)
+
+		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stoppingVM, changed, vmi)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// An explicit stop remains the user's authorization to reshape disks.
+		env.Spec.Running = false
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, stoppingVM, changed, vmi)).To(BeEmpty())
+	})
+
+	It("keeps a latched disk removal refused if an external claim is missing", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
+			Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim,
+		}}
+		storedDisks := []vmDataDiskAttachment{
+			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
+			{Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeBlock},
+		}
+		stored := newVirtualMachine(env, true, storedDisks)
+		annotations := stored.GetAnnotations()
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		stored.SetAnnotations(annotations)
+		remaining := []vmDataDiskAttachment{{
+			Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		// The desired set removes dataset but still references a different, absent
+		// claim. Even with its mode unresolved, the signature must expose the
+		// removal.
+		finding, found := vmDiskChangeFinding(env, stored, remaining)
+		Expect(found).To(BeTrue())
+		Expect(finding.reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The refusal has to stop the pass, not just report itself: the removed
+		// disk's claim is collected after the gate, so a pass that got through
+		// would delete a volume the user never stopped the guest for.
+		Expect(controllerutil.SetControllerReference(env, stored, testScheme)).To(Succeed())
+		drop := vmTestOwnedClaim(env, vmTestSharedDiskName)
+		Expect(controllerutil.SetControllerReference(env, drop, testScheme)).To(Succeed())
+		r, c, _ := newLifecycleReconciler(stored, drop, image)
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		Expect(err).NotTo(HaveOccurred())
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(drop), &corev1.PersistentVolumeClaim{})).To(Succeed())
+
+		// The control: the same pass over a spec whose signatures match the stored
+		// VM, with no refusal latched, does reach the collector — which is what
+		// makes the survival above the gate's doing rather than the collector's.
+		collects := env.DeepCopy()
+		collects.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			{Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim},
+			{Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim},
+		}
+		unlatched := newVirtualMachine(env, true, storedDisks)
+		Expect(controllerutil.SetControllerReference(env, unlatched, testScheme)).To(Succeed())
+		control, controlClient, _ := newLifecycleReconciler(unlatched, drop, image)
+		controlDesired := collects.DeepCopy()
+		_, err = control.reconcile(ctx, collects, controlDesired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(controlClient.Get(ctx, client.ObjectKeyFromObject(drop),
+			&corev1.PersistentVolumeClaim{}))).To(BeTrue())
+	})
+
+	It("detects known added disks before deferring an unknown external mode", func() {
+		env := vmTestEnvironment()
+		stored := newVirtualMachine(env, true, nil)
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
+			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
+		}}
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		finding, found := vmDiskChangeFinding(env, stored, disks)
+		Expect(found).To(BeTrue())
+		Expect(finding.reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The same unresolved claim, by itself, is not evidence of a shape change:
+		// its eventual volume mode remains unknown until it exists.
+		unchanged := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
+		}})
+		finding, found = vmDiskChangeFinding(env, unchanged, disks)
+		Expect(found).To(BeFalse())
 	})
 
 	It("does not mistake a missing claim's provisional mode for a disk edit", func() {
@@ -2580,7 +2684,29 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(conflict.name).To(Equal(vmDataDiskPVCName(env, vmTestDataDiskName)))
 	})
 
-	// A minted keypair whose Secret lacks its public half blocks provisioning.
+	It("reuses only a retained data-disk claim with the role label", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-retained-data-probe"
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName))
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		claim.OwnerReferences = nil
+		delete(claim.Labels, vmDiskRoleLabelKey)
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, claim) })
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal(persistentVolumeClaimKind))
+
+		claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+		Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeFalse())
+	})
+
 	// The message has to name that Secret; reading the (absent) selector would
 	// take the reconcile down before it could report anything.
 	DescribeTable("reports the minted key Secret when it holds no public key",

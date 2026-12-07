@@ -303,6 +303,9 @@ func (r *VMEnvironmentReconciler) reconcileDataDisks(ctx context.Context, env, d
 			state = worseVMStorageState(state, vmStorageState{phase: diskPhasePending, message: diskState.Message})
 		default:
 			resized, err := r.growVMDataDisk(ctx, env, disk, guestRunning)
+			if errors.Is(err, errVMDataDiskRace) {
+				return vmStorageState{phase: diskPhasePending, message: err.Error()}, disks, err
+			}
 			if err != nil {
 				diskState.Phase = diskPhaseFailed
 				diskState.Message = err.Error()
@@ -364,12 +367,12 @@ func (r *VMEnvironmentReconciler) createVMDataDisk(ctx context.Context, env *aiv
 // The spec gate refuses a spec that disagrees with the record
 // (spec.dataDisks[].retain). An ownerless claim whose record says it is not
 // retained — one adopted by a same-name rebuild — gains this environment's
-// reference, so a later deletion still deletes it. Only a claim carrying this
-// environment's labels is adopted: a claim another object controls, or one this
-// platform did not create, is never touched — that is a conflict the spec gate
-// reports. The claim must also be the object the pass resolved, and the
-// reference is written under an optimistic lock, so a replacement is never
-// given a reference built on its predecessor's record.
+// reference if it was originally created as deletable, so a later deletion still
+// deletes it. Only a claim carrying both provenance labels is re-used: a claim
+// another object controls, or one this platform did not create, is never touched.
+// The claim must also be the object the pass resolved, and the reference is
+// written under an optimistic lock, so a replacement is never given a reference
+// built on its predecessor's record.
 func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	disk *vmDataDiskAttachment,
 ) error {
@@ -395,13 +398,11 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 	case owner != nil && owner.UID != env.UID:
 		return fmt.Errorf("PersistentVolumeClaim %s/%s is controlled by %s %q, not by this environment",
 			claim.Namespace, claim.Name, owner.Kind, owner.Name)
-	case !retain && owner == nil:
-		// Only a claim this platform created is adopted: it carries this
-		// environment's labels. A claim that does not is someone else's, and a
-		// reference here would hand it to the garbage collector when the
-		// environment is deleted. The spec gate reports that as a name
-		// conflict; this repeats the check on the fresh read taken above, for a
-		// claim that appeared after the gate ran.
+	case owner == nil:
+		// Only a claim this platform created is re-used: a claim that does not
+		// carry both provenance labels is someone else's, whether it was retained
+		// or is about to be adopted. A claim without a role label could be another
+		// disk, so it must never be mounted as this data disk.
 		if claim.Labels[vmEnvironmentLabelKey] != env.Name || claim.Labels[vmDiskRoleLabelKey] != vmDataDiskRoleValue {
 			return &vmNameConflictError{conflict: vmNameConflict{
 				kind: persistentVolumeClaimKind, name: claim.Name,
@@ -409,11 +410,13 @@ func (r *VMEnvironmentReconciler) ownVMDataDisk(ctx context.Context, env *aiv1al
 					claim.Namespace, claim.Name),
 			}}
 		}
-		patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
-			return err
+		if !retain {
+			patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			if err := controllerutil.SetControllerReference(env, claim, r.Scheme); err != nil {
+				return err
+			}
+			return r.Patch(ctx, claim, patch)
 		}
-		return r.Patch(ctx, claim, patch)
 	}
 	return nil
 }
@@ -442,9 +445,22 @@ func (r *VMEnvironmentReconciler) growVMDataDisk(ctx context.Context, env *aiv1a
 	if claim == nil {
 		return false, nil
 	}
-	patch := client.MergeFrom(claim.DeepCopy())
+	if claim.UID != disk.ClaimUID {
+		return false, fmt.Errorf("%w: PersistentVolumeClaim %s/%s was replaced", errVMDataDiskRace,
+			claim.Namespace, claim.Name)
+	}
+	current, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]
+	if !ok || current.Cmp(*disk.Requested) != 0 {
+		return false, fmt.Errorf("%w: PersistentVolumeClaim %s/%s request changed", errVMDataDiskRace,
+			claim.Namespace, claim.Name)
+	}
+	patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	claim.Spec.Resources.Requests[corev1.ResourceStorage] = *disk.Size
 	if err := r.Patch(ctx, claim, patch); err != nil {
+		if apierrors.IsConflict(err) {
+			return false, fmt.Errorf("%w: PersistentVolumeClaim %s/%s changed during resize", errVMDataDiskRace,
+				claim.Namespace, claim.Name)
+		}
 		return false, err
 	}
 	requested := *disk.Size
