@@ -210,6 +210,7 @@ type RoleService struct {
 | `ServiceAccountNotFound` | `serviceAccountName` 非空，但该 SA 在 ISVC namespace 不存在 | `Resolved=False` |
 | `ManagedRBACConflict` | `kubernetesAPI.serviceDiscovery: true`，但同名的 SA/Role/RoleBinding 已存在且不由本 ISVC 拥有 | `Provisioned=False` |
 | `InvalidRollout` | `rollout` 的模板解析后不满足 Kubernetes 约束（如两者为 0、负数、非法百分比） | `Rendered=False` |
+| `PDLineChange` | 版本线变更编排进行中（设计约定的停流窗口），router 已 drain、尚未 restore | `Ready=False` |
 | `PDLineChangeFailed` | 版本线变更编排停在内某阶段（apply 出错，或阶段内 role 持续报 Pod 问题），服务保持停流；controller 继续按 reconcile 重试，问题消失后自动推进 | `Ready=False` |
 
 RBAC 权限缺失无法在 resolve 阶段低成本检测（需要 SubjectAccessReview）；表现为 router crashloop / 请求失败，由 `Ready=False` 与 Pod 事件暴露，文档中给出排查命令。

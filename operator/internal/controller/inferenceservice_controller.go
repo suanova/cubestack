@@ -270,8 +270,13 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
+		// A PD service whose resolved build line differs from the applied one
+		// enters a drain → upgrade → restore sequence instead of a normal
+		// rollout (design §7.1); the gate restricts this pass to that step.
+		gate := prepareLineChange(&isvc, desired, resolved.profile, resolved.line)
+		rolesStatus, applyRes, err := r.applyWorkloadsGated(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes, gate)
 		if err != nil {
+			markLineChangeFailed(desired, err)
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
 				setWorkloadsAppliedCondition(&desired.Status.Conditions, "ServiceApplyFailed", err)
@@ -282,6 +287,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			if statusErr != nil {
 				return ctrl.Result{}, statusErr
 			}
+			return ctrl.Result{}, err
+		}
+		if err := r.finishLineChange(ctx, &isvc, desired, resolved.profile, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0, resolved.line); err != nil {
 			return ctrl.Result{}, err
 		}
 		desired.Status.Roles = rolesStatus
@@ -341,6 +349,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
 		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
+		// An active line-change sequence overrides the aggregates: the service
+		// is deliberately down until Restore, and the phase transitions need a
+		// poll even when every owned object is quiet.
+		setLineChangeConditions(desired, problems)
+		res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 	} else {
 		markRenderFailed(desired, resolved.profile, &res)
 	}

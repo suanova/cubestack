@@ -55,8 +55,11 @@ type runtimeResolution struct {
 	assetSources map[string]string // asset name -> source ConfigMap name
 	buildID      string            // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild
-	failures     []string
-	reason       string
+	// line is the engine build line shared by every resolved PD build; set
+	// only when the profile is PD and exactly one line was resolved.
+	line     string
+	failures []string
+	reason   string
 }
 
 // fail records one failure; the first recorded one decides the reason.
@@ -359,7 +362,11 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		if image == "" && hasBuild {
 			image = rb.build.Image
 		}
-		rr.runtimes[role.Name] = renderer.RoleRuntime{Vendor: target.entry.Vendor, GPUType: target.gpuType, Image: image}
+		line := ""
+		if hasBuild {
+			line = rb.build.Version
+		}
+		rr.runtimes[role.Name] = renderer.RoleRuntime{Vendor: target.entry.Vendor, GPUType: target.gpuType, Image: image, Line: line}
 	}
 
 	for i := range profile.Spec.Roles {
@@ -423,6 +430,10 @@ func validatePDRuntimes(targets []gpuRole, roleBuilds map[string]roleBuild, buil
 	if len(versions) > 1 {
 		rr.fail(reasonPDVersionMismatch, fmt.Sprintf(
 			"PD roles resolved different engine version lines: %s", strings.Join(versionPairs, ", ")))
+	} else if len(versions) == 1 {
+		for line := range versions {
+			rr.line = line
+		}
 	}
 
 	vendors := map[aiv1alpha1.AcceleratorVendor]bool{}
