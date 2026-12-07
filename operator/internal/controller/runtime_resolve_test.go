@@ -528,11 +528,13 @@ var _ = Describe("runtime resolution", func() {
 			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
 			GPUType: runtimeGPUTypeMetax,
 			Image:   runtimeMainImage,
+			Line:    runtimeVersion,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeDecodeRole, renderer.RoleRuntime{
 			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
 			GPUType: runtimeGPUTypeMetax,
 			Image:   runtimeMainImage,
+			Line:    runtimeVersion,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
 			Image: runtimeMainImage,
