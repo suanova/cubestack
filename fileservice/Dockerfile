@@ -21,7 +21,7 @@ FROM ${DISTROLESS_BASE}
 WORKDIR /
 COPY --from=builder /workspace/file-service .
 # The service reads files owned by 1000:1000 and by 107:107 (the VM virtiofs
-# identity), so it runs as root. It is not privileged: no added capabilities,
-# read-only root filesystem, no API write verbs (see the chart).
+# identity), so it runs as root. It is not privileged: the chart adds the single
+# DAC_OVERRIDE capability the service needs (see the chart for why).
 USER 0:0
 ENTRYPOINT ["/file-service"]

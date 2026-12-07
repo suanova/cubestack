@@ -64,7 +64,8 @@ export IMAGE_TAG=sha-1a2b3c4
 ```
 
 下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用。它和安装一样必须传 `monitors`：静态卷
-缺了它，chart 的 `fail` 会中断渲染，命令什么都不打印。
+缺了它，chart 的 `fail` 会中断渲染——`helm template` 会把 fail 信息打到 stderr 并以非 0 退出，
+只有管道里的 `image:` 那行是空的。
 
 ```bash
 helm template cubestack-file-service helm/cubestack-file-service-chart \
@@ -186,7 +187,7 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files
 
 ```bash
 # 从上面 files 的输出里挑一个真实文本文件（例如某个 .txt / .json）设给 FILE
-FILE=<真实文件名>
+FILE=替换成空间里真实存在的文件名
 
 # preview：文本预览（Content-Type: text/plain; charset=utf-8）
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/preview?path=$FILE"; echo
@@ -211,7 +212,7 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UI
 # 第一页（limit=2 以便在小目录上也能翻页）
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2"; echo
 # 从上面的响应里复制 nextCursor，作为下一页的 after
-NEXT=<粘贴上一页的 nextCursor>
+NEXT=替换成上一页响应里的nextCursor
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2&after=$NEXT"; echo
 ```
 
@@ -244,8 +245,10 @@ REL=${SUB#/volumes/csi}          # 去掉 /volumes/csi 前缀，得到容器内 
 # 文件服务侧解析出的空间根（经同一 CephFS 挂载取 inode）
 kubectl -n cubestack-system exec $DBG -- stat -c '%i' "/cephfs$REL"
 
-# 业务 Pod 里同一 PVC 的挂载根
-kubectl -n $NS exec <业务pod> -- stat -c '%i' <挂载点>
+# 业务 Pod 里同一 PVC 的挂载根（先把下面两个变量设成实际值）
+BIZ_POD=替换成业务Pod名
+BIZ_MOUNT=替换成业务Pod里的挂载点
+kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 ```
 
 期望：两个 inode 相同。inode 是 CephFS 的属性，任何客户端挂载看到的都一致，所以用辅助 Pod
@@ -260,10 +263,10 @@ kubectl -n $NS exec <业务pod> -- stat -c '%i' <挂载点>
 |-|-|-|
 | 不带 `X-PVC-UID` | `GET $P/files?path=.`（无 header） | 400 `INVALID_PATH` |
 | 路径穿越 | `GET $P/files?path=../../etc/passwd` | 400 `INVALID_PATH` |
-| UID 与真实 PVC 不符 | `-H "X-PVC-UID: <别的 UID>"` | 409 `PVC_UID_MISMATCH` |
+| UID 与真实 PVC 不符 | `-H "X-PVC-UID: 与真实 PVC 不符的 UID"` | 409 `PVC_UID_MISMATCH` |
 | PVC 无 `data-space` 标签 | 对一个无标签的 PVC 请求 | 404 `NOT_A_DATA_SPACE` |
 | PVC 处于 Terminating | 删受管 PVC 后立刻请求 | 409 `DATA_SPACE_DELETING` |
-| 路径里任意一段是符号链接（指向空间外或空间内都拒） | `?path=<link>` | 400 `INVALID_PATH` |
+| 路径里任意一段是符号链接（指向空间外或空间内都拒） | `?path=符号链接路径` | 400 `INVALID_PATH` |
 | 超过预览上限的文本 | 预览 > `previewMaxBytes`（默认 1 MiB）的文件 | 413 `FILE_TOO_LARGE` |
 | 二进制文件预览 | 预览非 UTF-8 文件 | 415 `PREVIEW_UNSUPPORTED_TYPE` |
 | 非法游标 | `?after=***`（非 base64url） | 400 `INVALID_CURSOR` |
