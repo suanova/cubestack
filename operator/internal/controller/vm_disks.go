@@ -574,22 +574,50 @@ func vmStoredRunning(vm *unstructured.Unstructured) bool {
 	return running
 }
 
-// vmStoredDataDiskSignature reads the signature the last render recorded on the
-// VirtualMachine, and reports whether it carries the mount path. The annotation
-// is the record and holds every field; a VM that predates it is read back from
-// its template, which cannot carry a mount path, so the fallback leaves that
-// field empty and a comparison must leave it out of the spec side too
-// (::vmDataDiskSignatureMatches).
+// vmStoredDataDiskSignature reads the signature that records the disks the guest
+// runs, and reports whether it carries the mount path. The annotation the render
+// wrote is the record and holds every field. A record whose predecessor was
+// deleted while an instance survived carries the disks that instance is running
+// instead (::vmInstanceDataDiskSignatureAnnotation): the render could only write
+// the spec's disks, which no guest has run. A VM that predates either annotation
+// is read back from its template; that form, like the instance's, cannot carry a
+// mount path, so those leave the field empty and a comparison must leave it out
+// of the spec side too (::vmDataDiskSignatureMatches).
 func vmStoredDataDiskSignature(vm *unstructured.Unstructured) (string, bool) {
 	if vm == nil {
 		return "", false
 	}
+	if signature, ok := vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation]; ok {
+		return signature, false
+	}
 	if signature, ok := vm.GetAnnotations()[vmDataDiskSignatureAnnotation]; ok {
 		return signature, true
 	}
-	disks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
-	filesystems, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "filesystems")
-	volumes, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "volumes")
+	templateSpec, _, _ := unstructured.NestedMap(vm.Object, specField, "template", specField)
+	return vmDataDiskSignature(vmTemplateDataDisks(templateSpec)), false
+}
+
+// vmInstanceDataDiskSignature is what the instance KubeVirt started carries about
+// itself. The disks in the spec it holds are the ones the guest runs, and they
+// are read in the shape the template fallback writes: no mount path, which only
+// cloud-init has (::vmTemplateDataDisks).
+func vmInstanceDataDiskSignature(vmi *unstructured.Unstructured) string {
+	if vmi == nil {
+		return ""
+	}
+	vmiSpec, _, _ := unstructured.NestedMap(vmi.Object, specField)
+	return vmDataDiskSignature(vmTemplateDataDisks(vmiSpec))
+}
+
+// vmTemplateDataDisks reads the data disks back from a KubeVirt pod template
+// spec: the VirtualMachine's spec.template.spec, or the instance's own spec, which
+// carries the same shape one level up. A template holds the device, the claim it
+// mounts and how it is presented; the mount path reaches the guest through
+// cloud-init, so the disks read back carry none.
+func vmTemplateDataDisks(templateSpec map[string]any) []vmDataDiskAttachment {
+	disks, _, _ := unstructured.NestedSlice(templateSpec, "domain", "devices", "disks")
+	filesystems, _, _ := unstructured.NestedSlice(templateSpec, "domain", "devices", "filesystems")
+	volumes, _, _ := unstructured.NestedSlice(templateSpec, "volumes")
 
 	claims := map[string]string{}
 	for _, raw := range volumes {
@@ -631,16 +659,17 @@ func vmStoredDataDiskSignature(vm *unstructured.Unstructured) (string, bool) {
 		kinds[name] = vmDiskKindFilesystem
 	}
 
-	parts := make([]string, 0, len(kinds))
+	attachments := make([]vmDataDiskAttachment, 0, len(kinds))
 	for name, kind := range kinds {
-		marker := ""
-		if readOnly[name] {
-			marker = "ro"
+		mode := corev1.PersistentVolumeBlock
+		if kind == vmDiskKindFilesystem {
+			mode = corev1.PersistentVolumeFilesystem
 		}
-		parts = append(parts, strings.Join([]string{name, kind, claims[name], "", marker}, "|"))
+		attachments = append(attachments, vmDataDiskAttachment{
+			Name: name, PVCName: claims[name], VolumeMode: mode, ReadOnly: readOnly[name],
+		})
 	}
-	slices.Sort(parts)
-	return strings.Join(parts, ","), false
+	return attachments
 }
 
 // vmDataDiskSignatureMatches reports whether the spec's disks are the set the
@@ -658,4 +687,24 @@ func vmDataDiskSignatureMatches(stored string, mountPathRecorded bool, disks []v
 		known[i].MountPath = ""
 	}
 	return stored == vmDataDiskSignature(known)
+}
+
+// vmDisksWithStoredModes fills in the volume mode of a disk whose referenced
+// claim does not exist yet. Nothing has resolved that mode, so the provisional
+// guess is not a change the user made; the recorded set holds the mode the disk
+// was attached with, which is what the comparison must use
+// (::vmDiskChangeFindingForGuest).
+func vmDisksWithStoredModes(recorded string, disks []vmDataDiskAttachment) []vmDataDiskAttachment {
+	known := make([]vmDataDiskAttachment, len(disks))
+	copy(known, disks)
+	for i := range known {
+		disk := &known[i]
+		if disk.Owned || disk.Exists {
+			continue
+		}
+		if mode, ok := vmStoredDataDiskMode(recorded, disk.Name, disk.PVCName); ok {
+			disk.VolumeMode = mode
+		}
+	}
+	return known
 }

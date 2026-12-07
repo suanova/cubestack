@@ -338,8 +338,17 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, time.Now())
 
+	// The record is gone while an instance it started survives, and the disks that
+	// instance carries are not the spec's. The render below can only write the spec,
+	// so the recreated record must not claim them as the set the guest runs: the
+	// disks the instance carries are recorded instead, and the guest is stopped
+	// here, so that the change lands only after the stop the user asks for
+	// (::vmUnrecordedDiskChange).
+	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
+
 	vmDesired := newVirtualMachine(env, running, disks)
-	vmDesired.SetAnnotations(vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested))
+	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
+	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
@@ -434,7 +443,8 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		// it. Clearing the latch here keeps it from refusing a later
 		// stopped-to-running disk edit (::vmRefusalLifted).
 		if vmRefusalLifted(env, vm, disks) {
-			if err := r.clearVMAnnotations(ctx, vm, vmDiskChangeRefusedAnnotation); err != nil {
+			if err := r.clearVMAnnotations(ctx, vm, vmDiskChangeRefusedAnnotation,
+				vmInstanceDataDiskSignatureAnnotation); err != nil {
 				return false, err
 			}
 		}
@@ -1585,7 +1595,13 @@ func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured
 	disks []vmDataDiskAttachment, guestPresent bool,
 ) (vmSpecFinding, bool) {
 	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
-	if !vmStoredRunning(vm) && !guestPresent && !refused {
+	// A record recreated for an instance that outlived its predecessor holds the
+	// disks that instance is running rather than the ones the user is asking for,
+	// so the verdict on the change has to be reached even though the record was
+	// written stopped and the guest may already be gone
+	// (::vmInstanceDataDiskSignatureAnnotation).
+	unrecorded := vm != nil && vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation] != ""
+	if !vmStoredRunning(vm) && !guestPresent && !refused && !unrecorded {
 		return vmSpecFinding{}, false
 	}
 	if !env.Spec.Running {
@@ -1600,17 +1616,7 @@ func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured
 		return vmSpecFinding{}, false
 	}
 	storedSignature, mountPathRecorded := vmStoredDataDiskSignature(vm)
-	knownDisks := make([]vmDataDiskAttachment, len(disks))
-	copy(knownDisks, disks)
-	for i := range knownDisks {
-		disk := &knownDisks[i]
-		if disk.Owned || disk.Exists {
-			continue
-		}
-		if mode, ok := vmStoredDataDiskMode(storedSignature, disk.Name, disk.PVCName); ok {
-			disk.VolumeMode = mode
-		}
-	}
+	knownDisks := vmDisksWithStoredModes(storedSignature, disks)
 	if !vmDataDiskSignatureMatches(storedSignature, mountPathRecorded, knownDisks) {
 		return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
 			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
@@ -1643,13 +1649,64 @@ func vmStoredDataDiskMode(signature, name, pvcName string) (corev1.PersistentVol
 	return "", false
 }
 
+// vmUnrecordedDiskChange reports whether this pass recreates a VirtualMachine
+// whose predecessor was deleted while an instance it started survived, with the
+// disks that instance carries differing from the spec's. The render can only
+// write the spec, so the recreated record would say the guest runs disks it never
+// ran and a later pass would read the change as no change; the instance itself is
+// then the only record of what the guest runs
+// (::vmInstanceDataDiskSignatureAnnotation). It also returns the lifecycle
+// decision that recovery needs, since nothing in the spec asks for it: the guest
+// is stopped — the record is written with running=false, carrying this pass's
+// clock when none is in flight — so that the change lands only after the stop the
+// user asks for.
+func vmUnrecordedDiskChange(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unstructured,
+	disks []vmDataDiskAttachment, running bool, stopRequested string, now time.Time,
+) (unrecorded, stop bool, clock string) {
+	if vm != nil || !env.Spec.Running || !vmInstanceOwned(vmi) {
+		return false, running, stopRequested
+	}
+	signature := vmInstanceDataDiskSignature(vmi)
+	if vmDataDiskSignatureMatches(signature, false, vmDisksWithStoredModes(signature, disks)) {
+		return false, running, stopRequested
+	}
+	if stopRequested == "" {
+		stopRequested = now.UTC().Format(time.RFC3339)
+	}
+	return true, false, stopRequested
+}
+
+// vmRecoveredRecordAnnotations writes the record of what the guest runs onto the
+// rendered VM's annotations. A pass that recreates a record its predecessor lost
+// renders the spec's disks, which no guest has run: the instance's set replaces
+// the render's own signature, and dropping that one leaves no second, false
+// record on the object (::vmStoredDataDiskSignature).
+func vmRecoveredRecordAnnotations(annotations map[string]string, vmi *unstructured.Unstructured,
+	unrecorded bool,
+) map[string]string {
+	if !unrecorded {
+		return annotations
+	}
+	delete(annotations, vmDataDiskSignatureAnnotation)
+	annotations[vmInstanceDataDiskSignatureAnnotation] = vmInstanceDataDiskSignature(vmi)
+	return annotations
+}
+
 // vmRefusalLifted reports whether a latched disk-change refusal no longer
 // applies: the user stopped the environment, or the stored signature matches
 // the spec. A referenced claim that does not exist yet has no resolved volume
 // mode, so the signatures cannot be compared and its return is not evidence of
 // a revert: the latch is kept until the claim is back (::vmDiskChangeFinding).
+// A record recreated for an instance that outlived its predecessor is released
+// the same way, against the disks that instance carries
+// (::vmInstanceDataDiskSignatureAnnotation).
 func vmRefusalLifted(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured, disks []vmDataDiskAttachment) bool {
-	if vm == nil || vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] == "" {
+	if vm == nil {
+		return false
+	}
+	latched := vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" ||
+		vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation] != ""
+	if !latched {
 		return false
 	}
 	if !env.Spec.Running {

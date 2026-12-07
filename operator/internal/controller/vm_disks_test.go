@@ -1025,8 +1025,74 @@ var _ = Describe("VMEnvironment data disk migration", func() {
 	})
 })
 
+// instanceCarryingDisks builds the instance KubeVirt starts for a VirtualMachine
+// rendered with these disks. An instance's own spec is that template one level up,
+// which is the shape vmInstanceDataDiskSignature reads (::vmTemplateDataDisks).
+func instanceCarryingDisks(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) *unstructured.Unstructured {
+	vmi := virtualMachineInstanceFor(env)
+	templateSpec, _, _ := unstructured.NestedMap(newVirtualMachine(env, true, disks).Object, specField, "template", specField)
+	ExpectWithOffset(1, unstructured.SetNestedMap(vmi.Object, templateSpec, specField)).To(Succeed())
+	return vmi
+}
+
 var _ = Describe("VMEnvironment stored disk signature", func() {
 	env := vmTestEnvironment()
+
+	It("reads the disks an instance that outlived its record carries", func() {
+		disks := []vmDataDiskAttachment{
+			{
+				Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+				VolumeMode: corev1.PersistentVolumeBlock, MountPath: vmTestDataDiskPath, Owned: true, ReadOnly: true,
+			},
+			{
+				Name: vmTestSharedClaim, PVCName: vmTestSharedClaim,
+				VolumeMode: corev1.PersistentVolumeFilesystem,
+			},
+		}
+		vmi := instanceCarryingDisks(env, disks)
+
+		// Every field the template carries comes back; the mount path is not one of
+		// them, since cloud-init is what puts a disk at a path.
+		asRun := append([]vmDataDiskAttachment(nil), disks...)
+		for i := range asRun {
+			asRun[i].MountPath = ""
+		}
+		instance := vmInstanceDataDiskSignature(vmi)
+		Expect(instance).NotTo(BeEmpty())
+		Expect(instance).To(Equal(vmDataDiskSignature(asRun)))
+		Expect(vmInstanceDataDiskSignature(nil)).To(BeEmpty())
+	})
+
+	It("ranks the disks an instance carries above the render's own record", func() {
+		// The pass that recreates a lost record renders the spec's disks, which no
+		// guest has run, and records them; the instance's set is what the guest is
+		// on, so that is the record the comparison must read
+		// (::vmInstanceDataDiskSignatureAnnotation).
+		ran := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, MountPath: vmTestDataDiskPath, Owned: true,
+		}}
+		instance := vmInstanceDataDiskSignature(instanceCarryingDisks(env, ran))
+
+		wanted := append([]vmDataDiskAttachment(nil), ran...)
+		wanted[0].PVCName = vmTestSharedClaim
+		vm := newVirtualMachine(env, false, wanted)
+		annotations := vm.GetAnnotations()
+		annotations[vmInstanceDataDiskSignatureAnnotation] = instance
+		vm.SetAnnotations(annotations)
+
+		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
+		Expect(stored).To(Equal(instance))
+		Expect(stored).NotTo(Equal(vmDataDiskSignature(wanted)),
+			"the render's own record of the spec's disks is not what the guest runs")
+		Expect(mountPathRecorded).To(BeFalse())
+
+		// The edit is visible against the spec, and a spec that matches the
+		// instance's disks is not one. Only the mount path is out of reach here:
+		// the instance, like the template, never carries it.
+		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, wanted)).To(BeFalse())
+		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, ran)).To(BeTrue())
+	})
 
 	It("reads back the disks the renderer wrote", func() {
 		disks := []vmDataDiskAttachment{

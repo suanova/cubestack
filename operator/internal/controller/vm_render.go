@@ -144,6 +144,18 @@ const (
 	// what the guest was configured with.
 	vmDataDiskSignatureAnnotation = "ai.cubestack.io/data-disk-signature"
 
+	// vmInstanceDataDiskSignatureAnnotation records the data disks the surviving
+	// instance carries when the VirtualMachine that recorded them was deleted while
+	// that instance kept running. Nothing then says what the guest is running, and
+	// the pass that recreates the record can only render the spec's disks: its own
+	// signature would be the spec compared with itself, so a disk change under the
+	// running guest would apply at the next start with no stop by the user. The
+	// instance is what remains, so the disks it carries are read from it
+	// (::vmTemplateDataDisks) and recorded here; the comparison prefers this record
+	// over the render's (::vmStoredDataDiskSignature), and an explicit stop releases
+	// it (::vmRefusalLifted).
+	vmInstanceDataDiskSignatureAnnotation = "ai.cubestack.io/instance-data-disk-signature"
+
 	// vmDiskChangeRefusedAnnotation latches a data disk change the spec gate
 	// refused under a running guest. ::quarantineVM stops the VM to enforce that
 	// refusal, so the stored running flag no longer says the guest had the old
