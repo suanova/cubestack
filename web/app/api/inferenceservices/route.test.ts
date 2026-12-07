@@ -7,8 +7,9 @@ import { dictionaries } from "@/lib/i18n/dictionaries";
 
 import { authedGet, authedRequest } from "@/test/auth";
 
-const { listNamespace, listClusterCustomObject, patchNamespacedCustomObject, createNamespacedCustomObject, getNamespacedCustomObject, deleteNamespacedCustomObject } = vi.hoisted(() => ({
+const { listNamespace, listNode, listClusterCustomObject, patchNamespacedCustomObject, createNamespacedCustomObject, getNamespacedCustomObject, deleteNamespacedCustomObject } = vi.hoisted(() => ({
   listNamespace: vi.fn(),
+  listNode: vi.fn(),
   listClusterCustomObject: vi.fn(),
   patchNamespacedCustomObject: vi.fn(),
   createNamespacedCustomObject: vi.fn(),
@@ -17,13 +18,22 @@ const { listNamespace, listClusterCustomObject, patchNamespacedCustomObject, cre
 }));
 
 vi.mock("@/lib/kubernetes", () => ({
-  getCoreClient: () => ({ listNamespace }),
+  getCoreClient: () => ({ listNamespace, listNode }),
   getCustomObjectsClient: () => ({ listClusterCustomObject, patchNamespacedCustomObject, createNamespacedCustomObject, getNamespacedCustomObject, deleteNamespacedCustomObject }),
 }));
 
 /** The cluster fixture mirrors the real KinD data: 2 services, 1 profile. */
 function stubCluster() {
   listNamespace.mockResolvedValue({ items: [{ metadata: { name: "project-a" } }, { metadata: { name: "default" } }] });
+  // The node product labels are the environment fact a GPU type's vendor is
+  // read from.
+  listNode.mockResolvedValue({
+    items: [
+      { metadata: { name: "worker-a", labels: { "metax-tech.com/gpu.product": "MXC500" } } },
+      { metadata: { name: "worker-b", labels: { "metax-tech.com/gpu.product": "MXC550" } } },
+      { metadata: { name: "worker-c", labels: { "nvidia.com/gpu.product": "H200" } } },
+    ],
+  });
   // getNamespacedCustomObject returns the single CR body (not a wrapped list);
   // unknown names reject with a 404-shaped error like the real client.
   const modelFor: Record<string, string> = {
@@ -58,6 +68,7 @@ function stubCluster() {
               modelRef: "deepseek-v4-flash-w8a8-v1",
               profileRef: "metax-sglang-dsv4-pd",
               overrides: { decodeReplicas: 2, prefillReplicas: 1, maxModelLen: 131072 },
+              gpuTypes: { prefill: "MXC500", decode: "MXC500" },
               env: [{ name: "MC_GID_INDEX", value: "3", roles: ["prefill", "decode"] }],
               route: { aigatewayRouter: "cubestack-ai-gateway", modelName: "dsv4-flash", timeoutSeconds: 0, idleTimeoutSeconds: 300 },
             },
@@ -73,6 +84,7 @@ function stubCluster() {
               modelRef: "deepseek-v4-pro-w8a8-v1",
               profileRef: "metax-sglang-dsv4-pd",
               overrides: { decodeReplicas: 2, prefillReplicas: 1, maxModelLen: 131072 },
+              gpuTypes: { prefill: "MXC500", decode: "MXC500" },
               route: { aigatewayRouter: "cubestack-ai-gateway", modelName: "dsv4-pro", timeoutSeconds: 0, idleTimeoutSeconds: 300 },
             },
           },
@@ -93,7 +105,6 @@ function stubCluster() {
           metadata: { name: "metax-sglang-dsv4-pd" },
           spec: {
             engine: { name: "sglang", version: "vendor-0.5.12-rc1" },
-            accelerator: { vendor: "metax", models: ["MXC500"] },
             modelRequirements: { architectures: ["deepseek_v4"], quantization: ["w8a8"] },
             overrides: [
               { name: "prefillReplicas", type: "integer", default: 1, min: 1, max: 8 },
@@ -246,11 +257,10 @@ describe("inference services route", () => {
     expect(pro.name).toBe("dsv4-pro-pd");
   });
 
-  it("projects each GPU role's effective model and card count", async () => {
-    // The PD profile pins each role's GPU model through a role-scoped override
-    // reference in its pod-template node selector. The list must report the
-    // selected models, not the profile's first declared one, and one entry per
-    // GPU role so the UI can show "prefill 8 × MXC500 · decode 8 × MXC550".
+  it("projects each GPU role's selected type and card count", async () => {
+    // The service names a concrete GPU type per GPU role (spec.gpuTypes).
+    // The list must report those values, one entry per GPU role so the UI can
+    // show "prefill 8 × MXC500 · decode 8 × MXC550".
     listClusterCustomObject.mockImplementation(({ plural }: { plural: string }) => {
       if (plural === "inferenceservices") {
         return Promise.resolve({
@@ -260,7 +270,7 @@ describe("inference services route", () => {
               spec: {
                 modelRef: "deepseek-v4-flash-w8a8",
                 profileRef: "metax-sglang-dsv4-pd",
-                overrides: { prefill_metax_model: "MXC500", decode_metax_model: "MXC550" },
+                gpuTypes: { prefill: "MXC500", decode: "MXC550" },
               },
             },
           ],
@@ -280,26 +290,9 @@ describe("inference services route", () => {
               metadata: { name: "metax-sglang-dsv4-pd" },
               spec: {
                 engine: { name: "sglang", version: "0.5.13" },
-                accelerator: { vendor: "metax", models: ["MXC500", "MXC550"] },
-                overrides: [
-                  { name: "prefill_metax_model", type: "string", default: "MXC550", enum: ["MXC500", "MXC550"] },
-                  { name: "decode_metax_model", type: "string", default: "MXC550", enum: ["MXC500", "MXC550"] },
-                ],
                 roles: [
-                  {
-                    name: "prefill",
-                    podTemplate: {
-                      nodeSelector: { "metax-tech.com/gpu.product": "{{ overrides.prefill_metax_model }}" },
-                      resources: { gpuPerPod: 8 },
-                    },
-                  },
-                  {
-                    name: "decode",
-                    podTemplate: {
-                      nodeSelector: { "metax-tech.com/gpu.product": "{{ overrides.decode_metax_model }}" },
-                      resources: { gpuPerPod: 8 },
-                    },
-                  },
+                  { name: "prefill", podTemplate: { resources: { gpuPerPod: 8 } } },
+                  { name: "decode", podTemplate: { resources: { gpuPerPod: 8 } } },
                   { name: "router" },
                 ],
               },
@@ -317,6 +310,7 @@ describe("inference services route", () => {
       { name: "decode", gpuPerPod: 8, model: "MXC550", replicas: 1, groupSize: 0 },
     ]);
     expect(body.items[0].gpuModel).toBe("MXC500 / MXC550");
+    expect(body.items[0].vendor).toBe("metax");
   });
 
   it("resolves a templated gpuPerPod against the effective overrides", async () => {
@@ -330,11 +324,11 @@ describe("inference services route", () => {
           items: [
             {
               metadata: { name: "tp4", namespace: "default", creationTimestamp: "2026-09-02T00:00:00Z" },
-              spec: { modelRef: "m", profileRef: "metax-vllm-tp", overrides: { tpSize: 4 } },
+              spec: { modelRef: "m", profileRef: "metax-vllm-tp", overrides: { tpSize: 4 }, gpuTypes: { vllm: "MXC550" } },
             },
             {
               metadata: { name: "default-tp", namespace: "default", creationTimestamp: "2026-09-01T00:00:00Z" },
-              spec: { modelRef: "m", profileRef: "metax-vllm-tp" },
+              spec: { modelRef: "m", profileRef: "metax-vllm-tp", gpuTypes: { vllm: "MXC550" } },
             },
           ],
         });
@@ -346,18 +340,11 @@ describe("inference services route", () => {
               metadata: { name: "metax-vllm-tp" },
               spec: {
                 engine: { name: "vllm" },
-                accelerator: { vendor: "metax", models: ["MXC500", "MXC550"] },
-                overrides: [
-                  { name: "tpSize", type: "integer", default: 2, enum: [2, 4, 8] },
-                  { name: "metax_model", type: "string", default: "MXC550" },
-                ],
+                overrides: [{ name: "tpSize", type: "integer", default: 2, enum: [2, 4, 8] }],
                 roles: [
                   {
                     name: "vllm",
-                    podTemplate: {
-                      nodeSelector: { "metax-tech.com/gpu.product": "{{ overrides.metax_model }}" },
-                      resources: { gpuPerPod: "{{ overrides.tpSize }}" },
-                    },
+                    podTemplate: { resources: { gpuPerPod: "{{ overrides.tpSize }}" } },
                   },
                 ],
               },
@@ -391,7 +378,12 @@ describe("inference services route", () => {
           items: [
             {
               metadata: { name: "svc", namespace: "default" },
-              spec: { modelRef: "m", profileRef: "pd", overrides: { decodeReplicas: 3, groupSize: 2 } },
+              spec: {
+                modelRef: "m",
+                profileRef: "pd",
+                overrides: { decodeReplicas: 3, groupSize: 2 },
+                gpuTypes: { prefill: "MXC550", decode: "MXC550", aux: "MXC550" },
+              },
             },
           ],
         });
@@ -402,7 +394,6 @@ describe("inference services route", () => {
             {
               metadata: { name: "pd" },
               spec: {
-                accelerator: { vendor: "metax", models: ["MXC550"] },
                 overrides: [
                   { name: "prefillReplicas", type: "integer", default: 1 },
                   { name: "decodeReplicas", type: "integer", default: 2 },
@@ -450,16 +441,20 @@ describe("inference services route", () => {
     ]);
   });
 
-  it("uses a role's own accelerator for its GPU model", async () => {
-    // A heterogeneous PD profile: decode runs on NVIDIA, so its label and its
-    // fallback model come from the role, not from the profile-level metax one.
+  it("reads a heterogeneous service's per-role GPU types", async () => {
+    // The profile carries no GPU fact at all; the service names one type per
+    // GPU role, so the two roles may run on different vendors.
     listClusterCustomObject.mockImplementation(({ plural }: { plural: string }) => {
       if (plural === "inferenceservices") {
         return Promise.resolve({
           items: [
             {
               metadata: { name: "test", namespace: "default" },
-              spec: { modelRef: "deepseek-v4-flash-w8a8", profileRef: "heterogeneous" },
+              spec: {
+                modelRef: "deepseek-v4-flash-w8a8",
+                profileRef: "heterogeneous",
+                gpuTypes: { prefill: "MXC500", decode: "H200" },
+              },
             },
           ],
         });
@@ -478,22 +473,9 @@ describe("inference services route", () => {
               metadata: { name: "heterogeneous" },
               spec: {
                 engine: { name: "sglang", version: "0.5.13" },
-                accelerator: { vendor: "metax", models: ["MXC500"] },
                 roles: [
                   { name: "prefill", podTemplate: { resources: { gpuPerPod: 8 } } },
-                  {
-                    name: "decode",
-                    accelerator: { vendor: "nvidia", models: ["H200"] },
-                    podTemplate: {
-                      nodeSelector: { "nvidia.com/gpu.product": "H200" },
-                      resources: { gpuPerPod: 8 },
-                    },
-                  },
-                  {
-                    name: "decode-unpinned",
-                    accelerator: { vendor: "nvidia", models: ["H200"] },
-                    podTemplate: { resources: { gpuPerPod: 8 } },
-                  },
+                  { name: "decode", podTemplate: { resources: { gpuPerPod: 8 } } },
                 ],
               },
             },
@@ -508,8 +490,8 @@ describe("inference services route", () => {
     expect(body.items[0].gpuRoles).toEqual([
       { name: "prefill", gpuPerPod: 8, model: "MXC500", replicas: 1, groupSize: 0 },
       { name: "decode", gpuPerPod: 8, model: "H200", replicas: 1, groupSize: 0 },
-      { name: "decode-unpinned", gpuPerPod: 8, model: "H200", replicas: 1, groupSize: 0 },
     ]);
+    expect(body.items[0].vendor).toBe("metax / nvidia");
   });
 
   it("projects the controller's phase and its reason", async () => {

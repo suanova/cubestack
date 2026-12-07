@@ -58,7 +58,6 @@ function stubCluster() {
             },
             spec: {
               engine: { name: "sglang", version: "vendor-0.5.12-rc1" },
-              accelerator: { vendor: "metax", models: ["MXC500"] },
               modelRequirements: { architectures: ["deepseek_v4"], quantization: ["w8a8"] },
               overrides: [
                 { name: "prefillReplicas", type: "integer", default: 1, min: 1, max: 8, description: "prefill LWS array" },
@@ -74,7 +73,8 @@ function stubCluster() {
               ],
               roles: [
                 { name: "prefill", podTemplate: { resources: { gpuPerPod: 8 }, env: [{ name: "NCCL_IB_HCA" }] } },
-                { name: "decode", accelerator: { vendor: "nvidia", models: ["H200"] }, podTemplate: { resources: { gpuPerPod: 8 } } },
+                { name: "decode", podTemplate: { resources: { gpuPerPod: 8 } } },
+                { name: "router", podTemplate: {} },
               ],
             },
           },
@@ -139,22 +139,27 @@ describe("inference services create options route", () => {
       },
     ]);
 
+    // GPU type candidates are the concrete product labels on the schedulable
+    // nodes, deduped per (vendor, model) — not a profile declaration.
+    expect(body.gpuTypes).toEqual([
+      { vendor: "metax", model: "MXC500" },
+      { vendor: "metax", model: "MXC550" },
+    ]);
+
     expect(body.profiles).toHaveLength(1);
     const profile = body.profiles[0];
     expect(profile).toMatchObject({
       name: "metax-sglang-dsv4-pd",
       engine: "sglang",
       engineVersion: "vendor-0.5.12-rc1",
-      vendor: "metax",
-      models: ["MXC500"],
       architectures: ["deepseek_v4"],
       quantizations: ["w8a8"],
       servingMode: "pd-separation",
-      gpuPerPod: 8,
     });
     expect(profile.roles).toEqual([
-      { name: "prefill", vendor: "metax", models: ["MXC500"], gpuPerPod: 8, envNames: ["NCCL_IB_HCA"] },
-      { name: "decode", vendor: "nvidia", models: ["H200"], gpuPerPod: 8, envNames: [] },
+      { name: "prefill", gpu: true, gpuPerPod: 8, envNames: ["NCCL_IB_HCA"] },
+      { name: "decode", gpu: true, gpuPerPod: 8, envNames: [] },
+      { name: "router", gpu: false, gpuPerPod: null, envNames: [] },
     ]);
     expect(profile.overrides).toEqual([
       { name: "prefillReplicas", type: "integer", min: 1, max: 8, enum: null, default: 1, description: "prefill LWS array" },

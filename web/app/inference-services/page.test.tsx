@@ -1086,20 +1086,21 @@ const OPTIONS = {
     { name: "worker-a", gpuModels: { metax: "MXC500" } },
     { name: "worker-b", gpuModels: { metax: "MXC550" } },
   ],
+  // The concrete GPU types the nodes advertise: the wizard's candidate list.
+  // One candidate keeps the unrelated wizard tests simple (the selection is
+  // implicit); the GPU-specific tests override this list.
+  gpuTypes: [{ vendor: "metax", model: "MXC500" }],
   profiles: [
     {
       name: "metax-sglang-dsv4-pd",
       engine: "sglang",
       engineVersion: "vendor-0.5.12-rc1",
-      vendor: "metax",
-      models: ["MXC500"],
       architectures: ["deepseek_v4"],
       quantizations: ["w8a8"],
       servingMode: "pd-separation",
-      gpuPerPod: 8,
       roles: [
-        { name: "prefill", vendor: "metax", models: ["MXC500"], gpuPerPod: 8, envNames: ["NCCL_IB_HCA"] },
-        { name: "decode", vendor: "nvidia", models: ["H200"], gpuPerPod: 8, envNames: [] },
+        { name: "prefill", gpu: true, gpuPerPod: 8, envNames: ["NCCL_IB_HCA"] },
+        { name: "decode", gpu: true, gpuPerPod: 8, envNames: [] },
       ],
       overrides: [
         { name: "decodeReplicas", type: "integer", min: 1, max: 16, enum: null, default: 1, description: null },
@@ -1569,7 +1570,10 @@ describe("deploy wizard", () => {
   });
 
   it("lists the cluster's nodes for a nodeSelector override and submits the hostname pin", async () => {
-    const { container, root, calls } = renderWithBoth();
+    const { container, root, calls } = renderWithBoth({
+      ...OPTIONS,
+      gpuTypes: [{ vendor: "metax", model: "MXC550" }],
+    });
     await act(async () => {});
     await act(async () => {
       (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
@@ -1658,19 +1662,22 @@ describe("deploy wizard", () => {
     act(() => root.unmount());
   });
 
-  it("offers only nodes whose GPU model matches the model chosen for the role", async () => {
+  it("offers only nodes whose GPU model matches the chosen GPU type", async () => {
     // The operator pins the model label and the hostname together. Offering a
     // node labelled with another model is a choice whose only outcome is a
-    // Pending Pod, so the picker narrows to the role's selected model.
+    // Pending Pod, so the picker narrows to the role's selected GPU type.
     const optionsWithModels = {
       ...OPTIONS,
+      gpuTypes: [
+        { vendor: "metax", model: "MXC500" },
+        { vendor: "metax", model: "MXC550" },
+      ],
       profiles: [
         {
           ...OPTIONS.profiles[0],
-          models: ["MXC500", "MXC550"],
-          roles: [{ name: "vllm", vendor: "metax", models: ["MXC500", "MXC550"], gpuPerPod: 8 }],
+          servingMode: "standard",
+          roles: [{ name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] }],
           overrides: [
-            { name: "metax_model", type: "string", min: null, max: null, enum: ["MXC500", "MXC550"], default: "MXC500", description: null },
             { name: "nodeSelector", type: "string", min: null, max: null, enum: null, default: "", description: null },
           ],
         },
@@ -1685,6 +1692,21 @@ describe("deploy wizard", () => {
     await fillNameAndGoToStep2();
 
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const chooseGpu = async (model: string) => {
+      await act(async () => {
+        (step2.querySelector('[data-od-id="wizard-gpu"] [role="combobox"]') as HTMLElement).dispatchEvent(
+          new MouseEvent("mousedown", { bubbles: true }),
+        );
+      });
+      const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+        (o) => o.textContent === `metax / ${model}`,
+      );
+      expect(option).toBeDefined();
+      await act(async () => {
+        (option as HTMLElement).click();
+      });
+      await act(async () => {});
+    };
     const openPicker = async () => {
       await act(async () => {
         (step2.querySelector('[data-od-id="override-nodeSelector"] [role="combobox"]') as HTMLElement).dispatchEvent(
@@ -1700,25 +1722,20 @@ describe("deploy wizard", () => {
     const offered = () =>
       Array.from(document.body.querySelectorAll('[role="option"]')).map((o) => o.textContent);
 
-    // MXC500 is the default, so only the MXC500 node is offered.
+    // Nothing chosen yet: the node list stays unrestricted.
+    await openPicker();
+    expect(offered()).toContain("worker-a");
+    expect(offered()).toContain("worker-b");
+    await closeMenu();
+
+    await chooseGpu("MXC500");
     await openPicker();
     expect(offered()).toContain("worker-a");
     expect(offered()).not.toContain("worker-b");
     await closeMenu();
 
-    // Switching to MXC550 re-filters the picker to that model's nodes.
-    await act(async () => {
-      (step2.querySelector('[data-od-id="override-metax_model"] [role="combobox"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true }),
-      );
-    });
-    const mxc550 = Array.from(document.body.querySelectorAll('[role="option"]')).find((o) => o.textContent === "MXC550");
-    expect(mxc550).toBeDefined();
-    await act(async () => {
-      (mxc550 as HTMLElement).click();
-    });
-    await act(async () => {});
-
+    // Switching the GPU type re-filters the picker to that model's nodes.
+    await chooseGpu("MXC550");
     await openPicker();
     expect(offered()).toContain("worker-b");
     expect(offered()).not.toContain("worker-a");
@@ -1732,6 +1749,11 @@ describe("deploy wizard", () => {
     // as a required nodeAffinity In term.
     const optionsWithList = {
       ...OPTIONS,
+      // Both nodes must carry the selected type for the picker to offer both.
+      nodes: [
+        { name: "worker-a", gpuModels: { metax: "MXC500" } },
+        { name: "worker-b", gpuModels: { metax: "MXC500" } },
+      ],
       profiles: [
         {
           ...OPTIONS.profiles[0],
@@ -1836,11 +1858,13 @@ describe("deploy wizard", () => {
     return {
       ...OPTIONS,
       nodes,
+      // One candidate, so the wizard's selection is implicit.
+      gpuTypes: [{ vendor: "metax", model: "MXC500" }],
       profiles: [
         {
           ...OPTIONS.profiles[0],
           servingMode: "standard",
-          roles: [{ name: "vllm", vendor: "metax", models: ["MXC500"], gpuPerPod }],
+          roles: [{ name: "vllm", gpu: true, gpuPerPod, envNames: [] }],
           overrides: [
             {
               name: "extendedResources",
@@ -2274,7 +2298,13 @@ describe("deploy wizard", () => {
   });
 
   it("renders per-role GPU type selects for a pd-separation profile", async () => {
-    const { container, root } = renderWithBoth();
+    const { container, root } = renderWithBoth({
+      ...OPTIONS,
+      gpuTypes: [
+        { vendor: "metax", model: "MXC500" },
+        { vendor: "metax", model: "MXC550" },
+      ],
+    });
     await act(async () => {});
     const deployBtn = container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement;
     await act(async () => {
@@ -2283,94 +2313,119 @@ describe("deploy wizard", () => {
     await act(async () => {});
     await fillNameAndGoToStep2();
 
-    // pd-separation: one read-only GPU select per role, each showing that
-    // role's own accelerator as declared by the profile.
+    // pd-separation: one GPU type select per GPU role, each offering the
+    // concrete models the cluster's nodes advertise.
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     expect(step2.textContent).toContain("GPU 类型");
     const prefillGpu = step2.querySelector('[data-od-id="wizard-gpu-prefill"]');
     const decodeGpu = step2.querySelector('[data-od-id="wizard-gpu-decode"]');
-    expect(selectText(prefillGpu)).toBe("metax");
-    expect(selectText(decodeGpu)).toBe("nvidia");
-    expect(step2.textContent).toContain("不可更改");
+    expect(selectText(prefillGpu)).toBe("选择 GPU 类型…");
+    expect(selectText(decodeGpu)).toBe("选择 GPU 类型…");
 
-    act(() => root.unmount());
-  });
-
-  it("shows the accelerator model chosen through an override beside the GPU type", async () => {
-    // A profile allows several accelerator models and narrows the choice
-    // through an override (metax_model): the backend turns the allowed models
-    // into a nodeAffinity and pins the nodeSelector to the chosen one, so the
-    // wizard must show the same choice, not just the vendor.
-    const optionsWithModel = {
-      ...OPTIONS,
-      profiles: [
-        {
-          ...OPTIONS.profiles[0],
-          models: ["MXC500", "MXC550"],
-          roles: [
-            { name: "prefill", vendor: "metax", models: ["MXC500", "MXC550"], gpuPerPod: 8 },
-            { name: "decode", vendor: "metax", models: ["MXC500", "MXC550"], gpuPerPod: 8 },
-          ],
-          overrides: [
-            { name: "metax_model", type: "string", min: null, max: null, enum: ["MXC500", "MXC550"], default: "MXC550", description: null },
-          ],
-        },
-      ],
-    };
-    const { container, root } = renderWithBoth(optionsWithModel);
-    await act(async () => {});
-    const deployBtn = container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement;
     await act(async () => {
-      deployBtn.click();
-    });
-    await act(async () => {});
-    await fillNameAndGoToStep2();
-
-    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-prefill"]'))).toBe("metax / MXC550");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-decode"]'))).toBe("metax / MXC550");
-    // A profile-wide model override is not role-scoped, so it keeps the plain
-    // override grid.
-    expect(step2.querySelector('[data-od-id="override-role-grid"]')).toBeNull();
-
-    // Choosing another allowed model moves both GPU type selects with it.
-    await act(async () => {
-      (step2.querySelector('[data-od-id="override-metax_model"] [role="combobox"]') as HTMLElement).dispatchEvent(
+      (prefillGpu!.querySelector('[role="combobox"]') as HTMLElement).dispatchEvent(
         new MouseEvent("mousedown", { bubbles: true }),
       );
     });
-    const mxc500 = Array.from(document.body.querySelectorAll('[role="option"]')).find((o) => o.textContent === "MXC500");
+    const options = Array.from(document.body.querySelectorAll('[role="option"]')).map((o) => o.textContent);
+    expect(options).toEqual(["metax / MXC500", "metax / MXC550"]);
+    const mxc500 = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+      (o) => o.textContent === "metax / MXC500",
+    );
     await act(async () => {
       (mxc500 as HTMLElement).click();
     });
     await act(async () => {});
 
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-prefill"]'))).toBe("metax / MXC500");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-decode"]'))).toBe("metax / MXC500");
+    expect(selectText(prefillGpu)).toBe("metax / MXC500");
+    expect(selectText(decodeGpu)).toBe("选择 GPU 类型…");
 
     act(() => root.unmount());
   });
 
-  it("shows each PD role's own accelerator model and nodeSelector overrides", async () => {
-    // The PD profiles declare prefill_/decode_ scoped model and nodeSelector
-    // overrides so the two roles can run on different GPU models and node
-    // pools. The provider must render all four knobs and reflect each role's
-    // own model, not one shared choice on both GPU type selects.
+  it("sends the chosen GPU type per role as spec.gpuTypes", async () => {
+    // The operator requires gpuTypes to cover every GPU role exactly; the
+    // wizard writes the models the user picked (or the only candidate).
+    const { container, root, calls } = renderWithBoth({
+      ...OPTIONS,
+      gpuTypes: [
+        { vendor: "metax", model: "MXC500" },
+        { vendor: "metax", model: "MXC550" },
+      ],
+    });
+    await act(async () => {});
+    const deployBtn = container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement;
+    await act(async () => {
+      deployBtn.click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const choose = async (id: string, label: string) => {
+      await act(async () => {
+        (step2.querySelector(`[data-od-id="${id}"] [role="combobox"]`) as HTMLElement).dispatchEvent(
+          new MouseEvent("mousedown", { bubbles: true }),
+        );
+      });
+      const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+        (o) => o.textContent === label,
+      );
+      await act(async () => {
+        (option as HTMLElement).click();
+      });
+      await act(async () => {});
+    };
+    await choose("wizard-gpu-prefill", "metax / MXC500");
+    await choose("wizard-gpu-decode", "metax / MXC550");
+
+    // Advance with a model selected.
+    const modelSelect = Array.from(step2.querySelectorAll('[role="combobox"]')).find((c) =>
+      (c.textContent ?? "").includes("选择模型版本"),
+    ) as HTMLElement;
+    await act(async () => {
+      modelSelect.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    const model = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+      (o) => o.textContent === "deepseek-v4-flash-w8a8-v1",
+    ) as HTMLElement;
+    await act(async () => {
+      model.click();
+    });
+    await act(async () => {});
+    await act(async () => {
+      (Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent === "下一步") as HTMLElement).click();
+    });
+    await act(async () => {});
+    expect(document.body.querySelector('[data-step="3"]')).not.toBeNull();
+    await act(async () => {
+      (document.body.querySelector('[data-od-id="wizard-create"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+
+    expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({
+      gpuTypes: { prefill: "MXC500", decode: "MXC550" },
+    });
+
+    act(() => root.unmount());
+  });
+
+  it("shows each PD role's own nodeSelector overrides", async () => {
+    // The PD profiles declare prefill_/decode_ scoped nodeSelector overrides so
+    // the two roles can pin different node pools. The provider must render both
+    // knobs, labelled as words, one column per role.
     const optionsWithRoleOverrides = {
       ...OPTIONS,
       profiles: [
         {
           ...OPTIONS.profiles[0],
-          models: ["MXC500", "MXC550"],
           roles: [
-            { name: "prefill", vendor: "metax", models: ["MXC500", "MXC550"], gpuPerPod: 8 },
-            { name: "decode", vendor: "metax", models: ["MXC500", "MXC550"], gpuPerPod: 8 },
+            { name: "prefill", gpu: true, gpuPerPod: 8, envNames: [] },
+            { name: "decode", gpu: true, gpuPerPod: 8, envNames: [] },
           ],
           overrides: [
             { name: "replicaPlacement", type: "string", min: null, max: null, enum: ["preferred", "required", "none"], default: "preferred", description: null },
-            { name: "prefill_metax_model", type: "string", min: null, max: null, enum: ["MXC500", "MXC550"], default: "MXC550", description: null },
             { name: "prefill_nodeSelector", type: "string", min: null, max: null, enum: null, default: "", description: null },
-            { name: "decode_metax_model", type: "string", min: null, max: null, enum: ["MXC500", "MXC550"], default: "MXC550", description: null },
             { name: "decode_nodeSelector", type: "string", min: null, max: null, enum: null, default: "", description: null },
           ],
         },
@@ -2389,8 +2444,6 @@ describe("deploy wizard", () => {
     // The knobs are labelled as words, not by their raw override keys.
     expect(step2.textContent).toContain("Prefill Node Selector");
     expect(step2.textContent).toContain("Decode Node Selector");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-prefill"]'))).toBe("metax / MXC550");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-decode"]'))).toBe("metax / MXC550");
 
     // Role-scoped overrides line up as one column per role and one row per
     // knob, even though the profile declares the two roles' knobs apart.
@@ -2399,29 +2452,12 @@ describe("deploy wizard", () => {
     expect(roleGrid.querySelector('[data-od-id="override-role-prefill"]')?.textContent?.trim()).toBe("Prefill");
     expect(roleGrid.querySelector('[data-od-id="override-role-decode"]')?.textContent?.trim()).toBe("Decode");
     const gridText = roleGrid.textContent ?? "";
-    const positions = ["Prefill Metax Model", "Decode Metax Model", "Prefill Node Selector", "Decode Node Selector"].map(
-      (name) => gridText.indexOf(name),
-    );
+    const positions = ["Prefill Node Selector", "Decode Node Selector"].map((name) => gridText.indexOf(name));
     expect(positions.every((p) => p >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
     const placement = step2.querySelector('[data-od-id="override-replicaPlacement"]');
     expect(placement).not.toBeNull();
     expect(roleGrid.contains(placement)).toBe(false);
-
-    // Narrowing prefill's model leaves decode's choice alone.
-    await act(async () => {
-      (step2.querySelector('[data-od-id="override-prefill_metax_model"] [role="combobox"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true }),
-      );
-    });
-    const mxc500 = Array.from(document.body.querySelectorAll('[role="option"]')).find((o) => o.textContent === "MXC500");
-    await act(async () => {
-      (mxc500 as HTMLElement).click();
-    });
-    await act(async () => {});
-
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-prefill"]'))).toBe("metax / MXC500");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-decode"]'))).toBe("metax / MXC550");
 
     act(() => root.unmount());
   });
@@ -2461,15 +2497,15 @@ describe("deploy wizard", () => {
     act(() => root.unmount());
   });
 
-  it("falls back to the profile vendor when the profile's roles lack prefill/decode", async () => {
-    // The wizard must never blank the select when roles[] is absent or named
-    // differently: the profile-level vendor is the fallback, matching the
-    // options projection's effective value.
-    const noRolesOptions = {
+  it("renders no GPU type select when no role requests GPUs", async () => {
+    const cpuOnlyOptions = {
       ...OPTIONS,
-      profiles: OPTIONS.profiles.map((p) => ({ ...p, roles: [] })),
+      profiles: OPTIONS.profiles.map((p) => ({
+        ...p,
+        roles: [{ name: "router", gpu: false, gpuPerPod: null, envNames: [] }],
+      })),
     };
-    const { container, root } = renderWithBoth(noRolesOptions);
+    const { container, root } = renderWithBoth(cpuOnlyOptions);
     await act(async () => {});
     const deployBtn = container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement;
     await act(async () => {
@@ -2479,16 +2515,20 @@ describe("deploy wizard", () => {
     await fillNameAndGoToStep2();
 
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-prefill"]'))).toBe("metax");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu-decode"]'))).toBe("metax");
+    expect(step2.textContent).not.toContain("GPU 类型");
+    expect(step2.querySelector('[data-od-id="wizard-gpu"]')).toBeNull();
 
     act(() => root.unmount());
   });
 
-  it("renders a single GPU type select for a standard profile", async () => {
+  it("renders a single GPU type select for a one-GPU-role profile", async () => {
     const standardOptions = {
       ...OPTIONS,
-      profiles: OPTIONS.profiles.map((p) => ({ ...p, servingMode: "standard" })),
+      profiles: OPTIONS.profiles.map((p) => ({
+        ...p,
+        servingMode: "standard",
+        roles: [{ name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] }],
+      })),
     };
     const { container, root } = renderWithBoth(standardOptions);
     await act(async () => {});
@@ -2499,12 +2539,11 @@ describe("deploy wizard", () => {
     await act(async () => {});
     await fillNameAndGoToStep2();
 
-    // standard: a single GPU select, no per-role selects.
+    // One GPU role: a single select, no per-role selects.
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     expect(step2.textContent).toContain("GPU 类型");
-    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu"]'))).toBe("metax");
-    expect(step2.querySelector('[data-od-id="wizard-gpu-prefill"]')).toBeNull();
-    expect(step2.querySelector('[data-od-id="wizard-gpu-decode"]')).toBeNull();
+    expect(selectText(step2.querySelector('[data-od-id="wizard-gpu"]'))).toBe("metax / MXC500");
+    expect(step2.querySelector('[data-od-id="wizard-gpu-vllm"]')).toBeNull();
 
     act(() => root.unmount());
   });
