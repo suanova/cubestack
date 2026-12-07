@@ -278,7 +278,23 @@ var _ = Describe("Render", func() {
 			Entry("both resolving to zero percent", &aiv1alpha1.Rollout{
 				MaxSurge: ptrTo(intstr.FromString("0%")), MaxUnavailable: ptrTo(intstr.FromString("0%")),
 			}),
+			Entry("a one-sided zero unavailable (the default surge is zero too)", &aiv1alpha1.Rollout{
+				MaxUnavailable: ptrTo(intstr.FromInt(0)),
+			}),
+			Entry("a one-sided zero-percent unavailable", &aiv1alpha1.Rollout{
+				MaxUnavailable: ptrTo(intstr.FromString("0%")),
+			}),
+			Entry("a percentage above 100", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromString("150%")),
+			}),
 		)
+
+		It("accepts a one-sided zero surge (the default unavailable is one)", func() {
+			tpl := intstr.FromInt(0)
+			res := Render(rolloutISVC(), rolloutProfile(&aiv1alpha1.Rollout{MaxSurge: &tpl}), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.IntValue()).To(Equal(0))
+		})
 	})
 
 	It("parses a literal extendedResources list into a resource map", func() {
