@@ -231,6 +231,28 @@ type ModelCredentialsStatus struct {
 	ResourceVersion string `json:"resourceVersion"`
 }
 
+// RolloutPhase is one step of a PD line-change sequence.
+type RolloutPhase string
+
+const (
+	RolloutPhaseDraining  RolloutPhase = "Draining"
+	RolloutPhaseUpgrading RolloutPhase = "Upgrading"
+	RolloutPhaseRestoring RolloutPhase = "Restoring"
+)
+
+// RolloutStatus tracks an in-flight line-change sequence of a PD service.
+type RolloutStatus struct {
+	// Phase is the current step.
+	Phase RolloutPhase `json:"phase"`
+
+	// TargetLine is the build line the sequence is converging to; it follows
+	// the current resolution when the user switches profileRef mid-sequence.
+	TargetLine string `json:"targetLine"`
+
+	// StartedAt is when the sequence entered Draining.
+	StartedAt metav1.Time `json:"startedAt"`
+}
+
 // RuntimeStatus echoes the engine runtime resolved through the GPU catalog.
 // Build and Image are only set when every GPU role resolves to the same build;
 // with heterogeneous roles roles[].image is authoritative.
@@ -381,6 +403,18 @@ type InferenceServiceStatus struct {
 	// Runtime echoes the engine runtime resolved through the GPU catalog.
 	// +optional
 	Runtime *RuntimeStatus `json:"runtime,omitempty"`
+
+	// AppliedEngineVersion is the engine build line the service's workloads
+	// were last applied with. Top-level on purpose: the runtime echo is
+	// rebuilt from the current resolution each reconcile and cleared when the
+	// profile temporarily fails to resolve, and a transient outage must not
+	// erase this baseline. Empty for non-PD services.
+	// +optional
+	AppliedEngineVersion string `json:"appliedEngineVersion,omitempty"`
+
+	// Rollout tracks an in-flight PD line-change sequence.
+	// +optional
+	Rollout *RolloutStatus `json:"rollout,omitempty"`
 
 	// conditions represent the current state of the InferenceService resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.

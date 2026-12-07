@@ -194,6 +194,14 @@ spec:
           status:
             description: status defines the observed state of InferenceService
             properties:
+              appliedEngineVersion:
+                description: |-
+                  AppliedEngineVersion is the engine build line the service's workloads
+                  were last applied with. Top-level on purpose: the runtime echo is
+                  rebuilt from the current resolution each reconcile and cleared when the
+                  profile temporarily fails to resolve, and a transient outage must not
+                  erase this baseline. Empty for non-PD services.
+                type: string
               assets:
                 description: Assets reports the created asset ConfigMaps and their
                   content hashes.
@@ -447,6 +455,26 @@ spec:
                   - workloadName
                   type: object
                 type: array
+              rollout:
+                description: Rollout tracks an in-flight PD line-change sequence.
+                properties:
+                  phase:
+                    description: Phase is the current step.
+                    type: string
+                  startedAt:
+                    description: StartedAt is when the sequence entered Draining.
+                    format: date-time
+                    type: string
+                  targetLine:
+                    description: |-
+                      TargetLine is the build line the sequence is converging to; it follows
+                      the current resolution when the user switches profileRef mid-sequence.
+                    type: string
+                required:
+                - phase
+                - startedAt
+                - targetLine
+                type: object
               runtime:
                 description: Runtime echoes the engine runtime resolved through the
                   GPU catalog.
