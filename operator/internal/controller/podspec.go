@@ -33,26 +33,34 @@ const mainContainerName = "main"
 func ptr[T any](v T) *T { return &v }
 
 // vendorResource maps an AcceleratorVendor to the GPU extended resource name.
-// It is total: an unrecognised vendor resolves to metax-tech.com/gpu, and its
-// counterpart brandRule likewise. Callers that can hold a half-filled or
-// hand-built spec (the DevEnvironment path) must resolve the vendor first —
-// desiredGPU does, so only the two literals ever reach here.
+// Every vendor the API accepts is named and there is no default arm: a vendor
+// outside the enum has no resource to request, and answering with another
+// vendor's name would schedule the pod against a device the spec never asked
+// for. The empty name it returns instead is not a valid Kubernetes resource
+// name, so a pod carrying it fails admission — a failure that names itself,
+// unlike a pod that quietly ran on another vendor's hardware. Callers that can
+// hold a half-filled or hand-built spec (the DevEnvironment path) resolve the
+// vendor first; desiredGPU does.
 func vendorResource(vendor aiv1alpha1.AcceleratorVendor) string {
 	switch vendor {
 	case aiv1alpha1.AcceleratorVendorNvidia:
 		return "nvidia.com/gpu"
-	default:
+	case aiv1alpha1.AcceleratorVendorMetax:
 		return "metax-tech.com/gpu"
+	case aiv1alpha1.AcceleratorVendorTHead:
+		return "alibabacloud.com/ppu"
 	}
+	return ""
 }
 
 // vendorProductLabel maps an AcceleratorVendor to the node label its device
 // plugin writes the GPU model to, which is what a declared model is matched
-// against. Like vendorResource it is total, and for the same reason: an
-// unresolvable vendor resolves to the metax label rather than falling out of the
-// switch and matching no node, and callers that can hold a half-filled spec must
-// resolve the vendor first — gpuModelNodeSelector does, so only the two literals
-// ever reach here.
+// against. Like vendorResource it names every accepted vendor and keeps no
+// default arm, and for the same reason: a vendor outside the enum labels no
+// model, and an empty selector key is not a valid label, so a model pinned
+// against it fails admission rather than matching another vendor's nodes.
+// The two vendors that publish a model label spell it "<domain>/gpu.product";
+// T-Head names the board on a label of its own, board-type.
 //
 // The renderer keeps its own copies of these two names, unexported, for the
 // resolved GPU type's product-label pin; this package cannot reach them and
@@ -63,9 +71,12 @@ func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 	switch vendor {
 	case aiv1alpha1.AcceleratorVendorNvidia:
 		return "nvidia.com/gpu.product"
-	default:
+	case aiv1alpha1.AcceleratorVendorMetax:
 		return "metax-tech.com/gpu.product"
+	case aiv1alpha1.AcceleratorVendorTHead:
+		return "board-type"
 	}
+	return ""
 }
 
 // buildPodSpec converts the rendered platform pod template into a corev1.PodSpec:

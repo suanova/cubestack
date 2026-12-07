@@ -46,6 +46,9 @@ const (
 	metaxModelC550  = "MXC550"
 	nvidiaModelH200 = "H200"
 	nvidiaModelH20  = "H20"
+	// tHeadModelM890P is the board type T-Head's device plugin advertises; its
+	// label carries the board rather than a "<domain>/gpu.product" model name.
+	tHeadModelM890P = "ZW-M890P"
 	// metaxModelC900 is a model outside the declared model lists of the specs.
 	metaxModelC900 = "MXC900"
 	hostnameLabel  = "kubernetes.io/hostname"
@@ -349,6 +352,7 @@ var _ = Describe("Render", func() {
 		Entry("cpu collision", "cpu=2"),
 		Entry("memory collision", "memory=2"),
 		Entry("vendor GPU collision", "nvidia.com/gpu=2"),
+		Entry("T-Head GPU collision", "alibabacloud.com/ppu=2"),
 		Entry("reserved requests. prefix", "requests.example.com/foo=2"),
 		Entry("name part longer than 63 bytes", "example.com/"+strings.Repeat("a", 64)+"=1"),
 		Entry("trailing comma leaves an empty pair", "rdma/ib_shared_devices=2,"),
@@ -382,6 +386,14 @@ var _ = Describe("Render", func() {
 		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorNvidia, nvidiaModelH200), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200}))
+	})
+
+	It("injects the gpuType under T-Head's own board-type label", func() {
+		p := renderProfile()
+		gpuPrefill(p)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorTHead, tHeadModelM890P), nil)
+		Expect(res.Errors).To(BeEmpty())
+		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{tHeadProductLabel: tHeadModelM890P}))
 	})
 
 	It("reports ModelSchedulingConflict when the role nodeSelector pins another product type", func() {

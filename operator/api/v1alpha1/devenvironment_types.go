@@ -161,8 +161,9 @@ type ResourcesSpec struct {
 // which of the vendor's models. It exists only when the environment asks for at
 // least one, so a vendor can never describe a device that is not there.
 type GPUSpec struct {
-	// Vendor is the GPU vendor: nvidia / metax. It decides the GPU extended
-	// resource (nvidia.com/gpu / metax-tech.com/gpu) and image brand matching.
+	// Vendor is the GPU vendor: nvidia / metax / thead. It decides the GPU
+	// extended resource (nvidia.com/gpu / metax-tech.com/gpu /
+	// alibabacloud.com/ppu) and image brand matching.
 	// +kubebuilder:default=nvidia
 	// +optional
 	Vendor AcceleratorVendor `json:"vendor,omitempty"`

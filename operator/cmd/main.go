@@ -482,7 +482,7 @@ func validateRDMAResource(flagName, value string) error {
 	switch value {
 	case "cpu", "memory":
 		return fmt.Errorf("--%s must name an extended resource, not the native resource %q", flagName, value)
-	case "nvidia.com/gpu", "metax-tech.com/gpu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
 		return fmt.Errorf("--%s must not name the accelerator resource %q that spec.resources.gpu already requests",
 			flagName, value)
 	}

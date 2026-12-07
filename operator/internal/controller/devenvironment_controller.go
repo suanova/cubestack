@@ -1161,25 +1161,32 @@ func gatewayAPICRDInstalled(mgr ctrl.Manager, kind string) (bool, error) {
 // reference has to satisfy, and the phrase naming it in a mismatch message.
 //
 // The rule is the accelerator token the platform names its own images by —
-// "cuda" for nvidia, "maca" for metax — anywhere in the reference. One token,
-// because the family images and the vendor packages share it (`cuda-pytorch`,
-// `maca-pytorch`), so the gate reads as one question — does the image name its
-// accelerator? — rather than a different check per vendor.
+// "cuda" for nvidia, "maca" for metax, "ppu" for T-Head — anywhere in the
+// reference. One token, because the family images and the vendor packages share
+// it (`cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`), so the gate reads as one
+// question — does the image name its accelerator? — rather than a different
+// check per vendor.
 //
-// Like vendorResource it is total, and for the same reason: an unresolvable
-// vendor resolves to the metax rule rather than falling out of the switch and
-// disabling the gate. Along the DevEnvironment path desiredGPU has already
-// resolved the vendor, so only the two literals reach here; the default covers
-// a half-filled or hand-built spec, as vendorResource's does.
+// Every vendor the API accepts is named and there is no default arm: a vendor
+// outside the enum has no token to look for, and admitting its images would be
+// the one failure this gate must not have — a check that passes because it
+// cannot tell what it is checking. It refuses every image instead, which
+// reaches the user as a mismatch reason on the Accepted condition. Along the
+// DevEnvironment path desiredGPU has already handed this the declared vendor.
 func brandRule(vendor aiv1alpha1.AcceleratorVendor) (matches func(image string) bool, want string) {
 	switch vendor {
 	case aiv1alpha1.AcceleratorVendorNvidia:
 		return func(image string) bool { return strings.Contains(image, "cuda") },
 			`an image containing "cuda"`
-	default:
+	case aiv1alpha1.AcceleratorVendorMetax:
 		return func(image string) bool { return strings.Contains(image, "maca") },
 			`an image containing "maca"`
+	case aiv1alpha1.AcceleratorVendorTHead:
+		return func(image string) bool { return strings.Contains(image, "ppu") },
+			`an image containing "ppu"`
 	}
+	return func(string) bool { return false },
+		"an image naming an accelerator the platform knows"
 }
 
 // brandMismatchReason returns a non-empty message when the requested GPU vendor
@@ -1337,11 +1344,13 @@ func mainContainerPort(t aiv1alpha1.DevEnvironmentType) int32 {
 // the API server would have written: a nil count is 1, a count below the
 // minimum is 1, and an unset vendor is nvidia.
 //
-// The two resolutions are total on purpose: every caller gets one of exactly two
-// vendors and a count of at least one, so the readers of this block cannot
-// disagree about what was asked for. That is what the block buys over two flat
-// fields, where the vendor→resource mapping fell through to nvidia while the
-// vendor→brand mapping fell through to "no constraint at all".
+// The vendor is handed back exactly as the spec declared it, with the schema's
+// nvidia default applied to an unset one. Every caller therefore reads the one
+// vendor the environment names — deliberately not reduced to whichever of two
+// arms the value happened to match, which is how a third vendor used to be
+// scheduled as NVIDIA while the brand gate read it as Metax. A value the enum
+// does not accept travels through unchanged and is refused by the readers that
+// resolve it into a resource or a label.
 func desiredGPU(env *aiv1alpha1.DevEnvironment) (aiv1alpha1.AcceleratorVendor, int32, bool) {
 	gpu := env.Spec.Resources.GPU
 	if gpu == nil {
@@ -1351,9 +1360,9 @@ func desiredGPU(env *aiv1alpha1.DevEnvironment) (aiv1alpha1.AcceleratorVendor, i
 	if gpu.Count != nil && *gpu.Count > 0 {
 		count = *gpu.Count
 	}
-	vendor := aiv1alpha1.AcceleratorVendorNvidia
-	if gpu.Vendor == aiv1alpha1.AcceleratorVendorMetax {
-		vendor = aiv1alpha1.AcceleratorVendorMetax
+	vendor := gpu.Vendor
+	if vendor == "" {
+		vendor = aiv1alpha1.AcceleratorVendorNvidia
 	}
 	return vendor, count, true
 }
