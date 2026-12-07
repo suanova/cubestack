@@ -49,6 +49,10 @@ type applyResult struct {
 	// because the cluster does not serve its CRD (yet). The caller retries the
 	// pass so an install that lands after startup heals without a restart.
 	ServiceMonitorDeferred bool
+	// Updated lists the roles whose Service or workload this pass changed.
+	// The line-change sequence uses it to tell an adopting pass (spec just
+	// written) from a settled one.
+	Updated map[string]bool
 }
 
 // serviceMonitorRetryInterval is how often a pass that could not probe the
@@ -85,9 +89,10 @@ func (e serviceApplyErr) Unwrap() error { return e.err }
 // create/rollout/scale/skip via the template-hash (design §5.1), and deletes
 // no-longer-desired resources. runtimes is the resolved per-role runtime the
 // workloads consume (vendor for the GPU resource and image, GPU type for the
-// status echo). It returns the per-role status (static topology plus observed
-// readiness).
-func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime, credEchoes map[string]*aiv1alpha1.ModelCredentialsStatus) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
+// status echo). A non-nil gate restricts this pass to a line-change step: it
+// may override the endpoint's desired replicas to zero, and a skipped role
+// still reports its status so the sequence keeps observing it.
+func (r *InferenceServiceReconciler) applyWorkloadsGated(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime, credEchoes map[string]*aiv1alpha1.ModelCredentialsStatus, gate *applyGate) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
 	multiModel := len(distinctModels(models)) > 1
 	order, err := topoOrder(profile.Spec.Roles, profile.Spec.Endpoint.Role)
 	if err != nil {
@@ -103,7 +108,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		renderedByName[rendered.Roles[i].Name] = &rendered.Roles[i]
 	}
 
-	res := &applyResult{}
+	res := &applyResult{Updated: map[string]bool{}}
 	desiredPrefixes := make(map[string]bool, 2*len(profile.Spec.Roles))
 	desiredKinds := make(map[string]aiv1alpha1.WorkloadKind, len(profile.Spec.Roles))
 	statuses := make([]aiv1alpha1.RoleStatus, 0, len(order))
@@ -130,47 +135,54 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			desiredPrefixes[prefix+"-hl"] = true
 		}
 
+		// The gate may hold a role's replicas or skip it entirely; the status
+		// echo and readiness below must reflect the effective shape.
+		effective := *rr
+		if gate != nil {
+			if replicas, ok := gate.replicas[role.Name]; ok {
+				effective.Replicas = replicas
+			}
+			if gate.onlyRole != "" && role.Name != gate.onlyRole {
+				existing, err := r.getWorkload(ctx, isvc, role)
+				if err != nil && !apierrors.IsNotFound(err) {
+					return statuses, nil, err
+				}
+				ready, err := r.roleReady(ctx, isvc, role, effective.Replicas, models[role.Name], multiModel)
+				if err != nil {
+					return statuses, nil, err
+				}
+				statuses = append(statuses, roleStatus(role, &effective, isvc, existing, ready, rt, modelName, roleCreds))
+				continue
+			}
+		}
+
 		if err := r.applyService(ctx, isvc, role, rt.Line); err != nil {
 			return statuses, nil, serviceApplyErr{err}
 		}
 
-		existing, err := r.getWorkload(ctx, isvc, role)
-		switch {
-		case apierrors.IsNotFound(err):
-			ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel)
-			if err != nil {
-				return statuses, nil, err
-			}
-			if !ready {
-				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
-				setProgressing(res, ProgressingReconciling)
-				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt, modelName, roleCreds))
-				continue
-			}
-			if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
-				return statuses, nil, err
-			}
-			setProgressing(res, ProgressingReconciling)
-		case err != nil:
-			return statuses, nil, err
-		default:
-			if err := ensureOwned(existing, isvc.UID); err != nil {
-				return statuses, nil, err
-			}
-			waiting, err := r.applyExistingWorkload(ctx, isvc, profile, role, rr, rendered, rolesByName, renderedByName, models, multiModel, runtimes, existing, res)
-			if err != nil {
-				return statuses, nil, err
-			}
-			if waiting {
-				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
-			}
-		}
-
-		ready, err := r.roleReady(ctx, isvc, role, rr.Replicas, models[role.Name], multiModel)
+		existing, updated, waiting, gated, progressing, err := r.applyRoleWorkload(ctx, isvc, profile, role, &effective, rendered, models, multiModel, runtimes, rolesByName, renderedByName)
 		if err != nil {
 			return statuses, nil, err
 		}
-		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt, modelName, roleCreds))
+		if updated {
+			res.Updated[role.Name] = true
+		}
+		if waiting {
+			res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
+		}
+		if progressing != "" {
+			setProgressing(res, progressing)
+		}
+		if gated {
+			statuses = append(statuses, roleStatus(role, &effective, isvc, nil, false, rt, modelName, roleCreds))
+			continue
+		}
+
+		ready, err := r.roleReady(ctx, isvc, role, effective.Replicas, models[role.Name], multiModel)
+		if err != nil {
+			return statuses, nil, err
+		}
+		statuses = append(statuses, roleStatus(role, &effective, isvc, existing, ready, rt, modelName, roleCreds))
 	}
 
 	deferred, err := r.applyServiceMonitor(ctx, isvc, profile)
@@ -182,65 +194,6 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		return statuses, nil, err
 	}
 	return statuses, res, nil
-}
-
-// applyExistingWorkload applies the desired state to an existing workload: a
-// template change rolls out behind the dependency gate; a structure change
-// updates or scales without the template gate; a strategy-only change updates
-// the strategy without marking a rollout. waiting reports that the template
-// rollout was deferred on a dependency.
-func (r *InferenceServiceReconciler) applyExistingWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, existing client.Object, res *applyResult) (waiting bool, err error) {
-	desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
-	strategyDrifted := !workloadRolloutEqual(existing, desired)
-	switch {
-	case existingHash(existing) != existingHash(desired):
-		// Template change: apply the new template (rollout) — but only after
-		// every dependency has adopted the new template and is ready (design
-		// §5.1: one role updates and converges before the next starts), so a
-		// dependant never rolls out against a dependency that is mid-rollout.
-		// The gate is re-evaluated on the next reconcile — the dependency's
-		// readiness events drive it — so no progress state needs to be
-		// persisted.
-		converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
-		if err != nil {
-			return false, err
-		}
-		if !converged {
-			return true, nil
-		}
-		if err := r.updateWorkload(ctx, existing, desired); err != nil {
-			return false, err
-		}
-		setProgressing(res, ProgressingRollout)
-	case existingReplicas(existing) != desiredReplicas(desired) || existingGroupSize(existing) != desiredGroupSize(desired):
-		// Only the workload structure changed — replicas and/or the LWS group
-		// size (design §3.2: size may be an override template). The template
-		// is identical, so none of this is a rollout. A strategy change riding
-		// along is written by the same whole-object update.
-		if existingGroupSize(existing) != desiredGroupSize(desired) || strategyDrifted {
-			// The group size or rollout strategy changed (alone or with
-			// replicas): apply the whole desired object minus its Pod
-			// template; the identical combined hash means a diagnostic
-			// overrides annotation change must not restart pods.
-			if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
-				return false, err
-			}
-		} else if err := r.scaleWorkload(ctx, existing, desiredReplicas(desired)); err != nil {
-			// Only replicas changed: scale without touching the template.
-			return false, err
-		}
-		setProgressing(res, ProgressingScaling)
-	case strategyDrifted:
-		// A rollout-strategy-only edit: update the strategy without
-		// template-rollout gating or ProgressingRollout, since it does not
-		// restart Pods. Rollout values stay out of the pod hash; keep the
-		// existing Pod template so the diagnostic overrides annotation cannot
-		// trigger a rollout.
-		if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
-			return false, err
-		}
-	}
-	return false, nil
 }
 
 // workloadWithoutTemplateChange returns desired with the existing workload's
@@ -831,4 +784,86 @@ func workloadKindOf(obj client.Object) (aiv1alpha1.WorkloadKind, bool) {
 		return aiv1alpha1.WorkloadKindLeaderWorkerSet, true
 	}
 	return "", false
+}
+
+// applyRoleWorkload performs the create/rollout/scale decision of one role
+// (design §5.1) and reports what it did: whether anything was applied, whether
+// the role is waiting on its dependencies, whether creation is gated on them
+// (the caller then reports an unready status instead of reading the workload),
+// the progressing reason, and the existing workload for the status echo.
+func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole) (client.Object, bool, bool, bool, ProgressingReason, error) {
+	existing, err := r.getWorkload(ctx, isvc, role)
+	switch {
+	case apierrors.IsNotFound(err):
+		ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel)
+		if err != nil {
+			return nil, false, false, false, "", err
+		}
+		if !ready {
+			return nil, false, true, true, ProgressingReconciling, nil
+		}
+		if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
+			return nil, false, false, false, "", err
+		}
+		return nil, true, false, false, ProgressingReconciling, nil
+	case err != nil:
+		return nil, false, false, false, "", err
+	}
+
+	if err := ensureOwned(existing, isvc.UID); err != nil {
+		return nil, false, false, false, "", err
+	}
+	desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
+	strategyDrifted := !workloadRolloutEqual(existing, desired)
+	switch {
+	case existingHash(existing) != existingHash(desired):
+		// Template change: apply the new template (rollout) — but only after
+		// every dependency has adopted the new template and is ready (design
+		// §5.1: one role updates and converges before the next starts), so a
+		// dependant never rolls out against a dependency that is mid-rollout.
+		// The gate is re-evaluated on the next reconcile — the dependency's
+		// readiness events drive it — so no progress state needs to persist.
+		converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
+		if err != nil {
+			return nil, false, false, false, "", err
+		}
+		if !converged {
+			return existing, false, true, false, "", nil
+		}
+		if err := r.updateWorkload(ctx, existing, desired); err != nil {
+			return nil, false, false, false, "", err
+		}
+		return existing, true, false, false, ProgressingRollout, nil
+	case existingReplicas(existing) != desiredReplicas(desired) || existingGroupSize(existing) != desiredGroupSize(desired):
+		// Only the workload structure changed — replicas and/or the LWS group
+		// size (design §3.2: size may be an override template). The template
+		// is identical, so none of this is a rollout. A strategy change riding
+		// along is written by the same whole-object update.
+		if existingGroupSize(existing) != desiredGroupSize(desired) || strategyDrifted {
+			// The group size or rollout strategy changed (alone or with
+			// replicas): apply the whole desired object minus its Pod
+			// template; the identical combined hash means a diagnostic
+			// overrides annotation change must not restart pods.
+			if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
+				return nil, false, false, false, "", err
+			}
+		} else {
+			// Only replicas changed: scale without touching the template.
+			if err := r.scaleWorkload(ctx, existing, desiredReplicas(desired)); err != nil {
+				return nil, false, false, false, "", err
+			}
+		}
+		return existing, true, false, false, ProgressingScaling, nil
+	case strategyDrifted:
+		// A rollout-strategy-only edit: update the strategy without
+		// template-rollout gating or ProgressingRollout, since it does not
+		// restart Pods. Rollout values stay out of the pod hash; keep the
+		// existing Pod template so the diagnostic overrides annotation cannot
+		// trigger a rollout.
+		if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
+			return nil, false, false, false, "", err
+		}
+		return existing, true, false, false, "", nil
+	}
+	return existing, false, false, false, "", nil
 }
