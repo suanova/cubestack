@@ -383,6 +383,8 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 
 Profile 中**请求 GPU 的 role** 由 `podTemplate.resources.gpuPerPod` 字段是否存在定义，而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数，因此"字段存在"与实际请求 > 0 张卡等价。InferenceService 的 `spec.gpuTypes` 必须恰好覆盖这个集合（§3.3）。
 
+**PD 判定**：以角色 Service 的 `ai.cubestack.io/stage: prefill|decode` 标签为准（§3.2 `roles[].service.labels`）；未打标签的角色回退到名字恰好是 `prefill`/`decode` 的旧约定。`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported` 校验与版本线变更编排都以该判定为准，因此多池 profile（`prefill-short` 等）只要打标签同样按 PD 校验。
+
 ##### roles[].podTemplate
 
 `podTemplate` 是平台支持的 Pod 模板子集，不等同于原生 `PodTemplateSpec`。只允许下表中的字段，并提供 `gpuPerPod`、`mounts[]`、`envFromAssets[]` 等平台字段，以避免通过任意 `hostPath`、`initContainer` 或特权配置绕过平台约束。
@@ -400,6 +402,8 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 | `image` | string | L0：可选 | 容器镜像。为空时由 GPU 目录注入该 role 解析出的构建镜像；有显式值时优先使用（`custom` 引擎必须显式声明）。镜像与 entrypoint source 必须来自同一构建（`EntrypointBuildMismatch`，§3.3、§4.4）。 |
 | `imagePullPolicy` / `workingDir` | - | — | 与 Kubernetes 含义相同。 |
 | `imagePullSecrets[]` | list | — | 与 Kubernetes 含义相同，用于引用私有镜像仓库的拉取凭证。 |
+| `serviceAccountName` | string | L0：可选，DNS-1123 subdomain（≤253） | 该 role 的 Pod 运行所用的 ServiceAccount。为空使用 namespace 默认账号；声明后 Controller 在 resolve 阶段校验该账号存在，不存在报 `Resolved=False, reason=ServiceAccountNotFound`（创建账号后由轮询自愈）。只声明账号，不隐含权限。与 `kubernetesAPI` 互斥（VAP）。 |
+| `kubernetesAPI` | object | L0：可选；L1：与 `serviceAccountName` 互斥 | `{serviceDiscovery: bool}`。为 `true` 时 Controller 按 ISVC 代管发现所需的 RBAC：创建 ServiceAccount `<isvc>-<role>`、Role `<isvc>-<role>-endpointslices`（仅 `discovery.k8s.io/endpointslices` get/list/watch）与对应 RoleBinding，并把 Pod 的 `serviceAccountName` 设为该账号；role 移除或开关关闭时回收。同名对象已存在但不归本 ISVC 时报 `Provisioned=False, reason=ManagedRBACConflict`，不覆盖。 |
 | `command` / `args` | list | — | 支持 `{{ }}` 渲染，也支持运行期的 `$()` 和 `${}` 变量。 |
 | `env[]` | list | L0：`value` 与 `fieldRef` 二选一 | `{name, value}` 或 `{name, fieldRef}`。`value` 支持 `{{ }}` 和 `$()`；后者可引用通过 `envFrom` 注入的环境变量。 |
 | `envFromAssets[]` | list[asset 别名] | — | 将渲染后的指定 ConfigMap 以 `envFrom` 方式注入 Pod。 |
@@ -426,6 +430,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 |---|---|---|---|
 | `ports[]` | list | L0：`{name, port, targetPort}` | Service 端口列表。`targetPort` 可以直接引用 `podTemplate.ports[]` 中定义的容器端口名。 |
 | `headless` | bool | L0：可选 | 设为 `true` 时，额外创建无头 Service `<isvc>-<role>-hl>`（`ClusterIP: None`），供需要直接发现各个 Pod 的场景使用。 |
+| `labels` | map | L0：可选；L1：禁止平台保留键（`ai.cubestack.io/inference-service`、`ai.cubestack.io/role`、`ai.cubestack.io/profile`、`ai.cubestack.io/managed-by`、`ai.cubestack.io/engine-version`、`ai.cubestack.io/headless`）；`ai.cubestack.io/stage` 只允许 `prefill`/`decode` | 附加到该 role 的 ClusterIP Service（因此进入其 EndpointSlice），供发现型 router 按标签选择。平台标签冲突时平台值优先；headless 兄弟 Service 不合并这些标签（其 EndpointSlice 含全部 worker）。`ai.cubestack.io/stage` 是 PD 阶段标签（§3.3 PD 判定）。 |
 
 ##### roles[].workload
 
@@ -438,6 +443,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 |---|---|---|---|
 | `kind` | enum | L0：必填、枚举（`LeaderWorkerSet` \| `Deployment`）；L1：`kind` 与子字段的 oneOf（`LeaderWorkerSet` ⇒ `group` 必填；`Deployment` ⇒ 仅允许 `replicas`，出现 `group` 将被拒绝） | 工作负载类型，由 Controller 使用固定映射创建对应资源。`workload` 下可用的子字段由 `kind` 决定。 |
 | `replicas` | int \| template | — | `LeaderWorkerSet` 时为实例组数量，`Deployment` 时为 Pod 数量。可使用 `{{ overrides.* }}` 模板，让管理员明确声明的参数控制副本数。 |
+| `rollout` | object | L0：可选；L1：值须为非负整数、整数百分比或单个 `{{ ... }}` 占位符，且字面量不可同时为 0；L2：解析后不可同时为 0（`InvalidOverride`→ 渲染期 `InvalidRollout`） | `{maxSurge, maxUnavailable}`，写 Deployment 的 `strategy.rollingUpdate` 与 LWS 的 `rolloutStrategy.rollingUpdateConfiguration`。支持 `{{ overrides.* }}` 模板；未声明时保持 `0/1`（先杀后建）。peer bootstrap 的 router 需要 `maxUnavailable: 0` + `maxSurge: 1`。 |
 
 **`workload.group`（仅 `kind: LeaderWorkerSet`，必填）**：
 
@@ -446,7 +452,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 | `size` | int \| template | L0：必填 | 每个实例组的 Pod 数量，包含 leader。可使用 `{{ overrides.* }}` 模板；值为 1 时为单 Pod 组。 |
 | `startupPolicy` | enum | L0：v1 固定 `LeaderCreated` | 组内启动顺序：`LeaderCreated` 即先创建 leader，再创建 worker。 |
 
-**更新策略**：`LeaderWorkerSet` 固定 `rolloutStrategy: RollingUpdate{maxSurge: 0, maxUnavailable: 1}`（§4.3）；`Deployment` 固定 `strategy: RollingUpdate{maxSurge: 0, maxUnavailable: 1}`——先杀后建、不并发绑定 host 端口，即使 podTemplate 启用 hostNetwork 固定端口也同样安全（前提是 `hostPort` 已声明，见 `podTemplate.hostNetwork` 字段说明）。`replicas = 1` 时两种 kind 的更新都等价于全停重建。更新中断影响见 §5.2。
+**更新策略**：默认 `LeaderWorkerSet` 为 `rolloutStrategy: RollingUpdate{maxSurge: 0, maxUnavailable: 1}`，`Deployment` 为 `strategy: RollingUpdate{maxSurge: 0, maxUnavailable: 1}`——先杀后建、不并发绑定 host 端口，即使 podTemplate 启用 hostNetwork 固定端口也同样安全（前提是 `hostPort` 已声明，见 `podTemplate.hostNetwork` 字段说明）。role 可通过 `workload.rollout` 覆盖两者。`replicas = 1` 时两种 kind 的默认更新都等价于全停重建。更新中断影响见 §5.2。
 
 ##### roles[].nodeSelector
 
@@ -657,20 +663,20 @@ status:
     hash: sha256:9f2c...
 ```
 
-**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion；源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值）。
+**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion；源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值）。`status.appliedEngineVersion` 是 PD 服务最近一次成功应用（首次 apply 或 restore 完成）的构建线；它位于顶层而非 `status.runtime`，因为 runtime 回显每轮按当前解析重建、Profile 短暂解析失败会被清空，而该基线必须保留。`status.rollout` 记录进行中的 PD 版本线变更：`{phase: Draining|Upgrading|Restoring, targetLine, startedAt}`，`targetLine` 跟随当前解析结果（序列中回滚 profileRef 会重定向同一序列），编排语义见 pd-multireplica.md §7.1；非 PD 服务两个字段都不出现。
 
 下表中 `Resolved`、`Rendered`、`EndpointReady`、`RouteReady` 即 §2.1 中的 L2 校验点；`Provisioned` 和 `WorkloadsApplied` 标记生成步骤（§4.1 步骤 4–5）的应用结果：
 
 | Condition | 检查 | 失败 reason 示例 |
 |---|---|---|
-| `Resolved` | 引用解析与运行时解析：`profileRef` 指向的 Profile 存在；`modelRef` 指向的 ModelVersion 存在，且模型的 `architecture` 和 `quantization` 都满足 Profile 的要求；模型的存储策略与 Profile 的模型消费方式兼容（`S3` 策略不能搭配声明 `mounts[]` 的 Profile）；`spec.gpuTypes` 的 key 集合恰好等于 Profile 的 GPU role 集合，value 命中 GPU 目录，`engine` + `engine.version`（构建线）解析出的构建给出每个 role 的镜像与每个 asset 槽位的 source；解析出的源 ConfigMap 都存在于 `cubestack-system`。`Static` 与 `S3` 存储策略额外要求 ModelVersion 的 `StorageResolved=True`（Static 下即 `status.rootPath` 已解析并回显），否则 `Resolved=False, reason=ModelStorageUnresolved`，不创建模型 PVC、凭据 Secret 副本与工作负载。各项校验全部执行，任一失败即为 `False`：reason 按下文 reason 表的顺序取第一个失败项，`message` 汇总全部失败。Profile 对象上的 `AssetsResolved` 预检（§3.2）不依赖服务存在，用于提前发现问题；服务解析时仍会再次校验，避免源对象在两次操作之间被删除。 | `ProfileNotFound`、`ModelNotFound`、`ModelIncompatible`、`ModelStorageIncompatible`、`GPUTypeMismatch`、`GPUTypeInvalid`、`GPUTypeNotFound`、`CatalogInvalid`、`EngineUnavailable`、`EngineVersionRequired`、`EngineVersionUnavailable`、`EntrypointNotFound`、`EntrypointBuildMismatch`、`ImageAmbiguous`、`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported`、`AssetNotFound`、`ModelStorageUnresolved` |
-| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.path }}` 的 role 已挂载对应模型；引用 `{{ model.credentialsPath }}` 的 role 要求对应 ModelVersion 已设置 `storage.s3.credentialsRef`。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelCredentialsUnresolved`、`UnknownEnvRole`、`ModelSchedulingConflict` |
-| `Provisioned` | 渲染后的 asset ConfigMap、模型 PVC 与 S3 凭据 Secret 副本（§3.1 S3 策略）已在服务 namespace 中创建成功；源 Secret 轮换后副本的重新同步同样由该 condition 反映。仅指对象创建/同步成功；PVC 的绑定与存储供给由存储系统完成，其异常通过 Pod 事件体现。 | `AssetConfigMapFailed`、`PVCCreateFailed`、`SecretCopyFailed` |
+| `Resolved` | 引用解析与运行时解析：`profileRef` 指向的 Profile 存在；`modelRef` 指向的 ModelVersion 存在，且模型的 `architecture` 和 `quantization` 都满足 Profile 的要求；模型的存储策略与 Profile 的模型消费方式兼容（`S3` 策略不能搭配声明 `mounts[]` 的 Profile）；`spec.gpuTypes` 的 key 集合恰好等于 Profile 的 GPU role 集合，value 命中 GPU 目录，`engine` + `engine.version`（构建线）解析出的构建给出每个 role 的镜像与每个 asset 槽位的 source；解析出的源 ConfigMap 都存在于 `cubestack-system`。`Static` 与 `S3` 存储策略额外要求 ModelVersion 的 `StorageResolved=True`（Static 下即 `status.rootPath` 已解析并回显），否则 `Resolved=False, reason=ModelStorageUnresolved`，不创建模型 PVC、凭据 Secret 副本与工作负载。各项校验全部执行，任一失败即为 `False`：reason 按下文 reason 表的顺序取第一个失败项，`message` 汇总全部失败。Profile 对象上的 `AssetsResolved` 预检（§3.2）不依赖服务存在，用于提前发现问题；服务解析时仍会再次校验，避免源对象在两次操作之间被删除。 | `ProfileNotFound`、`ModelNotFound`、`ModelIncompatible`、`ModelStorageIncompatible`、`GPUTypeMismatch`、`GPUTypeInvalid`、`GPUTypeNotFound`、`CatalogInvalid`、`EngineUnavailable`、`EngineVersionRequired`、`EngineVersionUnavailable`、`EntrypointNotFound`、`EntrypointBuildMismatch`、`ImageAmbiguous`、`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported`、`ServiceAccountNotFound`、`AssetNotFound`、`ModelStorageUnresolved` |
+| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.path }}` 的 role 已挂载对应模型；引用 `{{ model.credentialsPath }}` 的 role 要求对应 ModelVersion 已设置 `storage.s3.credentialsRef`。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelCredentialsUnresolved`、`UnknownEnvRole`、`ModelSchedulingConflict`、`InvalidRollout` |
+| `Provisioned` | 渲染后的 asset ConfigMap、模型 PVC、S3 凭据 Secret 副本（§3.1 S3 策略）与 `kubernetesAPI.serviceDiscovery` 代管的 SA/Role/RoleBinding 已在服务 namespace 中创建成功；源 Secret 轮换后副本的重新同步同样由该 condition 反映。仅指对象创建/同步成功；PVC 的绑定与存储供给由存储系统完成，其异常通过 Pod 事件体现。 | `AssetConfigMapFailed`、`PVCCreateFailed`、`SecretCopyFailed`、`ManagedRBACConflict` |
 | `WorkloadsApplied` | 期望配置已完整写入 Service 与工作负载（LWS/Deployment），即渲染结果已下发到期望版本。只表示配置已应用，不表示就绪：滚动更新期间保持 `True`，Pod 未就绪由 `Ready` 与 `roles[]` 反映。 | `ServiceApplyFailed`、`WorkloadApplyFailed` |
 | `EndpointReady` | 无论是否发布，内部端点都必须实际可访问：`endpoint.role` 渲染后指向存在的 role，该 role 的 Service 中存在名为 `endpoint.portName`（默认 `http`）的端口，且该 Service 至少有一个就绪的后端端点（对应 Pod 已通过就绪探针）。该 condition 决定 `status.endpoint.internal` 是否有效；`RouteReady` 仅在它为 True 后才在网关上创建路由。 | `EndpointRoleNotFound`、`EndpointPortNotFound`、`EndpointNotReady` |
 | `RouteReady` | 仅覆盖模型目录里的条目。`aigatewayRouter` 非空时，`modelName` 在**所选路由**已发布服务中唯一，且 operator 全量维护的共享对象里已写入本服务的 rule：暴露任一目录路径时，共享 `AIGatewayRoute`（`cubestack-ai-gateway` 或 `cubestack-ai-gateway-private`）里有一条指向 `<isvc>-backend`（OpenAI schema，承接全部四个路径）的 rule，本服务的 owned 对象已生成：EG `Backend` `<isvc>-endpoint`、`AIServiceBackend` `<isvc>-backend`（OpenAI）与 `<isvc>-anthropic`（Anthropic，仅供原生出口，不被共享 rule 引用），跨 namespace 引用由 `ReferenceGrant` `<isvc>-grant` 授权。接受判定 = **所选共享 `AIGatewayRoute` `Accepted=True`** 且 **本服务 `<isvc>-backend` `Accepted=True`** 且本服务的 rule 仍在路由里，缺一即 False（依赖 `EndpointReady=True`）。`modelName` 与所选路由里他人冲突时，保留先占用者当前有效的 rule，本服务保持 False。等待接受期间为 `False`，reason 为 `GatewayNotAccepted`；集群未安装 Agent Router CRD 时降级为 `False`，reason 为 `AgentRouterUnavailable`；平台 Gateway 未配置（`--gateway-name` 为空）时降级为 `False`，reason 为 `GatewayNotConfigured`；本服务的 rule 放不进共享对象（`AIGatewayRoute` 15 条上限）时降级为 `False`，reason 为 `CatalogFull`。`aigatewayRouter` 为空时为 `True`，reason 为 `NotPublished`，表示未请求发布目录条目。 | `ModelNameConflict`、`GatewayNotAccepted`、`AgentRouterUnavailable`、`GatewayNotConfigured`、`CatalogFull`、`EndpointNotReady` |
-| `Ready` | 按 `readinessPolicy.requireAllRoles` 聚合。v1 要求所有 role 的工作负载（LWS/Deployment）和 Pod 都就绪。 | `RolesNotReady`（message 包含各 role 的状态） |
-| `Progressing` | spec 变更后，Controller 是否仍在应用期望配置。该条件与 `Ready` 独立。 | `True`：`Reconciling`、`Rollout` 或 `Scaling`；`False`：`Converged` |
+| `Ready` | 按 `readinessPolicy.requireAllRoles` 聚合。v1 要求所有 role 的工作负载（LWS/Deployment）和 Pod 都就绪。PD 服务的版本线变更期间（`status.rollout` 非空）强制为 `False`：进行中为 `PDLineChange`，阶段内 Pod 有问题时为 `PDLineChangeFailed`（见 §7.1 与 pd-multireplica.md）。 | `RolesNotReady`（message 包含各 role 的状态）、`PDLineChange`、`PDLineChangeFailed` |
+| `Progressing` | spec 变更后，Controller 是否仍在应用期望配置。该条件与 `Ready` 独立。 | `True`：`Reconciling`、`Rollout`、`Scaling` 或 `LineChange`（PD 版本线变更编排中）；`False`：`Converged` |
 | `ProfileDeprecated`（警示） | 引用的 Profile 带有 deprecated label（`ai.cubestack.io/deprecated`）。 | 不阻断；提示迁移 |
 | `ProfileDrifted`（警示） | `profileRef` 未变，但当前内容 hash 与 `status.profile.revision` 不同，通常由删除后以相同名称重新创建 Profile 引起。该 hash 也覆盖目录解析出的 entrypoint asset 内容，因此目录重新指向使 entrypoint 内容变化时，服务在 adopt 新 revision 前会先出现该警示。 | 不阻断；审计告警 |
 | `Customized`（警示） | `spec.env` 非空时为 `True, reason=UserEnvironment`，message 列出变量名与 role（上限 8192 字符，超出时截断并给出省略数量）；否则 `False, reason=NoUserEnvironment`。 | 不阻断；不参与 phase 判定 |
@@ -698,8 +704,9 @@ status:
 | 17 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务内没有唯一可继承的构建 |
 | 18 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条构建线（`engine.version`） |
 | 19 | `GPUInteropUnsupported` | 跨 vendor PD 的构建 `kvInteropGroup` 缺失或彼此不一致 |
-| 20 | `AssetNotFound` | 解析出的源 ConfigMap（显式引用或目录槽位）不在 `cubestack-system` |
-| 21 | `ModelStorageUnresolved` | `Static`/`S3` 存储策略的 ModelVersion `StorageResolved` 不为 `True` |
+| 20 | `ServiceAccountNotFound` | role 显式声明的 `serviceAccountName` 在服务 namespace 不存在（未启用 `kubernetesAPI.serviceDiscovery` 的 role 才检查） |
+| 21 | `AssetNotFound` | 解析出的源 ConfigMap（显式引用或目录槽位）不在 `cubestack-system` |
+| 22 | `ModelStorageUnresolved` | `Static`/`S3` 存储策略的 ModelVersion `StorageResolved` 不为 `True` |
 
 构建解析阶段按 Profile 的 role 顺序逐个访问：同一 role 先记录 `PDVersionUnverified`（若命中），再调用构建解析并依次记录 `EngineUnavailable` → `EngineVersionRequired` → `EngineVersionUnavailable` → `CatalogInvalid`；`custom` 引擎的检查顺序为缺 image（`EngineUnavailable`）→ PD（`PDVersionUnverified`）→ 缺槽位（`EntrypointNotFound`）。跨 role 时以先访问到的失败为准。`GPUTypeRequired` 不属于本 API：实现是终态语义，没有从旧 `accelerator` 推导 `gpuTypes` 的迁移路径——GPU role 存在而 `gpuTypes` 缺失或多出时直接报 `GPUTypeMismatch`。`ModelSchedulingConflict` 不在此表：它属于 `Rendered`（见 §3.3「gpuTypes 与调度」）。
 
