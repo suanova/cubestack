@@ -27,6 +27,9 @@ type Config struct {
 	PreviewMaxBytes int64
 	MaxDirEntries   int
 	MaxDirDepth     int
+	MaxConcurrent   int
+	MaxZipEntries   int
+	MaxDirScan      int
 	OpTimeout       time.Duration
 	LogLevel        string
 }
@@ -66,6 +69,15 @@ func load(getenv lookup) (Config, error) {
 	if cfg.MaxDirDepth, err = intVal(getenv, "FILE_SERVICE_MAX_DIR_DEPTH", 8); err != nil {
 		return Config{}, err
 	}
+	if cfg.MaxConcurrent, err = intVal(getenv, "FILE_SERVICE_MAX_CONCURRENT", 8); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxZipEntries, err = intVal(getenv, "FILE_SERVICE_MAX_ZIP_ENTRIES", 50000); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxDirScan, err = intVal(getenv, "FILE_SERVICE_MAX_DIR_SCAN", 50000); err != nil {
+		return Config{}, err
+	}
 
 	if !filepath.IsAbs(cfg.MountRoot) {
 		return Config{}, fmt.Errorf("FILE_SERVICE_MOUNT_ROOT must be absolute, got %q", cfg.MountRoot)
@@ -100,6 +112,15 @@ func load(getenv lookup) (Config, error) {
 	}
 	if cfg.MaxDirDepth <= 0 {
 		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_DIR_DEPTH must be positive, got %d", cfg.MaxDirDepth)
+	}
+	if cfg.MaxConcurrent <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_CONCURRENT must be positive, got %d", cfg.MaxConcurrent)
+	}
+	if cfg.MaxZipEntries <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_ZIP_ENTRIES must be positive, got %d", cfg.MaxZipEntries)
+	}
+	if cfg.MaxDirScan <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_DIR_SCAN must be positive, got %d", cfg.MaxDirScan)
 	}
 	return cfg, nil
 }

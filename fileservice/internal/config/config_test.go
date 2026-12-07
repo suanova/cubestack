@@ -38,6 +38,15 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.OpTimeout != 30*time.Second {
 		t.Errorf("OpTimeout = %v, want 30s", cfg.OpTimeout)
 	}
+	if cfg.MaxConcurrent != 8 {
+		t.Errorf("MaxConcurrent = %d, want 8", cfg.MaxConcurrent)
+	}
+	if cfg.MaxZipEntries != 50000 {
+		t.Errorf("MaxZipEntries = %d, want 50000", cfg.MaxZipEntries)
+	}
+	if cfg.MaxDirScan != 50000 {
+		t.Errorf("MaxDirScan = %d, want 50000", cfg.MaxDirScan)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -48,6 +57,9 @@ func TestLoadOverrides(t *testing.T) {
 		"FILE_SERVICE_PREVIEW_MAX_BYTES": "2048",
 		"FILE_SERVICE_MAX_DIR_ENTRIES":   "10",
 		"FILE_SERVICE_MAX_DIR_DEPTH":     "2",
+		"FILE_SERVICE_MAX_CONCURRENT":    "4",
+		"FILE_SERVICE_MAX_ZIP_ENTRIES":   "7",
+		"FILE_SERVICE_MAX_DIR_SCAN":      "9",
 		"FILE_SERVICE_OP_TIMEOUT":        "3s",
 		"FILE_SERVICE_CSI_DRIVER":        "example.csi",
 		"FILE_SERVICE_ROOT_PATH_PREFIX":  "/volumes/other",
@@ -62,6 +74,9 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.MaxDirEntries != 10 || cfg.MaxDirDepth != 2 || cfg.OpTimeout != 3*time.Second {
 		t.Errorf("limits not applied: %+v", cfg)
 	}
+	if cfg.MaxConcurrent != 4 || cfg.MaxZipEntries != 7 || cfg.MaxDirScan != 9 {
+		t.Errorf("bound limits not applied: %+v", cfg)
+	}
 	if cfg.MountRoot != "/mnt/cephfs" || cfg.RootPathPrefix != "/volumes/other" {
 		t.Errorf("storage paths not applied: %+v", cfg)
 	}
@@ -75,6 +90,9 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		"zero preview bytes":  {"FILE_SERVICE_PREVIEW_MAX_BYTES": "0"},
 		"zero dir entries":    {"FILE_SERVICE_MAX_DIR_ENTRIES": "0"},
 		"zero dir depth":      {"FILE_SERVICE_MAX_DIR_DEPTH": "0"},
+		"zero concurrency":    {"FILE_SERVICE_MAX_CONCURRENT": "0"},
+		"zero zip entries":    {"FILE_SERVICE_MAX_ZIP_ENTRIES": "0"},
+		"zero dir scan":       {"FILE_SERVICE_MAX_DIR_SCAN": "0"},
 		"empty csi driver":    {"FILE_SERVICE_CSI_DRIVER": ""},
 		"unparseable ttl":     {"FILE_SERVICE_CACHE_TTL": "soon"},
 	}

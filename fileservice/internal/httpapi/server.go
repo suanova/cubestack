@@ -1,0 +1,315 @@
+// Package httpapi exposes the read-only file API the Portal's BFF calls. It owns
+// the protocol: paths, status codes, limits and timeouts. It resolves a request
+// to a space directory, then hands it to store; it never touches CephFS itself.
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path"
+	"strconv"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/suanova/cubestack/fileservice/internal/resolve"
+	"github.com/suanova/cubestack/fileservice/internal/store"
+	"github.com/suanova/cubestack/fileservice/internal/vfs"
+)
+
+type Resolver interface {
+	Resolve(ctx context.Context, namespace, name string, uid types.UID) (*resolve.Volume, error)
+}
+
+type Config struct {
+	MountRoot       string
+	PreviewMaxBytes int64
+	MaxDirEntries   int
+	MaxDirDepth     int
+	MaxZipEntries   int
+	MaxDirScan      int
+	MaxConcurrent   int
+	OpTimeout       time.Duration
+}
+
+type Server struct {
+	resolver Resolver
+	cfg      Config
+	log      *slog.Logger
+	// open, zip and downloadFile are seams over the store, so tests can drive
+	// the paths that only take shape once a response is already on the wire.
+	// (downloadFile, not download: the route handler is named download.)
+	open         func(dir string) (*vfs.FS, error)
+	zip          func(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits store.Limits) error
+	downloadFile func(fsys *vfs.FS, rel string, w io.Writer) error
+	sem          chan struct{}
+}
+
+func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
+	// A zero-value Config would make the semaphore unbuffered, deadlocking every
+	// request; config validates it positive, but the constructor must not hang.
+	if cfg.MaxConcurrent < 1 {
+		cfg.MaxConcurrent = 1
+	}
+	return &Server{
+		resolver:     resolver,
+		cfg:          cfg,
+		log:          log,
+		open:         vfs.Open,
+		zip:          store.Zip,
+		downloadFile: store.Download,
+		sem:          make(chan struct{}, cfg.MaxConcurrent),
+	}
+}
+
+const pvcBase = "/internal/v1/namespaces/{namespace}/pvcs/{pvcName}"
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})
+	mux.HandleFunc("GET /readyz", s.readyz)
+	mux.HandleFunc("GET "+pvcBase+"/file-access", s.fileAccess)
+	mux.HandleFunc("GET "+pvcBase+"/preview", s.preview)
+	mux.HandleFunc("GET "+pvcBase+"/download", s.download)
+	return s.logRequests(mux)
+}
+
+// readyz reports whether the approved parent directory is mounted. An empty
+// directory cache is not a readiness problem: paths are resolved per request.
+func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
+	info, err := os.Stat(s.cfg.MountRoot)
+	if err != nil || !info.IsDir() {
+		http.Error(w, "parent mount unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ok")
+}
+
+// withSpace resolves the request, opens the space directory and runs fn. Every
+// file endpoint goes through here, so the identity checks cannot be forgotten
+// on one route.
+func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(fsys *vfs.FS, vol *resolve.Volume)) {
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-r.Context().Done():
+		return
+	}
+
+	uid := types.UID(r.Header.Get("X-PVC-UID"))
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, codeBadPath, "X-PVC-UID header is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.OpTimeout)
+	defer cancel()
+
+	namespace, name := r.PathValue("namespace"), r.PathValue("pvcName")
+	vol, err := s.resolver.Resolve(ctx, namespace, name, uid)
+	if err != nil {
+		s.writeResolveError(w, err)
+		return
+	}
+
+	fsys, err := s.open(vol.SpaceRoot)
+	if err != nil {
+		s.log.Warn("space root is not accessible", "namespace", namespace, "pvc", name, "err", err)
+		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "space is not accessible")
+		return
+	}
+	defer fsys.Close()
+
+	fn(fsys, vol)
+}
+
+func (s *Server) fileAccess(w http.ResponseWriter, r *http.Request) {
+	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+		info, err := fsys.Stat(".")
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, codeUnavailable, "space root is not readable")
+			return
+		}
+		if !info.IsDir() {
+			writeError(w, http.StatusInternalServerError, codeInternal, "space root is not a directory")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"state": "Ready"})
+	})
+}
+
+func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
+	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+		rel, ok := s.relativePath(w, r)
+		if !ok {
+			return
+		}
+		data, err := store.Preview(fsys, rel, s.cfg.PreviewMaxBytes)
+		if err != nil {
+			s.writePathError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		// The page renders the source as text; never let a proxy or the browser
+		// reuse a cached copy of a file the user may no longer be allowed to read.
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+}
+
+func (s *Server) download(w http.ResponseWriter, r *http.Request) {
+	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+		rel, ok := s.relativePath(w, r)
+		if !ok {
+			return
+		}
+		info, err := fsys.Stat(rel)
+		if err != nil {
+			s.writePathError(w, err)
+			return
+		}
+
+		if info.IsDir() {
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", contentDisposition(path.Base(rel)+".zip"))
+			w.WriteHeader(http.StatusOK)
+			// The archive streams straight to the wire, so its own entry cap and
+			// the per-directory scan window bound it rather than a pre-count pass
+			// (Task 7 decision). The context is the connection's: a multi-minute
+			// download is legitimate, a gone client is not.
+			limits := store.Limits{
+				MaxDepth:   s.cfg.MaxDirDepth,
+				MaxEntries: s.cfg.MaxZipEntries,
+				ScanBudget: s.cfg.MaxDirScan,
+			}
+			if err := s.zip(r.Context(), fsys, rel, w, limits); err != nil {
+				s.abortAfterWrite("directory archive aborted", rel, err)
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", contentDisposition(path.Base(rel)))
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		w.WriteHeader(http.StatusOK)
+		if err := s.downloadFile(fsys, rel, w); err != nil {
+			s.abortAfterWrite("download aborted", rel, err)
+		}
+	})
+}
+
+// abortAfterWrite reports a failure that happened after the response headers
+// were sent. store never finalises a failed archive, so the bytes the client has
+// are already invalid; the only honest signal left is to break the transfer.
+// http.ErrAbortHandler is net/http's idiom for exactly that — it closes the
+// connection without logging a stack trace.
+func (s *Server) abortAfterWrite(what, rel string, err error) {
+	s.log.Warn(what, "path", rel, "err", err)
+	panic(http.ErrAbortHandler)
+}
+
+func (s *Server) relativePath(w http.ResponseWriter, r *http.Request) (string, bool) {
+	rel, err := vfs.Rel(r.URL.Query().Get("path"))
+	if err != nil {
+		s.writePathError(w, err)
+		return "", false
+	}
+	return rel, true
+}
+
+func (s *Server) writeResolveError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, resolve.ErrNotFound):
+		writeError(w, http.StatusNotFound, codeNotFound, "data space not found")
+	case errors.Is(err, resolve.ErrNotManaged):
+		writeError(w, http.StatusNotFound, codeNotManaged, "pvc is not a data space")
+	case errors.Is(err, resolve.ErrUIDMismatch):
+		writeError(w, http.StatusConflict, codeUIDMismatch, "pvc uid does not match the request")
+	case errors.Is(err, resolve.ErrDeleting):
+		writeError(w, http.StatusConflict, codeDeleting, "data space is being deleted")
+	case errors.Is(err, resolve.ErrNotBound):
+		writeError(w, http.StatusConflict, codeNotBound, "data space is not bound")
+	case errors.Is(err, resolve.ErrUnsupported):
+		writeError(w, http.StatusUnprocessableEntity, codeUnsupported, err.Error())
+	case errors.Is(err, resolve.ErrConfig):
+		s.log.Error("storage configuration error", "err", err)
+		writeError(w, http.StatusInternalServerError, codeConfig, "storage configuration error")
+	default:
+		s.log.Error("storage lookup failed", "err", err)
+		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "storage lookup failed")
+	}
+}
+
+func (s *Server) writePathError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, codeTooLarge, err.Error())
+	case errors.Is(err, store.ErrArchiveTooLarge):
+		// Mapped for completeness, but unreachable in practice: with the current
+		// headers-then-stream order the archive cap can only be exceeded after
+		// WriteHeader, so the client sees the aborted transfer, not this 413. Do
+		// not add a pre-scan to make it reachable (Task 7 decision).
+		writeError(w, http.StatusRequestEntityTooLarge, codeArchive, err.Error())
+	case errors.Is(err, store.ErrNotText):
+		writeError(w, http.StatusUnsupportedMediaType, codeNotText, "file is not utf-8 text")
+	case errors.Is(err, vfs.ErrBadPath), errors.Is(err, vfs.ErrSymlink):
+		writeError(w, http.StatusBadRequest, codeBadPath, err.Error())
+	case errors.Is(err, vfs.ErrUnsupportedType):
+		writeError(w, http.StatusUnprocessableEntity, codeUnsupported, err.Error())
+	case os.IsNotExist(err):
+		writeError(w, http.StatusNotFound, codeNotFound, "path not found")
+	default:
+		s.log.Warn("path operation failed", "err", err)
+		writeError(w, http.StatusInternalServerError, codeInternal, "path operation failed")
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// contentDisposition builds an attachment header from a server-side name: the
+// name comes from the space, never from the client, and %q keeps a quote or a
+// newline in a file name from splitting the header.
+func contentDisposition(name string) string {
+	return fmt.Sprintf("attachment; filename=%q", name)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"namespace", r.PathValue("namespace"),
+			"pvc", r.PathValue("pvcName"),
+			"status", rec.status,
+			"duration", time.Since(start).String(),
+		)
+	})
+}
