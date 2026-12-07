@@ -67,8 +67,10 @@ namespace: cubestack-system
 # error | warn | info | debug
 logLevel: info
 
-# Port the API binds. The container port, the Service, both probes and the
-# NetworkPolicy derive from it, so they cannot drift.
+# Port the API binds at the container. The containerPort (named `http`), both
+# probes (via that name), the NetworkPolicy and the Service's targetPort all
+# derive from it. The Service's serving `port: 80` is a literal, deliberately
+# fixed; only its targetPort follows the container.
 port: 8080
 
 # Limits and storage wiring, all passed to the process as environment. Each key

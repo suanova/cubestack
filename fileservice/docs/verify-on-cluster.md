@@ -264,7 +264,7 @@ kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 | 不带 `X-PVC-UID` | `GET $P/files?path=.`（无 header） | 400 `INVALID_PATH` |
 | 路径穿越 | `GET $P/files?path=../../etc/passwd` | 400 `INVALID_PATH` |
 | UID 与真实 PVC 不符 | `-H "X-PVC-UID: 与真实 PVC 不符的 UID"` | 409 `PVC_UID_MISMATCH` |
-| PVC 无 `data-space` 标签 | 对一个无标签的 PVC 请求 | 404 `NOT_A_DATA_SPACE` |
+| PVC 无 `data-space` 标签 | 对一个无标签的 PVC 请求，header 带**该 PVC 自己**的 UID | 404 `NOT_A_DATA_SPACE` |
 | PVC 处于 Terminating | 删受管 PVC 后立刻请求 | 409 `DATA_SPACE_DELETING` |
 | 路径里任意一段是符号链接（指向空间外或空间内都拒） | `?path=符号链接路径` | 400 `INVALID_PATH` |
 | 超过预览上限的文本 | 预览 > `previewMaxBytes`（默认 1 MiB）的文件 | 413 `FILE_TOO_LARGE` |
@@ -300,8 +300,10 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
 ```
 
-"PVC 无标签"和"Terminating"用可丢弃的 PVC 验证；Terminating 一条天生有竞态——要在 PVC 对象
-消失前把请求发出去，对象一旦没了就变成 404。
+"PVC 无标签"和"Terminating"用可丢弃的 PVC 验证。无标签那条要带**这个 PVC 自己的 UID**：
+`internal/resolve/resolve.go` 先按请求里的 `X-PVC-UID` 比对 PVC，再去查 `data-space` 标签，所以沿用
+上面那条受管 PVC 的 `$UID` 会先撞成 409 `PVC_UID_MISMATCH`，看不到 404——用该 PVC 的 UID 才会走到
+标签检查。Terminating 一条天生有竞态——要在 PVC 对象消失前把请求发出去，对象一旦没了就变成 404。
 
 ## 7. 权限接地
 
@@ -387,15 +389,25 @@ deadline，本值要同步调大。
 ```bash
 kubectl -n cubestack-system delete pod fs-verify --ignore-not-found
 helm uninstall cubestack-file-service -n cubestack-system
-kubectl -n cubestack-system delete pvc cubestack-file-service-cephfs
-kubectl delete pv cubestack-file-service-cephfs
 ```
 
-PV 是 `Retain`，`helm uninstall` **不会**删它，必须手动删。探针文件（`.probe`、`big.bin`、
-`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）请在删辅助 Pod 前顺手清掉。
+chart 没有给这两个对象加 `helm.sh/resource-policy: keep`，所以 `helm uninstall` 会连同它渲染出的
+PV 和 PVC 一起删掉。`Retain` 保护的不是这两个对象，而是 CephFS 子卷：PV 消失时 CSI 不会回收数据。
+这正是静态卷"访问通道而非数据容器"的语义——数据留在 CephFS，重新安装会按同一份静态卷定义重建
+PV/PVC，空间照常可见，无需任何手工步骤。
 
-注意：这批对象在 operator 接管后由 `keepKinds` 保护（cubestack-operator#385）；本地
-`helm uninstall` 不受该保护，所以清理要手动做完。
+只有在上一次运行留下了对象、本次 `uninstall` 没带走时才需要手动清一次：
+
+```bash
+kubectl -n cubestack-system delete pvc cubestack-file-service-cephfs --ignore-not-found
+kubectl delete pv cubestack-file-service-cephfs --ignore-not-found
+```
+
+探针文件（`.probe`、`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）请在删
+辅助 Pod 前顺手清掉。
+
+注意：这批对象在 operator 接管后由 keepKinds 保护（cubestack-operator#385），手工删会被它重建；
+本地 `helm uninstall`（operator 未接管时）不受该保护，才需要上面的手动清理。
 
 ## 11. 上线前
 

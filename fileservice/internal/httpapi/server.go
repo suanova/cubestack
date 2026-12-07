@@ -222,7 +222,7 @@ func (s *Server) writeListing(w http.ResponseWriter, rel string, page vfs.Page) 
 	if page.Status == vfs.StatusMore || page.Status == vfs.StatusMoreWindowLimited {
 		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Next))
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	noStore(w)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -269,9 +269,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		// The page renders the source as text; never let a proxy or the browser
-		// reuse a cached copy of a file the user may no longer be allowed to read.
-		w.Header().Set("Cache-Control", "no-store")
+		noStore(w)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	})
@@ -283,6 +281,8 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		// Carries the most tenant bytes; same no-store policy as listing and preview.
+		noStore(w)
 		info, err := fsys.Stat(rel)
 		if err != nil {
 			s.writePathError(w, err)
@@ -386,6 +386,13 @@ func (s *Server) writePathError(w http.ResponseWriter, err error) {
 		s.log.Warn("path operation failed", "err", err)
 		writeError(w, http.StatusInternalServerError, codeInternal, "path operation failed")
 	}
+}
+
+// noStore marks a response the caller may lose the right to read. Every file
+// endpoint sets it, so no proxy or browser replays a cached copy of data the
+// user may no longer be allowed to read.
+func noStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

@@ -15,7 +15,9 @@ spec:
   ingress:
     # The service does not authenticate its callers (issue #597), so this policy
     # is its only access boundary: just the Portal's pods in this namespace reach
-    # the API. Kubelet probes come from the node, not from a pod.
+    # the API. Kubelet probes originate from the node, not a pod, so whether they
+    # get through depends on the CNI — this policy does not exempt them. §2 of
+    # docs/verify-on-cluster.md checks it: the Pods must reach `1/1 Running ... Ready`.
     - from:
         - podSelector:
             matchLabels:
