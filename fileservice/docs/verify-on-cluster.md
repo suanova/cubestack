@@ -4,6 +4,10 @@
 验证整条只读链路。先在 10.66.3.x 那套（KubeVirt + Rook Ceph）上做，它已有 CephFS 与
 `/volumes/csi` 前缀。
 
+**两条执行约定**：文中所有命令都在 `fileservice/`（本模块根目录）下执行；所有命令都在**同一个
+shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$DBG`、`$P`、`$UID`、`$REL` 等），
+另开一个 shell 会丢掉它们，§3/§6 的探针就会落到父目录、文档写的状态码也不再出现。
+
 运行镜像基于 distroless（只有二进制的静态镜像，没有 shell / curl / ls / stat），所以**不能
 直接 exec 进服务 Pod 敲命令**。需要动文件和发请求的步骤统一用一个辅助 Pod：它挂同一个静态
 PVC、且带 Portal 的标签以便通过 NetworkPolicy。下面的 `$DBG` 即该 Pod。
@@ -30,7 +34,6 @@ PVC、且带 Portal 的标签以便通过 NetworkPolicy。下面的 `$DBG` 即�
 先确认 chart 渲染无误，且接下来的修复（`terminationGracePeriodSeconds`）确实进了渲染结果：
 
 ```bash
-cd fileservice
 helm lint helm/cubestack-file-service-chart
 make helm-template >/dev/null && echo "render ok"
 helm template cubestack-file-service helm/cubestack-file-service-chart \
@@ -43,27 +46,33 @@ helm template cubestack-file-service helm/cubestack-file-service-chart \
 
 ## 1. 前提
 
+同一个 shell，先设好入口：
+
 ```bash
 export KUBECONFIG=~/tmp/vms.config
-NS_SVC=cubestack-system
 SVC=http://cubestack-file-service.cubestack-system.svc
 ```
 
-镜像可拉：要么把镜像推进集群内置 registry，要么让 chart 指向 Harbor 的 tag：
+镜像要能被 kubelet 拉到。二选一，并先 `export` 三个变量成真实值：内置 registry 场景填集群
+registry 的地址、仓库名和 tag；Harbor 场景填 `harbor.isuanova.com`、仓库名和 7 位短 sha
+（形如 `sha-1a2b3c4`）。下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用：
 
 ```bash
-# 二选一
---set image.registry=<集群内置 registry> --set image.repository=<repo> --set image.tag=<tag>
---set image.registry=harbor.isuanova.com --set image.tag=sha-<7>
+helm template cubestack-file-service helm/cubestack-file-service-chart \
+  --set image.registry="$IMAGE_REGISTRY" \
+  --set image.repository="$IMAGE_REPOSITORY" \
+  --set image.tag="$IMAGE_TAG" \
+  | grep -m1 'image:'
 ```
 
 mon 地址：Rook 把 monitor 记成 `g=10.66.3.43:6789,f=…` 这种带字母前缀的形式存在
 `rook-ceph-mon-endpoints` ConfigMap 里；CSI driver **不接受**字母前缀，必须去掉。下面这条
-命令产出干净的 `host:port,host:port` 列表：
+命令产出干净的 `host:port,host:port` 列表（`data` 末尾可能带逗号，会先滤掉空项，否则末尾会
+多一个空元素）：
 
 ```bash
 kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}' \
-  | tr ',' '\n' | cut -d= -f2 | paste -sd, -
+  | tr ',' '\n' | cut -d= -f2 | grep -v '^$' | paste -sd, -
 ```
 
 把它的输出原样传给 `--set-json staticVolume.monitors=…`。
@@ -71,13 +80,15 @@ kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}' \
 ## 2. 安装
 
 用 `--set-json` 传 mon 列表（`--set` 会按逗号切分，多 mon 集群会报 `key "…" has no value`）；
-值是一个 JSON 字符串，所以里面的逗号得以保留：
+值是一个 JSON 字符串，所以里面的逗号得以保留。镜像沿用第 1 节 `export` 的三个变量：
 
 ```bash
-helm install cubestack-file-service fileservice/helm/cubestack-file-service-chart \
+helm install cubestack-file-service helm/cubestack-file-service-chart \
   -n cubestack-system --create-namespace \
   --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
-  --set image.tag=sha-<7>
+  --set image.registry="$IMAGE_REGISTRY" \
+  --set image.repository="$IMAGE_REPOSITORY" \
+  --set image.tag="$IMAGE_TAG"
 
 kubectl -n cubestack-system rollout status deploy/cubestack-file-service --timeout=180s
 kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-service
@@ -85,7 +96,8 @@ kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-
 
 期望：
 
-- Pod **2/2 Running 且 Ready**（`replicaCount: 2`）；
+- 两个 Pod（`replicaCount: 2`），每个只有一个容器，`kubectl get pod` 里两行都显示 `1/1 Running`
+  且 Ready；
 - PV/PVC 都是 **`Bound`**；
 - PV 的 `persistentVolumeReclaimPolicy` 为 **`Retain`**、`storageClassName` 为**空字符串**。
 
@@ -112,8 +124,9 @@ spec:
     runAsUser: 0
   containers:
     - name: shell
-      # alpine 版 curl，含 sh / ls / touch / stat / curl；换成集群可达的同功能镜像亦可
-      image: curlimages/curl
+      # 需要 sh 加少量 coreutils（各步用到的：ls / touch / stat / ln / chown / dd / head / yes / printf）。
+      # alpine 基础的 curlimages/curl 够用；若集群有内网镜像，换成同功能镜像并把版本固定到 tag 或 digest。
+      image: curlimages/curl:8.11.1
       command: ["sh", "-c", "sleep 86400"]
       volumeMounts:
         - name: cephfs-parent
@@ -147,9 +160,10 @@ kubectl -n cubestack-system exec $DBG -- sh -c 'touch /cephfs/.probe && ls -l /c
 ```bash
 NS=research-a; NAME=data-7c91f2
 UID=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.metadata.uid}')
+FILE=README.md            # 换成该空间里真实存在的文本文件（先看下面 files 的输出再改）
 ```
 
-**每次请求都必须带 `X-PVC-UID` header。** 三个端点在同一个前缀下：
+**每次请求都必须带 `X-PVC-UID` header。** 四个端点都在 `$P` 这个前缀下：
 
 ```bash
 P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
@@ -161,10 +175,10 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/file-
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2"; echo
 
 # preview：文本预览（Content-Type: text/plain; charset=utf-8）
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/preview?path=README.md"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/preview?path=$FILE"; echo
 
 # download：流式下载（文件 octet-stream，目录 application/zip）
-kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UID: $UID" "$P/download?path=README.md"
+kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UID: $UID" "$P/download?path=$FILE"
 ```
 
 期望：`file-access` 返回 `{"state":"Ready"}`；列表里**不出现** `.meta`、也不出现裸的 uuid
@@ -235,7 +249,7 @@ kubectl -n $NS exec <业务pod> -- stat -c '%i' <挂载点>
 | UID 与真实 PVC 不符 | `-H "X-PVC-UID: <别的 UID>"` | 409 `PVC_UID_MISMATCH` |
 | PVC 无 `data-space` 标签 | 对一个无标签的 PVC 请求 | 404 `NOT_A_DATA_SPACE` |
 | PVC 处于 Terminating | 删受管 PVC 后立刻请求 | 409 `DATA_SPACE_DELETING` |
-| 空间内指向外部的符号链接 | `?path=<link>` | 400 `INVALID_PATH` |
+| 路径里任意一段是符号链接（指向空间外或空间内都拒） | `?path=<link>` | 400 `INVALID_PATH` |
 | 超过预览上限的文本 | 预览 > `previewMaxBytes`（默认 1 MiB）的文件 | 413 `FILE_TOO_LARGE` |
 | 二进制文件预览 | 预览非 UTF-8 文件 | 415 `PREVIEW_UNSUPPORTED_TYPE` |
 | 非法游标 | `?after=***`（非 base64url） | 400 `INVALID_CURSOR` |
@@ -253,15 +267,18 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/files?path=.&after=***"
 ```
 
-符号链接、超限文本、二进制文件需要先在空间里造出来（辅助 Pod 内）：
+符号链接、超限文本、二进制文件需要先在空间里造出来（辅助 Pod 内）。任何一段是符号链接都会被
+拒，所以内指的链接也一样：
 
 ```bash
 kubectl -n cubestack-system exec $DBG -- sh -c "
-  ln -s /etc/passwd /cephfs$REL/link-out
+  ln -s /etc/passwd /cephfs$REL/link-out                     # 指向空间外
+  ln -s bin.dat     /cephfs$REL/link-in                      # 指向空间内，同样被拒
   yes | head -c $((2*1024*1024)) > /cephfs$REL/big.txt        # > 1 MiB 文本
   printf 'a\0b' > /cephfs$REL/bin.dat                        # 含 NUL，非 UTF-8
 "
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=link-out"   # 400 INVALID_PATH
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=link-in"    # 400 INVALID_PATH
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=big.txt"    # 413 FILE_TOO_LARGE
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
 ```
@@ -274,11 +291,15 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 服务**以 root 运行**，因为空间里的文件可能属 `1000:1000`（容器身份）或 `107:107`（VM
 virtiofs 身份）。这是只有真集群才能证明的设计假设：两种属主各读一个文件都成功。
 
+文件建成 `600`（只有属主可读）是这一步的关键——非 root 读者必须被拒，两个 200 才真正证明
+服务进程是以 root 跑的。若用默认的 `644`，任何 uid 都能读，两个 200 换个身份也照样出现，
+等于什么都没证明。
+
 ```bash
-# 在空间里造两个探针，分别 chown 到两种属主
+# 在空间里造两个探针，chown 到两种属主，并 chmod 600 收紧到只属主可读
 kubectl -n cubestack-system exec $DBG -- sh -c "
-  echo hello-1000 > /cephfs$REL/own-1000.txt && chown 1000:1000 /cephfs$REL/own-1000.txt
-  echo hello-107  > /cephfs$REL/own-107.txt  && chown 107:107   /cephfs$REL/own-107.txt
+  echo hello-1000 > /cephfs$REL/own-1000.txt && chown 1000:1000 /cephfs$REL/own-1000.txt && chmod 600 /cephfs$REL/own-1000.txt
+  echo hello-107  > /cephfs$REL/own-107.txt  && chown 107:107   /cephfs$REL/own-107.txt  && chmod 600 /cephfs$REL/own-107.txt
   ls -ln /cephfs$REL/own-1000.txt /cephfs$REL/own-107.txt
 "
 
@@ -287,8 +308,8 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=own-107.txt"
 ```
 
-期望：`ls -ln` 显示属主分别为 `1000:1000` 与 `107:107`；两次 `preview` 都返回 200 且 body 为
-`hello-1000` / `hello-107`。读完删掉探针。
+期望：`ls -ln` 显示属主分别为 `1000:1000` 与 `107:107`、权限都是 `-rw-------`；两次 `preview`
+都返回 200 且 body 为 `hello-1000` / `hello-107`。读完删掉探针。
 
 （读的是**服务进程**的身份，所以走 API 而不是在辅助 Pod 里 `cat`——后者只证明凭据，证明不了
 进程身份。）
@@ -299,7 +320,7 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 必须超时或被拒：
 
 ```bash
-kubectl -n default run probe --rm -it --image=curlimages/curl --restart=Never -- \
+kubectl -n default run probe --rm -it --image=curlimages/curl:8.11.1 --restart=Never -- \
   curl -sS -m 5 "$SVC/healthz"; echo "exit=$?"
 ```
 
@@ -337,10 +358,11 @@ kubectl -n cubestack-system delete pod "$POD"
 （`size_download` 明显小于整文件，curl 非 0 退出）。记录从 `delete` 到 Pod 消失的时长：应为
 正数且小于终止宽限期。
 
-**时序约束**：Pod 的 `terminationGracePeriodSeconds` 必须 **≥ shutdown deadline(30s，见
-`cmd/file-service/main.go`) + ReadHeaderTimeout(10s) = 40s**。默认不设时 Kubernetes 取 30s，
-SIGKILL 恰好在 drain 截止的同一刻到达，drain 永远完不成——这正是 chart 现在显式设为 `40s` 的
-原因。若日后调大二进制里的 deadline，本值要同步调大。
+**时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-service/main.go`），
+这就是 wait 的上界，不需要再加别的时间项。`ReadHeaderTimeout(10s)` 不算进这个上界，它只是给
+drain 留的余量。Kubernetes 默认的终止宽限期恰好也是 30s，SIGKILL 会在 drain 截止的同一刻到达，
+drain 来不及收尾——所以 chart 显式设成 `40s`（30s 上界 + 10s 余量）。若日后调大二进制里的
+deadline，本值要同步调大。
 
 ## 10. 清理
 
@@ -352,7 +374,7 @@ kubectl delete pv cubestack-file-service-cephfs
 ```
 
 PV 是 `Retain`，`helm uninstall` **不会**删它，必须手动删。探针文件（`.probe`、`big.bin`、
-`own-*.txt`、`big.txt`、`bin.dat`、`link-out`）请在删辅助 Pod 前顺手清掉。
+`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）请在删辅助 Pod 前顺手清掉。
 
 注意：这批对象在 operator 接管后由 `keepKinds` 保护（cubestack-operator#385）；本地
 `helm uninstall` 不受该保护，所以清理要手动做完。
