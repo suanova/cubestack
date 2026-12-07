@@ -60,6 +60,34 @@ type resolveResult struct {
 // resolved reports whether all reference checks passed.
 func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 
+// validateRoleServiceAccounts records a failure for every role whose declared
+// serviceAccountName does not exist in the service namespace. Roles the
+// operator manages (kubernetesAPI.serviceDiscovery) are skipped — the
+// controller creates that account itself. A missing account heals by polling
+// (serviceAccountMissing), since no watched object changes when it appears.
+func (r *InferenceServiceReconciler) validateRoleServiceAccounts(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rr *resolveResult) error {
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		sa := role.PodTemplate.ServiceAccountName
+		if sa == "" || serviceDiscoveryEnabled(role) {
+			continue
+		}
+		account := &corev1.ServiceAccount{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: sa}, account)
+		if apierrors.IsNotFound(err) {
+			rr.failures = append(rr.failures, fmt.Sprintf(
+				"ServiceAccount %q of role %q not found in namespace %q", sa, role.Name, isvc.Namespace))
+			if rr.reason == "" {
+				rr.reason = "ServiceAccountNotFound"
+			}
+			rr.serviceAccountMissing = true
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // resolve runs the Resolved checks in order: profile exists, model exists and
 // is compatible, the model storage is compatible with the profile's consumption
 // mode, the runtime resolves through the GPU catalog, every resolved asset
@@ -156,32 +184,6 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	if rr.profile != nil {
-		// A role that declares its own ServiceAccount must find it in the
-		// service namespace before any Pod starts: a Pod admitted with a missing
-		// account stays Pending with an error only its events explain. Roles the
-		// operator manages (kubernetesAPI.serviceDiscovery) are skipped — the
-		// controller creates that account itself.
-		for _, role := range rr.profile.Spec.Roles {
-			sa := role.PodTemplate.ServiceAccountName
-			if sa == "" || serviceDiscoveryEnabled(&role) {
-				continue
-			}
-			account := &corev1.ServiceAccount{}
-			err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: sa}, account)
-			if apierrors.IsNotFound(err) {
-				rr.failures = append(rr.failures, fmt.Sprintf(
-					"ServiceAccount %q of role %q not found in namespace %q", sa, role.Name, isvc.Namespace))
-				if rr.reason == "" {
-					rr.reason = "ServiceAccountNotFound"
-				}
-				rr.serviceAccountMissing = true
-			} else if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if rr.profile != nil {
 		for _, asset := range rr.profile.Spec.Assets {
 			source := rr.assetSources[asset.Name]
 			if source == "" {
@@ -260,7 +262,10 @@ func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *a
 	if rr.reason == "" {
 		rr.reason = resolved.reason
 	}
-	return nil
+	// A role that declares its own ServiceAccount must find it in the service
+	// namespace before any Pod starts: a Pod admitted with a missing account
+	// stays Pending with an error only its events explain.
+	return r.validateRoleServiceAccounts(ctx, isvc, rr.profile, rr)
 }
 
 // loadGPUCatalog reads and parses the platform GPU catalog ConfigMap

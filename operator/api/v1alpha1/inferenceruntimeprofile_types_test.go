@@ -102,7 +102,7 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 			},
 			Roles: []Role{
 				{
-					Name:      "router",
+					Name:      testRouterRole,
 					DependsOn: []string{testPrefillRole, testDecodeRole},
 					Workload: Workload{
 						Kind:     WorkloadKindDeployment,
@@ -167,7 +167,7 @@ func validInferenceRuntimeProfile(name string) *InferenceRuntimeProfile {
 				},
 			},
 			Endpoint: EndpointSpec{
-				Role:     "router",
+				Role:     testRouterRole,
 				PortName: testEndpointPortName,
 			},
 			ReadinessPolicy: &ReadinessPolicy{RequireAllRoles: true},

@@ -285,8 +285,8 @@ var _ = Describe("buildPodSpec", func() {
 		r := &InferenceServiceReconciler{Scheme: testScheme}
 		profile := &aiv1alpha1.InferenceRuntimeProfile{Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
 			Roles: []aiv1alpha1.Role{
-				{Name: "prefill", Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
-				{Name: "decode", Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
+				{Name: testApplyPrefillRole, Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
+				{Name: testApplyDecodeRole, Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}},
 			},
 		}}
 		isvc := &aiv1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: testISVCName, Namespace: testNamespace}}
@@ -298,15 +298,15 @@ var _ = Describe("buildPodSpec", func() {
 			}}
 		}
 		runtimes := map[string]renderer.RoleRuntime{
-			"prefill": {Vendor: aiv1alpha1.AcceleratorVendorNvidia},
-			"decode":  {Vendor: aiv1alpha1.AcceleratorVendorMetax},
+			testApplyPrefillRole: {Vendor: aiv1alpha1.AcceleratorVendorNvidia},
+			testApplyDecodeRole:  {Vendor: aiv1alpha1.AcceleratorVendorMetax},
 		}
 
-		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, modelHostPath(), runtimes)
+		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor(testApplyPrefillRole), &renderer.Result{}, modelHostPath(), runtimes)
 		requests := prefill.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("nvidia.com/gpu")))
 
-		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor("decode"), &renderer.Result{}, modelHostPath(), runtimes)
+		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor(testApplyDecodeRole), &renderer.Result{}, modelHostPath(), runtimes)
 		requests = decode.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("metax-tech.com/gpu")))
 	})

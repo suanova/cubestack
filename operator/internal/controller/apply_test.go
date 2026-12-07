@@ -391,7 +391,7 @@ var _ = Describe("applyWorkloads", func() {
 		beforeRV := before.ResourceVersion
 
 		// Only podTemplate.labels change; the pod spec is untouched.
-		roles[0].PodTemplate.Labels = map[string]string{"app": "marked"}
+		roles[0].PodTemplate.Labels = map[string]string{testForeignLabelKey: "marked"}
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
 		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, model(), nil)
 		Expect(err).NotTo(HaveOccurred())

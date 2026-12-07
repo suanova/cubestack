@@ -35,7 +35,7 @@ import (
 func managedRBACProfile(name string, discovery bool) *aiv1alpha1.InferenceRuntimeProfile {
 	perPod := intstr.FromInt(8)
 	router := aiv1alpha1.Role{
-		Name: "router",
+		Name: testApplyRouterRole,
 		Workload: aiv1alpha1.Workload{
 			Kind:     aiv1alpha1.WorkloadKindDeployment,
 			Replicas: ptrTo(intstr.FromInt(1)),
@@ -48,14 +48,14 @@ func managedRBACProfile(name string, discovery bool) *aiv1alpha1.InferenceRuntim
 	return &aiv1alpha1.InferenceRuntimeProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
-			Engine: aiv1alpha1.Engine{Name: "sglang"},
+			Engine: aiv1alpha1.Engine{Name: testLauncher},
 			ModelRequirements: aiv1alpha1.ModelRequirements{
 				Architectures: []string{gpuResolveArchitecture},
 				Quantization:  []string{gpuResolveQuantization},
 			},
 			Roles: []aiv1alpha1.Role{
 				{
-					Name: "prefill",
+					Name: testApplyPrefillRole,
 					Workload: aiv1alpha1.Workload{
 						Kind:     aiv1alpha1.WorkloadKindDeployment,
 						Replicas: ptrTo(intstr.FromInt(1)),
@@ -66,7 +66,7 @@ func managedRBACProfile(name string, discovery bool) *aiv1alpha1.InferenceRuntim
 				},
 				router,
 			},
-			Endpoint: aiv1alpha1.EndpointSpec{Role: "router"},
+			Endpoint: aiv1alpha1.EndpointSpec{Role: testApplyRouterRole},
 		},
 	}
 }

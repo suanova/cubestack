@@ -97,9 +97,9 @@ var _ = Describe("desired resources", func() {
 	It("merges the role's service labels into the ClusterIP Service only", func() {
 		r := role()
 		r.Service.Headless = ptrTo(true)
-		r.Service.Labels = map[string]string{"ai.cubestack.io/stage": "prefill"}
+		r.Service.Labels = map[string]string{"ai.cubestack.io/stage": testApplyPrefillRole}
 		svc := desiredService(isvc(), r, testSchemeForResources())
-		Expect(svc.Labels).To(HaveKeyWithValue("ai.cubestack.io/stage", "prefill"))
+		Expect(svc.Labels).To(HaveKeyWithValue("ai.cubestack.io/stage", testRolePrefill))
 		hl := desiredHeadlessService(isvc(), r, testSchemeForResources())
 		Expect(hl.Labels).NotTo(HaveKey("ai.cubestack.io/stage"))
 	})
@@ -111,11 +111,11 @@ var _ = Describe("desired resources", func() {
 		r := role()
 		r.Service.Labels = map[string]string{
 			inferenceServiceLabelKey: "foreign",
-			"app":                    "x",
+			testForeignLabelKey:      "x",
 		}
 		svc := desiredService(isvc(), r, testSchemeForResources())
 		Expect(svc.Labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
-		Expect(svc.Labels).To(HaveKeyWithValue("app", "x"))
+		Expect(svc.Labels).To(HaveKeyWithValue(testForeignLabelKey, "x"))
 	})
 
 	It("builds a LeaderWorkerSet per the mapping table", func() {
@@ -170,10 +170,10 @@ var _ = Describe("desired resources", func() {
 
 	It("merges pod labels with the controller selector labels (controller wins)", func() {
 		labels, _ := podObjectMeta(testIsvcName, testRolePrefill, aiv1alpha1.PodTemplate{
-			Labels: map[string]string{inferenceServiceLabelKey: "foreign", "app": "x"},
+			Labels: map[string]string{inferenceServiceLabelKey: "foreign", testForeignLabelKey: "x"},
 		}, nil)
 		Expect(labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
 		Expect(labels[roleLabelKey]).To(Equal(testRolePrefill))
-		Expect(labels["app"]).To(Equal("x"))
+		Expect(labels[testForeignLabelKey]).To(Equal("x"))
 	})
 })

@@ -50,6 +50,9 @@ const (
 	gpuResolveQuantization = "w8a8"
 	// gpuResolveGlobType is a catalog pattern, never a concrete product type.
 	gpuResolveGlobType = "MXC5*"
+	// The multi-pool PD roles of the stage-label specs.
+	testPrefillShortRole = "prefill-short"
+	testPrefillLongRole  = "prefill-long"
 )
 
 // gpuCatalogConfigMap is the platform GPU catalog ConfigMap.
@@ -403,14 +406,14 @@ gpuTypes:
         "0.5.12-h3-patch": build-b
 `},
 		})
-		profile := multiPoolEnvProfile("decode", true)
+		profile := multiPoolEnvProfile(runtimeDecodeRole, true)
 		mv := validModelVersion("gpu-resolve-multipool-mv")
 		isvc := validInferenceService("gpu-resolve-multipool", mv.Name)
 		isvc.Spec.ProfileRef = profile.Name
 		isvc.Spec.GpuTypes = map[string]string{
-			"prefill-short": runtimeGPUTypeMetax,
-			"prefill-long":  runtimeGPUTypeAlt,
-			"decode":        runtimeGPUTypeMetax,
+			testPrefillShortRole: runtimeGPUTypeMetax,
+			testPrefillLongRole:  runtimeGPUTypeAlt,
+			runtimeDecodeRole:    runtimeGPUTypeMetax,
 		}
 		createGPUResolveFixture(mv, profile, isvc)
 
@@ -449,9 +452,9 @@ gpuTypes:
 		isvc := validInferenceService("gpu-resolve-multipool-plain", mv.Name)
 		isvc.Spec.ProfileRef = profile.Name
 		isvc.Spec.GpuTypes = map[string]string{
-			"prefill-short": runtimeGPUTypeMetax,
-			"prefill-long":  runtimeGPUTypeAlt,
-			"decode-worker": runtimeGPUTypeMetax,
+			testPrefillShortRole: runtimeGPUTypeMetax,
+			testPrefillLongRole:  runtimeGPUTypeAlt,
+			"decode-worker":      runtimeGPUTypeMetax,
 		}
 		createGPUResolveFixture(mv, profile, isvc)
 

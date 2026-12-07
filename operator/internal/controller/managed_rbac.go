@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -102,6 +103,47 @@ func desiredManagedRBAC(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.I
 			})
 	}
 	return desired
+}
+
+// provisionRuntimeExtras provisions the S3 credentials copy and the managed
+// discovery RBAC once assets and PVCs exist. Each failure is reported on the
+// Provisioned condition before the error is returned, so the reconcile is
+// requeued and the status write does not swallow it.
+func (r *InferenceServiceReconciler) provisionRuntimeExtras(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, resolved *resolveResult, writeStatus func() error) (*aiv1alpha1.ModelCredentialsStatus, error) {
+	credStatus, err := r.provisionModelCredentials(ctx, isvc, resolved.model)
+	if err != nil {
+		setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, statusErr
+		}
+		return nil, err
+	}
+	// The RBAC a discovery router needs is part of provisioning: a Pod admitted
+	// before its account and Role exist would fail discovery until the next
+	// pass. A same-name foreign object is reported as a conflict instead of
+	// being overwritten.
+	if err := r.provisionManagedRBAC(ctx, isvc, desired, resolved.profile, writeStatus); err != nil {
+		return nil, err
+	}
+	return credStatus, nil
+}
+
+// provisionManagedRBAC reconciles the platform-managed discovery RBAC of the
+// service and reports a same-name foreign object as
+// Provisioned=False/ManagedRBACConflict before returning the error that
+// requeues the pass.
+func (r *InferenceServiceReconciler) provisionManagedRBAC(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, writeStatus func() error) error {
+	if err := r.reconcileManagedRBAC(ctx, isvc, profile); err != nil {
+		var conflict managedRBACConflictErr
+		if errors.As(err, &conflict) {
+			setProvisionedCondition(&desired.Status.Conditions, "ManagedRBACConflict", err)
+			if statusErr := writeStatus(); statusErr != nil {
+				return statusErr
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // reconcileManagedRBAC creates, updates and deletes the platform-managed RBAC
