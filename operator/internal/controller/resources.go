@@ -100,11 +100,20 @@ func roleSelectorLabels(isvcName string, role *aiv1alpha1.Role) map[string]strin
 	return labels
 }
 
+// engineVersionLabelKey labels a role's ClusterIP Service with the engine build
+// line its workloads run, for a discovery router to pair workers of one line.
+const engineVersionLabelKey = "ai.cubestack.io/engine-version"
+
 // desiredService builds the cluster Service <isvc>-<role> of one role: the
 // platform labels plus the role's service.labels (merged only here — the
-// headless sibling must keep selecting every worker out of discovery scope).
-func desiredService(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, scheme *runtime.Scheme) *corev1.Service {
+// headless sibling must keep selecting every worker out of discovery scope)
+// and, when the role resolved an engine build line, the platform
+// engine-version label.
+func desiredService(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, line string, scheme *runtime.Scheme) *corev1.Service {
 	svc := desiredServiceWithSelector(isvc, role, roleSelectorLabels(isvc.Name, role), scheme)
+	if line != "" {
+		svc.Labels[engineVersionLabelKey] = line
+	}
 	if role.Service != nil {
 		for k, v := range role.Service.Labels {
 			if _, reserved := svc.Labels[k]; !reserved {

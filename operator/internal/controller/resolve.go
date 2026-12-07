@@ -51,6 +51,7 @@ type resolveResult struct {
 	gpuResources map[string]bool  // every gpuTypes[].resource the catalog declares
 	buildID      string           // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild // set only when every GPU role agrees on one build
+	line         string           // shared engine build line of a PD profile
 	// slotSourceMissing records that an asset source resolved from a catalog
 	// slot (no explicit configMapRef) points at a ConfigMap that does not
 	// exist. Unlike an explicit source, no profile index maps that ConfigMap to
@@ -469,6 +470,7 @@ func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *a
 	rr.gpuResources = resolved.gpuResources
 	rr.buildID = resolved.buildID
 	rr.build = resolved.build
+	rr.line = resolved.line
 	rr.failures = append(rr.failures, resolved.failures...)
 	if rr.reason == "" {
 		rr.reason = resolved.reason
