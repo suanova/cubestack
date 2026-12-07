@@ -575,14 +575,17 @@ func vmStoredRunning(vm *unstructured.Unstructured) bool {
 }
 
 // vmStoredDataDiskSignature reads the signature the last render recorded on the
-// VirtualMachine. The annotation is the record; a VM that predates it is read
-// back from its template, which does not carry a mount path.
-func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
+// VirtualMachine, and reports whether it carries the mount path. The annotation
+// is the record and holds every field; a VM that predates it is read back from
+// its template, which cannot carry a mount path, so the fallback leaves that
+// field empty and a comparison must leave it out of the spec side too
+// (::vmDataDiskSignatureMatches).
+func vmStoredDataDiskSignature(vm *unstructured.Unstructured) (string, bool) {
 	if vm == nil {
-		return ""
+		return "", false
 	}
 	if signature, ok := vm.GetAnnotations()[vmDataDiskSignatureAnnotation]; ok {
-		return signature
+		return signature, true
 	}
 	disks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
 	filesystems, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "filesystems")
@@ -634,8 +637,25 @@ func vmStoredDataDiskSignature(vm *unstructured.Unstructured) string {
 		if readOnly[name] {
 			marker = "ro"
 		}
-		parts = append(parts, strings.Join([]string{name, kind, claims[name], marker}, "|"))
+		parts = append(parts, strings.Join([]string{name, kind, claims[name], "", marker}, "|"))
 	}
 	slices.Sort(parts)
-	return strings.Join(parts, ",")
+	return strings.Join(parts, ","), false
+}
+
+// vmDataDiskSignatureMatches reports whether the spec's disks are the set the
+// recorded signature describes. A record rebuilt from a template has no mount
+// path, so the spec's is left out of that comparison: a field the record cannot
+// reproduce must not make an unchanged disk look edited. Every field the record
+// does carry is still compared, so a real change is still a change.
+func vmDataDiskSignatureMatches(stored string, mountPathRecorded bool, disks []vmDataDiskAttachment) bool {
+	if mountPathRecorded {
+		return stored == vmDataDiskSignature(disks)
+	}
+	known := make([]vmDataDiskAttachment, len(disks))
+	copy(known, disks)
+	for i := range known {
+		known[i].MountPath = ""
+	}
+	return stored == vmDataDiskSignature(known)
 }

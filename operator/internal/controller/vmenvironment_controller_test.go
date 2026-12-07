@@ -1354,7 +1354,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		desired := env.DeepCopy()
-		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil, r.Config.defaulted(), time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		Expect(desired.Status.Endpoints).To(BeEmpty(),
@@ -1362,6 +1362,74 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
 		Expect(accepted).NotTo(BeNil())
 		Expect(accepted.Reason).To(Equal("NameConflict"))
+	})
+
+	It("finishes the stop a refused disk change asks for", func() {
+		// The refusal stops the guest, and the gate returns before the lifecycle —
+		// including the force-stop deadline that bounds the graceful window. The
+		// clock here belongs to a stop already in flight, the stop half of a
+		// restart, that the guest ignored: the refusal is latched onto it, and the
+		// deadline must still be enforced although no lifecycle pass reaches it
+		// (::finishQuarantinedVMStop).
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-gate-refused-stop"
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		vm := newVirtualMachine(env, false, nil)
+		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
+		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
+		Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, vm)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vm), vm)).To(Succeed())
+
+		// The instance KubeVirt started for it, still up past the window.
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		vmi.SetLabels(vmLabels(env.Name))
+		ownVMI(vmi)
+		Expect(k8sClient.Create(ctx, vmi)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, vmi)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+
+		// The disk the user added while the guest ran.
+		size := resource.MustParse(vmTestDataDiskSize)
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+
+		recorder := events.NewFakeRecorder(4)
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme, Recorder: recorder}
+		desired := env.DeepCopy()
+		// The suite's short grace stands in for the production window, which is
+		// longer than a spec waits.
+		cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+		handled, err := r.vmSpecGate(ctx, env, desired, image, vm, nil, vmi, nil, disks, cfg, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeTrue(), "a refused spec stops the pass before the lifecycle")
+
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The guest ignored its graceful window, so the deadline was met here:
+		// the instance is gone.
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).
+			To(BeTrue(), "the force delete the gate would otherwise never reach was issued")
+		Expect(desired.Status.Stopping).To(BeTrue(),
+			"the delete is asynchronous, so the stop stays in flight until a pass reads the instance as gone")
+
+		stored := newVirtualMachineObject()
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue),
+			"the refusal is latched, and the stop is what enforces it")
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmStopRequestedAnnotation, requested.Format(time.RFC3339)),
+			"the clock belongs to the stop in flight and is not restarted")
 	})
 
 	It("refuses a deprecated image for a new environment but not for one that already cloned it", func() {
@@ -1483,6 +1551,39 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// An explicit stop remains the user's authorization to reshape disks.
 		env.Spec.Running = false
 		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, stoppingVM, changed, vmi)).To(BeEmpty())
+	})
+
+	It("does not read a lost VM record as an empty disk set", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse(vmTestDataDiskSize)
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		second := size.DeepCopy()
+		changed := append(append([]vmDataDiskAttachment(nil), disks...), vmDataDiskAttachment{
+			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second,
+		})
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		ownVMI(vmi)
+
+		// The record is gone while the instance it started survives. Nothing says
+		// what the guest runs, so a spec on its own cannot be a change: this pass's
+		// stop is what makes the lifecycle recreate the record the next pass reads.
+		// Refusing here would block that recovery, and a spec read as an empty set
+		// would refuse a disk set no guest ever had.
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, nil, changed, vmi)).To(BeEmpty())
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, nil, disks, vmi)).To(BeEmpty())
+
+		// The refusal is only about the missing record: with the record back, a
+		// change under a running guest is refused as before.
+		stored := newVirtualMachine(env, true, disks)
+		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stored, changed, vmi)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
 	})
 
 	It("keeps a latched disk removal refused if an external claim is missing", func() {

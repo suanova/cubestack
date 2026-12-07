@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -150,7 +151,9 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		// The stored signature is what a later pass compares the spec against;
 		// a field the renderer writes under the wrong name would surface here as
 		// a spurious StopRequiredForDiskChange.
-		Expect(vmStoredDataDiskSignature(vm)).To(Equal(vmDataDiskSignature(disks)))
+		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
+		Expect(stored).To(Equal(vmDataDiskSignature(disks)))
+		Expect(mountPathRecorded).To(BeTrue())
 	})
 
 	It("records the rendered disk signature on the VM", func() {
@@ -659,7 +662,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		r, c, _ := newLifecycleReconciler(vm)
 
-		Expect(r.quarantineVM(ctx, env, vm, true)).To(Succeed())
+		Expect(r.quarantineVM(ctx, env, vm, true, time.Now())).To(Succeed())
 
 		stored := newVirtualMachineObject()
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), stored)).To(Succeed())
@@ -681,7 +684,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		r, c, _ := newLifecycleReconciler(vm)
 		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 
-		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, nil, r.Config.defaulted(), time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeFalse())
 
@@ -712,7 +715,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(disks).To(HaveLen(1))
 		Expect(disks[0].Exists).To(BeFalse())
 
-		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, disks)
+		handled, err := r.vmSpecGate(ctx, env, env.DeepCopy(), image, vm, nil, nil, nil, disks, r.Config.defaulted(), time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 
@@ -732,7 +735,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		Expect(disks[0].Exists).To(BeTrue())
 
 		desired := env.DeepCopy()
-		handled, err = r.vmSpecGate(ctx, env, desired, image, vm, nil, nil, nil, disks)
+		handled, err = r.vmSpecGate(ctx, env, desired, image, vm, nil, nil, nil, disks, r.Config.defaulted(), time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
@@ -1037,7 +1040,37 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 			},
 		}
 		vm := newVirtualMachine(env, true, disks)
-		Expect(vmStoredDataDiskSignature(vm)).To(Equal(vmDataDiskSignature(disks)))
+		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
+		Expect(stored).To(Equal(vmDataDiskSignature(disks)))
+		Expect(mountPathRecorded).To(BeTrue())
+	})
+
+	It("rebuilds a record a VM predating the annotation never wrote", func() {
+		// The template carries every field but the mount path, so a record read
+		// back from it must be written in the same shape -- with that one field
+		// empty -- or the comparison against the spec would see a format
+		// difference as a disk edit (::vmDataDiskSignatureMatches).
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, MountPath: vmTestDataDiskPath, Owned: true,
+		}}
+		vm := newVirtualMachine(env, true, disks)
+		annotations := vm.GetAnnotations()
+		delete(annotations, vmDataDiskSignatureAnnotation)
+		vm.SetAnnotations(annotations)
+
+		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
+		Expect(mountPathRecorded).To(BeFalse())
+
+		templateOnly := disks[0]
+		templateOnly.MountPath = ""
+		Expect(stored).To(Equal(vmDataDiskSignature([]vmDataDiskAttachment{templateOnly})))
+
+		// An unchanged disk is not an edit, and one the template does record still is.
+		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, disks)).To(BeTrue())
+		edited := disks[0]
+		edited.PVCName = vmTestSharedClaim
+		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, []vmDataDiskAttachment{edited})).To(BeFalse())
 	})
 
 	It("changes when a disk is added", func() {
@@ -1053,7 +1086,9 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 	})
 
 	It("treats an environment without a rendered VM as empty", func() {
-		Expect(vmStoredDataDiskSignature(nil)).To(BeEmpty())
+		stored, mountPathRecorded := vmStoredDataDiskSignature(nil)
+		Expect(stored).To(BeEmpty())
+		Expect(mountPathRecorded).To(BeFalse())
 		Expect(vmDataDiskSignature(nil)).To(BeEmpty())
 	})
 })

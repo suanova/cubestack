@@ -274,7 +274,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
-	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, vmi, systemClaim, disks)
+	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, vmi, systemClaim, disks, cfg, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -413,9 +413,11 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 // says why the spec cannot be applied. A guest the controller had left running
 // is quarantined when the spec is refused or the environment is stopped: this
 // pass returns before the lifecycle, which is what would otherwise stop it.
+// The stop that quarantine performs is finished here too, because that same
+// return would otherwise leave it without its deadline.
 func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, vm, dv, vmi *unstructured.Unstructured, systemClaim *corev1.PersistentVolumeClaim,
-	disks []vmDataDiskAttachment,
+	disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, now time.Time,
 ) (bool, error) {
 	findings := vmSpecFindingsWithGuest(env, image, dv, systemClaim, vm, disks, vmi)
 	conflictErr := r.checkNameConflicts(ctx, env, dv)
@@ -461,7 +463,14 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	// reports it. A refused disk change is latched: the stop this does is what
 	// would otherwise erase the evidence that the guest ran the old disks.
 	if len(findings) > 0 || !env.Spec.Running {
-		if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange)); err != nil {
+		if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange), now); err != nil {
+			return false, err
+		}
+		// The quarantine asks the guest to stop, and this is the only pass that
+		// can: the return below skips the lifecycle, including the force-stop
+		// deadline. A guest that ignores the graceful window must still go down
+		// before the refused spec can be applied, so the stop is finished here.
+		if err := r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now); err != nil {
 			return false, err
 		}
 	}
@@ -1582,7 +1591,15 @@ func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured
 	if !env.Spec.Running {
 		return vmSpecFinding{}, false
 	}
-	storedSignature := vmStoredDataDiskSignature(vm)
+	if vm == nil {
+		// The record is gone while the instance it started survives, so nothing
+		// records what the guest runs. This pass's job is the stop the lifecycle
+		// recreates the record for (::vmRunningDecision), not a disk-change
+		// verdict: refusing here would block that recovery, and there is no latch
+		// to keep without a record either.
+		return vmSpecFinding{}, false
+	}
+	storedSignature, mountPathRecorded := vmStoredDataDiskSignature(vm)
 	knownDisks := make([]vmDataDiskAttachment, len(disks))
 	copy(knownDisks, disks)
 	for i := range knownDisks {
@@ -1594,7 +1611,7 @@ func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured
 			disk.VolumeMode = mode
 		}
 	}
-	if storedSignature != vmDataDiskSignature(knownDisks) {
+	if !vmDataDiskSignatureMatches(storedSignature, mountPathRecorded, knownDisks) {
 		return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
 			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
 	}
@@ -1638,7 +1655,8 @@ func vmRefusalLifted(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructure
 	if !env.Spec.Running {
 		return true
 	}
-	return missingExternalVMDataDisk(disks) == "" && vmStoredDataDiskSignature(vm) == vmDataDiskSignature(disks)
+	storedSignature, mountPathRecorded := vmStoredDataDiskSignature(vm)
+	return missingExternalVMDataDisk(disks) == "" && vmDataDiskSignatureMatches(storedSignature, mountPathRecorded, disks)
 }
 
 // vmReservedFieldFindings reports the spec fields a later story owns. They are
@@ -2382,7 +2400,7 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 // in the same write: the stop is what enforces the refusal, and the running
 // flag it clears is what told the next pass the guest had the old template.
 func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	vm *unstructured.Unstructured, refuseDiskChange bool,
+	vm *unstructured.Unstructured, refuseDiskChange bool, now time.Time,
 ) error {
 	if vm == nil {
 		return nil
@@ -2391,8 +2409,8 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 		return nil // the conflict path reports the foreign object; do not touch it
 	}
 	latch := refuseDiskChange && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] == ""
-	if !latch && !vmStoredRunning(vm) {
-		return nil
+	if !latch && !vmStoredRunning(vm) && vm.GetAnnotations()[vmStopRequestedAnnotation] != "" {
+		return nil // already on its way down, with the clock that bounds it
 	}
 	latest := newVirtualMachineObject()
 	err := r.Get(ctx, client.ObjectKeyFromObject(vm), latest)
@@ -2406,15 +2424,6 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 		return nil
 	}
 	changed := false
-	if latch && latest.GetAnnotations()[vmDiskChangeRefusedAnnotation] == "" {
-		annotations := latest.GetAnnotations()
-		if annotations == nil {
-			annotations = map[string]string{}
-		}
-		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
-		latest.SetAnnotations(annotations)
-		changed = true
-	}
 	if vmStoredRunning(latest) {
 		if err := unstructured.SetNestedField(latest.Object, false, specField, "running"); err != nil {
 			return err
@@ -2425,10 +2434,69 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 		unstructured.RemoveNestedField(latest.Object, metadataField, annotationsField, vmSpecHashAnnotation)
 		changed = true
 	}
+	annotations := latest.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	if latch && annotations[vmDiskChangeRefusedAnnotation] == "" {
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		changed = true
+	}
+	if !vmStoredRunning(latest) && annotations[vmStopRequestedAnnotation] == "" {
+		// The pass that would have started the stop clock is the pass this refusal
+		// stopped, so start it here. The stored flag cannot say whether an instance
+		// survived the record it belongs to, and a stop with no clock has no
+		// deadline: without one, a guest that ignores the graceful window would
+		// outlive the quarantine holding the refused change off
+		// (::finishQuarantinedVMStop).
+		annotations[vmStopRequestedAnnotation] = now.UTC().Format(time.RFC3339)
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
+	latest.SetAnnotations(annotations)
 	return r.Update(ctx, latest)
+}
+
+// finishQuarantinedVMStop carries out the stop the quarantine performs. A
+// refused pass returns before the lifecycle, so the force-stop deadline that
+// would have bounded the guest is enforced here instead: a guest that ignores
+// its graceful window must not outlive the quarantine simply because the pass
+// stopped where it did. Only this environment's own instance is touched, and
+// nothing the spec refused is rendered or cleared.
+func (r *VMEnvironmentReconciler) finishQuarantinedVMStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time,
+) error {
+	if !vmInstanceOwned(vmi) {
+		return nil
+	}
+	// Read through to the API server: the quarantine wrote the stop clock this
+	// read needs, and the cache can lag a write made in this pass.
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	vm := newVirtualMachineObject()
+	err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, vm)
+	if apierrors.IsNotFound(err) {
+		// The record is gone while the instance it started survives. The lifecycle
+		// recreates the stopped record and dates the deadline on the next pass,
+		// which the missing record no longer refuses (::vmDiskChangeFinding).
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !vmOwnedBy(vm, env) || vmStoredRunning(vm) {
+		return nil
+	}
+	stopRequested := vm.GetAnnotations()[vmStopRequestedAnnotation]
+	if stopRequested == "" {
+		return nil
+	}
+	_, _, err = r.reconcileStop(ctx, env, desired, vm, vmi, false, stopRequested, cfg, now)
+	return err
 }
 
 // forceStopVMI deletes the VMI without a grace period, reporting whether the
