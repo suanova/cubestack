@@ -245,6 +245,10 @@ type PodTemplate struct {
 	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 
+	// KubernetesAPI requests platform-managed RBAC for this role's Pods.
+	// +optional
+	KubernetesAPI *KubernetesAPIAccess `json:"kubernetesAPI,omitempty"`
+
 	// Command is the container command; supports {{ }} rendering.
 	// +optional
 	Command []string `json:"command,omitempty"`
@@ -328,6 +332,14 @@ type PodTemplate struct {
 	// Annotations are passed through to the Pods, e.g. Prometheus annotations.
 	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+// KubernetesAPIAccess requests platform-managed RBAC for a role's Pods.
+type KubernetesAPIAccess struct {
+	// ServiceDiscovery grants get/list/watch on endpointslices in the
+	// service namespace (worker discovery, e.g. sgl-router).
+	// +optional
+	ServiceDiscovery bool `json:"serviceDiscovery,omitempty"`
 }
 
 // EnvVar is an environment variable with either a static value or a fieldRef.

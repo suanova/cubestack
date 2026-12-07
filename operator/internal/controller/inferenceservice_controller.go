@@ -269,6 +269,21 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
+		// The RBAC a discovery router needs is part of provisioning: a Pod
+		// admitted before its account and Role exist would fail discovery until
+		// the next pass. A same-name foreign object is reported as a conflict
+		// instead of being overwritten.
+		if err := r.reconcileManagedRBAC(ctx, &isvc, resolved.profile); err != nil {
+			var conflict managedRBACConflictErr
+			if errors.As(err, &conflict) {
+				setProvisionedCondition(&desired.Status.Conditions, "ManagedRBACConflict", err)
+				statusErr := writeStatus()
+				if statusErr != nil {
+					return ctrl.Result{}, statusErr
+				}
+			}
+			return ctrl.Result{}, err
+		}
 		desired.Status.Assets = assetStatuses
 		// The credentials echo is only filled on a fully provisioned state; on
 		// any earlier path desired.Status.Model.Credentials stays nil.

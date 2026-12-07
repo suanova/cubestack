@@ -518,5 +518,33 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
+
+		It("rejects serviceAccountName combined with kubernetesAPI", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.ServiceAccountName = "router-sa"
+			irp.Spec.Roles[1].PodTemplate.KubernetesAPI = &KubernetesAPIAccess{ServiceDiscovery: true}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("mutually exclusive"))
+		})
+
+		It("accepts either serviceAccountName or kubernetesAPI alone", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.ServiceAccountName = "router-sa"
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+
+			irp = validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.KubernetesAPI = &KubernetesAPIAccess{ServiceDiscovery: true}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
 	})
 })

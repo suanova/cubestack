@@ -422,6 +422,16 @@ spec:
                             type: object
                             x-kubernetes-map-type: atomic
                           type: array
+                        kubernetesAPI:
+                          description: KubernetesAPI requests platform-managed RBAC
+                            for this role's Pods.
+                          properties:
+                            serviceDiscovery:
+                              description: |-
+                                ServiceDiscovery grants get/list/watch on endpointslices in the
+                                service namespace (worker discovery, e.g. sgl-router).
+                              type: boolean
+                          type: object
                         labels:
                           additionalProperties:
                             type: string

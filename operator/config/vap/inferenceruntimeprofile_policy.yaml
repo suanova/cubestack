@@ -83,6 +83,9 @@ spec:
   - expression: "object.spec.roles.all(r, !has(r.podTemplate.labels) || !r.podTemplate.labels.exists(k, k.startsWith('ai.cubestack.io/')))"
     message: "podTemplate.labels must not use the ai.cubestack.io/ prefix"
     reason: Invalid
+  - expression: "object.spec.roles.all(r, !(has(r.podTemplate.serviceAccountName) && has(r.podTemplate.kubernetesAPI)))"
+    message: "podTemplate.serviceAccountName and podTemplate.kubernetesAPI are mutually exclusive"
+    reason: Invalid
   - expression: "object.spec.roles.all(r, !has(r.podTemplate.volumes) || r.podTemplate.volumes.all(a, r.podTemplate.volumes.exists_one(b, b.at == a.at)))"
     message: "podTemplate.volumes must not declare duplicate at mount paths within a role"
     reason: Invalid

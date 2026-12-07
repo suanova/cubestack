@@ -374,7 +374,8 @@ var _ = Describe("GPU resolve", func() {
 		}, "2m", "250ms").Should(Succeed())
 	})
 
-	It("echoes status.runtime engine/build/image", func() {		profile := gpuCatalogProfile("gpu-resolve-runtime")
+	It("echoes status.runtime engine/build/image", func() {
+		profile := gpuCatalogProfile("gpu-resolve-runtime")
 		mv := validModelVersion("gpu-resolve-runtime-mv")
 		isvc := gpuCatalogService("gpu-resolve-runtime", profile.Name, mv.Name)
 		createGPUCatalog()

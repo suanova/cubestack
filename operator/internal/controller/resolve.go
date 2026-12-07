@@ -163,7 +163,7 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		// controller creates that account itself.
 		for _, role := range rr.profile.Spec.Roles {
 			sa := role.PodTemplate.ServiceAccountName
-			if sa == "" {
+			if sa == "" || serviceDiscoveryEnabled(&role) {
 				continue
 			}
 			account := &corev1.ServiceAccount{}
