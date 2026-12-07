@@ -305,7 +305,7 @@ gpuTypes:
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
 		Expect(build).To(BeNil())
-		Expect(msg).To(ContainSubstring(`declared as engine testLauncher version "0.5.12-h3-patch"`))
+		Expect(msg).To(ContainSubstring(`declared as engine "sglang" version "0.5.12-h3-patch"`))
 	})
 
 	It("classifies parse errors apart from transient read errors", func() {
