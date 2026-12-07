@@ -43,7 +43,8 @@ podAnnotations: {}
 
 podSecurityContext:
   # Reads files owned by 1000:1000 (containers) and 107:107 (virtiofs), so it
-  # runs as root. It is not privileged: see securityContext and the RBAC rules.
+  # runs as root. Root alone cannot read another owner's 0600 file — that needs
+  # DAC_OVERRIDE, added back in securityContext. Not privileged (see RBAC rules).
   runAsNonRoot: false
   runAsUser: 0
   runAsGroup: 0
@@ -56,6 +57,10 @@ securityContext:
   capabilities:
     drop:
       - "ALL"
+    # Root without DAC_OVERRIDE cannot read another owner's 0600 file: it gets
+    # EACCES. This is the one capability dropped-with-ALL that the service needs.
+    add:
+      - "DAC_OVERRIDE"
 
 namespace: cubestack-system
 

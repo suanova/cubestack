@@ -53,12 +53,22 @@ export KUBECONFIG=~/tmp/vms.config
 SVC=http://cubestack-file-service.cubestack-system.svc
 ```
 
-镜像要能被 kubelet 拉到。二选一，并先 `export` 三个变量成真实值：内置 registry 场景填集群
-registry 的地址、仓库名和 tag；Harbor 场景填 `harbor.isuanova.com`、仓库名和 7 位短 sha
-（形如 `sha-1a2b3c4`）。下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用：
+镜像要能被 kubelet 拉到。先 `export` 三个变量成真实值：内置 registry 场景填集群 registry 的
+地址、仓库名和 tag；Harbor 场景填 `harbor.isuanova.com`、仓库名和 7 位短 sha（形如
+`sha-1a2b3c4`）：
+
+```bash
+export IMAGE_REGISTRY=harbor.isuanova.com
+export IMAGE_REPOSITORY=suanova/cubestack-file-service
+export IMAGE_TAG=sha-1a2b3c4
+```
+
+下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用。它和安装一样必须传 `monitors`：静态卷
+缺了它，chart 的 `fail` 会中断渲染，命令什么都不打印。
 
 ```bash
 helm template cubestack-file-service helm/cubestack-file-service-chart \
+  --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG" \
@@ -124,7 +134,7 @@ spec:
     runAsUser: 0
   containers:
     - name: shell
-      # 需要 sh 加少量 coreutils（各步用到的：ls / touch / stat / ln / chown / dd / head / yes / printf）。
+      # 需要 sh 加少量 coreutils（各步用到的：ls / touch / rm / stat / ln / chown / chmod / dd / head / yes / printf）。
       # alpine 基础的 curlimages/curl 够用；若集群有内网镜像，换成同功能镜像并把版本固定到 tag 或 digest。
       image: curlimages/curl:8.11.1
       command: ["sh", "-c", "sleep 86400"]
@@ -160,19 +170,23 @@ kubectl -n cubestack-system exec $DBG -- sh -c 'touch /cephfs/.probe && ls -l /c
 ```bash
 NS=research-a; NAME=data-7c91f2
 UID=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.metadata.uid}')
-FILE=README.md            # 换成该空间里真实存在的文本文件（先看下面 files 的输出再改）
+P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
 ```
 
-**每次请求都必须带 `X-PVC-UID` header。** 四个端点都在 `$P` 这个前缀下：
+**每次请求都必须带 `X-PVC-UID` header。** 四个端点都在 `$P` 这个前缀下。先列一次目录看清空间
+里真实有哪些文件，再从输出里挑一个存在的文本文件设给 `$FILE`（`preview` / `download` 都要用）：
 
 ```bash
-P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
-
 # file-access：解析 + 打开空间根，返回 {"state":"Ready"}
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/file-access"; echo
 
 # files：列目录
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=50"; echo
+```
+
+```bash
+# 从上面 files 的输出里挑一个真实文本文件（例如某个 .txt / .json）设给 FILE
+FILE=<真实文件名>
 
 # preview：文本预览（Content-Type: text/plain; charset=utf-8）
 kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/preview?path=$FILE"; echo
@@ -291,9 +305,10 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 服务**以 root 运行**，因为空间里的文件可能属 `1000:1000`（容器身份）或 `107:107`（VM
 virtiofs 身份）。这是只有真集群才能证明的设计假设：两种属主各读一个文件都成功。
 
-文件建成 `600`（只有属主可读）是这一步的关键——非 root 读者必须被拒，两个 200 才真正证明
-服务进程是以 root 跑的。若用默认的 `644`，任何 uid 都能读，两个 200 换个身份也照样出现，
-等于什么都没证明。
+文件建成 `600`（只有属主可读）是这一步的关键。两个 200 真正区分的是"有效 uid + DAC 能力"这一
+组合：镜像把 `USER` 固定成 `0:0`，uid 已无变量，探针实际测出的是那份 `DAC_OVERRIDE` 还在不在
+——root 少了它，读别人的 `0600` 文件同样是 `EACCES`。若用默认的 `644`，任何 uid 都能读，
+换个身份两个 200 也照样出现，等于什么都没证明。
 
 ```bash
 # 在空间里造两个探针，chown 到两种属主，并 chmod 600 收紧到只属主可读
@@ -303,7 +318,7 @@ kubectl -n cubestack-system exec $DBG -- sh -c "
   ls -ln /cephfs$REL/own-1000.txt /cephfs$REL/own-107.txt
 "
 
-# 经服务（root 进程）读这两个文件
+# 经服务进程（root 身份 + DAC_OVERRIDE 能力）读这两个文件
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=own-1000.txt"
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=own-107.txt"
 ```
@@ -311,8 +326,8 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 期望：`ls -ln` 显示属主分别为 `1000:1000` 与 `107:107`、权限都是 `-rw-------`；两次 `preview`
 都返回 200 且 body 为 `hello-1000` / `hello-107`。读完删掉探针。
 
-（读的是**服务进程**的身份，所以走 API 而不是在辅助 Pod 里 `cat`——后者只证明凭据，证明不了
-进程身份。）
+（读的是**服务进程**的身份与能力，所以走 API 而不是在辅助 Pod 里 `cat`——后者只证明凭据，
+证明不了进程的身份与所持有的 capability。）
 
 ## 8. 网络边界
 
