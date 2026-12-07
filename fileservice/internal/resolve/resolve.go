@@ -146,8 +146,10 @@ func (r *Resolver) fromPV(uid types.UID, namespace, name string, pv *corev1.Pers
 // serve, even when the PV is otherwise valid.
 func (r *Resolver) spaceRoot(subPath string) (string, error) {
 	clean := filepath.Clean(subPath)
-	prefix := r.cfg.RootPathPrefix
-	if clean != prefix && !strings.HasPrefix(clean, prefix+"/") {
+	// Clean the configured prefix here too: ConfigFrom skips the normalisation
+	// config.load performs, so the caller may pass a trailing slash.
+	prefix := filepath.Clean(r.cfg.RootPathPrefix)
+	if !strings.HasPrefix(clean, prefix+"/") {
 		return "", fmt.Errorf("%w: subvolume path %q is outside %q", ErrUnsupported, subPath, prefix)
 	}
 	rel := strings.TrimPrefix(clean, prefix)

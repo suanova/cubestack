@@ -185,6 +185,30 @@ func TestResolveRejections(t *testing.T) {
 			wantErr: ErrUnsupported,
 		},
 		{
+			name: "subvolume path equal to the approved prefix",
+			mutate: func(_ *corev1.PersistentVolumeClaim, v *corev1.PersistentVolume) {
+				v.Spec.CSI.VolumeAttributes["subvolumePath"] = "/volumes/csi"
+			},
+			reader:  &fakeReader{pvc: managedPVC(), pv: cephFSPV()},
+			wantErr: ErrUnsupported,
+		},
+		{
+			name: "subvolume path under a sibling of the approved prefix",
+			mutate: func(_ *corev1.PersistentVolumeClaim, v *corev1.PersistentVolume) {
+				v.Spec.CSI.VolumeAttributes["subvolumePath"] = "/volumes/csi-other/csi-vol-abc/def"
+			},
+			reader:  &fakeReader{pvc: managedPVC(), pv: cephFSPV()},
+			wantErr: ErrUnsupported,
+		},
+		{
+			name: "pvc without a bound volume name",
+			mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
+				p.Spec.VolumeName = ""
+			},
+			reader:  &fakeReader{pvc: managedPVC(), pv: cephFSPV()},
+			wantErr: ErrConfig,
+		},
+		{
 			name: "claimRef points elsewhere",
 			mutate: func(_ *corev1.PersistentVolumeClaim, v *corev1.PersistentVolume) {
 				v.Spec.ClaimRef.UID = types.UID("someone-else")
