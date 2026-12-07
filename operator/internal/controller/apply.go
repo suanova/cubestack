@@ -738,17 +738,29 @@ func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc
 		// dependant never rolls out against a dependency that is mid-rollout.
 		// The gate is re-evaluated on the next reconcile — the dependency's
 		// readiness events drive it — so no progress state needs to persist.
-		converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, model, runtimes)
-		if err != nil {
-			return nil, false, false, false, "", err
-		}
-		if !converged {
-			return existing, false, true, false, "", nil
+		// Scaling to zero is the exception: nothing will run, and a drain must
+		// not wait for backends it is about to replace.
+		if desiredReplicas(desired) != 0 {
+			converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, model, runtimes)
+			if err != nil {
+				return nil, false, false, false, "", err
+			}
+			if !converged {
+				return existing, false, true, false, "", nil
+			}
 		}
 		if err := r.updateWorkload(ctx, existing, desired); err != nil {
 			return nil, false, false, false, "", err
 		}
 		return existing, true, false, false, ProgressingRollout, nil
+	case rolloutChanged(existing, desired):
+		// Only the update strategy changed: the workload object is updated in
+		// place and no Pod restarts, so neither the dependency gate nor a
+		// rollout applies.
+		if err := r.updateWorkload(ctx, existing, desired); err != nil {
+			return nil, false, false, false, "", err
+		}
+		return existing, true, false, false, ProgressingScaling, nil
 	case existingReplicas(existing) != desiredReplicas(desired) || existingGroupSize(existing) != desiredGroupSize(desired):
 		// Only the workload structure changed — replicas and/or the LWS group
 		// size (design §3.2: size may be an override template). The template is
@@ -769,4 +781,19 @@ func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc
 		return existing, true, false, false, ProgressingScaling, nil
 	}
 	return existing, false, false, false, "", nil
+}
+
+// rolloutChanged reports whether the role workload's update strategy differs
+// from the desired one; the strategy lives outside the pod template hash, so it
+// needs its own comparison for a rollout-block-only change to reach the object.
+func rolloutChanged(existing, desired client.Object) bool {
+	switch e := existing.(type) {
+	case *appsv1.Deployment:
+		d, ok := desired.(*appsv1.Deployment)
+		return ok && !apiequality.Semantic.DeepEqual(e.Spec.Strategy, d.Spec.Strategy)
+	case *leaderworkersetv1.LeaderWorkerSet:
+		d, ok := desired.(*leaderworkersetv1.LeaderWorkerSet)
+		return ok && !apiequality.Semantic.DeepEqual(e.Spec.RolloutStrategy, d.Spec.RolloutStrategy)
+	}
+	return false
 }

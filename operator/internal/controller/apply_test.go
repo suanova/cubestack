@@ -544,6 +544,56 @@ var _ = Describe("applyWorkloads gate", func() {
 		Expect(backend.Spec.Template.Spec.Containers[0].Image).NotTo(Equal(testEngineImageV2))
 	})
 
+	It("scales the gated endpoint to zero without waiting for dependencies", func() {
+		name := "apply-drain-deps"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles[0].DependsOn = []string{testApplyPrefillRole}
+		r := applyReconciler()
+
+		// The router is created only after its dependency is ready.
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, model(), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		setDeploymentStatus(name+"-"+testApplyPrefillRole, 1, 1, 1)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, model(), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		// A line change changes both templates; the drain must scale the router
+		// down instead of waiting for its backends to converge.
+		rr[0].PodTemplate.Image = testEngineImageV2
+		rr[1].PodTemplate.Image = testEngineImageV2
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, model(), nil,
+			&applyGate{onlyRole: testApplyRouterRole, replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(*router.Spec.Replicas).To(BeZero())
+	})
+
+	It("applies a rollout-strategy-only change", func() {
+		name := "apply-rollout-only"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		r := applyReconciler()
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, model(), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		rr[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, model(), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Updated).To(HaveKeyWithValue(testApplyRouterRole, true))
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(router.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt(1))))
+		Expect(router.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(0))))
+	})
+
 	It("applies the backends while holding the endpoint at zero", func() {
 		name := "apply-upgrade-gate"
 		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())

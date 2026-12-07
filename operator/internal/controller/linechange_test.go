@@ -20,6 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -70,6 +71,26 @@ var _ = Describe("PD line-change helpers", func() {
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 			Expect(got.TargetLine).To(Equal(testLineTo))
 			Expect(got.StartedAt.IsZero()).To(BeFalse())
+		})
+
+		It("restarts at Draining when the line changes again during Restoring", func() {
+			current := &aiv1alpha1.RolloutStatus{
+				Phase: aiv1alpha1.RolloutPhaseRestoring, TargetLine: testLineTo,
+				StartedAt: metav1.Now(),
+			}
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineThird)
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
+			Expect(got.TargetLine).To(Equal(testLineThird))
+		})
+
+		It("keeps Restoring when the line is unchanged", func() {
+			current := &aiv1alpha1.RolloutStatus{
+				Phase: aiv1alpha1.RolloutPhaseRestoring, TargetLine: testLineTo,
+				StartedAt: metav1.Now(),
+			}
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineTo)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})
 
 		It("follows the current resolution while a sequence is active", func() {
@@ -174,5 +195,32 @@ var _ = Describe("PD line-change helpers", func() {
 		It("returns no gate while Restoring", func() {
 			Expect(lineChangeGate(&aiv1alpha1.RolloutStatus{Phase: aiv1alpha1.RolloutPhaseRestoring}, testEndpointRole)).To(BeNil())
 		})
+	})
+})
+
+var _ = Describe("workload adoption", func() {
+	deployment := func(observed, generation int64, replicas, updated, ready int32) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Generation: generation},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: observed,
+				Replicas:           replicas,
+				UpdatedReplicas:    updated,
+				ReadyReplicas:      ready,
+			},
+		}
+	}
+
+	It("is not adopted while surge replicas keep the total above the desired count", func() {
+		// maxSurge=1: the new pod is ready while the old one still runs.
+		Expect(workloadAdopted(deployment(2, 2, 2, 1, 2), 1)).To(BeFalse())
+	})
+
+	It("is adopted only when the old generation has exited", func() {
+		Expect(workloadAdopted(deployment(2, 2, 1, 1, 1), 1)).To(BeTrue())
+	})
+
+	It("is not adopted before the new generation is observed", func() {
+		Expect(workloadAdopted(deployment(1, 2, 1, 1, 1), 1)).To(BeFalse())
 	})
 })
