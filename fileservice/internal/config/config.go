@@ -1,0 +1,157 @@
+// Package config loads the file service's runtime configuration from the
+// environment. Defaults match the chart, so a bare binary run works against a
+// local mount.
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DataSpaceLabel marks a PVC as a managed data space. The Portal writes it at
+// creation and the IAM reconciler trusts it; the file service only reads it.
+const DataSpaceLabel = "ai.cubestack.io/data-space"
+
+type Config struct {
+	ListenAddr      string
+	MountRoot       string
+	RootPathPrefix  string
+	FSName          string
+	CSIDriver       string
+	CacheTTL        time.Duration
+	CacheSize       int
+	PreviewMaxBytes int64
+	MaxDirEntries   int
+	MaxDirDepth     int
+	OpTimeout       time.Duration
+	LogLevel        string
+}
+
+// lookup reports a variable's value and whether it is set at all. Presence is
+// needed because "unset" must default while "set to empty" must fail validation.
+type lookup func(string) (string, bool)
+
+func Load() (Config, error) { return load(os.LookupEnv) }
+
+func load(getenv lookup) (Config, error) {
+	cfg := Config{
+		ListenAddr:     str(getenv, "FILE_SERVICE_LISTEN_ADDR", ":8080"),
+		MountRoot:      str(getenv, "FILE_SERVICE_MOUNT_ROOT", "/cephfs"),
+		RootPathPrefix: str(getenv, "FILE_SERVICE_ROOT_PATH_PREFIX", "/volumes/csi"),
+		FSName:         strSet(getenv, "FILE_SERVICE_FS_NAME", "cephfs"),
+		CSIDriver:      strSet(getenv, "FILE_SERVICE_CSI_DRIVER", "rook-ceph.cephfs.csi.ceph.com"),
+		LogLevel:       str(getenv, "FILE_SERVICE_LOG_LEVEL", "info"),
+	}
+
+	var err error
+	if cfg.CacheTTL, err = dur(getenv, "FILE_SERVICE_CACHE_TTL", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.OpTimeout, err = dur(getenv, "FILE_SERVICE_OP_TIMEOUT", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.CacheSize, err = intVal(getenv, "FILE_SERVICE_CACHE_SIZE", 1024); err != nil {
+		return Config{}, err
+	}
+	if cfg.PreviewMaxBytes, err = int64Val(getenv, "FILE_SERVICE_PREVIEW_MAX_BYTES", 1<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxDirEntries, err = intVal(getenv, "FILE_SERVICE_MAX_DIR_ENTRIES", 5000); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxDirDepth, err = intVal(getenv, "FILE_SERVICE_MAX_DIR_DEPTH", 8); err != nil {
+		return Config{}, err
+	}
+
+	if !filepath.IsAbs(cfg.MountRoot) {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MOUNT_ROOT must be absolute, got %q", cfg.MountRoot)
+	}
+	if !strings.HasPrefix(cfg.RootPathPrefix, "/") {
+		return Config{}, fmt.Errorf("FILE_SERVICE_ROOT_PATH_PREFIX must start with /, got %q", cfg.RootPathPrefix)
+	}
+	cfg.RootPathPrefix = strings.TrimSuffix(filepath.Clean(cfg.RootPathPrefix), "/")
+	if cfg.RootPathPrefix == "" {
+		return Config{}, fmt.Errorf("FILE_SERVICE_ROOT_PATH_PREFIX must not be /")
+	}
+	if cfg.CSIDriver == "" {
+		return Config{}, fmt.Errorf("FILE_SERVICE_CSI_DRIVER must not be empty")
+	}
+	if cfg.FSName == "" {
+		return Config{}, fmt.Errorf("FILE_SERVICE_FS_NAME must not be empty")
+	}
+	if cfg.CacheTTL <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_CACHE_TTL must be positive, got %s", cfg.CacheTTL)
+	}
+	if cfg.OpTimeout <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_OP_TIMEOUT must be positive, got %s", cfg.OpTimeout)
+	}
+	if cfg.CacheSize <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_CACHE_SIZE must be positive, got %d", cfg.CacheSize)
+	}
+	if cfg.PreviewMaxBytes <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_PREVIEW_MAX_BYTES must be positive, got %d", cfg.PreviewMaxBytes)
+	}
+	if cfg.MaxDirEntries <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_DIR_ENTRIES must be positive, got %d", cfg.MaxDirEntries)
+	}
+	if cfg.MaxDirDepth <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_DIR_DEPTH must be positive, got %d", cfg.MaxDirDepth)
+	}
+	return cfg, nil
+}
+
+func str(getenv lookup, key, def string) string {
+	if v, _ := getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// strSet defaults only when the variable is unset, so an explicitly empty value
+// reaches the validation below instead of silently taking the default.
+func strSet(getenv lookup, key, def string) string {
+	if v, ok := getenv(key); ok {
+		return v
+	}
+	return def
+}
+
+func dur(getenv lookup, key string, def time.Duration) (time.Duration, error) {
+	raw, _ := getenv(key)
+	if raw == "" {
+		return def, nil
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return v, nil
+}
+
+func intVal(getenv lookup, key string, def int) (int, error) {
+	raw, _ := getenv(key)
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return v, nil
+}
+
+func int64Val(getenv lookup, key string, def int64) (int64, error) {
+	raw, _ := getenv(key)
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return v, nil
+}
