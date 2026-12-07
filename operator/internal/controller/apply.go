@@ -823,12 +823,16 @@ func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc
 		// dependant never rolls out against a dependency that is mid-rollout.
 		// The gate is re-evaluated on the next reconcile — the dependency's
 		// readiness events drive it — so no progress state needs to persist.
-		converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
-		if err != nil {
-			return nil, false, false, false, "", err
-		}
-		if !converged {
-			return existing, false, true, false, "", nil
+		// Scaling to zero is the exception: nothing will run, and a drain must
+		// not wait for backends it is about to replace.
+		if desiredReplicas(desired) != 0 {
+			converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
+			if err != nil {
+				return nil, false, false, false, "", err
+			}
+			if !converged {
+				return existing, false, true, false, "", nil
+			}
 		}
 		if err := r.updateWorkload(ctx, existing, desired); err != nil {
 			return nil, false, false, false, "", err

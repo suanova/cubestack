@@ -54,6 +54,7 @@ func lineChangeProfile(name, line string) *aiv1alpha1.InferenceRuntimeProfile {
 		return r
 	}
 	router := role(runtimeRouterRole, false)
+	router.DependsOn = []string{runtimePrefillRole, runtimeDecodeRole}
 	router.Service = &aiv1alpha1.RoleService{
 		Ports: []aiv1alpha1.ServicePort{{Name: "http", Port: 8001}},
 	}
@@ -124,17 +125,17 @@ var _ = Describe("PD line-change orchestration", func() {
 		}
 		createGPUResolveFixture(mv, profileA, isvc)
 
-		// First apply seeds the baseline.
+		// The router is created only after its backends are ready; then the
+		// first fully applied pass seeds the baseline.
+		setDeploymentStatus(name+"-"+runtimePrefillRole, 1, 1, 1)
+		setDeploymentStatus(name+"-"+runtimeDecodeRole, 1, 1, 1)
+		setDeploymentStatus(name+"-"+runtimeRouterRole, 1, 1, 1)
 		Eventually(func(g Gomega) {
 			got := &aiv1alpha1.InferenceService{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, got)).To(Succeed())
 			g.Expect(got.Status.AppliedEngineVersion).To(Equal(testLineChangeOldLine))
 			g.Expect(got.Status.Rollout).To(BeNil())
 		}, "15s", "200ms").Should(Succeed())
-
-		setDeploymentStatus(name+"-"+runtimeRouterRole, 1, 1, 1)
-		setDeploymentStatus(name+"-"+runtimePrefillRole, 1, 1, 1)
-		setDeploymentStatus(name+"-"+runtimeDecodeRole, 1, 1, 1)
 		Eventually(func(g Gomega) {
 			got := &aiv1alpha1.InferenceService{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, got)).To(Succeed())

@@ -52,6 +52,14 @@ func nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string) *ai
 	}
 	if current := isvc.Status.Rollout; current != nil {
 		next := *current
+		// A line change arriving while the router is being restored must drain
+		// again: applying the new backends with the router up would serve both
+		// lines. Draining/Upgrading already hold the router at zero, so there a
+		// retarget simply updates the target.
+		if current.Phase == aiv1alpha1.RolloutPhaseRestoring && line != current.TargetLine {
+			next.Phase = aiv1alpha1.RolloutPhaseDraining
+			next.StartedAt = metav1.Now()
+		}
 		next.TargetLine = line
 		return &next
 	}
@@ -147,12 +155,18 @@ func prepareLineChange(isvc, desired *aiv1alpha1.InferenceService, profile *aiv1
 // fully applied outside a sequence. It returns a transient read error.
 func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, roles []aiv1alpha1.RoleStatus, updated map[string]bool, applied bool, line string) error {
 	endpointRole := profile.Spec.Endpoint.Role
-	if desired.Status.Rollout != nil && desired.Status.Rollout.Phase == aiv1alpha1.RolloutPhaseUpgrading {
-		marked, err := r.markUnconvergedBackends(ctx, isvc, profile, roles, endpointRole)
-		if err != nil {
-			return err
+	if desired.Status.Rollout != nil {
+		// Both phases must see backends that actually adopted the current
+		// generation: Upgrading before the router may be restored, and
+		// Restoring so a stale ready count cannot complete the sequence.
+		switch desired.Status.Rollout.Phase {
+		case aiv1alpha1.RolloutPhaseUpgrading, aiv1alpha1.RolloutPhaseRestoring:
+			marked, err := r.markUnconvergedBackends(ctx, isvc, profile, roles, endpointRole)
+			if err != nil {
+				return err
+			}
+			roles = marked
 		}
-		roles = marked
 	}
 	if desired.Status.Rollout != nil {
 		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, endpointRole)
@@ -196,15 +210,20 @@ func (r *InferenceServiceReconciler) markUnconvergedBackends(ctx context.Context
 }
 
 // workloadAdopted reports whether the workload has fully rolled to its current
-// generation: the status observed it and every desired replica is updated and
-// ready, so no old-generation pod remains.
+// generation: the status observed it, every desired replica is updated and
+// ready, and no surplus pod remains. The surplus check is what proves the old
+// generation exited: with maxSurge > 0 the new pod is counted as updated and
+// ready while the old one is still running, so UpdatedReplicas/ReadyReplicas
+// alone can be satisfied by a mixed set.
 func workloadAdopted(obj client.Object, replicas int64) bool {
 	switch w := obj.(type) {
 	case *appsv1.Deployment:
 		return w.Status.ObservedGeneration >= w.Generation &&
+			int64(w.Status.Replicas) <= replicas &&
 			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
 	case *leaderworkersetv1.LeaderWorkerSet:
 		return w.Status.ObservedGeneration >= w.Generation &&
+			int64(w.Status.Replicas) <= replicas &&
 			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
 	}
 	return false
