@@ -18,8 +18,11 @@
 | `FILE_SERVICE_CACHE_TTL` | `30s` | 目录缓存有效期 |
 | `FILE_SERVICE_CACHE_SIZE` | `1024` | 缓存条目上限（LRU） |
 | `FILE_SERVICE_PREVIEW_MAX_BYTES` | `1048576` | 文本预览上限 |
-| `FILE_SERVICE_MAX_DIR_ENTRIES` | `5000` | 单目录条目上限 |
+| `FILE_SERVICE_MAX_DIR_ENTRIES` | `5000` | 单目录一页返回的条目上限 |
+| `FILE_SERVICE_MAX_DIR_SCAN` | `50000` | 单次列表（含目录打包）最多扫描的目录条目数（内存与工作的界） |
 | `FILE_SERVICE_MAX_DIR_DEPTH` | `8` | 目录打包深度上限 |
+| `FILE_SERVICE_MAX_ZIP_ENTRIES` | `50000` | 单次目录 ZIP 打包的条目上限，超限即中断 |
+| `FILE_SERVICE_MAX_CONCURRENT` | `8` | 每副本同时处理的请求数上限 |
 | `FILE_SERVICE_OP_TIMEOUT` | `30s` | 单请求处理上限 |
 | `FILE_SERVICE_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 

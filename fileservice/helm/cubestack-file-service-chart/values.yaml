@@ -20,6 +20,11 @@ image:
 # state, and each replica keeps its own directory cache (design §4.2).
 replicaCount: 2
 
+# SIGTERM drain window: the binary waits up to 30s for in-flight transfers
+# (main.go) plus a 10s header timeout, while Kubernetes' 30s default would
+# SIGKILL mid-drain. Keep this above that 40s sum.
+terminationGracePeriodSeconds: 40
+
 # Extra environment variables for the container.
 env: {}
 

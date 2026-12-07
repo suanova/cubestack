@@ -28,6 +28,8 @@ spec:
     spec:
       serviceAccountName: {{ include "cubestack-file-service-chart.serviceAccountName" . }}
       automountServiceAccountToken: true
+      # Above the binary's 30s drain deadline, or SIGKILL races the drain (main.go).
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

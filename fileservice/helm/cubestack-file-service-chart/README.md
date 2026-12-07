@@ -24,6 +24,8 @@ mon 地址来自 `kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpat
 | 键 | 说明 | 默认 |
 |-|-|-|
 | `staticVolume.*` | 静态管理卷（PV+PVC）；`monitors` 必填 | 见 values.yaml |
+| `staticVolume.enabled` | `false` 时不渲染任何 PV/PVC，`staticVolume.name` 指向的 PVC 必须已在 `.Values.namespace` 中存在（Deployment 的 `claimName` 引用是无条件的） | `true` |
+| `terminationGracePeriodSeconds` | Pod 终止宽限期；须 ≥ 二进制的 shutdown deadline(30s) + ReadHeaderTimeout(10s) | `40` |
 | `storage.*` | 挂载路径与前缀、CephFS/CSI 名、缓存与各项上限 | 见 values.yaml |
 | `logLevel` | `error` \| `warn` \| `info` \| `debug` | `info` |
 | `port` | API 端口（containerPort / Service / 探针 / NetworkPolicy 同源） | `8080` |
