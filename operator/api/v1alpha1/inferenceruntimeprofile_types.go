@@ -192,6 +192,25 @@ type Workload struct {
 	// Group is the in-group topology, required when kind is LeaderWorkerSet.
 	// +optional
 	Group *WorkloadGroup `json:"group,omitempty"`
+
+	// Rollout configures the update strategy of this role's workload.
+	// Defaults keep today's maxSurge=0 / maxUnavailable=1 for both kinds.
+	// +optional
+	Rollout *Rollout `json:"rollout,omitempty"`
+}
+
+// Rollout configures a role workload's rolling update.
+type Rollout struct {
+	// MaxSurge is the maximum number of extra Pods (Deployment) or instance
+	// groups (LeaderWorkerSet) scheduled above the desired count during an
+	// update. Defaults to 0. May reference overrides.
+	// +optional
+	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
+
+	// MaxUnavailable is the maximum number that can be unavailable during an
+	// update. Defaults to 1. May reference overrides.
+	// +optional
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
 // StartupPolicy is the in-group startup order.

@@ -69,6 +69,11 @@ type RenderedRole struct {
 	GroupSize   int64
 	PodTemplate aiv1alpha1.PodTemplate
 
+	// Rollout is the resolved rollout strategy of the role's workload; nil
+	// keeps the fixed maxSurge=0 / maxUnavailable=1 default. Values are
+	// resolved from overrides and validated at render time.
+	Rollout *aiv1alpha1.Rollout
+
 	// UsesCredentials is true when the role's pod template referenced
 	// {{ model.credentialsPath }}: the controller injects the S3 credentials
 	// volume only into these roles (design §4.5).
@@ -161,6 +166,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 			rr.PodTemplate.Image = rt.Image
 		}
 		rr.Replicas, res.Errors = resolveReplicas(ctx, role.Name, role.Workload.Replicas, res.Errors)
+		rr.Rollout, res.Errors = resolveRollout(ctx, role.Name, role.Workload.Rollout, res.Errors)
 
 		roleV := &roleVars{name: role.Name}
 		if role.Workload.Kind == aiv1alpha1.WorkloadKindLeaderWorkerSet && role.Workload.Group != nil {
@@ -657,6 +663,62 @@ func resolveReplicas(ctx *renderContext, roleName string, field *intstr.IntOrStr
 		return 0, append(errs, Error{Reason: ReasonInvalidOverride, Msg: fmt.Sprintf("replicas of role %q value %d exceeds the Kubernetes int32 range", roleName, n)})
 	}
 	return n, errs
+}
+
+// resolveRollout renders the role's rollout strategy and validates the
+// resolved values: non-negative integers or integer percentages, and not both
+// zero (Kubernetes rejects that combination). A nil rollout stays nil so the
+// controller writes its fixed default. Only overrides.* is allowed in the
+// templated form, like the other workload structure fields.
+func resolveRollout(ctx *renderContext, roleName string, in *aiv1alpha1.Rollout, errs []Error) (*aiv1alpha1.Rollout, []Error) {
+	if in == nil {
+		return nil, errs
+	}
+	out := &aiv1alpha1.Rollout{}
+	resolve := func(field *intstr.IntOrString, name string) (*intstr.IntOrString, bool, bool) {
+		if field == nil {
+			return nil, true, false
+		}
+		if field.Type == intstr.Int {
+			if field.IntValue() < 0 {
+				errs = append(errs, Error{Reason: ReasonInvalidRollout, Msg: fmt.Sprintf(
+					"rollout.%s of role %q is negative: %d", name, roleName, field.IntValue())})
+				return nil, false, false
+			}
+			v := intstr.FromInt32(int32(field.IntValue()))
+			return &v, true, field.IntValue() == 0
+		}
+		rendered, renderErrs := renderString(ctx, field.StrVal, workloadAllowed)
+		errs = append(errs, renderErrs...)
+		if len(renderErrs) > 0 {
+			return nil, false, false
+		}
+		token := strings.TrimSpace(rendered)
+		if pct, ok := strings.CutSuffix(token, "%"); ok {
+			if n, err := strconv.ParseInt(pct, 10, 32); err == nil && n >= 0 {
+				v := intstr.FromString(token)
+				return &v, true, n == 0
+			}
+		} else if n, err := strconv.ParseInt(token, 10, 32); err == nil && n >= 0 {
+			v := intstr.FromInt32(int32(n))
+			return &v, true, n == 0
+		}
+		errs = append(errs, Error{Reason: ReasonInvalidRollout, Msg: fmt.Sprintf(
+			"rollout.%s of role %q does not resolve to a non-negative integer or percentage: %q", name, roleName, rendered)})
+		return nil, false, false
+	}
+	var okSurge, okUnavailable, surgeZero, unavailableZero bool
+	out.MaxSurge, okSurge, surgeZero = resolve(in.MaxSurge, "maxSurge")
+	out.MaxUnavailable, okUnavailable, unavailableZero = resolve(in.MaxUnavailable, "maxUnavailable")
+	if !okSurge || !okUnavailable {
+		return nil, errs
+	}
+	if in.MaxSurge != nil && in.MaxUnavailable != nil && surgeZero && unavailableZero {
+		errs = append(errs, Error{Reason: ReasonInvalidRollout, Msg: fmt.Sprintf(
+			"rollout of role %q resolves maxSurge and maxUnavailable to zero; Kubernetes rejects that combination", roleName)})
+		return nil, errs
+	}
+	return out, errs
 }
 
 // resolvePodAntiAffinity renders the profile's podAntiAffinity.policy template

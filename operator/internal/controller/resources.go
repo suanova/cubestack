@@ -240,8 +240,18 @@ func desiredServiceMonitor(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 // desiredLWS builds the LeaderWorkerSet of a role (design §4.3 mapping table):
 // replicas → spec.replicas, group.size → leaderWorkerTemplate.size, the pod
 // template into leaderWorkerTemplate.workerTemplate (leaderTemplate left
-// empty — LWS inherits it), fixed restartPolicy/networkConfig/rolloutStrategy.
+// empty — LWS inherits it), fixed restartPolicy/networkConfig, and the
+// role's rollout strategy (defaults maxSurge=0 / maxUnavailable=1).
 func desiredLWS(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, rr *renderer.RenderedRole, podSpec corev1.PodSpec, podLabels, podAnnotations map[string]string, scheme *runtime.Scheme) *leaderworkersetv1.LeaderWorkerSet {
+	maxSurge, maxUnavailable := intstr.FromInt(0), intstr.FromInt(1)
+	if rr.Rollout != nil {
+		if rr.Rollout.MaxSurge != nil {
+			maxSurge = *rr.Rollout.MaxSurge
+		}
+		if rr.Rollout.MaxUnavailable != nil {
+			maxUnavailable = *rr.Rollout.MaxUnavailable
+		}
+	}
 	lws := &leaderworkersetv1.LeaderWorkerSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("%s-%s", isvc.Name, role.Name),
@@ -259,8 +269,8 @@ func desiredLWS(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, rr *re
 			RolloutStrategy: leaderworkersetv1.RolloutStrategy{
 				Type: leaderworkersetv1.RollingUpdateStrategyType,
 				RollingUpdateConfiguration: &leaderworkersetv1.RollingUpdateConfiguration{
-					MaxSurge:       intstr.FromInt(0),
-					MaxUnavailable: intstr.FromInt(1),
+					MaxSurge:       maxSurge,
+					MaxUnavailable: maxUnavailable,
 				},
 			},
 			NetworkConfig: &leaderworkersetv1.NetworkConfig{SubdomainPolicy: ptr(leaderworkersetv1.SubdomainUniquePerReplica)},
@@ -271,9 +281,18 @@ func desiredLWS(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, rr *re
 }
 
 // desiredDeployment builds the Deployment of a role (design §4.3 mapping
-// table): replicas → spec.replicas, pod template → spec.template, fixed
-// RollingUpdate{maxSurge: 0, maxUnavailable: 1}.
+// table): replicas → spec.replicas, pod template → spec.template, and the
+// role's rollout strategy (defaults maxSurge=0 / maxUnavailable=1).
 func desiredDeployment(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, rr *renderer.RenderedRole, podSpec corev1.PodSpec, podLabels, podAnnotations map[string]string, scheme *runtime.Scheme) *appsv1.Deployment {
+	maxSurge, maxUnavailable := ptr(intstr.FromInt(0)), ptr(intstr.FromInt(1))
+	if rr.Rollout != nil {
+		if rr.Rollout.MaxSurge != nil {
+			maxSurge = rr.Rollout.MaxSurge
+		}
+		if rr.Rollout.MaxUnavailable != nil {
+			maxUnavailable = rr.Rollout.MaxUnavailable
+		}
+	}
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("%s-%s", isvc.Name, role.Name),
@@ -286,8 +305,8 @@ func desiredDeployment(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role,
 			Strategy: appsv1.DeploymentStrategy{
 				Type: appsv1.RollingUpdateDeploymentStrategyType,
 				RollingUpdate: &appsv1.RollingUpdateDeployment{
-					MaxSurge:       ptr(intstr.FromInt(0)),
-					MaxUnavailable: ptr(intstr.FromInt(1)),
+					MaxSurge:       maxSurge,
+					MaxUnavailable: maxUnavailable,
 				},
 			},
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: podAnnotations}, Spec: podSpec},

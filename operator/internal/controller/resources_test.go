@@ -122,6 +122,28 @@ var _ = Describe("desired resources", func() {
 		Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(1))))
 	})
 
+	It("applies a configured rollout to the Deployment strategy", func() {
+		r := rr()
+		r.Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromString("25%")),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		d := desiredDeployment(isvc(), role(), r, corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, nil, testSchemeForResources())
+		Expect(d.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromString("25%"))))
+		Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(0))))
+	})
+
+	It("applies a configured rollout to the LeaderWorkerSet strategy", func() {
+		r := rr()
+		r.Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		lws := desiredLWS(isvc(), role(), r, corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, map[string]string{templateHashAnnotationKey: "h"}, testSchemeForResources())
+		Expect(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge).To(Equal(intstr.FromInt(1)))
+		Expect(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable).To(Equal(intstr.FromInt(0)))
+	})
+
 	It("merges pod labels with the controller selector labels (controller wins)", func() {
 		labels, _ := podObjectMeta(testIsvcName, testRolePrefill, aiv1alpha1.PodTemplate{
 			Labels: map[string]string{inferenceServiceLabelKey: "foreign", "app": "x"},

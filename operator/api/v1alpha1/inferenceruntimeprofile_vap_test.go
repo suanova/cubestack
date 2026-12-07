@@ -385,6 +385,36 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("workload.group"))
 		})
+
+		DescribeTable("rejects an invalid rollout value",
+			func(rollout *Rollout) {
+				setupIRPVAP()
+				defer cleanupIRPVAP()
+
+				irp := validIRPWithMatchingName()
+				irp.Spec.Roles[0].Workload.Rollout = rollout
+				err := k8sClient.Create(ctx, irp)
+				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("workload.rollout"))
+			},
+			Entry("a negative integer", &Rollout{MaxSurge: ptrTo(intstr.FromInt(-1))}),
+			Entry("a malformed string", &Rollout{MaxSurge: ptrTo(intstr.FromString("abc"))}),
+			Entry("both literal zeros", &Rollout{MaxSurge: ptrTo(intstr.FromInt(0)), MaxUnavailable: ptrTo(intstr.FromInt(0))}),
+		)
+
+		It("accepts a templated rollout and a percentage", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxSurge:       ptrTo(intstr.FromString("{{ overrides.rolloutSurge }}")),
+				MaxUnavailable: ptrTo(intstr.FromString("25%")),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
 	})
 
 	Context("volumes", func() {
