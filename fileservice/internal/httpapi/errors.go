@@ -19,6 +19,8 @@ const (
 	codeNotText     = "PREVIEW_UNSUPPORTED_TYPE"
 	codeTooLarge    = "FILE_TOO_LARGE"
 	codeArchive     = "ARCHIVE_TOO_LARGE"
+	codeBadCursor   = "INVALID_CURSOR"
+	codeBadLimit    = "INVALID_LIMIT"
 	codeInternal    = "INTERNAL_ERROR"
 )
 

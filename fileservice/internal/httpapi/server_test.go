@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -530,5 +532,330 @@ func TestAccessLogRecordsStatusAndPath(t *testing.T) {
 	}
 	if !strings.Contains(logged, base+"/preview") {
 		t.Errorf("access log does not record the path: %q", logged)
+	}
+}
+
+// listBody mirrors the /files response so tests can assert its shape; the cursor
+// is opaque and only round-tripped, never interpreted.
+type listBody struct {
+	Path       string      `json:"path"`
+	Entries    []listEntry `json:"entries"`
+	Status     string      `json:"status"`
+	NextCursor string      `json:"nextCursor"`
+}
+
+func decodeList(t *testing.T, rec *httptest.ResponseRecorder) listBody {
+	t.Helper()
+	var body listBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode list body %q: %v", rec.Body, err)
+	}
+	return body
+}
+
+func entryNames(entries []listEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	return names
+}
+
+// TestFilesListsEntriesInNameOrder: a directory that fits in one page comes back
+// name-ordered and complete, and a completed listing carries no next cursor.
+func TestFilesListsEntriesInNameOrder(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"dir/a.txt": []byte("A"), "b.txt": []byte("B")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body := decodeList(t, rec)
+	if body.Path != "." {
+		t.Errorf("path = %q, want .", body.Path)
+	}
+	if got, want := entryNames(body.Entries), []string{"b.txt", "dir"}; !slices.Equal(got, want) {
+		t.Errorf("entries = %v, want name order %v", got, want)
+	}
+	if body.Status != "complete" {
+		t.Errorf("status = %q, want complete", body.Status)
+	}
+	if body.NextCursor != "" {
+		t.Errorf("nextCursor = %q, want none on a completed listing", body.NextCursor)
+	}
+}
+
+// TestFilesPagesThroughEveryEntryOnce follows the cursor from page to page and
+// requires the union to be the whole directory, with no name seen twice.
+func TestFilesPagesThroughEveryEntryOnce(t *testing.T) {
+	root := newSpace(t, map[string][]byte{
+		"a": []byte("a"), "b": []byte("b"), "c": []byte("c"), "d": []byte("d"), "e": []byte("e"),
+	})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	after := ""
+	seen := map[string]bool{}
+	var union, statuses []string
+	for {
+		target := base + "/files?path=.&limit=2"
+		if after != "" {
+			target += "&after=" + after
+		}
+		rec := do(t, srv, http.MethodGet, target, "uid-1")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d: status = %d, body = %s", len(statuses)+1, rec.Code, rec.Body)
+		}
+		body := decodeList(t, rec)
+		statuses = append(statuses, body.Status)
+		for _, e := range body.Entries {
+			if seen[e.Name] {
+				t.Errorf("entry %q returned twice", e.Name)
+			}
+			seen[e.Name] = true
+			union = append(union, e.Name)
+		}
+		if body.NextCursor == "" {
+			break
+		}
+		after = body.NextCursor
+		if len(statuses) > 10 {
+			t.Fatal("paging did not terminate")
+		}
+	}
+	if want := []string{"more", "more", "complete"}; !slices.Equal(statuses, want) {
+		t.Errorf("statuses = %v, want %v", statuses, want)
+	}
+	slices.Sort(union)
+	if want := []string{"a", "b", "c", "d", "e"}; !slices.Equal(union, want) {
+		t.Errorf("union = %v, want %v", union, want)
+	}
+}
+
+// TestFilesClampsLimitToMaxDirEntries: a limit above the configured cap is
+// clamped, and the clamped page still offers the rest of the directory.
+func TestFilesClampsLimitToMaxDirEntries(t *testing.T) {
+	root := newSpace(t, map[string][]byte{
+		"a": []byte("a"), "b": []byte("b"), "c": []byte("c"), "d": []byte("d"), "e": []byte("e"),
+	})
+	srv := New(&stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, Config{
+		MountRoot:       root,
+		PreviewMaxBytes: 1024,
+		MaxDirEntries:   3,
+		MaxDirDepth:     4,
+		MaxZipEntries:   100,
+		MaxDirScan:      100,
+		MaxConcurrent:   2,
+		OpTimeout:       5 * time.Second,
+	}, discardLogger())
+
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.&limit=50", "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body := decodeList(t, rec)
+	if len(body.Entries) != 3 {
+		t.Errorf("entries = %v, want the clamped page of 3", entryNames(body.Entries))
+	}
+	if body.Status != "more" || body.NextCursor == "" {
+		t.Errorf("status = %q, cursor = %q; a clamped page over a larger dir must offer more", body.Status, body.NextCursor)
+	}
+}
+
+func TestFilesRejectsBadLimit(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"a": []byte("a")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	for _, limit := range []string{"0", "-3", "abc", "1.5"} {
+		rec := do(t, srv, http.MethodGet, base+"/files?path=.&limit="+limit, "uid-1")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("limit=%s: status = %d, want 400", limit, rec.Code)
+		}
+		if code := decodeError(t, rec).Code; code != codeBadLimit {
+			t.Errorf("limit=%s: code = %q, want %q", limit, code, codeBadLimit)
+		}
+	}
+}
+
+func TestFilesRejectsBadCursor(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"a": []byte("a")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	// "YS50eHQ=" is valid base64url but padded; the cursor is emitted unpadded
+	// and only that form is accepted. "a" is not a decodable length.
+	for _, after := range []string{"!!!", "a", "YS50eHQ="} {
+		rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+after, "uid-1")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("after=%s: status = %d, want 400", after, rec.Code)
+		}
+		if code := decodeError(t, rec).Code; code != codeBadCursor {
+			t.Errorf("after=%s: code = %q, want %q", after, code, codeBadCursor)
+		}
+	}
+}
+
+// TestFilesCursorPastMissingNameStillLists: a name cursor is a position, not a
+// lookup; a name that has since vanished starts the page at the next one.
+func TestFilesCursorPastMissingNameStillLists(t *testing.T) {
+	root := newSpace(t, map[string][]byte{
+		"a": []byte("a"), "b": []byte("b"), "d": []byte("d"), "e": []byte("e"), // "c" is absent
+	})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	cursor := base64.RawURLEncoding.EncodeToString([]byte("c"))
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+cursor, "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body := decodeList(t, rec)
+	if got, want := entryNames(body.Entries), []string{"d", "e"}; !slices.Equal(got, want) {
+		t.Errorf("entries = %v, want %v", got, want)
+	}
+	if body.Status != "complete" {
+		t.Errorf("status = %q, want complete", body.Status)
+	}
+}
+
+// TestFilesWindowLimitedPagingReachesTerminal drives the clipped-window path: a
+// scan budget smaller than the directory makes the first page window-limited and
+// paging ends on an empty window-exhausted page that carries no cursor.
+func TestFilesWindowLimitedPagingReachesTerminal(t *testing.T) {
+	root := newSpace(t, map[string][]byte{
+		"a": []byte("a"), "b": []byte("b"), "c": []byte("c"), "d": []byte("d"),
+		"e": []byte("e"), "f": []byte("f"), "g": []byte("g"), "h": []byte("h"),
+	})
+	srv := New(&stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, Config{
+		MountRoot:       root,
+		PreviewMaxBytes: 1024,
+		MaxDirEntries:   2,
+		MaxDirDepth:     4,
+		MaxZipEntries:   100,
+		MaxDirScan:      3,
+		MaxConcurrent:   2,
+		OpTimeout:       5 * time.Second,
+	}, discardLogger())
+
+	after := ""
+	pages := 0
+	var last listBody
+	for {
+		target := base + "/files?path=."
+		if after != "" {
+			target += "&after=" + after
+		}
+		rec := do(t, srv, http.MethodGet, target, "uid-1")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d: status = %d, body = %s", pages+1, rec.Code, rec.Body)
+		}
+		body := decodeList(t, rec)
+		if pages == 0 {
+			if body.Status != "moreWindowLimited" {
+				t.Fatalf("first status = %q, want moreWindowLimited", body.Status)
+			}
+			if body.NextCursor == "" {
+				t.Fatal("a window-limited page with entries must carry a cursor")
+			}
+			if len(body.Entries) != 2 {
+				t.Fatalf("first page = %v, want a full page of 2", entryNames(body.Entries))
+			}
+		}
+		last = body
+		pages++
+		if body.NextCursor == "" {
+			break
+		}
+		after = body.NextCursor
+		if pages > 20 {
+			t.Fatal("paging did not terminate")
+		}
+	}
+	if last.Status != "windowExhausted" || len(last.Entries) != 0 || last.NextCursor != "" {
+		t.Errorf("terminal page = %v, status %q, cursor %q; want empty + windowExhausted + no cursor",
+			entryNames(last.Entries), last.Status, last.NextCursor)
+	}
+}
+
+// TestFilesEntryMetadata: directories report size 0 and every modTime is RFC3339
+// in UTC.
+func TestFilesEntryMetadata(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "data.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	want := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(root, "data.txt"), want, want); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	body := decodeList(t, do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1"))
+	byName := map[string]listEntry{}
+	for _, e := range body.Entries {
+		byName[e.Name] = e
+	}
+	file, ok := byName["data.txt"]
+	if !ok {
+		t.Fatalf("data.txt missing from %v", entryNames(body.Entries))
+	}
+	if file.IsDir || file.Size != 5 {
+		t.Errorf("data.txt = %+v, want a 5-byte file", file)
+	}
+	sub, ok := byName["sub"]
+	if !ok {
+		t.Fatalf("sub missing from %v", entryNames(body.Entries))
+	}
+	if !sub.IsDir || sub.Size != 0 {
+		t.Errorf("sub = %+v, want a directory of size 0", sub)
+	}
+	for _, e := range body.Entries {
+		if !strings.HasSuffix(e.ModTime, "Z") {
+			t.Errorf("%s modTime = %q, want RFC3339 UTC (…Z)", e.Name, e.ModTime)
+		}
+		parsed, err := time.Parse(time.RFC3339, e.ModTime)
+		if err != nil {
+			t.Errorf("%s modTime %q: %v", e.Name, e.ModTime, err)
+		} else if parsed.Location() != time.UTC {
+			t.Errorf("%s modTime = %q, want UTC", e.Name, e.ModTime)
+		}
+	}
+	if parsed, err := time.Parse(time.RFC3339, file.ModTime); err != nil || !parsed.Equal(want) {
+		t.Errorf("data.txt modTime = %q, want %s", file.ModTime, want.Format(time.RFC3339))
+	}
+}
+
+// TestFilesResponseCarriesNoExtraFields pins the response to the four contract
+// fields: no scan count or other internal knob leaks into the payload.
+func TestFilesResponseCarriesNoExtraFields(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"dir/a.txt": []byte("A"), "b.txt": []byte("B")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	allowed := map[string]bool{"path": true, "entries": true, "status": true, "nextCursor": true}
+	for k := range raw {
+		if !allowed[k] {
+			t.Errorf("unexpected top-level field %q", k)
+		}
+	}
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(raw["entries"], &entries); err != nil {
+		t.Fatalf("decode entries: %v", err)
+	}
+	entryAllowed := map[string]bool{"name": true, "isDir": true, "size": true, "modTime": true}
+	for _, e := range entries {
+		for k := range e {
+			if !entryAllowed[k] {
+				t.Errorf("unexpected entry field %q", k)
+			}
+		}
 	}
 }

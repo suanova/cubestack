@@ -5,6 +5,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET "+pvcBase+"/file-access", s.fileAccess)
+	mux.HandleFunc("GET "+pvcBase+"/files", s.files)
 	mux.HandleFunc("GET "+pvcBase+"/preview", s.preview)
 	mux.HandleFunc("GET "+pvcBase+"/download", s.download)
 	return s.logRequests(mux)
@@ -95,10 +97,10 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, "ok")
 }
 
-// withSpace resolves the request, opens the space directory and runs fn. Every
-// file endpoint goes through here, so the identity checks cannot be forgotten
-// on one route.
-func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(fsys *vfs.FS, vol *resolve.Volume)) {
+// withSpace resolves the request, opens the space directory and runs fn under
+// the OpTimeout deadline. Every file endpoint goes through here, so the identity
+// checks cannot be forgotten on one route.
+func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx context.Context, fsys *vfs.FS, vol *resolve.Volume)) {
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
@@ -130,11 +132,11 @@ func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(fsys 
 	}
 	defer fsys.Close()
 
-	fn(fsys, vol)
+	fn(ctx, fsys, vol)
 }
 
 func (s *Server) fileAccess(w http.ResponseWriter, r *http.Request) {
-	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, _ *resolve.Volume) {
 		info, err := fsys.Stat(".")
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, codeUnavailable, "space root is not readable")
@@ -148,8 +150,113 @@ func (s *Server) fileAccess(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// listEntry and listResponse are the wire shape of a listing. A directory's size
+// is 0 (vfs already zeroes it) and modTime is RFC3339 in UTC.
+type listEntry struct {
+	Name    string `json:"name"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+	ModTime string `json:"modTime"`
+}
+
+type listResponse struct {
+	Path       string      `json:"path"`
+	Entries    []listEntry `json:"entries"`
+	Status     string      `json:"status"`
+	NextCursor string      `json:"nextCursor,omitempty"`
+}
+
+// listingStatuses is the API's whole vocabulary for a page: whether the client
+// can ask for more, and whether the scan can prove it reached the end. A listing
+// never fails for being large; a clipped window is a status, not an error.
+var listingStatuses = map[vfs.Status]string{
+	vfs.StatusComplete:          "complete",
+	vfs.StatusMore:              "more",
+	vfs.StatusMoreWindowLimited: "moreWindowLimited",
+	vfs.StatusWindowExhausted:   "windowExhausted",
+}
+
+// files lists one page of a space directory. Both the page size and the scan
+// window are bounded by config, and the scan runs under the OpTimeout deadline
+// because it is a bounded operation, unlike a download.
+func (s *Server) files(w http.ResponseWriter, r *http.Request) {
+	s.withSpace(w, r, func(ctx context.Context, fsys *vfs.FS, _ *resolve.Volume) {
+		rel, ok := s.relativePath(w, r)
+		if !ok {
+			return
+		}
+		after, ok := s.listCursor(r)
+		if !ok {
+			writeError(w, http.StatusBadRequest, codeBadCursor, "after is not a valid cursor")
+			return
+		}
+		limit, ok := s.listLimit(r)
+		if !ok {
+			writeError(w, http.StatusBadRequest, codeBadLimit, "limit must be a positive integer")
+			return
+		}
+		page, err := store.List(ctx, fsys, rel, after, limit, s.cfg.MaxDirScan)
+		if err != nil {
+			s.writePathError(w, err)
+			return
+		}
+		s.writeListing(w, rel, page)
+	})
+}
+
+func (s *Server) writeListing(w http.ResponseWriter, rel string, page vfs.Page) {
+	entries := make([]listEntry, 0, len(page.Entries))
+	for _, e := range page.Entries {
+		entries = append(entries, listEntry{
+			Name:    e.Name,
+			IsDir:   e.IsDir,
+			Size:    e.Size,
+			ModTime: e.ModTime.UTC().Format(time.RFC3339),
+		})
+	}
+	out := listResponse{Path: rel, Entries: entries, Status: listingStatuses[page.Status]}
+	// A completed page has nothing beyond it, so it carries no cursor even though
+	// vfs.Page.Next still names the last entry. An empty window-exhausted page has
+	// no Next either: no cursor is what tells the client to stop.
+	if page.Next != "" && page.Status != vfs.StatusComplete {
+		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Next))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// listCursor decodes the opaque after cursor. It is emitted unpadded and only
+// that form is accepted; the decoded name is a position, never inspected further.
+func (s *Server) listCursor(r *http.Request) (string, bool) {
+	raw := r.URL.Query().Get("after")
+	if raw == "" {
+		return "", true
+	}
+	name, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", false
+	}
+	return string(name), true
+}
+
+// listLimit reads the page size, defaulting to the cap and clamping anything
+// above it; a missing, non-numeric or non-positive limit is refused.
+func (s *Server) listLimit(r *http.Request) (int, bool) {
+	raw := r.URL.Query().Get("limit")
+	if raw == "" {
+		return s.cfg.MaxDirEntries, true
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < 1 {
+		return 0, false
+	}
+	if limit > s.cfg.MaxDirEntries {
+		limit = s.cfg.MaxDirEntries
+	}
+	return limit, true
+}
+
 func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
-	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, _ *resolve.Volume) {
 		rel, ok := s.relativePath(w, r)
 		if !ok {
 			return
@@ -169,7 +276,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
-	s.withSpace(w, r, func(fsys *vfs.FS, _ *resolve.Volume) {
+	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, _ *resolve.Volume) {
 		rel, ok := s.relativePath(w, r)
 		if !ok {
 			return
