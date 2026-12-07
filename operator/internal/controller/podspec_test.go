@@ -45,14 +45,19 @@ const (
 	testGPUModelMXC500 = "MXC500"
 	testGPUModelMXC550 = "MXC550"
 	testGPUModelH200   = "H200"
+	testGPUModelM890P  = "ZW-M890P"
 
-	// The node labels the two device plugins write a model to, written out here
-	// rather than read from vendorProductLabel: what these assertions are about
-	// is the label being the plugin's own, and a mapping compared with itself
-	// would prove nothing. goconst counts a package's literals across its test
-	// files too, which is why they are named rather than repeated.
+	// The node labels the vendors' device plugins write a model to, written out
+	// here rather than read from vendorProductLabel: what these assertions are
+	// about is the label being the plugin's own, and a mapping compared with
+	// itself would prove nothing. goconst counts a package's literals across its
+	// test files too, which is why they are named rather than repeated.
+	//
+	// T-Head's label is spelled unlike the other two: it carries the board type
+	// on a label T-Head names itself, not a "<domain>/gpu.product" model name.
 	testProductLabelNvidia = "nvidia.com/gpu.product"
 	testProductLabelMetax  = "metax-tech.com/gpu.product"
+	testProductLabelTHead  = "board-type"
 
 	// A node label that is not about the accelerator, which is what a selector
 	// is usually for. A model pin and a user's selector never write the same key
@@ -105,6 +110,17 @@ var _ = Describe("buildPodSpec", func() {
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
 		Expect(c.Resources.Limits.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
+	})
+
+	It("maps a T-Head vendor to alibabacloud.com/ppu, a whole card", func() {
+		pt := aiv1alpha1.PodTemplate{
+			Image:     testEngineImage,
+			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
+		}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorTHead, nil)
+		c := spec.Containers[0]
+		Expect(c.Resources.Requests.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
+		Expect(c.Resources.Limits.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
 	})
 
 	It("passes the declared scheduler name through to the pod spec", func() {
@@ -521,11 +537,26 @@ var _ = Describe("vendorProductLabel", func() {
 		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorMetax)).To(Equal(testProductLabelMetax))
 	})
 
-	// The mapping is total like vendorResource's, and defaults the same way: an
-	// unrecognised vendor has to land on one of the two labels rather than on
-	// none, or a half-filled spec would be pinned to a label no plugin writes.
-	It("resolves an unrecognised vendor to the metax label", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendor("amd"))).To(Equal(testProductLabelMetax))
-		Expect(vendorProductLabel("")).To(Equal(testProductLabelMetax))
+	It("maps T-Head to the board-type label its device plugin writes", func() {
+		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorTHead)).To(Equal(testProductLabelTHead))
+	})
+
+	// There is no default arm: a vendor the API does not accept labels no
+	// model, and an empty selector key is not a valid label, so a model pinned
+	// against it fails admission instead of matching another vendor's nodes.
+	It("resolves no label for a vendor outside the enum", func() {
+		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
+		Expect(vendorProductLabel("")).To(BeEmpty())
+	})
+})
+
+var _ = Describe("vendorResource", func() {
+	// The same contract as vendorProductLabel's, and the reason it is not left
+	// to a default arm: an unrecognised vendor must not be handed another
+	// vendor's resource, so it resolves to the empty name — which is not a
+	// valid Kubernetes resource name, and the pod carrying it fails admission.
+	It("resolves no resource for a vendor outside the enum", func() {
+		Expect(vendorResource(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
+		Expect(vendorResource("")).To(BeEmpty())
 	})
 })

@@ -29,10 +29,16 @@ const (
 // Vendor product labels, written by the vendor device plugin to every GPU
 // node and used as the fact source of the per-role GPU type scheduling
 // constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
-// nvidia nvidia.com/gpu.product=H200.
+// nvidia nvidia.com/gpu.product=H200, and T-Head records board-type=ZW-M890P.
+//
+// T-Head's label is spelled unlike the other two: it carries the board type on
+// a label T-Head's own device plugin chooses, not a "<domain>/gpu.product"
+// model name, so it is a constant of its own rather than a third entry in a
+// shared spelling.
 const (
 	metaxProductLabel  = "metax-tech.com/gpu.product"
 	nvidiaProductLabel = "nvidia.com/gpu.product"
+	tHeadProductLabel  = "board-type"
 )
 
 // Result is the outcome of a full render: resolved overrides, per-role
@@ -365,11 +371,20 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 
 // productLabel is the node label the accelerator vendor's device plugin writes
 // the GPU model to (design §3.2); the resolved GPU type is injected through it.
+// Every vendor the API accepts is named and there is no default arm: a vendor
+// outside the enum labels no model, and the empty key it returns is not a valid
+// selector, so a role carrying it fails admission rather than being pinned onto
+// another vendor's label.
 func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
-	if vendor == aiv1alpha1.AcceleratorVendorNvidia {
+	switch vendor {
+	case aiv1alpha1.AcceleratorVendorNvidia:
 		return nvidiaProductLabel
+	case aiv1alpha1.AcceleratorVendorMetax:
+		return metaxProductLabel
+	case aiv1alpha1.AcceleratorVendorTHead:
+		return tHeadProductLabel
 	}
-	return metaxProductLabel
+	return ""
 }
 
 // injectModelSelector pins the role's scheduling to its resolved GPU type
@@ -828,13 +843,13 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 // name, or "" when it can. The rules mirror the ones the VAP applied while the
 // field was a map: a qualified name (content.IsLabelKey, the function
 // pkg/util/validation re-exports as IsQualifiedName) with a domain prefix, not
-// a native resource, not either vendor's GPU resource (gpuPerPod owns those)
+// a native resource, not a vendor's GPU resource (gpuPerPod owns those)
 // and not the reserved requests. prefix.
 func validateExtendedResourceName(name string) string {
 	switch name {
 	case "cpu", "memory":
 		return "must not collide with the native resource"
-	case "nvidia.com/gpu", "metax-tech.com/gpu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
 		return "must not collide with the vendor GPU resource gpuPerPod requests"
 	}
 	if !strings.Contains(name, "/") {
