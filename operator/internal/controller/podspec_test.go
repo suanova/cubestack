@@ -119,6 +119,18 @@ var _ = Describe("buildPodSpec", func() {
 		Expect(spec.SchedulerName).To(BeEmpty())
 	})
 
+	It("passes the declared service account through to the pod spec", func() {
+		pt := aiv1alpha1.PodTemplate{Image: testEngineImage, ServiceAccountName: "router-sa"}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		Expect(spec.ServiceAccountName).To(Equal("router-sa"))
+	})
+
+	It("leaves the service account empty when the profile declares none", func() {
+		pt := aiv1alpha1.PodTemplate{Image: testEngineImage}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		Expect(spec.ServiceAccountName).To(BeEmpty())
+	})
+
 	It("renders an exec readiness probe", func() {
 		pt := aiv1alpha1.PodTemplate{
 			Image: testEngineImage,

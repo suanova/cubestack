@@ -384,11 +384,15 @@ func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 // unresolvedRequeue is the requeue of a service that does not resolve. A
 // missing catalog slot source is polled: the pass cleared status.assets, which
 // drops the source-status index entry, so a recreated source ConfigMap is
-// attributable to no service and no watch can requeue it. Every other
-// unresolved failure is re-checked by its own object's watch and needs no
-// timer.
+// attributable to no service and no watch can requeue it. A missing declared
+// ServiceAccount is polled for the same reason — nothing this controller
+// watches changes when the account is created. Every other unresolved failure
+// is re-checked by its own object's watch and needs no timer.
 func unresolvedRequeue(rr *resolveResult) ctrl.Result {
 	if rr.slotSourceMissing {
+		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
+	}
+	if rr.serviceAccountMissing {
 		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
 	}
 	return ctrl.Result{}

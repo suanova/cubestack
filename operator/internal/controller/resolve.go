@@ -49,8 +49,12 @@ type resolveResult struct {
 	// the service, and the unresolved status clears status.assets (the
 	// source-status index), so only a poll can notice its recreation.
 	slotSourceMissing bool
-	failures          []string
-	reason            string
+	// serviceAccountMissing records that a role's declared serviceAccountName
+	// does not exist. No object this controller watches changes when the account
+	// is created later, so only a poll can notice it.
+	serviceAccountMissing bool
+	failures              []string
+	reason                string
 }
 
 // resolved reports whether all reference checks passed.
@@ -65,8 +69,9 @@ func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 //
 // The effective reason priority for combined failures follows that execution
 // order: ProfileNotFound → ModelNotFound → ModelIncompatible →
-// ModelStorageIncompatible → resolveRuntimes' own stage order → AssetNotFound
-// → ModelStorageUnresolved. The resolver's stages, short-circuiting between
+// ModelStorageIncompatible → resolveRuntimes' own stage order →
+// ServiceAccountNotFound → AssetNotFound → ModelStorageUnresolved. The
+// resolver's stages, short-circuiting between
 // them (runtime_resolve.go), record:
 //
 //	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid (catalog missing or
@@ -147,6 +152,32 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		// resolution.
 		if err := r.resolveRuntime(ctx, isvc, rr); err != nil {
 			return nil, err
+		}
+	}
+
+	if rr.profile != nil {
+		// A role that declares its own ServiceAccount must find it in the
+		// service namespace before any Pod starts: a Pod admitted with a missing
+		// account stays Pending with an error only its events explain. Roles the
+		// operator manages (kubernetesAPI.serviceDiscovery) are skipped — the
+		// controller creates that account itself.
+		for _, role := range rr.profile.Spec.Roles {
+			sa := role.PodTemplate.ServiceAccountName
+			if sa == "" {
+				continue
+			}
+			account := &corev1.ServiceAccount{}
+			err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: sa}, account)
+			if apierrors.IsNotFound(err) {
+				rr.failures = append(rr.failures, fmt.Sprintf(
+					"ServiceAccount %q of role %q not found in namespace %q", sa, role.Name, isvc.Namespace))
+				if rr.reason == "" {
+					rr.reason = "ServiceAccountNotFound"
+				}
+				rr.serviceAccountMissing = true
+			} else if err != nil {
+				return nil, err
+			}
 		}
 	}
 

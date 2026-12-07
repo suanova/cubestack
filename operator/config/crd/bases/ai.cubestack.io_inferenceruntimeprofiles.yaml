@@ -776,6 +776,15 @@ spec:
                               format: int64
                               type: integer
                           type: object
+                        serviceAccountName:
+                          description: |-
+                            ServiceAccountName is the ServiceAccount the role's Pods run as. Empty
+                            uses the namespace's default ServiceAccount. Roles that call the
+                            Kubernetes API (e.g. an sgl-router doing EndpointSlice discovery) point
+                            this at a ServiceAccount that carries the required RBAC.
+                          maxLength: 253
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+                          type: string
                         terminationGracePeriodSeconds:
                           default: 30
                           description: |-

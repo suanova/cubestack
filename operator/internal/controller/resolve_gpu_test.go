@@ -351,8 +351,30 @@ var _ = Describe("GPU resolve", func() {
 		}, "2m", "250ms").Should(Succeed())
 	})
 
-	It("echoes status.runtime engine/build/image", func() {
-		profile := gpuCatalogProfile("gpu-resolve-runtime")
+	It("fails with ServiceAccountNotFound when a declared service account is missing", func() {
+		profile := gpuCatalogProfile("gpu-resolve-sa")
+		profile.Spec.Roles[1].PodTemplate.ServiceAccountName = "missing-router-sa"
+		mv := validModelVersion("gpu-resolve-sa-mv")
+		isvc := gpuCatalogService("gpu-resolve-sa", profile.Name, mv.Name)
+		createGPUCatalog()
+		createEntrypointSource()
+		createGPUResolveFixture(mv, profile, isvc)
+
+		expectResolvedFalse(isvc.Name, "ServiceAccountNotFound", "missing-router-sa", testNamespace)
+
+		// Creating the account heals the service: the unresolved requeue polls
+		// for it without a watch on ServiceAccounts.
+		createGPUResolveResource(&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-router-sa", Namespace: testNamespace},
+		})
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+		}, "2m", "250ms").Should(Succeed())
+	})
+
+	It("echoes status.runtime engine/build/image", func() {		profile := gpuCatalogProfile("gpu-resolve-runtime")
 		mv := validModelVersion("gpu-resolve-runtime-mv")
 		isvc := gpuCatalogService("gpu-resolve-runtime", profile.Name, mv.Name)
 		createGPUCatalog()

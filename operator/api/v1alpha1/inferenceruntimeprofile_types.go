@@ -236,6 +236,15 @@ type PodTemplate struct {
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
+	// ServiceAccountName is the ServiceAccount the role's Pods run as. Empty
+	// uses the namespace's default ServiceAccount. Roles that call the
+	// Kubernetes API (e.g. an sgl-router doing EndpointSlice discovery) point
+	// this at a ServiceAccount that carries the required RBAC.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
 	// Command is the container command; supports {{ }} rendering.
 	// +optional
 	Command []string `json:"command,omitempty"`
