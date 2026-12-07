@@ -597,6 +597,21 @@ func vmStoredDataDiskSignature(vm *unstructured.Unstructured) (string, bool) {
 	return vmDataDiskSignature(vmTemplateDataDisks(templateSpec)), false
 }
 
+// vmInstanceRecorded reports whether the record holds the disks the surviving
+// instance carries rather than the ones the pass rendered. An instance that ran
+// no data disks at all records an empty set, so it is the annotation's presence
+// that tells the two records apart, never its value: read as absence, an empty
+// set would let a disk added to such an instance start with no stop by the user
+// (::vmInstanceDataDiskSignatureAnnotation, ::vmDiskChangeFindingForGuest,
+// ::vmRefusalLifted).
+func vmInstanceRecorded(vm *unstructured.Unstructured) bool {
+	if vm == nil {
+		return false
+	}
+	_, recorded := vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation]
+	return recorded
+}
+
 // vmInstanceDataDiskSignature is what the instance KubeVirt started carries about
 // itself. The disks in the spec it holds are the ones the guest runs, and they
 // are read in the shape the template fallback writes: no mount path, which only

@@ -1598,9 +1598,10 @@ func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured
 	// A record recreated for an instance that outlived its predecessor holds the
 	// disks that instance is running rather than the ones the user is asking for,
 	// so the verdict on the change has to be reached even though the record was
-	// written stopped and the guest may already be gone
-	// (::vmInstanceDataDiskSignatureAnnotation).
-	unrecorded := vm != nil && vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation] != ""
+	// written stopped and the guest may already be gone. An instance that ran no
+	// data disks records an empty set: that is a record too, and its presence is
+	// what says so (::vmInstanceDataDiskSignatureAnnotation, ::vmInstanceRecorded).
+	unrecorded := vmInstanceRecorded(vm)
 	if !vmStoredRunning(vm) && !guestPresent && !refused && !unrecorded {
 		return vmSpecFinding{}, false
 	}
@@ -1680,7 +1681,9 @@ func vmUnrecordedDiskChange(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured
 // rendered VM's annotations. A pass that recreates a record its predecessor lost
 // renders the spec's disks, which no guest has run: the instance's set replaces
 // the render's own signature, and dropping that one leaves no second, false
-// record on the object (::vmStoredDataDiskSignature).
+// record on the object (::vmStoredDataDiskSignature). An instance that ran no
+// data disks records an empty set, which is a record like any other
+// (::vmInstanceRecorded).
 func vmRecoveredRecordAnnotations(annotations map[string]string, vmi *unstructured.Unstructured,
 	unrecorded bool,
 ) map[string]string {
@@ -1699,13 +1702,14 @@ func vmRecoveredRecordAnnotations(annotations map[string]string, vmi *unstructur
 // a revert: the latch is kept until the claim is back (::vmDiskChangeFinding).
 // A record recreated for an instance that outlived its predecessor is released
 // the same way, against the disks that instance carries
-// (::vmInstanceDataDiskSignatureAnnotation).
+// (::vmInstanceDataDiskSignatureAnnotation). That record's presence is what marks
+// it, whatever it holds: an empty set is not the absence of one
+// (::vmInstanceRecorded).
 func vmRefusalLifted(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured, disks []vmDataDiskAttachment) bool {
 	if vm == nil {
 		return false
 	}
-	latched := vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" ||
-		vm.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation] != ""
+	latched := vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" || vmInstanceRecorded(vm)
 	if !latched {
 		return false
 	}

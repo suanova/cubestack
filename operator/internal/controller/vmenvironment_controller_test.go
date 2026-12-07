@@ -152,6 +152,99 @@ func vmTestEnvironment() *aiv1alpha1.VMEnvironment {
 	}
 }
 
+// recoveredRecordDiskChange drives the timeline in which a VirtualMachine is
+// deleted while an instance it started survives and the spec's disks are edited
+// in the same window, over three passes on its own reconciler, and asserts each
+// stage: the recreated record holds the disks the instance carries rather than
+// the spec's, the pass after the instance's stop refuses the change with the
+// record left stopped, and the stop the user asks for releases it and renders
+// the spec (::vmUnrecordedDiskChange). The disks the instance carries are the
+// caller's to choose, and an instance that runs none is one of the cases.
+func recoveredRecordDiskChange(env *aiv1alpha1.VMEnvironment, ran []vmDataDiskAttachment) {
+	readyImage := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	meta.SetStatusCondition(&readyImage.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+	})
+	vmi := instanceCarryingDisks(env, ran)
+
+	// Only the platform the pass needs: the record and the disks' claims are what
+	// the pass creates (::reconcileDataDisks). No claim is pre-created, so the one
+	// the spec asks for is resolved by the pass itself.
+	kubeVirt := &unstructured.Unstructured{Object: map[string]any{
+		apiVersionField: kubeVirtGVK.GroupVersion().String(),
+		kindField:       kubeVirtGVK.Kind,
+		metadataField: map[string]any{
+			nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
+		statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
+	}}
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+	r, c, _ := newLifecycleReconciler(readyImage, kubeVirt, vmi,
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}})
+	r.RESTMapper = mapper
+	r.Config.KubeVirtNamespace = testKubeVirtNamespace
+	r.Config.KubeVirtName = testKubeVirtName
+
+	// Pass one: the record is recreated — stopped, and holding the disks the
+	// instance runs rather than the ones the spec asks for.
+	desired := env.DeepCopy()
+	_, err := r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+
+	stored := newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
+		vmInstanceDataDiskSignatureAnnotation, vmInstanceDataDiskSignature(vmi)),
+		"the recreated record holds the instance's disks — none is a set like any other, and its presence is what makes it a record")
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDataDiskSignatureAnnotation),
+		"and the render's own record of the spec's disks is dropped with it")
+	Expect(vmStoredRunning(stored)).To(BeFalse(),
+		"the record is written stopped, so the change waits for the user's stop")
+	Expect(stored.GetAnnotations()[vmStopRequestedAnnotation]).NotTo(BeEmpty())
+
+	// The instance goes down — the recreated record is stopped, so KubeVirt stops
+	// the guest. Pass two is then the pass the report describes: nothing is
+	// running, the record disagrees with the spec, and with the disks read back
+	// from the render instead of the instance it would say the guest is on the
+	// spec's set and start it onto the change.
+	Expect(c.Delete(ctx, vmi)).To(Succeed())
+
+	desired = env.DeepCopy()
+	_, err = r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+	accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+	Expect(accepted).NotTo(BeNil())
+	Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+	Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+
+	stored = newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
+	Expect(stored.GetAnnotations()).To(HaveKey(vmInstanceDataDiskSignatureAnnotation),
+		"what the guest ran outlives the instance and keeps the change from landing")
+	Expect(vmStoredRunning(stored)).To(BeFalse(),
+		"a stopped guest is not restarted onto disks the user never stopped it for")
+
+	// Pass three: the stop the user asks for is what the refusal waits for — the
+	// record of the instance is released and the spec's disks are rendered.
+	env.Spec.Running = false
+	desired = env.DeepCopy()
+	_, err = r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+
+	stored = newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDiskChangeRefusedAnnotation))
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmInstanceDataDiskSignatureAnnotation),
+		"the stop releases the disks the instance left behind")
+	resolved, err := r.vmDataDiskAttachments(ctx, env)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
+		vmDataDiskSignatureAnnotation, vmDataDiskSignature(resolved)))
+	Expect(vmStoredRunning(stored)).To(BeFalse())
+}
+
 // kubeVirtVMSchema is the schema KubeVirt v1.10.0 generates for its own
 // VirtualMachine CRD. The release does not ship the CRD as a file — virt-operator
 // builds it in code — so the schema is vendored from the release's generator,
@@ -1595,10 +1688,6 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// itself and the guest would restart onto the change with no stop by the
 		// user (::vmUnrecordedDiskChange).
 		env := vmTestEnvironment()
-		readyImage := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
-		meta.SetStatusCondition(&readyImage.Status.Conditions, metav1.Condition{
-			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
-		})
 
 		// The disk the guest was started with, and the one the user added while the
 		// record was missing.
@@ -1614,83 +1703,21 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			kept,
 			vmTestDataDisk(vmTestSecondDiskName, vmTestQuantity(vmTestDataDiskSize)),
 		}
-		vmi := instanceCarryingDisks(env, ran)
 
-		// Only the platform the pass needs: the record and the disks' claims are
-		// what the pass creates (::reconcileDataDisks).
-		kubeVirt := &unstructured.Unstructured{Object: map[string]any{
-			apiVersionField: kubeVirtGVK.GroupVersion().String(),
-			kindField:       kubeVirtGVK.Kind,
-			metadataField: map[string]any{
-				nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
-			statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
-		}}
-		mapper := meta.NewDefaultRESTMapper(nil)
-		mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
-		mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
-		r, c, _ := newLifecycleReconciler(readyImage, kubeVirt, vmi,
-			&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}})
-		r.RESTMapper = mapper
-		r.Config.KubeVirtNamespace = testKubeVirtNamespace
-		r.Config.KubeVirtName = testKubeVirtName
+		recoveredRecordDiskChange(env, ran)
+	})
 
-		// Pass one: the record is recreated — stopped, and holding the disks the
-		// instance runs rather than the ones the spec asks for.
-		desired := env.DeepCopy()
-		_, err := r.reconcile(ctx, env, desired)
-		Expect(err).NotTo(HaveOccurred())
+	It("refuses a disk added to an instance that was running without any", func() {
+		// The same window, with an instance that runs no data disks at all: the
+		// record of what it carries is an empty set. An empty record is a record,
+		// and read as the absence of one it would let the added disk start with no
+		// stop by the user (::vmInstanceRecorded).
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestSecondDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
 
-		stored := newVirtualMachineObject()
-		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
-		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
-			vmInstanceDataDiskSignatureAnnotation, vmInstanceDataDiskSignature(vmi)),
-			"the recreated record holds the instance's disks, not the spec's")
-		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDataDiskSignatureAnnotation),
-			"and the render's own record of the spec's disks is dropped with it")
-		Expect(vmStoredRunning(stored)).To(BeFalse(),
-			"the record is written stopped, so the change waits for the user's stop")
-		Expect(stored.GetAnnotations()[vmStopRequestedAnnotation]).NotTo(BeEmpty())
-
-		// The instance goes down — the recreated record is stopped, so KubeVirt
-		// stops the guest. Pass two is then the pass the report describes: nothing
-		// is running, the record disagrees with the spec, and with the disks read
-		// back from the render instead of the instance it would say the guest is on
-		// the spec's set and start it onto the change.
-		Expect(c.Delete(ctx, vmi)).To(Succeed())
-
-		desired = env.DeepCopy()
-		_, err = r.reconcile(ctx, env, desired)
-		Expect(err).NotTo(HaveOccurred())
-		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
-		Expect(accepted).NotTo(BeNil())
-		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
-		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
-
-		stored = newVirtualMachineObject()
-		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
-		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
-		Expect(stored.GetAnnotations()).To(HaveKey(vmInstanceDataDiskSignatureAnnotation),
-			"what the guest ran outlives the instance and keeps the change from landing")
-		Expect(vmStoredRunning(stored)).To(BeFalse(),
-			"a stopped guest is not restarted onto disks the user never stopped it for")
-
-		// Pass three: the stop the user asks for is what the refusal waits for — the
-		// record of the instance is released and the spec's disks are rendered.
-		env.Spec.Running = false
-		desired = env.DeepCopy()
-		_, err = r.reconcile(ctx, env, desired)
-		Expect(err).NotTo(HaveOccurred())
-
-		stored = newVirtualMachineObject()
-		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
-		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDiskChangeRefusedAnnotation))
-		Expect(stored.GetAnnotations()).NotTo(HaveKey(vmInstanceDataDiskSignatureAnnotation),
-			"the stop releases the disks the instance left behind")
-		resolved, err := r.vmDataDiskAttachments(ctx, env)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
-			vmDataDiskSignatureAnnotation, vmDataDiskSignature(resolved)))
-		Expect(vmStoredRunning(stored)).To(BeFalse())
+		recoveredRecordDiskChange(env, nil)
 	})
 
 	It("keeps a latched disk removal refused if an external claim is missing", func() {

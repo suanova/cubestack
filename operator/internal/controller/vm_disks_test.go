@@ -1094,6 +1094,34 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, ran)).To(BeTrue())
 	})
 
+	It("reads an empty record of an instance's disks as a record", func() {
+		// An instance that ran no data disks records an empty set. The record is
+		// the annotation's presence rather than its value, so the render's own
+		// signature is not read back in its place and the set is not read as none
+		// (::vmInstanceRecorded).
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true,
+		}}
+		vm := newVirtualMachine(env, true, disks)
+		Expect(vmInstanceRecorded(vm)).To(BeFalse(),
+			"the render's own record is not the instance's")
+
+		annotations := vm.GetAnnotations()
+		annotations[vmInstanceDataDiskSignatureAnnotation] = ""
+		vm.SetAnnotations(annotations)
+
+		Expect(vmInstanceDataDiskSignature(instanceCarryingDisks(env, nil))).To(BeEmpty())
+		Expect(vmInstanceRecorded(vm)).To(BeTrue())
+		Expect(vmDataDiskSignature(disks)).NotTo(BeEmpty(),
+			"which is the record an empty one must not fall through to")
+
+		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
+		Expect(stored).To(BeEmpty())
+		Expect(mountPathRecorded).To(BeFalse())
+		Expect(vmDataDiskSignatureMatches(stored, mountPathRecorded, disks)).To(BeFalse())
+	})
+
 	It("reads back the disks the renderer wrote", func() {
 		disks := []vmDataDiskAttachment{
 			{
