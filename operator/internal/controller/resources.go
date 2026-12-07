@@ -100,9 +100,19 @@ func roleSelectorLabels(isvcName string, role *aiv1alpha1.Role) map[string]strin
 	return labels
 }
 
-// desiredService builds the cluster Service <isvc>-<role> of one role.
+// desiredService builds the cluster Service <isvc>-<role> of one role: the
+// platform labels plus the role's service.labels (merged only here — the
+// headless sibling must keep selecting every worker out of discovery scope).
 func desiredService(isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, scheme *runtime.Scheme) *corev1.Service {
-	return desiredServiceWithSelector(isvc, role, roleSelectorLabels(isvc.Name, role), scheme)
+	svc := desiredServiceWithSelector(isvc, role, roleSelectorLabels(isvc.Name, role), scheme)
+	if role.Service != nil {
+		for k, v := range role.Service.Labels {
+			if _, reserved := svc.Labels[k]; !reserved {
+				svc.Labels[k] = v
+			}
+		}
+	}
+	return svc
 }
 
 // desiredServiceWithSelector builds one role Service with the given selector.

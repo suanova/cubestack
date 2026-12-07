@@ -874,6 +874,15 @@ spec:
                             Headless additionally creates a headless Service <isvc>-<role>-hl
                             (ClusterIP: None) for per-Pod discovery.
                           type: boolean
+                        labels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            Labels are added to the role's ClusterIP Service, and therefore to its
+                            EndpointSlices, so a router's discovery selector can include every pool
+                            of one stage (e.g. ai.cubestack.io/stage=prefill). The headless sibling
+                            does not carry them: its EndpointSlice includes every worker.
+                          type: object
                         ports:
                           description: Ports lists the Service ports.
                           items:

@@ -673,6 +673,13 @@ type RoleService struct {
 	// (ClusterIP: None) for per-Pod discovery.
 	// +optional
 	Headless *bool `json:"headless,omitempty"`
+
+	// Labels are added to the role's ClusterIP Service, and therefore to its
+	// EndpointSlices, so a router's discovery selector can include every pool
+	// of one stage (e.g. ai.cubestack.io/stage=prefill). The headless sibling
+	// does not carry them: its EndpointSlice includes every worker.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // ServicePort is a Service port.

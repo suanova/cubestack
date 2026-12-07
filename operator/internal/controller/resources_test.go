@@ -94,6 +94,30 @@ var _ = Describe("desired resources", func() {
 		Expect(svc.Spec.Selector).NotTo(HaveKey(leaderworkersetv1.WorkerIndexLabelKey))
 	})
 
+	It("merges the role's service labels into the ClusterIP Service only", func() {
+		r := role()
+		r.Service.Headless = ptrTo(true)
+		r.Service.Labels = map[string]string{"ai.cubestack.io/stage": "prefill"}
+		svc := desiredService(isvc(), r, testSchemeForResources())
+		Expect(svc.Labels).To(HaveKeyWithValue("ai.cubestack.io/stage", "prefill"))
+		hl := desiredHeadlessService(isvc(), r, testSchemeForResources())
+		Expect(hl.Labels).NotTo(HaveKey("ai.cubestack.io/stage"))
+	})
+
+	It("lets platform managed labels win over a reserved service label", func() {
+		// The VAP rejects reserved keys, but the merge itself must never let a
+		// profile override the labels the controller and the ServiceMonitor
+		// select services by.
+		r := role()
+		r.Service.Labels = map[string]string{
+			inferenceServiceLabelKey: "foreign",
+			"app":                    "x",
+		}
+		svc := desiredService(isvc(), r, testSchemeForResources())
+		Expect(svc.Labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
+		Expect(svc.Labels).To(HaveKeyWithValue("app", "x"))
+	})
+
 	It("builds a LeaderWorkerSet per the mapping table", func() {
 		lws := desiredLWS(isvc(), role(), rr(), corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, map[string]string{templateHashAnnotationKey: "h"}, testSchemeForResources())
 		Expect(lws.Name).To(Equal("svc-prefill"))

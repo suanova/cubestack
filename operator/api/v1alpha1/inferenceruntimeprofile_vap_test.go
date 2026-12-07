@@ -358,6 +358,45 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 		})
 	})
 
+	Context("service labels", func() {
+		It("rejects a platform-reserved key", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{"ai.cubestack.io/headless": "true"}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("platform-reserved keys"))
+		})
+
+		It("rejects a stage value other than prefill or decode", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{"ai.cubestack.io/stage": "other"}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("must be prefill or decode"))
+		})
+
+		It("accepts a stage label and an ordinary label", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{
+				"ai.cubestack.io/stage": "prefill",
+				"app.kubernetes.io/name": "router",
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+	})
+
 	Context("workload", func() {
 		It("rejects a LeaderWorkerSet role without group", func() {
 			setupIRPVAP()
