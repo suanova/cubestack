@@ -1,3 +1,9 @@
+{{- /*
+staticVolume.enabled=false renders no claim here, so a PVC named
+.Values.staticVolume.name must already exist in .Values.namespace — the operator
+may supply that volume itself. The Deployment references the claim
+unconditionally, hence the reference lives outside this guard.
+*/ -}}
 {{- if .Values.staticVolume.enabled }}
 {{- if not .Values.staticVolume.monitors }}
 {{- fail "staticVolume.monitors is required: a static CephFS volume does not inherit the monitors from its StorageClass" }}
