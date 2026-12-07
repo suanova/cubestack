@@ -389,7 +389,7 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 
 			irp := validIRPWithMatchingName()
 			irp.Spec.Roles[1].Service.Labels = map[string]string{
-				"ai.cubestack.io/stage": "prefill",
+				"ai.cubestack.io/stage":  "prefill",
 				"app.kubernetes.io/name": "router",
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
