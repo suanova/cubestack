@@ -1,0 +1,111 @@
+# Default values for cubestack-file-service-chart.
+
+# Override the base name used for Kubernetes labels (app.kubernetes.io/name):
+# the chart name is cubestack-file-service-chart, the component is
+# cubestack-file-service.
+nameOverride: cubestack-file-service
+
+image:
+  # Registry host the platform publishes under. Pinned so spec.global.imageRegistry
+  # has a registry to replace (the operator cannot read this file).
+  registry: harbor.isuanova.com
+  repository: suanova/cubestack-file-service
+  # Empty means the chart's appVersion. A release pins the tag it locked.
+  tag: ""
+  # The service never rolls with `latest` on its own: the release manifest names
+  # the tag it packaged, and a node keeps that copy.
+  pullPolicy: IfNotPresent
+
+# Two replicas spread across nodes: the parent mount is shared read-only-ish
+# state, and each replica keeps its own directory cache (design §4.2).
+replicaCount: 2
+
+# Extra environment variables for the container.
+env: {}
+
+resources:
+  limits:
+    cpu: "1"
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+
+podSecurityContext:
+  # Reads files owned by 1000:1000 (containers) and 107:107 (virtiofs), so it
+  # runs as root. It is not privileged: see securityContext and the RBAC rules.
+  runAsNonRoot: false
+  runAsUser: 0
+  runAsGroup: 0
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - "ALL"
+
+namespace: cubestack-system
+
+# error | warn | info | debug
+logLevel: info
+
+# Port the API binds. The container port, the Service, both probes and the
+# NetworkPolicy derive from it, so they cannot drift.
+port: 8080
+
+# Limits and storage wiring, all passed to the process as environment. Each key
+# is one FILE_SERVICE_* variable internal/config reads, and every numeric one
+# must stay positive: the config layer rejects a zero instead of widening.
+storage:
+  # Where the static management claim below is mounted in the container.
+  mountPath: /cephfs
+  # The approved CephFS parent directory. Space directories are resolved beneath
+  # it; anything outside is refused (design §7.2).
+  rootPath: /volumes/csi
+  fsName: cephfs
+  # Must name a CSIDriver the cluster actually has (`kubectl get csidriver`) and,
+  # on a Rook install, the same string the binary is handed for the PV it reads:
+  # Rook's default is <ceph-namespace>.cephfs.csi.ceph.com, i.e. rook-ceph.…
+  csiDriver: rook-ceph.cephfs.csi.ceph.com
+  cacheTTL: 30s
+  cacheSize: 1024
+  previewMaxBytes: 1048576
+  maxDirEntries: 5000
+  # Directory entries one listing may walk / entries one archive may hold.
+  maxDirScan: 50000
+  maxZipEntries: 50000
+  maxDirDepth: 8
+  opTimeout: 30s
+  maxConcurrent: 8
+
+# The static management volume: this chart owns the parent-directory mount the
+# service reads every space through. It points at an existing CephFS subtree and
+# is never provisioned or deleted with a business claim (design §7.2).
+staticVolume:
+  enabled: true
+  name: cubestack-file-service-cephfs
+  capacity: 1Gi
+  clusterID: rook-ceph
+  # Ceph monitors, comma-separated "host:port". Required when enabled: a static
+  # CSI volume does not inherit them from the StorageClass.
+  monitors: ""
+  # CephX identity the CSI node plugin mounts the parent directory with. This is
+  # the platform's existing node credential for now; a path-restricted user
+  # (mds allow rw path=/volumes/csi) is the pre-GA replacement — issue #597.
+  nodeStageSecret:
+    name: rook-csi-cephfs-node
+    namespace: rook-ceph
+
+networkPolicy:
+  enabled: true
+  # With no internal authentication in this phase (issue #597), the network
+  # policy is the boundary: only the Portal in this namespace may reach the API.
+  portalName: cubestack-portal

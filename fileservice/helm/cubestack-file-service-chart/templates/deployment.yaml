@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cubestack-file-service-chart.fullname" . }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "cubestack-file-service-chart.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # The pods serve the parent mount the whole platform reads through, so a
+      # replacement must be ready before the old pod retires.
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "cubestack-file-service-chart.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "cubestack-file-service-chart.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "cubestack-file-service-chart.serviceAccountName" . }}
+      automountServiceAccountToken: true
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: file-service
+          image: {{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.port }}
+              name: http
+              protocol: TCP
+          env:
+            {{- with .Values.env }}{{ include "cubestack-file-service-chart.env" $ | trim | nindent 12 }}
+            {{- end }}
+            # Every variable internal/config reads, one value each. The chart's
+            # defaults mirror the binary's, and none of them may be zero: the
+            # config layer fails a zero scan budget or archive cap at startup.
+            # The counts go through int64: a value over a million is a YAML
+            # float otherwise and would render as "1.048576e+06", which the
+            # binary cannot parse.
+            - name: FILE_SERVICE_LISTEN_ADDR
+              value: ":{{ .Values.port }}"
+            - name: FILE_SERVICE_MOUNT_ROOT
+              value: {{ .Values.storage.mountPath | quote }}
+            - name: FILE_SERVICE_ROOT_PATH_PREFIX
+              value: {{ .Values.storage.rootPath | quote }}
+            - name: FILE_SERVICE_FS_NAME
+              value: {{ .Values.storage.fsName | quote }}
+            - name: FILE_SERVICE_CSI_DRIVER
+              value: {{ .Values.storage.csiDriver | quote }}
+            - name: FILE_SERVICE_CACHE_TTL
+              value: {{ .Values.storage.cacheTTL | quote }}
+            - name: FILE_SERVICE_CACHE_SIZE
+              value: {{ .Values.storage.cacheSize | int64 | quote }}
+            - name: FILE_SERVICE_PREVIEW_MAX_BYTES
+              value: {{ .Values.storage.previewMaxBytes | int64 | quote }}
+            - name: FILE_SERVICE_MAX_DIR_ENTRIES
+              value: {{ .Values.storage.maxDirEntries | int64 | quote }}
+            - name: FILE_SERVICE_MAX_DIR_SCAN
+              value: {{ .Values.storage.maxDirScan | int64 | quote }}
+            - name: FILE_SERVICE_MAX_ZIP_ENTRIES
+              value: {{ .Values.storage.maxZipEntries | int64 | quote }}
+            - name: FILE_SERVICE_MAX_DIR_DEPTH
+              value: {{ .Values.storage.maxDirDepth | int64 | quote }}
+            - name: FILE_SERVICE_OP_TIMEOUT
+              value: {{ .Values.storage.opTimeout | quote }}
+            - name: FILE_SERVICE_MAX_CONCURRENT
+              value: {{ .Values.storage.maxConcurrent | int64 | quote }}
+            - name: FILE_SERVICE_LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+          volumeMounts:
+            - name: cephfs-parent
+              mountPath: {{ .Values.storage.mountPath }}
+              # Read-write on purpose: phase 1 only reads, but the credential
+              # check for the static volume (#597) writes to the subtree.
+              readOnly: false
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            # Ready means the parent mount is present. An empty directory cache
+            # is not a readiness problem: each path is resolved per request.
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+      volumes:
+        # The static management claim this chart also renders; Retain, and never
+        # a business claim.
+        - name: cephfs-parent
+          persistentVolumeClaim:
+            claimName: {{ .Values.staticVolume.name }}
+      restartPolicy: Always
