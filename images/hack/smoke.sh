@@ -1125,6 +1125,19 @@ if [ "$run_ppu_pytorch" = 1 ]; then
 
   check_sudo "$IMG_PPU" "ppu-pytorch"
 
+  # The account's group membership, which the alixpu device nodes need. Asked of the image's *own*
+  # default identity — no --user, unlike the container above — because that is where the image states
+  # it: a numeric `USER uid:gid` gives a process no supplementary groups at all, while naming the
+  # account resolves them from /etc/group. The platform is not affected either way (it states
+  # runAsUser/runAsGroup numerically and containerd resolves the numeric uid against the image's
+  # /etc/passwd and merges the image's /etc/group), so this asserts the image's default rather than a
+  # platform behaviour.
+  grp="$("$CONTAINER_TOOL" run --rm --entrypoint /usr/bin/id "$IMG_PPU" -nG 2>/dev/null || true)"
+  case " $grp " in
+    *" video "*) ok "ppu-pytorch default account is in the video group ($grp)" ;;
+    *) bad "ppu-pytorch default groups are '${grp:-<none>}', expected video among them" ;;
+  esac
+
   check_torch "$ppu_cont" "ppu-pytorch"
   check_notebook_kernel "$ppu_cont" "ppu-pytorch"
 

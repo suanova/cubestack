@@ -36,7 +36,9 @@ account (`ubuntu` 1000:1000 at `/home/ubuntu` — the
 platform default layout exactly), an `ENTRYPOINT`, JupyterLab, and an interpreter with torch already
 in it, so its overlay adds the sshd layer and the launcher and nothing else. The T-Head PPU base is a
 third shape again: the account (`ubuntu` 1000:1000 at `/home/ubuntu`, already in the `video` group
-the device nodes want) and an `ENTRYPOINT`, one interpreter with the vendor's SAIL torch — compiled
+the device nodes want — kept by naming that account rather than numbering it, since a numeric
+`USER uid:gid` carries no supplementary groups) and an `ENTRYPOINT`, one interpreter with the
+vendor's SAIL torch — compiled
 into `/usr/local` rather than the distro's — but neither an sshd nor JupyterLab, so its overlay is the
 sshd layer, the launcher and the `pip install jupyterlab` step, and it displaces the vendor
 entrypoint's two runtime constants into the image's `ENV`. Two consequences for a
@@ -103,7 +105,8 @@ Every image:
   *replaces* the session environment, so a fixed literal would hide whichever family's toolchain it did
   not name; and it reaches past `PATH`, since the vendor images need their loader and compiler
   variables there too (`MACA_CLANG_PATH` / `LD_LIBRARY_PATH` for one, `CUDA_HOME` / `LD_LIBRARY_PATH`
-  for another, `PPU_SDK` / `PCCL_PATH` and the two `UMD_*` constants for the third). A missed `@SSH_USER@` fails *closed* (sshd denies every login, and the smoke says
+  for another, `PPU_SDK` / `PCCL_PATH` and `UMD_PLATFORM_TYPE` / `HGGC_DRIVER_CANDIDATE` for the
+  third). A missed `@SSH_USER@` fails *closed* (sshd denies every login, and the smoke says
   so); a missed `@SSH_ENV@` fails *quiet*, so the installer fails the build instead — keep every
   Dockerfile that copies the drop-in calling it. Dockerfiles assemble packages, the overlay deltas, and
   the substitutions. The drop-in admits the family account **only**: `root` is admitted by

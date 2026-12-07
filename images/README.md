@@ -84,12 +84,20 @@ is one the base compiled itself: python 3.12.3 into `/usr/local`, with the vendo
 torch and triton installed by that interpreter from the vendor's own index (which the base also sets
 `PIP_INDEX_URL` to). So the interpreter every entry point reaches is `/usr/local/bin/python3`, ahead of
 `/usr/bin/python3` — a second 3.12 with no torch — and nothing has to be corrected for that, since the
-base's `PATH` already leads with `/usr/local/bin`; the overlay's pip step names the interpreter by
-calling bare `python3`, which is also what fails the build if that stops being true. The PPU SDK and
+base's `PATH` already leads with `/usr/local/bin`; the overlay's pip step installs JupyterLab by
+calling bare `python3`, the interpreter this image serves. What pins the entry points to that one
+interpreter is the smoke, not the build: a `PATH` that strayed would install a second interpreter's
+JupyterLab quietly, so the smoke requires the notebook's resolved kernel command to be the container's
+own `python3` and the ssh session's environment to equal the image's. The PPU SDK and
 PCCL live under `/usr/local` too, with their `lib` directories in the loader's own configuration, and
 the account is in the `video` group the `alixpu` device nodes require — stock `ubuntu:24.04` puts it
-there, and the vendor's own `usermod -a -G video` names the account it builds as (root) — so the
-membership survives here only because this image does not take it away. The elevation contract is
+there, and the vendor's own `usermod -a -G video` names the account it builds as (root). The image
+keeps that membership by naming the account rather than numbering it (`USER ubuntu`, uid/gid 1000 from
+the base's `/etc/passwd`): a numeric `USER uid:gid` gives a process no supplementary groups at all, so a
+bare container would start the notebook without `video`. The platform is unaffected either way — it
+states `runAsUser`/`runAsGroup` numerically and containerd resolves a numeric uid against the image's
+`/etc/passwd` and merges the image's `/etc/group` — so the smoke asserts the membership through the
+image's own default identity. The elevation contract is
 unaffected, since the `sudo` membership is still dropped. The vendor's
 `ENTRYPOINT` (`/opt/t-head/entrypoint.sh`: banners, the SDK's and PCCL's `envsetup.sh`, warnings about
 the device nodes it cannot find, `ppu-smi -q`, then `exec "$@"`) is displaced by the platform's, and
@@ -613,10 +621,12 @@ the session environment back and compares it to the container's own variable by 
   compiled into `/usr/local`, so — unlike MACA — there is no `PATH` to correct: the base's `PATH`
   already leads with `/usr/local/bin`, ahead of the distro's python 3.12 that has no torch. What is
   unanswerable locally is everything about the device: whether the node's driver satisfies the baked
-  PPU SDK, and whether uid 1000 can use the `alixpu` nodes at all — the base's own comment says they
-  require the `video` group, which the account already has, but a device is needed to see it work.
-  Two consequences of the displaced vendor entrypoint are baked rather than sourced: the `UMD_*`
-  constants are `ENV`, and neither the SDK's nor PCCL's `envsetup.sh` runs at all — verified
+  PPU SDK, and whether uid 1000 can open the `alixpu` nodes at all — the image's account carries the
+  `video` group the base's own comment says they require, and the smoke asserts that from the image's
+  default identity, but a device is needed to see it work.
+  Two consequences of the displaced vendor entrypoint are baked rather than sourced: the two runtime
+  constants (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are `ENV`, and neither the SDK's nor PCCL's
+  `envsetup.sh` runs at all — verified
   redundant, because the base's own `ENV` already carries everything both chains export except
   `ASIGHT_HOME` and the `ppu-smi` lib directory, which only the vendor's own tooling reads.
 - The workspace PVC mounts at the account's home (`/home/ubuntu`, derived from `spec.runtime.user` —

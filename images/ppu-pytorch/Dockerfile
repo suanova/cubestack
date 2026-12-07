@@ -39,9 +39,12 @@
 #   ssh_host_ed25519_key -> /etc/ssh/ssh_host_ed25519_key   (host identity, subPath file)
 #   authorized_keys      -> /run/ssh/authorized_keys        (platform keys, directory mount)
 #
-# Build context MUST be images/ (not this directory) so common/ is COPYable.
+# Build context MUST be images/ (not this directory) so common/ is COPYable — run it from images/
+# and pass `.`, which is what images/Makefile's build-ppu-pytorch does. `-f` is resolved against the
+# current directory rather than the context, so the Dockerfile is named relative to that, not to the
+# context argument.
 #   docker build --platform linux/amd64 -f ppu-pytorch/Dockerfile \
-#     -t harbor.isuanova.com/suanova/ppu-pytorch:<tag> images/
+#     -t harbor.isuanova.com/suanova/ppu-pytorch:<tag> .
 #   (or: make -C images build-ppu-pytorch)
 
 # The platform registry's mirrored copy of the vendor package, which is what a bare `docker build`
@@ -83,8 +86,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # No PATH correction, unlike the MACA image: that base hid its interpreter under /opt/conda and
 # published it nowhere, while this one compiled python into /usr/local and its PATH already leads
 # there — /usr/local/bin ahead of /usr/bin — so `python3` is the vendor's 3.12.3 and Ubuntu's own
-# python3 is never reached. What the step establishes instead is that the claim holds: it calls bare
-# `python3`, so a PATH that ever stopped reaching the vendor's interpreter fails the build here.
+# python3 is never reached. The step calls bare `python3` so that it installs into that interpreter;
+# what a PATH that strayed would do is put JupyterLab onto a second one *quietly* rather than fail
+# the build. The entry points are pinned where they can be measured, in the smoke: the notebook's
+# resolved kernel command must be this interpreter, and the ssh session must carry the image's
+# environment.
 #
 # The base also sets PIP_INDEX_URL to the vendor's own index, which proxies the public packages its
 # own build installs, so an unpinned build resolves jupyterlab through it. PIP_INDEX_URL as a build
@@ -105,9 +111,16 @@ RUN set -eu; \
 # The base's group memberships are deliberately not flattened. `video` is kept: the vendor adds
 # it for the alixpu device nodes ("PPU device require running user with video group" is the
 # comment on its own usermod, which names the account it builds as - root), and stock ubuntu:24.04
-# puts `ubuntu` there in the first place, so the membership survives for a non-root DevEnvironment
-# only because this image does not take it away. `sudo` is dropped: the platform grants sudo
+# puts `ubuntu` there in the first place. `sudo` is dropped: the platform grants sudo
 # through spec.runtime.sudo alone.
+#
+# That membership is why USER below names the account rather than numbering it: a numeric
+# `USER uid:gid` gives the process no supplementary groups at all — /etc/group is not consulted —
+# so a bare `docker run` would start the notebook without `video`. The platform does not depend on
+# this line: it always states runAsUser and runAsGroup numerically, and containerd resolves a
+# numeric runAsUser against the image's /etc/passwd and merges the image's /etc/group, so uid 1000
+# is given `video` there too (CRI's supplemental-groups policy defaults to Merge). The name keeps
+# the image's own default as well.
 RUN install -d -o 1000 -g 1000 -m 700 /home/ubuntu/.ssh \
     && gpasswd -d ubuntu sudo >/dev/null
 
@@ -142,9 +155,10 @@ COPY common/entrypoint.sh /usr/local/bin/cubestack-entrypoint.sh
 COPY common/jupyter/start-jupyter.sh /usr/local/bin/start-jupyter.sh
 # Shared sshd config (common/), installed by the script that also owns its placeholders: this
 # image's ssh login account (which must match USER below) and the session environment. The vendor's
-# interpreter and loader paths, the PPU SDK variables its runtime reads, and the two UMD variables
-# above are named here so that an ssh session carries what the container runs with — sshd replaces a
-# session's environment, so anything not named is simply absent (see the drop-in and the script).
+# interpreter and loader paths, the PPU SDK variables its runtime reads, and the two runtime
+# constants above are named here so that an ssh session carries what the container runs with —
+# sshd replaces a session's environment, so anything not named is simply absent (see the drop-in
+# and the script).
 ARG SSH_USER=ubuntu
 COPY common/sshd/10-devenv.conf /etc/ssh/sshd_config.d/10-devenv.conf
 COPY common/sshd/install-dropin.sh /tmp/install-dropin.sh
@@ -155,7 +169,7 @@ RUN chmod +x /usr/local/bin/cubestack-entrypoint.sh /usr/local/bin/start-jupyter
     && rm -f /tmp/install-dropin.sh
 
 WORKDIR /home/ubuntu
-USER 1000:1000
+USER ubuntu
 EXPOSE 8888 2222
 ENTRYPOINT ["tini", "-g", "--", "/usr/local/bin/cubestack-entrypoint.sh"]
 CMD ["/usr/local/bin/start-jupyter.sh"]

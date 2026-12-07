@@ -757,19 +757,30 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
   architecture and the mirror carries one `linux/amd64` manifest, so the image is single-platform
   like the other two.
 - **Its base is *more* than the MACA one**, in the direction that matters here. It ships the
-  platform account — uid/gid 1000 `ubuntu` at `/home/ubuntu`, and already in the `video` group the
-  `alixpu` device nodes require, so that membership survives for a non-root environment — a
-  python 3.12 the vendor compiled from source into `/usr/local`, the vendor's **SAIL** build of
+  platform account — uid/gid 1000 `ubuntu` at `/home/ubuntu`, already in the `video` group the
+  `alixpu` device nodes require — a python 3.12 the vendor compiled from source into `/usr/local`,
+  the vendor's **SAIL** build of
   torch 2.13.0 and triton installed with that interpreter, and the PPU SDK 2.2.1 and PCCL under
   `/usr/local`. It also sets `PIP_INDEX_URL` to its own index, which proxies the public packages.
   What it does **not** ship is `openssh-server` or any Jupyter — so, as with MACA, the overlay is
   most of the platform layer rather than a delta.
+- **That group membership is inherited by naming the account, not by numbering it**: `USER ubuntu`
+  (uid/gid 1000, from the base's own `/etc/passwd`), because a numeric `USER uid:gid` gives a
+  process no supplementary groups at all — `/etc/group` is not consulted — and the image's own
+  default would start the notebook without `video` in a bare container. The platform does not
+  depend on the line: it always states `runAsUser`/`runAsGroup` numerically, and containerd
+  resolves a numeric `runAsUser` against the image's `/etc/passwd` and merges the image's
+  `/etc/group`, so uid 1000 is given the same memberships there (CRI's supplemental-groups policy
+  defaults to `Merge`). The smoke asserts the account's groups through the image's own default
+  identity, which is the only place the line has an effect.
 - **No PATH correction** (the one place this base differs from MACA's): that base hid its
   interpreter under `/opt/conda` and published it nowhere, so the MACA image had to name it; this
   base's `PATH` already leads with `/usr/local/bin` ahead of `/usr/bin`, so the image's `python3` is
-  the vendor's and Ubuntu's own is never reached. The JupyterLab pip step calls bare `python3` on
-  purpose: it is what fails the build if that ever stops being true, and it is also the build-time
-  proof that a notebook kernel and an ssh session cannot resolve different interpreters.
+  the vendor's and Ubuntu's own is never reached. The JupyterLab pip step calls bare `python3`, so it
+  installs into the interpreter this image serves; a `PATH` that strayed would install a *second*
+  interpreter's JupyterLab quietly rather than fail the build, so the entry points are pinned where
+  they can be measured instead: the smoke requires the notebook's resolved kernel command to be that
+  interpreter and the ssh session's environment to equal the image's.
 - **Overlay**: `ca-certificates`, `openssh-server`, `sudo`, `tini`, the shared entrypoint, sshd
   drop-in and jupyter launcher, `jupyterlab` installed into the vendor's interpreter, the
   `ssh-copy-id` target `/home/ubuntu/.ssh`, `/run/sshd`, and the baked `CUBESTACK_IMAGE=jupyter`
@@ -789,16 +800,18 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
   decides what runs. In `ssh` the vault number `2222` serves sshd alone — the pip-installed
   JupyterLab is present in the image either way, so the smoke asserts the process tree and the
   absence of a listener on `8888` rather than the absence of a binary.
-- **Acceptance mapping**, and the one that is this story's point: `python3` imports the SAIL torch
-  from three different entry points — a bare `sh -c`, an ssh session, and a notebook kernel — with
-  the smoke printing the version at each, pinning the kernel to the container's own interpreter and
-  asserting the wheel's metadata names the vendor's build (`torch.__version__` prints `2.13.0` for
-  any build of that release; the metadata keeps `+v0.2.0.sail2.2.1`); plus non-root 1000 in `id`
-  output, `/home/ubuntu`
-  from `$HOME` in both modes, jupyter `8888` behind token + `base_url`, ssh `2222` key-auth login
-  with the mounted host key, the session carrying the PPU environment, and an `ssh`-mode container
-  with nothing on `8888`. `ppu-smi` is **not** asserted: it comes from driver injection at container
-  start (§3.A), so it is a check of the node rather than of the image.
+- **Acceptance mapping**, and the one that is this story's point: `python3` is one interpreter — the
+  vendor's — at the two entry points the smoke can measure it from, a bare `sh -c` and an ssh
+  session, where it prints the version and asserts the wheel's metadata names the vendor's build
+  (`torch.__version__` prints `2.13.0` for any build of that release; the metadata keeps
+  `+v0.2.0.sail2.2.1`). The notebook is covered transitively rather than by a kernel run: the smoke
+  requires its resolved kernel command to be that same `/usr/local/bin/python3`, so a kernel cannot
+  reach a different torch than the one just measured. Also asserted: the account's `video` group
+  through the image's own default identity (see above), non-root 1000 in `id` output,
+  `/home/ubuntu` from `$HOME` in both modes, jupyter `8888` behind token + `base_url`, ssh `2222`
+  key-auth login with the mounted host key, the session carrying the PPU environment, and an
+  `ssh`-mode container with nothing on `8888`. `ppu-smi` is **not** asserted: it comes from driver
+  injection at container start (§3.A), so it is a check of the node rather than of the image.
 - **Decision**: self-authored platform layer on the **mirrored vendor base**, with the account
   inherited from it. What stays open is on-node and is listed in §9: that the SDK/driver versions
   the base pins match the node, and that the vendor stack works for uid 1000 once an `alixpu` device
@@ -861,7 +874,7 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
 | Dockerfiles live in monorepo `images/` | §7 | ✅ decided — landed, with CI on both sides (smoke per PR, publish on merge); the offline export script is still open |
 | NVIDIA image: self-authored platform layer on the **mirrored** NGC PyTorch vendor base, which already supplies the account, the interpreter, torch and JupyterLab — so the "bake torch or not" and "runtime or devel" questions this row used to leave open are answered together by the base choice — plus the shared launcher; amd64-only, both modes in one `cuda-pytorch` image | §6.1 | ✅ shipped in `images/` (the earlier `base-cuda` on a bare `nvidia/cuda` runtime is superseded); ⚠️ **to confirm on an NVIDIA node**: the node's driver against the release's CUDA requirement, and the vendor stack under uid 1000 once a device is present |
 | Metax image: self-authored platform layer on the **mirrored** vendor base, plus the shared launcher (`common/jupyter/` — the vendor base ships none), amd64-only — both modes in one `maca-pytorch` image | §6.2 | ✅ shipped in `images/`; ⚠️ **to confirm on a Metax node**: driver model (the base's baked `/opt/mxdriver` vs. what the node injects) and `mx-smi`/`metax-tech.com/gpu` |
-| T-Head image: self-authored platform layer on the **mirrored** PPU vendor base, which already supplies the account, a source-built python 3.12, the vendor's SAIL build of torch and triton, and the PPU SDK — so no PATH correction is needed and JupyterLab is a pip install onto that one interpreter — plus the shared entrypoint, sshd drop-in and launcher; amd64-only; both modes in one `ppu-pytorch` image. The base's own `ENTRYPOINT` is displaced and the two runtime constants it exported (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are baked as `ENV` instead, so an ssh session or a plain `sh -c` sees what the vendor's own container did | §6.4 | ✅ authored in `images/` (#586); ⚠️ **to confirm on a PPU node**: that the driver/SDK versions the base pins match the node, that the account is in the `video` group the `alixpu` device nodes require, and whether `envsetup.sh` needs to be sourced on a node (it is not) |
+| T-Head image: self-authored platform layer on the **mirrored** PPU vendor base, which already supplies the account, a source-built python 3.12, the vendor's SAIL build of torch and triton, and the PPU SDK — so no PATH correction is needed and JupyterLab is a pip install onto that one interpreter — plus the shared entrypoint, sshd drop-in and launcher; amd64-only; both modes in one `ppu-pytorch` image. The base's own `ENTRYPOINT` is displaced and the two runtime constants it exported (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are baked as `ENV` instead, so an ssh session or a plain `sh -c` sees what the vendor's own container did | §6.4 | ✅ authored in `images/` (#586); ⚠️ **to confirm on a PPU node**: that the driver/SDK versions the base pins match the node, that uid 1000 can open the `alixpu` device nodes (the image's account carries `video`, which the base's own comment says they require; only a device shows it working), and whether `envsetup.sh` needs to be sourced on a node (it is not) |
 | CPU image: self-build on `ubuntu:24.04` with `python3`/pip, the CPU build of PyTorch and JupyterLab on the system interpreter, account `ubuntu`/`$HOME=/home/ubuntu`; multi-arch (amd64, arm64); both modes in one `cpu-pytorch` image. The stock docker-stacks overlay (`jovyan`, gid 100) is retired: it was the one layout that needed a `runAsGroup` override | §6.3 | ✅ shipped in `images/` in #332; PyTorch and the `cpu-pytorch` name added in #343; replaces both the earlier `jupyter-minimal` and `ssh-ubuntu22.04` |
 | Non-root elevation: `spec.runtime.sudo` (default `false`) grants the container's uid passwordless sudo through a controller-written sudoers drop-in. The images ship `sudo` and grant nothing; a root environment needs no grant; the field adds no Pod Security requirement | Gap E | ✅ decided and implemented (issue #330) |
 | Gaps A/B/C/D/E closure | §8, Gap E | ✅ all five closed: A and C controller-side, B and D image-side (D by #332), E by `spec.runtime.sudo` — the images ship sudo and grant nothing, and the controller writes the rule only when the spec asks (issue #330) |
