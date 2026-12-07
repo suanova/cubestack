@@ -120,14 +120,30 @@ func (f *FS) Stat(rel string) (os.FileInfo, error) {
 	return info, checkKind(info)
 }
 
-// Status says how far a bounded directory listing got.
+// Status says how far a bounded directory listing got. It separates two
+// independent facts a caller needs: whether another page is available, and
+// whether the scan window was clipped before the directory's end (so the
+// listing cannot prove it saw everything).
 type Status int
 
 const (
-	StatusComplete        Status = iota // the whole directory was read (EOF observed)
-	StatusMore                          // more entries follow Next
-	StatusWindowExhausted               // the scan budget stopped us; more may exist
+	// StatusComplete: the whole directory was read to its end.
+	StatusComplete Status = iota
+	// StatusMore: more entries follow Next, and the directory was read to its end.
+	StatusMore
+	// StatusMoreWindowLimited: more entries follow Next within the scanned window,
+	// but the window was clipped before the end of the directory.
+	StatusMoreWindowLimited
+	// StatusWindowExhausted: the window is used up; nothing more is reachable from
+	// this call.
+	StatusWindowExhausted
 )
+
+// clipped reports whether the scan window was cut short by the budget, so the
+// listing cannot prove it covered the whole directory.
+func (s Status) clipped() bool {
+	return s == StatusMoreWindowLimited || s == StatusWindowExhausted
+}
 
 // Page is one bounded slice of a directory listing: at most `page` servable
 // entries, ordered by name (byte order), plus the cursor for the next call.
@@ -147,9 +163,11 @@ const readdirBatch = 1024
 //
 // It scans bounded work and memory: at most `scanBudget` entries are read (in
 // batches, comparing names only — no lstat per scanned entry), and only the
-// entries about to be returned are lstated. When the budget clips the scan
-// before the end of the directory the status is StatusWindowExhausted; an empty
-// page with that status is the terminal "we cannot see further" signal.
+// entries about to be returned are lstated. The status separates paging from
+// truncation: StatusMore means the directory was read to its end, while
+// StatusMoreWindowLimited and StatusWindowExhausted mean the window was clipped
+// (so the listing cannot prove it saw everything). An empty page with
+// StatusWindowExhausted is the terminal "nothing more is reachable" signal.
 func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget int) (Page, error) {
 	if page < 1 || scanBudget < 1 {
 		return Page{}, fmt.Errorf("vfs: page and scanBudget must be positive (page=%d, scanBudget=%d)", page, scanBudget)
@@ -250,12 +268,13 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 	if len(entries) > 0 {
 		p.Next = entries[len(entries)-1].Name
 	}
+	leftOver := consumed < len(window)
 	switch {
+	case clipped && leftOver:
+		p.Status = StatusMoreWindowLimited
 	case clipped:
-		// A clipped window is terminal whichever entries we managed to return:
-		// paging past it could not cover the names we never got to see.
 		p.Status = StatusWindowExhausted
-	case consumed < len(window):
+	case leftOver:
 		p.Status = StatusMore
 	default:
 		p.Status = StatusComplete
@@ -324,7 +343,7 @@ func (f *FS) Walk(ctx context.Context, rel string, opts WalkOptions, fn func(rel
 		if err != nil {
 			return err
 		}
-		if pg.Status == StatusWindowExhausted {
+		if pg.Status.clipped() {
 			return fmt.Errorf("%w: %s exceeds the scan budget of %d", ErrTooManyEntries, rel, opts.ScanBudget)
 		}
 		for _, e := range pg.Entries {

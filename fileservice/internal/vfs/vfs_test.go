@@ -3,6 +3,7 @@ package vfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -110,9 +111,14 @@ func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 	}
 }
 
-// TestReadDirReportsWindowExhaustion re-aims the old RefusesOversizedDirectory
-// test: ReadDir no longer errors on size, it reports the clipped-window status.
-func TestReadDirReportsWindowExhaustion(t *testing.T) {
+// TestReadDirReportsWindowLimitedPaging re-aims the old window-exhaustion test:
+// a clipped window that still holds entries past the page is a paging status,
+// not a terminal one — the service has scanned, sorted and can serve them.
+//
+// Which names land in the window depends on the directory's raw readdir order,
+// which the filesystem decides, so the window's content is not asserted
+// literally; its size and ordering are.
+func TestReadDirReportsWindowLimitedPaging(t *testing.T) {
 	f := openDir(t, t.TempDir())
 	defer f.Close()
 	mustFiles(t, f.Name(), "a", "b", "c", "d", "e", "f")
@@ -121,11 +127,58 @@ func TestReadDirReportsWindowExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
+	if pg.Status != StatusMoreWindowLimited {
+		t.Errorf("status = %v, want StatusMoreWindowLimited", pg.Status)
+	}
+	if len(pg.Entries) != 2 {
+		t.Fatalf("entries = %v, want the full page of 2", entryNames(pg.Entries))
+	}
+	if names := entryNames(pg.Entries); !slices.IsSorted(names) {
+		t.Errorf("entries = %v, want name order", names)
+	}
+	if want := pg.Entries[len(pg.Entries)-1].Name; pg.Next != want {
+		t.Errorf("next = %q, want the last returned name %q", pg.Next, want)
+	}
+}
+
+// TestReadDirTerminalPageWhenWindowClipped covers the terminal page the API
+// layer relies on: when the window holds nothing past `after`, the page is empty
+// and still reports StatusWindowExhausted.
+func TestReadDirTerminalPageWhenWindowClipped(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "a", "b", "c", "d", "e", "f")
+
+	// page == scanBudget: the whole window is returned, but it was clipped, so
+	// nothing further is reachable from this call.
+	pg, err := f.ReadDir(context.Background(), ".", "", 3, 3)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
 	if pg.Status != StatusWindowExhausted {
 		t.Errorf("status = %v, want StatusWindowExhausted", pg.Status)
 	}
-	if pg.Status == StatusComplete {
-		t.Error("a clipped window must not claim completeness")
+	if len(pg.Entries) != 3 {
+		t.Fatalf("entries = %v, want the whole window of 3", entryNames(pg.Entries))
+	}
+	if names := entryNames(pg.Entries); !slices.IsSorted(names) {
+		t.Errorf("entries = %v, want name order", names)
+	}
+	if want := pg.Entries[len(pg.Entries)-1].Name; pg.Next != want {
+		t.Errorf("next = %q, want the last returned name %q", pg.Next, want)
+	}
+
+	// Re-scanning from the window's last name spends the budget on names at or
+	// before `after`, so the window is empty yet still clipped: the terminal page.
+	empty, err := f.ReadDir(context.Background(), ".", pg.Next, 3, 3)
+	if err != nil {
+		t.Fatalf("ReadDir terminal: %v", err)
+	}
+	if len(empty.Entries) != 0 || empty.Status != StatusWindowExhausted {
+		t.Errorf("terminal page = %v, status %v; want empty + StatusWindowExhausted", entryNames(empty.Entries), empty.Status)
+	}
+	if empty.Next != "" {
+		t.Errorf("terminal next = %q, want empty", empty.Next)
 	}
 }
 
@@ -314,6 +367,26 @@ func TestWalkAbortsWhenScanBudgetExceeded(t *testing.T) {
 	mustFiles(t, f.Name(), "big/a", "big/b", "big/c", "big/d", "big/e", "big/f")
 
 	err := f.Walk(context.Background(), ".", WalkOptions{MaxDepth: 8, ScanBudget: 3},
+		func(string, os.FileInfo) error { return nil })
+	if !errors.Is(err, ErrTooManyEntries) {
+		t.Errorf("err = %v, want ErrTooManyEntries", err)
+	}
+}
+
+// TestWalkAbortsOnPagedWindowLimited: with a scan budget above one batch the
+// clipped window still holds entries to page through (StatusMoreWindowLimited);
+// Walk must treat that as over budget too rather than paging into a directory it
+// cannot prove it saw whole.
+func TestWalkAbortsOnPagedWindowLimited(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	names := make([]string, 1200)
+	for i := range names {
+		names[i] = filepath.Join("big", fmt.Sprintf("f%04d", i))
+	}
+	mustFiles(t, f.Name(), names...)
+
+	err := f.Walk(context.Background(), ".", WalkOptions{MaxDepth: 8, ScanBudget: 1100},
 		func(string, os.FileInfo) error { return nil })
 	if !errors.Is(err, ErrTooManyEntries) {
 		t.Errorf("err = %v, want ErrTooManyEntries", err)
