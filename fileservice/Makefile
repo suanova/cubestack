@@ -1,6 +1,9 @@
 IMG ?= harbor.isuanova.com/suanova/cubestack-file-service:latest
 CONTAINER_TOOL ?= docker
 GOLANGCI_LINT_VERSION ?= v2.13.2
+# The chart fails when staticVolume.monitors is empty, so rendering needs a
+# placeholder. Override with the real comma-separated monitors for a preview.
+MONITORS ?= 127.0.0.1:6789
 
 SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
@@ -34,5 +37,6 @@ docker-build: ## Build the container image.
 	$(CONTAINER_TOOL) build -t $(IMG) .
 
 .PHONY: helm-template
-helm-template: ## Render the chart.
-	helm template cubestack-file-service helm/cubestack-file-service-chart
+helm-template: ## Render the chart (override MONITORS for real monitor addresses).
+	helm template cubestack-file-service helm/cubestack-file-service-chart \
+		--set staticVolume.monitors=$(MONITORS)
