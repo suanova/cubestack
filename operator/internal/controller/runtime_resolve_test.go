@@ -862,3 +862,35 @@ var _ = Describe("PD stage identification", func() {
 		Expect(rr.failures).To(BeEmpty())
 	})
 })
+
+var _ = Describe("resolved engine line", func() {
+	It("echoes the shared build line of a PD profile", func() {
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{
+				runtimePrefillRole: runtimeGPUTypeMetax,
+				runtimeDecodeRole:  runtimeGPUTypeMetax,
+			}),
+			testPDProfile(testPDAssets(), runtimeRouterImage), runtimeCatalog, nil)
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.line).To(Equal(runtimeVersion))
+	})
+
+	It("echoes the line of a cross-vendor PD profile that shares it", func() {
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{
+				runtimePrefillRole: runtimeGPUTypeMetax,
+				runtimeDecodeRole:  runtimeGPUTypeNvidia,
+			}),
+			testPDProfile(testPDAssets(), runtimeRouterImage), interopCatalog("metax-maca-3.8"), nil)
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.line).To(Equal(runtimeVersion))
+	})
+
+	It("leaves the line empty for a non-PD profile", func() {
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}),
+			testSingleGPUProfile("", nil), runtimeCatalog, nil)
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.line).To(BeEmpty())
+	})
+})

@@ -123,7 +123,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			desiredPrefixes[prefix+"-hl"] = true
 		}
 
-		if err := r.applyService(ctx, isvc, role); err != nil {
+		if err := r.applyService(ctx, isvc, role, rt.Line); err != nil {
 			return statuses, nil, serviceApplyErr{err}
 		}
 
@@ -245,12 +245,14 @@ func (r *InferenceServiceReconciler) applyServiceMonitor(ctx context.Context, is
 // applyService creates or updates the role's Service <isvc>-<role>, plus the
 // headless Service <isvc>-<role>-hl when the role declares one. Roles without
 // a service declaration get no Service (design §4.3: Service per role that
-// declares one; ports are the profile author's responsibility).
-func (r *InferenceServiceReconciler) applyService(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role) error {
+// declares one; ports are the profile author's responsibility). line is the
+// role's resolved engine build line, labelled on the cluster Service for
+// discovery pairing.
+func (r *InferenceServiceReconciler) applyService(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, line string) error {
 	if role.Service == nil {
 		return nil
 	}
-	desired := []*corev1.Service{desiredService(isvc, role, r.Scheme)}
+	desired := []*corev1.Service{desiredService(isvc, role, line, r.Scheme)}
 	if role.Service.Headless != nil && *role.Service.Headless {
 		desired = append(desired, desiredHeadlessService(isvc, role, r.Scheme))
 	}

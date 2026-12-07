@@ -52,7 +52,7 @@ var _ = Describe("desired resources", func() {
 	}
 
 	It("builds a role Service with selector, ports and ownerRef", func() {
-		svc := desiredService(isvc(), role(), testSchemeForResources())
+		svc := desiredService(isvc(), role(), "", testSchemeForResources())
 		Expect(svc.Name).To(Equal("svc-prefill"))
 		Expect(svc.Namespace).To(Equal(testNamespace))
 		Expect(svc.Spec.Selector).To(Equal(map[string]string{
@@ -76,14 +76,14 @@ var _ = Describe("desired resources", func() {
 	})
 
 	It("pins a LeaderWorkerSet role Service to the group leader", func() {
-		svc := desiredService(isvc(), role(), testSchemeForResources())
+		svc := desiredService(isvc(), role(), "", testSchemeForResources())
 		Expect(svc.Spec.Selector).To(HaveKeyWithValue(leaderworkersetv1.WorkerIndexLabelKey, "0"))
 	})
 
 	It("does not pin a Deployment role Service to a leader index", func() {
 		r := role()
 		r.Workload = aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}
-		svc := desiredService(isvc(), r, testSchemeForResources())
+		svc := desiredService(isvc(), r, "", testSchemeForResources())
 		Expect(svc.Spec.Selector).NotTo(HaveKey(leaderworkersetv1.WorkerIndexLabelKey))
 	})
 
@@ -98,7 +98,7 @@ var _ = Describe("desired resources", func() {
 		r := role()
 		r.Service.Headless = ptrTo(true)
 		r.Service.Labels = map[string]string{"ai.cubestack.io/stage": testApplyPrefillRole}
-		svc := desiredService(isvc(), r, testSchemeForResources())
+		svc := desiredService(isvc(), r, "", testSchemeForResources())
 		Expect(svc.Labels).To(HaveKeyWithValue("ai.cubestack.io/stage", testRolePrefill))
 		hl := desiredHeadlessService(isvc(), r, testSchemeForResources())
 		Expect(hl.Labels).NotTo(HaveKey("ai.cubestack.io/stage"))
@@ -113,9 +113,22 @@ var _ = Describe("desired resources", func() {
 			inferenceServiceLabelKey: "foreign",
 			testForeignLabelKey:      "x",
 		}
-		svc := desiredService(isvc(), r, testSchemeForResources())
+		svc := desiredService(isvc(), r, "", testSchemeForResources())
 		Expect(svc.Labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
 		Expect(svc.Labels).To(HaveKeyWithValue(testForeignLabelKey, "x"))
+	})
+
+	It("labels the ClusterIP Service with the resolved engine version line", func() {
+		svc := desiredService(isvc(), role(), "0.5.12", testSchemeForResources())
+		Expect(svc.Labels).To(HaveKeyWithValue(engineVersionLabelKey, "0.5.12"))
+
+		noLine := desiredService(isvc(), role(), "", testSchemeForResources())
+		Expect(noLine.Labels).NotTo(HaveKey(engineVersionLabelKey))
+
+		r := role()
+		r.Service.Headless = ptrTo(true)
+		hl := desiredHeadlessService(isvc(), r, testSchemeForResources())
+		Expect(hl.Labels).NotTo(HaveKey(engineVersionLabelKey))
 	})
 
 	It("builds a LeaderWorkerSet per the mapping table", func() {
