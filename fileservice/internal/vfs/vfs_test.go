@@ -1,9 +1,11 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 )
@@ -33,6 +35,21 @@ func mustWrite(t *testing.T, path, body string) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+}
+
+func mustFiles(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		mustWrite(t, filepath.Join(root, n), n)
+	}
+}
+
+func entryNames(entries []Entry) []string {
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name
+	}
+	return names
 }
 
 func TestRel(t *testing.T) {
@@ -70,30 +87,171 @@ func TestStatRejectsSymlinkAndSpecialFile(t *testing.T) {
 	}
 }
 
+// TestReadDirSkipsSymlinksAndSpecialFiles re-aimed from the old "directories
+// first" contract: order is now name only, so a.txt precedes dir.
 func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 	f := openTree(t)
 	defer f.Close()
 
-	entries, err := f.ReadDir(".", 100)
+	pg, err := f.ReadDir(context.Background(), ".", "", 100, 1000)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	names := []string{}
-	for _, e := range entries {
-		names = append(names, e.Name)
+	if got, want := entryNames(pg.Entries), []string{"a.txt", "dir"}; !slices.Equal(got, want) {
+		t.Errorf("names = %v, want %v (no symlinks, no fifo)", got, want)
 	}
-	want := []string{"dir", "a.txt"} // directories first, then files; no symlinks, no fifo
-	if len(names) != len(want) || names[0] != want[0] || names[1] != want[1] {
-		t.Errorf("names = %v, want %v", names, want)
+	if pg.Status != StatusComplete {
+		t.Errorf("status = %v, want StatusComplete", pg.Status)
+	}
+	for _, e := range pg.Entries {
+		if e.IsDir && e.Size != 0 {
+			t.Errorf("%s: directory size = %d, want 0", e.Name, e.Size)
+		}
 	}
 }
 
-func TestReadDirRefusesOversizedDirectory(t *testing.T) {
+// TestReadDirReportsWindowExhaustion re-aims the old RefusesOversizedDirectory
+// test: ReadDir no longer errors on size, it reports the clipped-window status.
+func TestReadDirReportsWindowExhaustion(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "a", "b", "c", "d", "e", "f")
+
+	pg, err := f.ReadDir(context.Background(), ".", "", 2, 3)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if pg.Status != StatusWindowExhausted {
+		t.Errorf("status = %v, want StatusWindowExhausted", pg.Status)
+	}
+	if pg.Status == StatusComplete {
+		t.Error("a clipped window must not claim completeness")
+	}
+}
+
+func TestReadDirPagesThroughDirectoryInNameOrder(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "a", "b", "c", "d", "e")
+
+	wantPages := [][]string{{"a", "b"}, {"c", "d"}, {"e"}}
+	wantStatus := []Status{StatusMore, StatusMore, StatusComplete}
+
+	seen := map[string]bool{}
+	var union []string
+	after := ""
+	for i, want := range wantPages {
+		pg, err := f.ReadDir(context.Background(), ".", after, 2, 100)
+		if err != nil {
+			t.Fatalf("ReadDir page %d: %v", i, err)
+		}
+		if got := entryNames(pg.Entries); !slices.Equal(got, want) {
+			t.Errorf("page %d = %v, want %v", i, got, want)
+		}
+		if pg.Status != wantStatus[i] {
+			t.Errorf("page %d status = %v, want %v", i, pg.Status, wantStatus[i])
+		}
+		for _, e := range pg.Entries {
+			if seen[e.Name] {
+				t.Errorf("page %d repeats %q", i, e.Name)
+			}
+			seen[e.Name] = true
+			union = append(union, e.Name)
+		}
+		after = pg.Next
+	}
+	if got, want := union, []string{"a", "b", "c", "d", "e"}; !slices.Equal(got, want) {
+		t.Errorf("union = %v, want the whole set %v", got, want)
+	}
+
+	// The page after the final entry is empty and complete.
+	pg, err := f.ReadDir(context.Background(), ".", "e", 2, 100)
+	if err != nil {
+		t.Fatalf("ReadDir terminal: %v", err)
+	}
+	if len(pg.Entries) != 0 || pg.Status != StatusComplete {
+		t.Errorf("terminal page = %v, status %v; want empty + StatusComplete", entryNames(pg.Entries), pg.Status)
+	}
+}
+
+func TestReadDirOrdersByNameNotDirectoryFirst(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustWrite(t, filepath.Join(f.Name(), "zzz", "inner"), "x") // directory zzz
+	mustWrite(t, filepath.Join(f.Name(), "aaa"), "x")          // file aaa
+
+	pg, err := f.ReadDir(context.Background(), ".", "", 10, 100)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if got, want := entryNames(pg.Entries), []string{"aaa", "zzz"}; !slices.Equal(got, want) {
+		t.Errorf("names = %v, want %v", got, want)
+	}
+	if pg.Status != StatusComplete {
+		t.Errorf("status = %v, want StatusComplete", pg.Status)
+	}
+	if pg.Entries[0].IsDir {
+		t.Error("aaa should be a file")
+	}
+	if !pg.Entries[1].IsDir {
+		t.Error("zzz should be a directory")
+	}
+}
+
+func TestReadDirExactBudgetCompletes(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "a", "b", "c", "d", "e")
+
+	const budget = 5
+	pg, err := f.ReadDir(context.Background(), ".", "", 10, budget)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if pg.Status != StatusComplete {
+		t.Errorf("status = %v, want StatusComplete (the EOF probe buys this)", pg.Status)
+	}
+	if len(pg.Entries) != budget {
+		t.Errorf("entries = %d, want %d", len(pg.Entries), budget)
+	}
+}
+
+func TestReadDirHonoursContextCancellation(t *testing.T) {
 	f := openTree(t)
 	defer f.Close()
 
-	if _, err := f.ReadDir(".", 1); !errors.Is(err, ErrTooManyEntries) {
-		t.Errorf("err = %v, want ErrTooManyEntries", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.ReadDir(ctx, ".", "", 10, 100); err == nil {
+		t.Error("ReadDir with a cancelled context: want an error, got nil")
+	}
+}
+
+func TestReadDirAfterMissingNameStartsAtNext(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "a", "b", "d", "e") // "c" is absent
+
+	pg, err := f.ReadDir(context.Background(), ".", "c", 10, 100)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if got, want := entryNames(pg.Entries), []string{"d", "e"}; !slices.Equal(got, want) {
+		t.Errorf("names = %v, want %v", got, want)
+	}
+	if pg.Status != StatusComplete {
+		t.Errorf("status = %v, want StatusComplete", pg.Status)
+	}
+}
+
+func TestReadDirRejectsNonPositiveParameters(t *testing.T) {
+	f := openTree(t)
+	defer f.Close()
+
+	for _, tc := range []struct{ page, budget int }{{0, 10}, {-1, 10}, {10, 0}, {10, -1}} {
+		if _, err := f.ReadDir(context.Background(), ".", "", tc.page, tc.budget); err == nil {
+			t.Errorf("page=%d budget=%d: want an error, got nil", tc.page, tc.budget)
+		}
 	}
 }
 
@@ -123,30 +281,73 @@ func TestWalkRespectsDepthAndSkipsSymlinks(t *testing.T) {
 	defer f.Close()
 
 	var seen []string
-	if err := f.Walk(".", 8, func(rel string, info os.FileInfo) error {
-		seen = append(seen, rel)
-		return nil
-	}); err != nil {
-		t.Fatalf("Walk: %v", err)
-	}
-	want := map[string]bool{".": true, "a.txt": true, "dir": true, "dir/b.txt": true}
-	if len(seen) != len(want) {
-		t.Fatalf("seen = %v, want %v", seen, want)
-	}
-	for _, p := range seen {
-		if !want[p] {
-			t.Errorf("unexpected walk entry %q", p)
-		}
+	walk := func(rel string, depth int) error {
+		return f.Walk(context.Background(), rel, WalkOptions{MaxDepth: depth, ScanBudget: 1000},
+			func(rel string, _ os.FileInfo) error {
+				seen = append(seen, rel)
+				return nil
+			})
 	}
 
-	if err := f.Walk("dir", 1, func(string, os.FileInfo) error { return nil }); err != nil {
+	if err := walk(".", 8); err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	// Depth-first, name order; the start node is visited first; symlinks and the
+	// fifo are skipped.
+	if got, want := seen, []string{".", "a.txt", "dir", "dir/b.txt"}; !slices.Equal(got, want) {
+		t.Errorf("seen = %v, want %v", got, want)
+	}
+
+	if err := walk("dir", 1); err != nil {
 		t.Errorf("shallow walk: %v", err)
+	}
+
+	// The depth limit is still enforced, with its original error.
+	if err := walk(".", 1); !errors.Is(err, ErrTooManyEntries) {
+		t.Errorf("depth overflow: err = %v, want ErrTooManyEntries", err)
+	}
+}
+
+func TestWalkAbortsWhenScanBudgetExceeded(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "big/a", "big/b", "big/c", "big/d", "big/e", "big/f")
+
+	err := f.Walk(context.Background(), ".", WalkOptions{MaxDepth: 8, ScanBudget: 3},
+		func(string, os.FileInfo) error { return nil })
+	if !errors.Is(err, ErrTooManyEntries) {
+		t.Errorf("err = %v, want ErrTooManyEntries", err)
+	}
+}
+
+func TestWalkCompletesWithinScanBudget(t *testing.T) {
+	f := openDir(t, t.TempDir())
+	defer f.Close()
+	mustFiles(t, f.Name(), "big/a", "big/b", "big/c", "big/d", "big/e", "big/f")
+
+	var seen []string
+	err := f.Walk(context.Background(), "big", WalkOptions{MaxDepth: 8, ScanBudget: 6},
+		func(rel string, _ os.FileInfo) error {
+			seen = append(seen, rel)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	want := []string{"big", "big/a", "big/b", "big/c", "big/d", "big/e", "big/f"}
+	if !slices.Equal(seen, want) {
+		t.Errorf("seen = %v, want %v", seen, want)
 	}
 }
 
 func openTree(t *testing.T) *FS {
 	t.Helper()
-	f, err := Open(newTree(t))
+	return openDir(t, newTree(t))
+}
+
+func openDir(t *testing.T, root string) *FS {
+	t.Helper()
+	f, err := Open(root)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

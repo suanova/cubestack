@@ -9,8 +9,10 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"sort"
@@ -22,7 +24,10 @@ var (
 	ErrBadPath         = errors.New("invalid path")
 	ErrSymlink         = errors.New("symbolic links are not supported")
 	ErrUnsupportedType = errors.New("unsupported file type")
-	ErrTooManyEntries  = errors.New("directory has too many entries")
+
+	// ErrTooManyEntries is Walk's refusal to list a directory that outgrew its
+	// scan budget. ReadDir never returns it: a bounded listing reports a status.
+	ErrTooManyEntries = errors.New("directory has too many entries")
 )
 
 type FS struct {
@@ -115,57 +120,147 @@ func (f *FS) Stat(rel string) (os.FileInfo, error) {
 	return info, checkKind(info)
 }
 
-// ReadDir lists one directory. Entries this API cannot serve are omitted, and a
-// directory above the limit is an error rather than a truncated answer: a
-// silently short listing reads as "the files are gone".
-func (f *FS) ReadDir(rel string, limit int) ([]Entry, error) {
+// Status says how far a bounded directory listing got.
+type Status int
+
+const (
+	StatusComplete        Status = iota // the whole directory was read (EOF observed)
+	StatusMore                          // more entries follow Next
+	StatusWindowExhausted               // the scan budget stopped us; more may exist
+)
+
+// Page is one bounded slice of a directory listing: at most `page` servable
+// entries, ordered by name (byte order), plus the cursor for the next call.
+type Page struct {
+	Entries []Entry // at most `page`, ordered by name (byte order)
+	Next    string  // name of the last returned entry; "" when Entries is empty
+	Status  Status
+}
+
+// readdirBatch caps how many directory entries one read materializes at once,
+// so a single batch is the largest slice alive during a listing.
+const readdirBatch = 1024
+
+// ReadDir returns at most `page` servable entries whose names sort strictly
+// after `after`, in name order. A name cursor keeps successive pages from
+// repeating; a name that no longer exists simply starts at the next one.
+//
+// It scans bounded work and memory: at most `scanBudget` entries are read (in
+// batches, comparing names only — no lstat per scanned entry), and only the
+// entries about to be returned are lstated. When the budget clips the scan
+// before the end of the directory the status is StatusWindowExhausted; an empty
+// page with that status is the terminal "we cannot see further" signal.
+func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget int) (Page, error) {
+	if page < 1 || scanBudget < 1 {
+		return Page{}, fmt.Errorf("vfs: page and scanBudget must be positive (page=%d, scanBudget=%d)", page, scanBudget)
+	}
+	if err := ctx.Err(); err != nil {
+		return Page{}, err
+	}
+
 	info, err := f.Stat(rel)
 	if err != nil {
-		return nil, err
+		return Page{}, err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("%w: %s is not a directory", ErrBadPath, rel)
+		return Page{}, fmt.Errorf("%w: %s is not a directory", ErrBadPath, rel)
 	}
-
 	dir, err := f.root.Open(rel)
 	if err != nil {
-		return nil, err
+		return Page{}, err
 	}
 	defer dir.Close()
-	names, err := dir.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
 
-	out := make([]Entry, 0, len(names))
-	for _, n := range names {
-		entryInfo, err := n.Info()
+	// Scan pass: collect names only. The window holds at most scanBudget names,
+	// so a pathological directory is never materialized in memory.
+	var window []string
+	scanned := 0
+	eofSeen := false
+	for !eofSeen && scanned < scanBudget {
+		if err := ctx.Err(); err != nil {
+			return Page{}, err
+		}
+		n := scanBudget - scanned
+		if n > readdirBatch {
+			n = readdirBatch
+		}
+		batch, err := dir.ReadDir(n)
+		if errors.Is(err, io.EOF) {
+			eofSeen = true
+			break
+		}
 		if err != nil {
-			continue // vanished between readdir and stat
+			return Page{}, err
 		}
-		if entryInfo.Mode()&os.ModeSymlink != 0 {
-			continue
+		for _, de := range batch {
+			scanned++
+			if name := de.Name(); name > after {
+				window = append(window, name)
+			}
 		}
-		if !entryInfo.IsDir() && !entryInfo.Mode().IsRegular() {
-			continue
+	}
+	// A fallible ReadDir does not signal EOF alongside the final entries, so one
+	// extra batch observes the end. This distinguishes "read exactly the budget"
+	// from "clipped before the end" — a directory of exactly scanBudget entries
+	// must still report StatusComplete.
+	if !eofSeen {
+		if _, err := dir.ReadDir(readdirBatch); errors.Is(err, io.EOF) {
+			eofSeen = true
 		}
-		out = append(out, Entry{
-			Name:    n.Name(),
-			IsDir:   entryInfo.IsDir(),
-			Size:    entryInfo.Size(),
-			ModTime: entryInfo.ModTime(),
+	}
+	clipped := scanned >= scanBudget && !eofSeen
+
+	sort.Strings(window)
+
+	capacity := len(window)
+	if page < capacity {
+		capacity = page
+	}
+	entries := make([]Entry, 0, capacity)
+	consumed := 0
+	for _, name := range window {
+		if len(entries) == page {
+			break
+		}
+		consumed++
+		child := name
+		if rel != "." {
+			child = rel + "/" + name
+		}
+		ei, err := f.root.Lstat(child)
+		if err != nil {
+			continue // vanished between readdir and lstat
+		}
+		if checkKind(ei) != nil {
+			continue // symlink or special file: not servable
+		}
+		size := ei.Size()
+		if ei.IsDir() {
+			size = 0 // a directory's inode size is meaningless to a client
+		}
+		entries = append(entries, Entry{
+			Name:    name,
+			IsDir:   ei.IsDir(),
+			Size:    size,
+			ModTime: ei.ModTime(),
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		return out[i].Name < out[j].Name
-	})
-	if len(out) > limit {
-		return nil, fmt.Errorf("%w: %d entries exceed the limit of %d", ErrTooManyEntries, len(out), limit)
+
+	p := Page{Entries: entries}
+	if len(entries) > 0 {
+		p.Next = entries[len(entries)-1].Name
 	}
-	return out, nil
+	switch {
+	case clipped:
+		// A clipped window is terminal whichever entries we managed to return:
+		// paging past it could not cover the names we never got to see.
+		p.Status = StatusWindowExhausted
+	case consumed < len(window):
+		p.Status = StatusMore
+	default:
+		p.Status = StatusComplete
+	}
+	return p, nil
 }
 
 // OpenFile opens a regular file for reading. The type is re-checked on the open
@@ -194,10 +289,21 @@ func (f *FS) OpenFile(rel string) (*os.File, error) {
 	return file, nil
 }
 
-// Walk visits rel and everything under it, depth-first and depth-limited, never
-// following symlinks. It is what the directory archive is built from, so it
-// reuses ReadDir's filtering rather than a second traversal rule.
-func (f *FS) Walk(rel string, maxDepth int, fn func(rel string, info os.FileInfo) error) error {
+// WalkOptions bounds a Walk. ScanBudget is per directory.
+type WalkOptions struct {
+	MaxDepth   int
+	ScanBudget int
+}
+
+// Walk visits rel and everything under it, depth-first, in name order. It pages
+// through each directory with ReadDir, so memory stays bounded; when a
+// directory's scan budget is exhausted before the directory ends, Walk stops
+// with ErrTooManyEntries rather than silently skipping entries — a directory
+// archive must never omit files silently.
+func (f *FS) Walk(ctx context.Context, rel string, opts WalkOptions, fn func(rel string, info os.FileInfo) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := f.Stat(rel)
 	if err != nil {
 		return err
@@ -208,26 +314,31 @@ func (f *FS) Walk(rel string, maxDepth int, fn func(rel string, info os.FileInfo
 	if !info.IsDir() {
 		return nil
 	}
-	if maxDepth <= 0 {
+	if opts.MaxDepth <= 0 {
 		return fmt.Errorf("%w: %s exceeds the depth limit", ErrTooManyEntries, rel)
 	}
-	entries, err := f.ReadDir(rel, maxDirectoryEntries)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		child := e.Name
-		if rel != "." {
-			child = rel + "/" + e.Name
-		}
-		if err := f.Walk(child, maxDepth-1, fn); err != nil {
+
+	after := ""
+	for {
+		pg, err := f.ReadDir(ctx, rel, after, readdirBatch, opts.ScanBudget)
+		if err != nil {
 			return err
 		}
+		if pg.Status == StatusWindowExhausted {
+			return fmt.Errorf("%w: %s exceeds the scan budget of %d", ErrTooManyEntries, rel, opts.ScanBudget)
+		}
+		for _, e := range pg.Entries {
+			child := e.Name
+			if rel != "." {
+				child = rel + "/" + e.Name
+			}
+			if err := f.Walk(ctx, child, WalkOptions{MaxDepth: opts.MaxDepth - 1, ScanBudget: opts.ScanBudget}, fn); err != nil {
+				return err
+			}
+		}
+		if pg.Status == StatusComplete || pg.Next == "" {
+			return nil
+		}
+		after = pg.Next
 	}
-	return nil
 }
-
-// maxDirectoryEntries bounds the intermediate listings Walk performs. The
-// caller's own limit (design §8.2) is applied by the API layer; this keeps a
-// single pathological directory from being read into memory twice.
-const maxDirectoryEntries = 100000
