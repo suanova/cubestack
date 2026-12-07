@@ -658,12 +658,14 @@ var _ = Describe("runtime resolution", func() {
 			ProductLabel: testProductLabelMetax,
 			GPUType:      runtimeGPUTypeMetax,
 			Image:        runtimeMainImage,
+			Line:         runtimeVersion,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeDecodeRole, renderer.RoleRuntime{
 			Resource:     testResourceMetax,
 			ProductLabel: testProductLabelMetax,
 			GPUType:      runtimeGPUTypeMetax,
 			Image:        runtimeMainImage,
+			Line:         runtimeVersion,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
 			Image: runtimeMainImage,
