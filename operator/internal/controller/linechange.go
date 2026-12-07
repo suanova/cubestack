@@ -17,7 +17,16 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"fmt"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -123,4 +132,130 @@ func lineChangeGate(status *aiv1alpha1.RolloutStatus, endpointRole string) *appl
 	default:
 		return nil
 	}
+}
+
+// prepareLineChange starts or continues the service's line-change sequence
+// from the current resolution and returns the apply gate of the resulting
+// phase. It is the only writer of status.rollout before the apply pass.
+func prepareLineChange(isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, line string) *applyGate {
+	desired.Status.Rollout = nextLineChange(isvc, profileHasPDRoles(profile), line)
+	return lineChangeGate(desired.Status.Rollout, profile.Spec.Endpoint.Role)
+}
+
+// finishLineChange advances the sequence from the observed role statuses and
+// records the applied line once the sequence completes or a PD service has
+// fully applied outside a sequence. It returns a transient read error.
+func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, roles []aiv1alpha1.RoleStatus, updated map[string]bool, applied bool, line string) error {
+	endpointRole := profile.Spec.Endpoint.Role
+	if desired.Status.Rollout != nil && desired.Status.Rollout.Phase == aiv1alpha1.RolloutPhaseUpgrading {
+		marked, err := r.markUnconvergedBackends(ctx, isvc, profile, roles, endpointRole)
+		if err != nil {
+			return err
+		}
+		roles = marked
+	}
+	if desired.Status.Rollout != nil {
+		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, endpointRole)
+		if advanced == nil {
+			desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
+		}
+		desired.Status.Rollout = advanced
+		return nil
+	}
+	if applied && line != "" && profileHasPDRoles(profile) {
+		desired.Status.AppliedEngineVersion = line
+	}
+	return nil
+}
+
+// markUnconvergedBackends clears Ready on every backend role whose workload
+// has not fully adopted the desired generation. The Upgrading gate must wait
+// for the old generation to exit (design §7.1), and readyReplicas alone cannot
+// prove that: a rolling Deployment keeps its ready count satisfied while it
+// replaces pods one by one.
+func (r *InferenceServiceReconciler) markUnconvergedBackends(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, roles []aiv1alpha1.RoleStatus, endpointRole string) ([]aiv1alpha1.RoleStatus, error) {
+	rolesByName := make(map[string]*aiv1alpha1.Role, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		rolesByName[profile.Spec.Roles[i].Name] = &profile.Spec.Roles[i]
+	}
+	for i := range roles {
+		if roles[i].Name == endpointRole {
+			continue
+		}
+		existing, err := r.getWorkload(ctx, isvc, rolesByName[roles[i].Name])
+		if apierrors.IsNotFound(err) {
+			roles[i].Ready = false
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		roles[i].Ready = roles[i].Ready && workloadAdopted(existing, roles[i].Replicas)
+	}
+	return roles, nil
+}
+
+// workloadAdopted reports whether the workload has fully rolled to its current
+// generation: the status observed it and every desired replica is updated and
+// ready, so no old-generation pod remains.
+func workloadAdopted(obj client.Object, replicas int64) bool {
+	switch w := obj.(type) {
+	case *appsv1.Deployment:
+		return w.Status.ObservedGeneration >= w.Generation &&
+			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
+	case *leaderworkersetv1.LeaderWorkerSet:
+		return w.Status.ObservedGeneration >= w.Generation &&
+			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
+	}
+	return false
+}
+
+// setLineChangeConditions reports an active sequence: the service is down by
+// design until Restore, so Ready is False with PDLineChange (or
+// PDLineChangeFailed once pods report problems) and Progressing carries
+// LineChange. It is a no-op without a sequence.
+func setLineChangeConditions(desired *aiv1alpha1.InferenceService, problems map[string]*workloadPodProblem) {
+	rollout := desired.Status.Rollout
+	if rollout == nil {
+		return
+	}
+	reason, message := "PDLineChange", fmt.Sprintf("Engine line change to %s is %s", rollout.TargetLine, rollout.Phase)
+	if len(problems) > 0 {
+		reason = "PDLineChangeFailed"
+		for _, problem := range problems {
+			message += "; " + problem.String()
+		}
+	}
+	meta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message,
+	})
+	meta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionProgressing, Status: metav1.ConditionTrue,
+		Reason: string(ProgressingLineChange), Message: message,
+	})
+}
+
+// markLineChangeFailed reports an apply failure during an active sequence as
+// Ready=False/PDLineChangeFailed; without a sequence it does nothing.
+func markLineChangeFailed(desired *aiv1alpha1.InferenceService, applyErr error) {
+	if desired.Status.Rollout == nil {
+		return
+	}
+	meta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: "PDLineChangeFailed",
+		Message: fmt.Sprintf("Engine line change to %s failed to apply: %v", desired.Status.Rollout.TargetLine, applyErr),
+	})
+}
+
+// lineChangeRequeueAfter keeps an active sequence polled: phases advance from
+// readiness and generation observations, and no owned object necessarily
+// changes between them (a scaled-to-zero Deployment emits no further events).
+func lineChangeRequeueAfter(current time.Duration, rollout *aiv1alpha1.RolloutStatus) time.Duration {
+	if rollout == nil {
+		return current
+	}
+	if current == 0 || current > workloadNotReadyRequeueInterval {
+		return workloadNotReadyRequeueInterval
+	}
+	return current
 }

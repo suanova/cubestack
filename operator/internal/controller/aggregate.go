@@ -37,6 +37,8 @@ const (
 	ProgressingRollout ProgressingReason = "Rollout"
 	// ProgressingScaling marks a replicas-only change.
 	ProgressingScaling ProgressingReason = "Scaling"
+	// ProgressingLineChange marks an active PD line-change sequence.
+	ProgressingLineChange ProgressingReason = "LineChange"
 )
 
 // allRolesReady reports whether every role's workload is ready
