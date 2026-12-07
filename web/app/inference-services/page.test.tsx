@@ -1354,10 +1354,8 @@ describe("deploy wizard", () => {
 
     const envSection = step2.querySelector('[data-od-id="deploy-env-section"]') as HTMLElement;
     expect(envSection).not.toBeNull();
-    await act(async () => {
-      (step2.querySelector('[data-od-id="deploy-env-section"]') as HTMLElement).click();
-    });
-    await act(async () => {});
+    // The section carries no collapse: its editor is already on screen.
+    expect(step2.querySelector('[data-od-id="deploy-env-add"]')).not.toBeNull();
     await act(async () => {
       (step2.querySelector('[data-od-id="deploy-env-add"]') as HTMLElement).click();
     });
@@ -1405,10 +1403,6 @@ describe("deploy wizard", () => {
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
 
     await act(async () => {
-      (step2.querySelector('[data-od-id="deploy-env-section"]') as HTMLElement).click();
-    });
-    await act(async () => {});
-    await act(async () => {
       (step2.querySelector('[data-od-id="deploy-env-add"]') as HTMLElement).click();
     });
     await act(async () => {});
@@ -1439,10 +1433,6 @@ describe("deploy wizard", () => {
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     await pickModel(step2);
 
-    await act(async () => {
-      (step2.querySelector('[data-od-id="deploy-env-section"]') as HTMLElement).click();
-    });
-    await act(async () => {});
     await act(async () => {
       (step2.querySelector('[data-od-id="deploy-env-add"]') as HTMLElement).click();
     });
@@ -1478,10 +1468,6 @@ describe("deploy wizard", () => {
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     await pickModel(step2);
 
-    await act(async () => {
-      (step2.querySelector('[data-od-id="deploy-env-section"]') as HTMLElement).click();
-    });
-    await act(async () => {});
     await act(async () => {
       (step2.querySelector('[data-od-id="deploy-env-add"]') as HTMLElement).click();
     });

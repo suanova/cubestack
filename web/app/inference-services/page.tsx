@@ -8,7 +8,7 @@
 // (decodeReplicas / prefillReplicas / groupSize) via a PATCH. Metrics are
 // best-effort Prometheus data and show an empty state when absent.
 
-import { Accordion, AccordionDetails, AccordionSummary, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Menu, MenuItem, Select, Switch, TextField, Typography, Stepper, Step, StepLabel } from "@mui/material";
+import { Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Menu, MenuItem, Select, Switch, TextField, Typography, Stepper, Step, StepLabel } from "@mui/material";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { CreateOptionsResponse } from "@/app/api/inferenceservices/options/route";
@@ -1768,7 +1768,6 @@ function DeployWizard({
   });
   const [nameError, setNameError] = useState(false);
   const [modelError, setModelError] = useState(false);
-  const [envExpanded, setEnvExpanded] = useState(false);
   // The select offers `default` plus "create a new one": the tenant namespaces
   // the platform does not manage are not listed, because a denylist of the ones
   // it does manage was always one install behind (issue #367). A namespace the
@@ -2137,9 +2136,8 @@ function DeployWizard({
         return; // model is required to proceed
       }
       if (envErr) {
-        // The env error is rendered inside the advanced section: open it
-        // rather than blaming the (already valid) model field.
-        setEnvExpanded(true);
+        // The env error is rendered in the env section, which is always open;
+        // returning here keeps the blame off the (already valid) model field.
         return;
       }
       setModelError(false);
@@ -2367,66 +2365,69 @@ function DeployWizard({
                 ) : null}
 
                 {profile && profile.overrides.length > 0 && (
-                  <Box sx={{ mt: 3 }}>
-                    <Typography sx={{ fontSize: 12.5, fontWeight: 600, mb: "8px", color: "text.secondary" }}>
+                  <Box sx={{ mt: 3, border: 1, borderColor: "divider", borderRadius: "var(--radius)", p: "14px" }}>
+                    <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>
                       {t("inf.deploy.overrides")}
                     </Typography>
-                    {roleOverrides ? (
-                      <>
-                        {roleOverrides.rest.length > 0 && (
-                          <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
-                            {roleOverrides.rest.map(overrideInput)}
-                          </Box>
-                        )}
-                        <Box
-                          data-od-id="override-role-grid"
-                          sx={{
-                            mt: roleOverrides.rest.length > 0 ? "12px" : 0,
-                            display: "grid",
-                            gridTemplateColumns: `repeat(${roleOverrides.roles.length}, minmax(0, 1fr))`,
-                            gap: "12px",
-                            alignItems: "start",
-                          }}
-                        >
-                          {roleOverrides.roles.map((role) => (
-                            <Typography
-                              key={`role-${role}`}
-                              data-od-id={`override-role-${role}`}
-                              sx={{ fontSize: 12, fontWeight: 600, color: "text.secondary" }}
-                            >
-                              {roleLabel(role)}
-                            </Typography>
-                          ))}
-                          {roleOverrides.rows.map((row, rowIdx) =>
-                            row.map((decl, i) =>
-                              decl ? (
-                                overrideInput(decl)
-                              ) : (
-                                <Box key={`override-role-empty-${rowIdx}-${i}`} />
-                              ),
-                            ),
+                    <Box sx={{ mt: "12px" }}>
+                      {roleOverrides ? (
+                        <>
+                          {roleOverrides.rest.length > 0 && (
+                            <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                              {roleOverrides.rest.map(overrideInput)}
+                            </Box>
                           )}
+                          <Box
+                            data-od-id="override-role-grid"
+                            sx={{
+                              mt: roleOverrides.rest.length > 0 ? "12px" : 0,
+                              display: "grid",
+                              gridTemplateColumns: `repeat(${roleOverrides.roles.length}, minmax(0, 1fr))`,
+                              gap: "12px",
+                              alignItems: "start",
+                            }}
+                          >
+                            {roleOverrides.roles.map((role) => (
+                              <Typography
+                                key={`role-${role}`}
+                                data-od-id={`override-role-${role}`}
+                                sx={{ fontSize: 12, fontWeight: 600, color: "text.secondary" }}
+                              >
+                                {roleLabel(role)}
+                              </Typography>
+                            ))}
+                            {roleOverrides.rows.map((row, rowIdx) =>
+                              row.map((decl, i) =>
+                                decl ? (
+                                  overrideInput(decl)
+                                ) : (
+                                  <Box key={`override-role-empty-${rowIdx}-${i}`} />
+                                ),
+                              ),
+                            )}
+                          </Box>
+                        </>
+                      ) : (
+                        <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                          {profile.overrides.map(overrideInput)}
                         </Box>
-                      </>
-                    ) : (
-                      <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
-                        {profile.overrides.map(overrideInput)}
-                      </Box>
-                    )}
+                      )}
+                    </Box>
                   </Box>
                 )}
 
                 {profile && (
-                  <Accordion
-                    expanded={envExpanded}
-                    onChange={(_, expanded) => setEnvExpanded(expanded)}
-                    disableGutters
-                    sx={{ mt: 3, border: 1, borderColor: "divider", borderRadius: "var(--radius)", "&:before": { display: "none" } }}
+                  // The same bordered card as the route section below it: the
+                  // env editor carries no collapsible wrapper, because a
+                  // collapsed section reads as a different surface (MUI's
+                  // Paper elevation) and hides a field the error path would
+                  // then have to reveal.
+                  <Box
+                    data-od-id="deploy-env-section"
+                    sx={{ mt: 3, border: 1, borderColor: "divider", borderRadius: "var(--radius)", p: "14px" }}
                   >
-                    <AccordionSummary data-od-id="deploy-env-section">
-                      <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>{t("inf.env.title")}</Typography>
-                    </AccordionSummary>
-                    <AccordionDetails>
+                    <Typography sx={{ fontSize: 12.5, fontWeight: 600 }}>{t("inf.env.title")}</Typography>
+                    <Box sx={{ mt: "12px" }}>
                       <Typography sx={{ fontSize: 11.5, color: "text.secondary", mb: "8px" }}>{t("inf.env.hint")}</Typography>
                       <EnvEditor
                         idPrefix="deploy"
@@ -2439,8 +2440,8 @@ function DeployWizard({
                           {validationMessage(t, { error: envErr.code, params: envErr.params }, 400, "inf")}
                         </Typography>
                       ) : null}
-                    </AccordionDetails>
-                  </Accordion>
+                    </Box>
+                  </Box>
                 )}
 
                 <Box sx={{ mt: 3, border: 1, borderColor: "divider", borderRadius: "var(--radius)", p: "14px" }}>
