@@ -7,23 +7,27 @@ See `docs/design/devenv-images/decision.md` for the sourcing/composition decisio
 
 ## One image per (accelerator, stack) cell
 
-The repositories are named `<accelerator>-<stack>` (decision doc §5.1). There are **three** images
+The repositories are named `<accelerator>-<stack>` (decision doc §5.1). There are **four** images
 today — the `pytorch` cell of each accelerator — and each serves **both** runtime modes:
 
 - `cpu-pytorch` — CPU, built on `ubuntu:24.04`, with the CPU build of PyTorch;
 - `maca-pytorch` — Metax/MACA, on a vendor MACA base with its `torch+metax`;
-- `cuda-pytorch` — NVIDIA, on NVIDIA's NGC PyTorch base.
+- `cuda-pytorch` — NVIDIA, on NVIDIA's NGC PyTorch base;
+- `ppu-pytorch` — T-Head/PPU, on the vendor PPU base, whose interpreter and SAIL torch it inherits.
 
 The split is by accelerator and stack, not by mode, because the mode is a **runtime** decision:
 `spec.type` is injected by the controller as `CUBSTACK_TYPE`, and `common/entrypoint.sh`
 runs JupyterLab or sshd from it. Before this, each family shipped two images that differed only
-in a baked mode — 42.80 GiB of images in the offline package, where the merged set is about 21.4 GiB
-(10.56 + 10.57 + 0.32 GiB, the CPU image measured with its PyTorch build). That matters because an
-offline install ships every image; the merge cuts the naive
+in a baked mode — 42.80 GiB of images in the offline package, where merging each family's pair
+brought the three families to about 21.4 GiB (10.56 + 10.57 + 0.32 GiB, the CPU image measured with
+its PyTorch build). The fourth family's base is a 4.74 GiB compressed mirror of the T-Head image,
+measured from its manifest, with the overlay's JupyterLab and platform packages on top, so the four
+now ship about **26.2 GiB** between them. That matters
+because an offline install ships every image; the merge cuts the naive
 per-image package in half, and it removes the image-per-mode axis from the catalog, CI and docs.
 (Unique-layer deduplication in the bundle itself is still #128's job.)
 
-All three images ship the **same layout**, so the DevEnvironment spec states the same thing for
+All four images ship the **same layout**, so the DevEnvironment spec states the same thing for
 every one of them: account `ubuntu`, uid/gid **1000:1000**, home and workdir **`/home/ubuntu`**
 (where the workspace PVC mounts). No image needs a `runAsGroup` override.
 
@@ -32,11 +36,12 @@ every one of them: account `ubuntu`, uid/gid **1000:1000**, home and workdir **`
 | `harbor.isuanova.com/suanova/cpu-pytorch` | `ubuntu:24.04` | `ubuntu` 1000:1000 | `/home/ubuntu` | jupyter + ssh | jupyter `8888`, ssh `2222` |
 | `harbor.isuanova.com/suanova/maca-pytorch` | `maca-pytorch:3.8.5.2-torch2.8-py312-ubuntu24.04-amd64` (mirror of `cr.metax-tech.com/public-library/…`) | `ubuntu` 1000:1000 | `/home/ubuntu` | jupyter + ssh | jupyter `8888`, ssh `2222` |
 | `harbor.isuanova.com/suanova/cuda-pytorch` | `pytorch:26.10-py3` (mirror of `nvcr.io/nvidia/pytorch`) | `ubuntu` 1000:1000 | `/home/ubuntu` | jupyter + ssh | jupyter `8888`, ssh `2222` |
+| `harbor.isuanova.com/suanova/ppu-pytorch` | `pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123` (mirror of `download.t-head.cn/docker_release`) | `ubuntu` 1000:1000 | `/home/ubuntu` | jupyter + ssh | jupyter `8888`, ssh `2222` |
 
 The repositories the old images were published under keep their existing tags; they are simply
 no longer published. A pinned `spec.image` keeps pulling. That includes `suanova/minimal` (this
 family's original name) and `suanova/cpu-base` (its name in #336): the repository is named for the
-accelerator and stack it serves, as the other two are, rather than for how small the image is.
+accelerator and stack it serves, as the other three are, rather than for how small the image is.
 
 `cpu-pytorch` is the thinnest overlay but no longer a bare ssh server: it is `ubuntu:24.04` plus
 `openssh-server`, `python3`/`pip`, `sudo`, `tini`, the **CPU build of PyTorch**, **numpy** (torch's
@@ -72,25 +77,47 @@ vendor's `ENTRYPOINT` (`/opt/nvidia/nvidia_entrypoint.sh`: banners, then the GPU
 diagnostics, then `exec "$@"`) is displaced by the platform's, losing no mechanism the runtime
 needs.
 
+`ppu-pytorch` is the MACA shape on a base that is not a distro either: no `config.User` (it runs as
+root), no sshd, no JupyterLab — but the platform account is already there, uid/gid 1000 `ubuntu` at
+`/home/ubuntu`, as it is on both other vendor bases. What it has instead of the distribution's python
+is one the base compiled itself: python 3.12.3 into `/usr/local`, with the vendor's SAIL build of
+torch and triton installed by that interpreter from the vendor's own index (which the base also sets
+`PIP_INDEX_URL` to). So the interpreter every entry point reaches is `/usr/local/bin/python3`, ahead of
+`/usr/bin/python3` — a second 3.12 with no torch — and nothing has to be corrected for that, since the
+base's `PATH` already leads with `/usr/local/bin`; the overlay's pip step names the interpreter by
+calling bare `python3`, which is also what fails the build if that stops being true. The PPU SDK and
+PCCL live under `/usr/local` too, with their `lib` directories in the loader's own configuration, and
+the account is in the `video` group the `alixpu` device nodes require — stock `ubuntu:24.04` puts it
+there, and the vendor's own `usermod -a -G video` names the account it builds as (root) — so the
+membership survives here only because this image does not take it away. The elevation contract is
+unaffected, since the `sudo` membership is still dropped. The vendor's
+`ENTRYPOINT` (`/opt/t-head/entrypoint.sh`: banners, the SDK's and PCCL's `envsetup.sh`, warnings about
+the device nodes it cannot find, `ppu-smi -q`, then `exec "$@"`) is displaced by the platform's, and
+the two runtime constants it exports — `UMD_PLATFORM_TYPE` and `HGGC_DRIVER_CANDIDATE` — are baked as
+`ENV`, so that an ssh session, which sshd hands its own environment rather than the container's,
+carries them too.
+
 `cuda-pytorch` is **amd64-only** like `maca-pytorch`, though for the opposite reason: the MACA
 vendor publishes one architecture per tag, while this base reaches us as a **mirror that serves
-`linux/amd64` alone**. Both therefore build and publish on their own platform
-variable — see Platform. The base's GPU-side properties are the same kind of thing as MACA's and
-untestable here: the CUDA runtime is baked, and whether the node's driver satisfies it is a
-node-side question.
+`linux/amd64` alone**. `ppu-pytorch` is amd64-only for both reasons at once — the vendor publishes
+its package per architecture and the mirror carries one `linux/amd64` manifest. All three therefore
+build and publish on their own platform variable — see Platform. The vendor bases' GPU-side
+properties are the same kind of thing as MACA's and untestable here: the GPU stack is baked, and
+whether the node's driver satisfies it is a node-side question.
 
 ## Configuring a DevEnvironment for these images
 
 No image's layout is discoverable from the cluster: the operator takes the run-as identity, the
 workspace mount path, and the ssh login account from the **DevEnvironment spec**. Pointing an
 environment at a shipped image therefore means stating what the image already is — and for these
-three, that is the same statement every time:
+four, that is the same statement every time:
 
 | Image | `spec.runtime.user` | `spec.runtime.securityContext` | Workspace mount |
 |-------|--------------------|-------------------------------|-----------------|
 | `cpu-pytorch` | `ubuntu` | *(omit — 1000:1000 is already the platform default)* | `/home/ubuntu` (derived) |
 | `maca-pytorch` | `ubuntu` | *(omit — 1000:1000)* | `/home/ubuntu` (derived) |
 | `cuda-pytorch` | `ubuntu` | *(omit — 1000:1000)* | `/home/ubuntu` (derived) |
+| `ppu-pytorch` | `ubuntu` | *(omit — 1000:1000)* | `/home/ubuntu` (derived) |
 
 What the controller derives when a field is omitted
 (`operator/internal/controller/devenvironment_controller.go`, `resolveMountPath` / `runtimeUser`):
@@ -110,9 +137,10 @@ mount is `/root`, and the container is told as much — the controller states th
 on every environment with a workspace claim, so no image has to infer it (see Runtime behavior below).
 
 A GPU image additionally has to be requested as one: the brand gate runs only when an environment asks
-for a vendor, and it requires the image's name to carry that vendor's token (`cuda` or the
-platform family name `cuda-pytorch` for `nvidia`, `maca` for `metax`) — both vendor image names do,
-so `spec.resources.gpu.vendor: metax` reaches `maca-pytorch` and `nvidia` reaches `cuda-pytorch`. The gate is not what keeps a CPU environment off
+for a vendor, and it requires the image's name to carry that vendor's token — `cuda` for `nvidia`,
+`maca` for `metax`, `ppu` for `thead` — so all three vendor image names do:
+`spec.resources.gpu.vendor: metax` reaches `maca-pytorch`, `nvidia` reaches `cuda-pytorch` and
+`thead` reaches `ppu-pytorch`. The gate is not what keeps a CPU environment off
 them either: an environment with no `gpu` block skips the check, and the reason not to point one at a
 vendor image is that its stack exists for the GPU.
 
@@ -123,7 +151,7 @@ vendor image is that its stack exists for the GPU.
   `spec.type`: `jupyter` starts sshd alongside JupyterLab when the host key is mounted, then hands
   off to the image CMD (the shared `common/jupyter/start-jupyter.sh`); `ssh` runs sshd in the
   foreground and never starts a notebook. An image run outside the platform falls back to the
-  `CUBESTACK_IMAGE` baked into it (`jupyter` for all three); an unknown value exits non-zero
+  `CUBESTACK_IMAGE` baked into it (`jupyter` for every image); an unknown value exits non-zero
   rather than guessing.
 - Readiness = TCP listening on the image's main port (8888 / 2222). A `type: ssh` environment is
   probed on 2222 and never 8888, which is why the ssh mode must not start a notebook at all — the
@@ -135,7 +163,7 @@ vendor image is that its stack exists for the GPU.
   port without `CAP_NET_BIND_SERVICE`, so no image needs that capability granted. The platform's
   Service carries `port: 22` → `targetPort: 2222`, which is invisible to users — the ssh endpoint is
   published through the Gateway's TCP listener pool, not on 22 either way.
-- All three images **install `sudo` and grant nothing**: sudo runs only for accounts a sudoers rule
+- All four images **install `sudo` and grant nothing**: sudo runs only for accounts a sudoers rule
   names, and the images name none. `spec.runtime.sudo: true` is what makes the account able to run
   commands as root inside the container — the controller writes the rule by uid and mounts it, so the
   image needs no change and an environment that does not ask is exactly as it was. A root environment
@@ -151,14 +179,15 @@ vendor image is that its stack exists for the GPU.
   `user`, and `root` for a root environment whatever the spec names, since root is the only account the
   platform can promise there.
 - **No base ships a usable Jupyter launcher**: the CPU base has no notebook server before the pip
-  install, the MACA base has no JupyterLab, and the CUDA base ships JupyterLab but no command that
-  starts it. All three therefore run the same `common/jupyter/start-jupyter.sh`, whose two knobs are
+  install, the MACA base has no JupyterLab, the CUDA base ships JupyterLab but no command that
+  starts it, and the PPU base has none either. All four therefore run the same
+  `common/jupyter/start-jupyter.sh`, whose two knobs are
   `JUPYTER_TOKEN` (token) and `NOTEBOOK_ARGS` (extra flags, e.g. `--ServerApp.base_url=…`). The token
   is read by jupyter-server itself; `NOTEBOOK_ARGS` is a docker-stacks convention jupyter knows
   nothing about, which is why the launcher has to expand it. A **root** environment is handed
   `--allow-root` in the same `NOTEBOOK_ARGS` (`::withRootLauncherEnv`), because jupyter-server refuses
   to start as root without it; the controller also injects `NB_USER`, `NB_UID` and `NB_GID` there for
-  bring-your-own docker-stacks images, and none of the three family launchers consults the trio.
+  bring-your-own docker-stacks images, and none of the four family launchers consults the trio.
 - The **home** is not a launcher decision: the controller states the mount path as `HOME` on every
   environment with a workspace claim, so a root environment is handed root's own `/root` — the home
   it derives for `runAsUser: 0` and mounts the claim at. What the launcher keeps is a guard for the
@@ -292,7 +321,7 @@ make -C images smoke     # build + local Docker smoke (no cluster)
 ```
 
 Per-image: `make -C images build-cpu-pytorch` / `smoke-cpu-pytorch`, `build-maca-pytorch` / `smoke-maca-pytorch`,
-`build-cuda-pytorch` / `smoke-cuda-pytorch`.
+`build-cuda-pytorch` / `smoke-cuda-pytorch`, `build-ppu-pytorch` / `smoke-ppu-pytorch`.
 
 The smoke runs throwaway containers on `127.0.0.1` (ephemeral ports, fake ssh Secrets under
 `mktemp -d`) and exercises each image **five ways**, because the mode is now per environment:
@@ -352,10 +381,11 @@ a given node's driver is the same node-side question the MACA image leaves open 
 
 Each image has **one name**: `make build` tags it at the reference it is published under,
 `$(REGISTRY)/$(PROJECT)/<image>:<stack axes>-$(TAG)` — `py312-torch2.6` for the CPU image,
-`3.8.5.2-py312-torch2.8` for MACA, `26.10` for CUDA — defaulting to `harbor.isuanova.com/suanova/...`
+`3.8.5.2-py312-torch2.8` for MACA, `26.10` for CUDA, `sdk2.2.1-py312-torch2.13.0` for PPU —
+defaulting to `harbor.isuanova.com/suanova/...`
 and the short commit SHA (decision doc §5.2). `push` adds `:latest` to that same name rather than
 introducing a second one, and publishes it as **one multi-arch index per image** covering
-`$(PLATFORMS)` — except the two vendor images, which publish a single-platform index (see Platform):
+`$(PLATFORMS)` — except the three vendor images, which publish a single-platform index (see Platform):
 
 ```bash
 docker login harbor.isuanova.com              # once — the Makefile never authenticates
@@ -363,6 +393,7 @@ make -C images push                           # publish every image
 make -C images push-cpu-pytorch   # cpu-pytorch:py312-torch2.6-<sha>
 make -C images push-maca-pytorch  # maca-pytorch:3.8.5.2-py312-torch2.8-<sha>
 make -C images push-cuda-pytorch  # cuda-pytorch:26.10-<sha>
+make -C images push-ppu-pytorch   # ppu-pytorch:sdk2.2.1-py312-torch2.13.0-<sha>
 make -C images push PLATFORMS=linux/amd64     # narrow back to one platform
 ```
 
@@ -381,16 +412,18 @@ traceable, non-floating reference. It names the **last commit, not the working t
 publishing, or the tag will not describe the built content — and it is resolved per make invocation, so
 a commit landing after `make smoke` would have `make push` publish a tag nothing accepted; pass an
 explicit TAG. §5.2 gives the release schemes per image — `py<python>-torch<ver>-<sha>` for
-`cpu-pytorch`, `<maca-version>-py<python>-torch<ver>-<sha>` for `maca-pytorch`, and
-`<ngc-release>-<sha>` for `cuda-pytorch` — the families
+`cpu-pytorch`, `<maca-version>-py<python>-torch<ver>-<sha>` for `maca-pytorch`,
+`<ngc-release>-<sha>` for `cuda-pytorch`, and `<ppu-sdk>-py<python>-torch<ver>-<sha>` for
+`ppu-pytorch` — the families
 version on different axes, hence the per-target form. None of those axes is a `TAG` the caller
 passes: `CPU_TAG` reads `CPU_PYTHON` and `TORCH_VERSION`, `MACA_TAG` reads them out of
-`MACA_PACKAGE`, and `CUDA_TAG` its release out of `CUDA_PACKAGE`,
+`MACA_PACKAGE`, `PPU_TAG` its three out of `PPU_PACKAGE`, and `CUDA_TAG` its release out of
+`CUDA_PACKAGE`,
 so a tag cannot name a stack the image was not built from, and `TAG` still ends it — re-building an
 overlay on an unchanged stack moves the reference rather than redefining it. There is one axis for CUDA
 rather than three because the NGC release pins python, torch and CUDA together, so naming it names all
 of them. Every target refuses to publish (`check-cpu-pytorch` / `check-maca-pytorch` /
-`check-cuda-pytorch`) if an input bump lands a version the tag axes cannot be read from.
+`check-cuda-pytorch` / `check-ppu-pytorch`) if an input bump lands a version the tag axes cannot be read from.
 
 A deployment tracking `:latest` follows the newest publish while a pinned one keeps its SHA/release
 tag; publishing an older commit therefore moves `:latest` backwards, which is expected for a moving
@@ -419,14 +452,17 @@ the non-native platform. Both flows drop buildx's provenance and SBOM attestatio
 index carrying them with a 404 on the manifest PUT even though every manifest it references resolves on
 its own.
 
-`maca-pytorch` and `cuda-pytorch` sit outside both flows' platform choice, on the same grounds: neither
-vendor base has an arm64 manifest to build from — the MACA vendor publishes one architecture per tag,
-the NVIDIA mirror lists `linux/amd64` alone — so `build-maca-pytorch` always passes `$(MACA_PLATFORM)` and
-`build-cuda-pytorch` always passes `$(CUDA_PLATFORM)`, both defaulting to `linux/amd64`, rather than
+`maca-pytorch`, `cuda-pytorch` and `ppu-pytorch` sit outside both flows' platform choice, on the same
+grounds: none of their vendor bases has an arm64 manifest to build from — the MACA vendor publishes one
+architecture per tag, the NVIDIA mirror lists `linux/amd64` alone, and the T-Head mirror carries a
+single `linux/amd64` manifest — so `build-maca-pytorch` always passes `$(MACA_PLATFORM)`,
+`build-cuda-pytorch` always passes `$(CUDA_PLATFORM)` and `build-ppu-pytorch` always passes
+`$(PPU_PLATFORM)`, all defaulting to `linux/amd64`, rather than
 `$(PLATFORM)`; their push targets publish that one platform rather than `$(PLATFORMS)`, which is a
 single-platform index buildx supports. They are the images whose architecture is a property of the
 image rather than of the host or the platform list, and each vendor image has its own variable for it:
-`MACA_PLATFORM=` / `CUDA_PLATFORM=` are what move them, and `PLATFORMS=` does not reach them.
+`MACA_PLATFORM=` / `CUDA_PLATFORM=` / `PPU_PLATFORM=` are what move them, and `PLATFORMS=` does not
+reach them.
 
 Verify what a registry received rather than assuming the build host's architecture:
 
@@ -495,6 +531,8 @@ images/
     Dockerfile             platform layer on the Metax MACA vendor base
   cuda-pytorch/
     Dockerfile             platform layer on the NVIDIA NGC PyTorch base
+  ppu-pytorch/
+    Dockerfile             platform layer on the T-Head PPU vendor base
   hack/smoke.sh            local acceptance smoke (both modes per image)
 ```
 
@@ -502,7 +540,7 @@ The sshd_config drop-in is **shared**: it holds the mount contract's paths (`Hos
 `AuthorizedKeysFile`, the latter `%h`-relative so it follows each image's home) and two placeholders,
 both filled in at build time by `common/sshd/install-dropin.sh` — which every Dockerfile that copies
 the drop-in also copies in and calls, so the template cannot ship half-filled. The first is the login
-account, `@SSH_USER@`, given as `ARG SSH_USER` (`ubuntu` in all three). A missed substitution is not a
+account, `@SSH_USER@`, given as `ARG SSH_USER` (`ubuntu` in all four). A missed substitution is not a
 parse error — `AllowUsers` is a valid keyword and the pattern simply matches no account — so it fails
 *closed* for the family account: sshd starts but denies that login, and the smoke fails on its login
 assertion. `root` is admitted **beside** the family account, because one image serves both identities
@@ -525,8 +563,11 @@ adding to it, so a literal does not extend an image's environment, it hides it; 
 every family, since the CPU image needs only its own `PATH` while each vendor base's session has to
 carry its whole toolchain — the MACA one's (`PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `MACA_PATH`,
 `MACA_CLANG_PATH`) or the MACA tools and compilers a user reaches that base over ssh *for* are silently
-absent, and the CUDA one's (`PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CUDA_HOME`,
-`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`) or neither the toolkit nor torch's own libraries arrive. Unlike
+absent, the CUDA one's (`PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CUDA_HOME`,
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`) or neither the toolkit nor torch's own libraries arrive, and the
+PPU one's (`PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `PPU_SDK`, `PPU_PATH`, `PPU_HOME`, `PPU_VERSION`,
+`PCCL_PATH`, `UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) or neither the SDK nor the two runtime
+constants the vendor's displaced entrypoint exports gets there. Unlike
 `@SSH_USER@`, a missed substitution here fails *quiet*: the literal itself becomes a value and nothing
 downstream objects. Hence the installer, which fails the build on an unset, empty or
 whitespace-carrying variable, on a placeholder left behind, and on anything but exactly one `SetEnv`
@@ -547,7 +588,7 @@ the session environment back and compares it to the container's own variable by 
   the operator must set the Service's `targetPort` to `2222` (#173), and a local smoke cannot validate
   the port privilege anyway — Docker writes `ip_unprivileged_port_start=0` into every container netns,
   so a container there can bind `:22` with no capability, while a pod's own netns defaults to `1024`.
-- All three images run at the platform default uid/gid 1000:1000, so no environment needs a
+- All four images run at the platform default uid/gid 1000:1000, so no environment needs a
   `securityContext.runAsGroup` override.
 - `maca-pytorch` inherits two properties of the vendor base worth knowing before it is trusted.
   Its **driver** is baked
@@ -567,6 +608,17 @@ the session environment back and compares it to the container's own variable by 
   interpreter to prefer and no `PATH` correction to get wrong — the trap the MACA image had. What it
   does not answer is again node-side: a driver has to satisfy the baked CUDA runtime, which no local
   smoke can see.
+- `ppu-pytorch` inherits the same kind of unknowns from its base, and one of its own. The account is
+  **the base's** (uid/gid 1000 `ubuntu` at `/home/ubuntu`), and its interpreter is the one the base
+  compiled into `/usr/local`, so — unlike MACA — there is no `PATH` to correct: the base's `PATH`
+  already leads with `/usr/local/bin`, ahead of the distro's python 3.12 that has no torch. What is
+  unanswerable locally is everything about the device: whether the node's driver satisfies the baked
+  PPU SDK, and whether uid 1000 can use the `alixpu` nodes at all — the base's own comment says they
+  require the `video` group, which the account already has, but a device is needed to see it work.
+  Two consequences of the displaced vendor entrypoint are baked rather than sourced: the `UMD_*`
+  constants are `ENV`, and neither the SDK's nor PCCL's `envsetup.sh` runs at all — verified
+  redundant, because the base's own `ENV` already carries everything both chains export except
+  `ASIGHT_HOME` and the `ppu-smi` lib directory, which only the vendor's own tooling reads.
 - The workspace PVC mounts at the account's home (`/home/ubuntu`, derived from `spec.runtime.user` —
   an explicit `spec.storage.mountPath` overrides), where the notebook root already lives by default. An
   empty/root-owned PVC is storage-side (Gap A); the image cannot fix it, and readiness is TCP-only.
