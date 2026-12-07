@@ -356,9 +356,10 @@ func TestOpenFileRefusesFIFOWithoutBlocking(t *testing.T) {
 	}
 }
 
-// TestReadDirRefusesFIFOWithoutBlocking: listing a FIFO must be refused without
-// opening it in a way that waits for a writer. The goroutine plus timeout turns
-// a regression into a failure instead of a hang.
+// TestReadDirRefusesFIFOWithoutBlocking: a FIFO is refused by the stat pre-check
+// before any open, so this pins the refusal and its promptness — not the
+// non-blocking open, which only matters in the rename race the pre-check cannot
+// see (that is OpenFile's test to catch).
 func TestReadDirRefusesFIFOWithoutBlocking(t *testing.T) {
 	f := openTree(t)
 	defer f.Close()
