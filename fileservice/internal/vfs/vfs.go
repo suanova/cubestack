@@ -17,6 +17,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -218,11 +219,11 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		}
 	}
 	// A fallible ReadDir does not signal EOF alongside the final entries, so one
-	// extra batch observes the end. This distinguishes "read exactly the budget"
+	// extra read observes the end. This distinguishes "read exactly the budget"
 	// from "clipped before the end" — a directory of exactly scanBudget entries
 	// must still report StatusComplete.
 	if !eofSeen {
-		if _, err := dir.ReadDir(readdirBatch); errors.Is(err, io.EOF) {
+		if _, err := dir.ReadDir(1); errors.Is(err, io.EOF) {
 			eofSeen = true
 		}
 	}
@@ -288,7 +289,9 @@ func (f *FS) OpenFile(rel string) (*os.File, error) {
 	if err := f.check(rel); err != nil {
 		return nil, err
 	}
-	file, err := f.root.Open(rel)
+	// O_NONBLOCK so a FIFO cannot make the open wait for a writer that never
+	// comes; a regular file ignores it.
+	file, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

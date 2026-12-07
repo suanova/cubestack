@@ -9,6 +9,7 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func newTree(t *testing.T) string {
@@ -326,6 +327,32 @@ func TestOpenFileRejectsDirectoriesAndSymlinks(t *testing.T) {
 	buf := make([]byte, 5)
 	if _, err := file.Read(buf); err != nil || string(buf) != "hello" {
 		t.Errorf("read = %q, %v", buf, err)
+	}
+}
+
+// TestOpenFileRefusesFIFOWithoutBlocking: opening a FIFO read-only waits for a
+// writer forever, so the refusal must not depend on the open returning. The
+// goroutine plus timeout turns a regression into a failure instead of a hang.
+func TestOpenFileRefusesFIFOWithoutBlocking(t *testing.T) {
+	f := openTree(t)
+	defer f.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		file, err := f.OpenFile("pipe")
+		if file != nil {
+			file.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUnsupportedType) {
+			t.Errorf("err = %v, want ErrUnsupportedType", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenFile blocked on a FIFO instead of refusing it")
 	}
 }
 
