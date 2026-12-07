@@ -5,6 +5,8 @@
 // subvolume path it provisioned in volumeAttributes.subvolumePath, and that path
 // is the space's data root (see issue #597 for the on-cluster evidence). Nothing
 // here guesses a path from the claim's name.
+//
+// Errors wrap only the sentinel; the cause stays as text, not in the chain, so the HTTP layer maps a status from the sentinel alone.
 package resolve
 
 import (
@@ -76,6 +78,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, name string, uid type
 		r.drop(uid)
 		return nil, ErrNotFound
 	case err != nil:
+		//nolint:errorlint // the cause is deliberately kept out of the chain (see the package doc)
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 
@@ -106,6 +109,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, name string, uid type
 		return nil, fmt.Errorf("%w: volume %s not found", ErrUnavailable, pvName)
 	}
 	if err != nil {
+		//nolint:errorlint // the cause is deliberately kept out of the chain (see the package doc)
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 
