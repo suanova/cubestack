@@ -72,7 +72,7 @@ func TestRel(t *testing.T) {
 
 func TestStatRejectsSymlinkAndSpecialFile(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	if _, err := f.Stat("escape"); !errors.Is(err, ErrSymlink) {
 		t.Errorf("escape: err = %v, want ErrSymlink", err)
@@ -93,7 +93,7 @@ func TestStatRejectsSymlinkAndSpecialFile(t *testing.T) {
 // first" contract: order is now name only, so a.txt precedes dir.
 func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	pg, err := f.ReadDir(context.Background(), ".", "", 100, 1000)
 	if err != nil {
@@ -121,7 +121,7 @@ func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 // literally; its size and ordering are.
 func TestReadDirReportsWindowLimitedPaging(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "a", "b", "c", "d", "e", "f")
 
 	pg, err := f.ReadDir(context.Background(), ".", "", 2, 3)
@@ -147,7 +147,7 @@ func TestReadDirReportsWindowLimitedPaging(t *testing.T) {
 // and still reports StatusWindowExhausted.
 func TestReadDirTerminalPageWhenWindowClipped(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "a", "b", "c", "d", "e", "f")
 
 	// page == scanBudget: the whole window is returned, but it was clipped, so
@@ -185,7 +185,7 @@ func TestReadDirTerminalPageWhenWindowClipped(t *testing.T) {
 
 func TestReadDirPagesThroughDirectoryInNameOrder(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "a", "b", "c", "d", "e")
 
 	wantPages := [][]string{{"a", "b"}, {"c", "d"}, {"e"}}
@@ -230,7 +230,7 @@ func TestReadDirPagesThroughDirectoryInNameOrder(t *testing.T) {
 
 func TestReadDirOrdersByNameNotDirectoryFirst(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustWrite(t, filepath.Join(f.Name(), "zzz", "inner"), "x") // directory zzz
 	mustWrite(t, filepath.Join(f.Name(), "aaa"), "x")          // file aaa
 
@@ -254,7 +254,7 @@ func TestReadDirOrdersByNameNotDirectoryFirst(t *testing.T) {
 
 func TestReadDirExactBudgetCompletes(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "a", "b", "c", "d", "e")
 
 	const budget = 5
@@ -272,7 +272,7 @@ func TestReadDirExactBudgetCompletes(t *testing.T) {
 
 func TestReadDirHonoursContextCancellation(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -283,7 +283,7 @@ func TestReadDirHonoursContextCancellation(t *testing.T) {
 
 func TestReadDirAfterMissingNameStartsAtNext(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "a", "b", "d", "e") // "c" is absent
 
 	pg, err := f.ReadDir(context.Background(), ".", "c", 10, 100)
@@ -300,7 +300,7 @@ func TestReadDirAfterMissingNameStartsAtNext(t *testing.T) {
 
 func TestReadDirRejectsNonPositiveParameters(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	for _, tc := range []struct{ page, budget int }{{0, 10}, {-1, 10}, {10, 0}, {10, -1}} {
 		if _, err := f.ReadDir(context.Background(), ".", "", tc.page, tc.budget); err == nil {
@@ -311,7 +311,7 @@ func TestReadDirRejectsNonPositiveParameters(t *testing.T) {
 
 func TestOpenFileRejectsDirectoriesAndSymlinks(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	if _, err := f.OpenFile("dir"); !errors.Is(err, ErrBadPath) {
 		t.Errorf("dir: err = %v, want ErrBadPath", err)
@@ -323,7 +323,7 @@ func TestOpenFileRejectsDirectoriesAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a.txt: %v", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	buf := make([]byte, 5)
 	if _, err := file.Read(buf); err != nil || string(buf) != "hello" {
 		t.Errorf("read = %q, %v", buf, err)
@@ -335,13 +335,13 @@ func TestOpenFileRejectsDirectoriesAndSymlinks(t *testing.T) {
 // goroutine plus timeout turns a regression into a failure instead of a hang.
 func TestOpenFileRefusesFIFOWithoutBlocking(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	done := make(chan error, 1)
 	go func() {
 		file, err := f.OpenFile("pipe")
 		if file != nil {
-			file.Close()
+			_ = file.Close()
 		}
 		done <- err
 	}()
@@ -362,7 +362,7 @@ func TestOpenFileRefusesFIFOWithoutBlocking(t *testing.T) {
 // see (that is OpenFile's test to catch).
 func TestReadDirRefusesFIFOWithoutBlocking(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	done := make(chan error, 1)
 	go func() {
@@ -382,7 +382,7 @@ func TestReadDirRefusesFIFOWithoutBlocking(t *testing.T) {
 
 func TestWalkRespectsDepthAndSkipsSymlinks(t *testing.T) {
 	f := openTree(t)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var seen []string
 	walk := func(rel string, depth int) error {
@@ -414,7 +414,7 @@ func TestWalkRespectsDepthAndSkipsSymlinks(t *testing.T) {
 
 func TestWalkAbortsWhenScanBudgetExceeded(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "big/a", "big/b", "big/c", "big/d", "big/e", "big/f")
 
 	err := f.Walk(context.Background(), ".", WalkOptions{MaxDepth: 8, ScanBudget: 3},
@@ -430,7 +430,7 @@ func TestWalkAbortsWhenScanBudgetExceeded(t *testing.T) {
 // cannot prove it saw whole.
 func TestWalkAbortsOnPagedWindowLimited(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	names := make([]string, 1200)
 	for i := range names {
 		names[i] = filepath.Join("big", fmt.Sprintf("f%04d", i))
@@ -446,7 +446,7 @@ func TestWalkAbortsOnPagedWindowLimited(t *testing.T) {
 
 func TestWalkCompletesWithinScanBudget(t *testing.T) {
 	f := openDir(t, t.TempDir())
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	mustFiles(t, f.Name(), "big/a", "big/b", "big/c", "big/d", "big/e", "big/f")
 
 	var seen []string

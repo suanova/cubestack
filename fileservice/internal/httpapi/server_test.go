@@ -69,9 +69,9 @@ func newServer(t *testing.T, resolver Resolver, mountRoot string) *Server {
 	}, discardLogger())
 }
 
-func do(t *testing.T, srv *Server, method, target string, uid string) *httptest.ResponseRecorder {
+func do(t *testing.T, srv *Server, target string, uid string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, target, nil)
+	req := httptest.NewRequest(http.MethodGet, target, nil)
 	if uid != "" {
 		req.Header.Set("X-PVC-UID", uid)
 	}
@@ -95,15 +95,15 @@ const base = "/internal/v1/namespaces/research-a/pvcs/data-7c91f2"
 func TestHealthAndReadiness(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := newServer(t, &stubResolver{}, root)
-	if rec := do(t, srv, http.MethodGet, "/healthz", ""); rec.Code != http.StatusOK {
+	if rec := do(t, srv, "/healthz", ""); rec.Code != http.StatusOK {
 		t.Errorf("healthz = %d", rec.Code)
 	}
-	if rec := do(t, srv, http.MethodGet, "/readyz", ""); rec.Code != http.StatusOK {
+	if rec := do(t, srv, "/readyz", ""); rec.Code != http.StatusOK {
 		t.Errorf("readyz = %d", rec.Code)
 	}
 
 	missing := newServer(t, &stubResolver{}, filepath.Join(root, "absent"))
-	if rec := do(t, missing, http.MethodGet, "/readyz", ""); rec.Code != http.StatusServiceUnavailable {
+	if rec := do(t, missing, "/readyz", ""); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("readyz without the mount = %d, want 503", rec.Code)
 	}
 }
@@ -112,7 +112,7 @@ func TestFileAccessReportsReady(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/file-access", "uid-1")
+	rec := do(t, srv, base+"/file-access", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -131,7 +131,7 @@ func TestPreviewServesTextAndRefusesBinary(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"note.md": []byte("hi"), "bin.dat": {0x00, 0x01}})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/preview?path=note.md", "uid-1")
+	rec := do(t, srv, base+"/preview?path=note.md", "uid-1")
 	if rec.Code != http.StatusOK || rec.Body.String() != "hi" {
 		t.Errorf("status = %d, body = %q", rec.Code, rec.Body.String())
 	}
@@ -143,7 +143,7 @@ func TestPreviewServesTextAndRefusesBinary(t *testing.T) {
 		t.Errorf("cache-control = %q, want no-store", cc)
 	}
 
-	rec = do(t, srv, http.MethodGet, base+"/preview?path=bin.dat", "uid-1")
+	rec = do(t, srv, base+"/preview?path=bin.dat", "uid-1")
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Errorf("binary preview status = %d, want 415", rec.Code)
 	}
@@ -156,7 +156,7 @@ func TestPreviewTooLargeIsRejected(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"big.txt": bytes.Repeat([]byte("x"), 4096)})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/preview?path=big.txt", "uid-1")
+	rec := do(t, srv, base+"/preview?path=big.txt", "uid-1")
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413", rec.Code)
 	}
@@ -169,7 +169,7 @@ func TestPreviewMissingFileIsNotFound(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/preview?path=absent.txt", "uid-1")
+	rec := do(t, srv, base+"/preview?path=absent.txt", "uid-1")
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404", rec.Code)
 	}
@@ -179,7 +179,7 @@ func TestDownloadServesFile(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/download?path=a.txt", "uid-1")
+	rec := do(t, srv, base+"/download?path=a.txt", "uid-1")
 	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
 		t.Errorf("status = %d, body = %q", rec.Code, rec.Body.String())
 	}
@@ -198,7 +198,7 @@ func TestDownloadServesDirectoryArchive(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello"), "dir/b.txt": []byte("B")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/download?path=dir", "uid-1")
+	rec := do(t, srv, base+"/download?path=dir", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("dir download status = %d", rec.Code)
 	}
@@ -234,7 +234,7 @@ func TestDownloadPassesCleanedPath(t *testing.T) {
 		_, err := io.WriteString(w, "B")
 		return err
 	}
-	if rec := do(t, srv, http.MethodGet, base+"/download?path=dir//b.txt", "uid-1"); rec.Code != http.StatusOK {
+	if rec := do(t, srv, base+"/download?path=dir//b.txt", "uid-1"); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	if got != "dir/b.txt" {
@@ -262,7 +262,7 @@ func TestArchiveLimitsComeFromConfig(t *testing.T) {
 		got = limits
 		return nil
 	}
-	if rec := do(t, srv, http.MethodGet, base+"/download?path=dir", "uid-1"); rec.Code != http.StatusOK {
+	if rec := do(t, srv, base+"/download?path=dir", "uid-1"); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	if got.MaxDepth != 4 || got.MaxEntries != 7 || got.ScanBudget != 9 {
@@ -341,7 +341,7 @@ func TestMissingUIDIsRejected(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	for _, target := range []string{base + "/file-access", base + "/preview?path=a.txt", base + "/download?path=a.txt"} {
-		rec := do(t, srv, http.MethodGet, target, "")
+		rec := do(t, srv, target, "")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", target, rec.Code)
 		}
@@ -366,7 +366,7 @@ func TestResolverErrorsMapToStatusAndCode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		srv := newServer(t, &stubResolver{err: tc.err}, root)
-		rec := do(t, srv, http.MethodGet, base+"/file-access", "uid-1")
+		rec := do(t, srv, base+"/file-access", "uid-1")
 		if rec.Code != tc.status {
 			t.Errorf("%v: status = %d, want %d", tc.err, rec.Code, tc.status)
 		}
@@ -381,7 +381,7 @@ func TestPathEscapeIsRejected(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	for _, p := range []string{"..%2Fetc%2Fpasswd", "%2Fetc%2Fpasswd"} {
-		rec := do(t, srv, http.MethodGet, base+"/preview?path="+p, "uid-1")
+		rec := do(t, srv, base+"/preview?path="+p, "uid-1")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("path %q: status = %d, want 400", p, rec.Code)
 		}
@@ -399,7 +399,7 @@ func TestUnopenableSpaceIsUnavailable(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 	srv.open = func(string) (*vfs.FS, error) { return nil, errors.New("mount is gone") }
 
-	rec := do(t, srv, http.MethodGet, base+"/preview?path=a.txt", "uid-1")
+	rec := do(t, srv, base+"/preview?path=a.txt", "uid-1")
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
@@ -448,7 +448,7 @@ func TestMaxConcurrentBoundsInFlightRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		do(t, srv, http.MethodGet, base+"/file-access", "uid-1")
+		do(t, srv, base+"/file-access", "uid-1")
 		close(first)
 	}()
 
@@ -458,7 +458,7 @@ func TestMaxConcurrentBoundsInFlightRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		do(t, srv, http.MethodGet, base+"/file-access", "uid-1")
+		do(t, srv, base+"/file-access", "uid-1")
 		close(second)
 	}()
 
@@ -500,7 +500,7 @@ func TestOpTimeoutCancelsResolution(t *testing.T) {
 	}, discardLogger())
 
 	start := time.Now()
-	rec := do(t, srv, http.MethodGet, base+"/file-access", "uid-1")
+	rec := do(t, srv, base+"/file-access", "uid-1")
 	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
 		t.Errorf("returned after %s, want the op timeout to have fired", elapsed)
 	}
@@ -534,7 +534,7 @@ func TestFilesDeadlineMapsToGatewayTimeout(t *testing.T) {
 		OpTimeout:       30 * time.Millisecond,
 	}, discardLogger())
 
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	rec := do(t, srv, base+"/files?path=.", "uid-1")
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("status = %d, body = %s; want 504", rec.Code, rec.Body)
 	}
@@ -557,7 +557,7 @@ func TestAccessLogRecordsStatusAndPath(t *testing.T) {
 		OpTimeout:       5 * time.Second,
 	}, slog.New(slog.NewTextHandler(&buf, nil)))
 
-	if rec := do(t, srv, http.MethodGet, base+"/preview?path=absent.txt", "uid-1"); rec.Code != http.StatusNotFound {
+	if rec := do(t, srv, base+"/preview?path=absent.txt", "uid-1"); rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
 	logged := buf.String()
@@ -601,7 +601,7 @@ func TestFilesListsEntriesInNameOrder(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"dir/a.txt": []byte("A"), "b.txt": []byte("B")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	rec := do(t, srv, base+"/files?path=.", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -641,7 +641,7 @@ func TestFilesPagesThroughEveryEntryOnce(t *testing.T) {
 		if after != "" {
 			target += "&after=" + after
 		}
-		rec := do(t, srv, http.MethodGet, target, "uid-1")
+		rec := do(t, srv, target, "uid-1")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("page %d: status = %d, body = %s", len(statuses)+1, rec.Code, rec.Body)
 		}
@@ -688,7 +688,7 @@ func TestFilesClampsLimitToMaxDirEntries(t *testing.T) {
 		OpTimeout:       5 * time.Second,
 	}, discardLogger())
 
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.&limit=50", "uid-1")
+	rec := do(t, srv, base+"/files?path=.&limit=50", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -706,7 +706,7 @@ func TestFilesRejectsBadLimit(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	for _, limit := range []string{"0", "-3", "abc", "1.5"} {
-		rec := do(t, srv, http.MethodGet, base+"/files?path=.&limit="+limit, "uid-1")
+		rec := do(t, srv, base+"/files?path=.&limit="+limit, "uid-1")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("limit=%s: status = %d, want 400", limit, rec.Code)
 		}
@@ -723,7 +723,7 @@ func TestFilesRejectsBadCursor(t *testing.T) {
 	// "YS50eHQ=" is valid base64url but padded; the cursor is emitted unpadded
 	// and only that form is accepted. "a" is not a decodable length.
 	for _, after := range []string{"!!!", "a", "YS50eHQ="} {
-		rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+after, "uid-1")
+		rec := do(t, srv, base+"/files?path=.&after="+after, "uid-1")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("after=%s: status = %d, want 400", after, rec.Code)
 		}
@@ -742,7 +742,7 @@ func TestFilesCursorPastMissingNameStillLists(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	cursor := base64.RawURLEncoding.EncodeToString([]byte("c"))
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+cursor, "uid-1")
+	rec := do(t, srv, base+"/files?path=.&after="+cursor, "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -784,7 +784,7 @@ func TestFilesWindowLimitedPagingReachesTerminal(t *testing.T) {
 		if after != "" {
 			target += "&after=" + after
 		}
-		rec := do(t, srv, http.MethodGet, target, "uid-1")
+		rec := do(t, srv, target, "uid-1")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("page %d: status = %d, body = %s", pages+1, rec.Code, rec.Body)
 		}
@@ -845,7 +845,7 @@ func TestFilesCursorPastWindowReturnsEmptyTerminal(t *testing.T) {
 	// "z" sorts after every name in the directory, so it sorts past the whole
 	// clipped window whatever readdir's order put in it.
 	cursor := base64.RawURLEncoding.EncodeToString([]byte("z"))
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+cursor, "uid-1")
+	rec := do(t, srv, base+"/files?path=.&after="+cursor, "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -872,7 +872,7 @@ func TestFilesEntryMetadata(t *testing.T) {
 	}
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	body := decodeList(t, do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1"))
+	body := decodeList(t, do(t, srv, base+"/files?path=.", "uid-1"))
 	byName := map[string]listEntry{}
 	for _, e := range body.Entries {
 		byName[e.Name] = e
@@ -913,7 +913,7 @@ func TestFilesResponseCarriesNoExtraFields(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"dir/a.txt": []byte("A"), "b.txt": []byte("B")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	rec := do(t, srv, base+"/files?path=.", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
 	}

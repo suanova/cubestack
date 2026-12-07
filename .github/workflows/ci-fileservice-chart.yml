@@ -1,10 +1,10 @@
 name: CI File Service Chart
 
 # Push-only so the chart publish job never appears in pull request checks —
-# same as the portal image and operator chart workflows. PR validation of the
-# chart itself (template) lives in ci-fileservice.yml; this workflow
-# publishes the packaged chart as an OCI artifact when a merge to main touches
-# chart content or this workflow file.
+# same as the operator chart workflow. PR validation of the chart itself
+# (template) lives in ci-fileservice.yml; this workflow publishes the packaged
+# chart as an OCI artifact when a merge to main touches chart content or this
+# workflow file.
 #
 # Two triggers, two kinds of version: a merge to main or to a release branch
 # packages `<Chart.yaml version>-sha<7>`, and main also packages

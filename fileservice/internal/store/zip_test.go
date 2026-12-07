@@ -34,7 +34,7 @@ func readZip(t *testing.T, body []byte) map[string]string {
 			t.Fatalf("open %s: %v", f.Name, err)
 		}
 		data, err := io.ReadAll(rc)
-		rc.Close()
+		_ = rc.Close()
 		if err != nil {
 			t.Fatalf("read %s: %v", f.Name, err)
 		}

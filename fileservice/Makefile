@@ -3,6 +3,7 @@ CONTAINER_TOOL ?= docker
 GOLANGCI_LINT_VERSION ?= v2.13.2
 # The chart fails when staticVolume.monitors is empty, so rendering needs a
 # placeholder. Override with the real comma-separated monitors for a preview.
+# --set-json reads the value as one JSON string, so the commas survive.
 MONITORS ?= 127.0.0.1:6789
 
 SHELL = /usr/bin/env bash -o pipefail
@@ -39,4 +40,4 @@ docker-build: ## Build the container image.
 .PHONY: helm-template
 helm-template: ## Render the chart (override MONITORS for real monitor addresses).
 	helm template cubestack-file-service helm/cubestack-file-service-chart \
-		--set staticVolume.monitors=$(MONITORS)
+		--set-json staticVolume.monitors='"$(MONITORS)"'

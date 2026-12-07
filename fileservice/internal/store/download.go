@@ -14,7 +14,7 @@ func Download(fsys *vfs.FS, rel string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	_, err = io.Copy(w, file)
 	return err

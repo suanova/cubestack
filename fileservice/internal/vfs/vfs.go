@@ -190,7 +190,7 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 	if err != nil {
 		return Page{}, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	// The pre-check is Lstat-based; re-check the descriptor that was actually
 	// opened so a path replaced after the check is refused, not read.
 	di, err := dir.Stat()
@@ -308,15 +308,15 @@ func (f *FS) OpenFile(rel string) (*os.File, error) {
 	}
 	info, err := file.Stat()
 	if err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	switch {
 	case info.IsDir():
-		file.Close()
+		_ = file.Close()
 		return nil, fmt.Errorf("%w: %s is a directory", ErrBadPath, rel)
 	case !info.Mode().IsRegular():
-		file.Close()
+		_ = file.Close()
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedType, rel)
 	}
 	return file, nil

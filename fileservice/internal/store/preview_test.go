@@ -28,7 +28,7 @@ func openSpace(t *testing.T, files map[string][]byte) *vfs.FS {
 	if err != nil {
 		t.Fatalf("vfs.Open: %v", err)
 	}
-	t.Cleanup(func() { f.Close() })
+	t.Cleanup(func() { _ = f.Close() })
 	return f
 }
 

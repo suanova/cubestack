@@ -130,7 +130,7 @@ func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx c
 		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "space is not accessible")
 		return
 	}
-	defer fsys.Close()
+	defer func() { _ = fsys.Close() }()
 
 	fn(ctx, fsys, vol)
 }
