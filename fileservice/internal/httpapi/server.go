@@ -215,12 +215,14 @@ func (s *Server) writeListing(w http.ResponseWriter, rel string, page vfs.Page) 
 		})
 	}
 	out := listResponse{Path: rel, Entries: entries, Status: listingStatuses[page.Status]}
-	// A completed page has nothing beyond it, so it carries no cursor even though
-	// vfs.Page.Next still names the last entry. An empty window-exhausted page has
-	// no Next either: no cursor is what tells the client to stop.
-	if page.Next != "" && page.Status != vfs.StatusComplete {
+	// A cursor is emitted only when another page is actually reachable. Even with
+	// entries, windowExhausted is terminal: the window holds no unconsumed names,
+	// so a cursor would buy one known-empty request, and a re-request rescans the
+	// same first-N-names window, leaving the names past it unreachable either way.
+	if page.Status == vfs.StatusMore || page.Status == vfs.StatusMoreWindowLimited {
 		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Next))
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -376,6 +378,10 @@ func (s *Server) writePathError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, codeUnsupported, err.Error())
 	case os.IsNotExist(err):
 		writeError(w, http.StatusNotFound, codeNotFound, "path not found")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// ReadDir surfaces the context error when the OpTimeout deadline passes; a
+		// listing that ran out of time is a gateway timeout, not an internal fault.
+		writeError(w, http.StatusGatewayTimeout, codeTimeout, "operation timed out")
 	default:
 		s.log.Warn("path operation failed", "err", err)
 		writeError(w, http.StatusInternalServerError, codeInternal, "path operation failed")

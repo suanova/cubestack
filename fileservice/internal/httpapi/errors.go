@@ -22,6 +22,7 @@ const (
 	codeBadCursor   = "INVALID_CURSOR"
 	codeBadLimit    = "INVALID_LIMIT"
 	codeInternal    = "INTERNAL_ERROR"
+	codeTimeout     = "REQUEST_TIMEOUT"
 )
 
 type errorBody struct {

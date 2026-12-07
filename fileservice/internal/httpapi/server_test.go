@@ -509,6 +509,40 @@ func TestOpTimeoutCancelsResolution(t *testing.T) {
 	}
 }
 
+// lateResolver returns a valid volume only once the request deadline has passed,
+// so the handler reaches the listing with an already-expired context.
+type lateResolver struct{ vol *resolve.Volume }
+
+func (l *lateResolver) Resolve(ctx context.Context, _, _ string, _ types.UID) (*resolve.Volume, error) {
+	<-ctx.Done()
+	return l.vol, nil
+}
+
+// TestFilesDeadlineMapsToGatewayTimeout: vfs.ReadDir returns the context error
+// once the OpTimeout deadline passes, so a listing that runs out of time is a 504
+// REQUEST_TIMEOUT, not an internal error.
+func TestFilesDeadlineMapsToGatewayTimeout(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"a": []byte("a")})
+	srv := New(&lateResolver{vol: &resolve.Volume{SpaceRoot: root}}, Config{
+		MountRoot:       root,
+		PreviewMaxBytes: 1024,
+		MaxDirEntries:   100,
+		MaxDirDepth:     4,
+		MaxZipEntries:   100,
+		MaxDirScan:      100,
+		MaxConcurrent:   2,
+		OpTimeout:       30 * time.Millisecond,
+	}, discardLogger())
+
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, body = %s; want 504", rec.Code, rec.Body)
+	}
+	if code := decodeError(t, rec).Code; code != codeTimeout {
+		t.Errorf("code = %q, want %q", code, codeTimeout)
+	}
+}
+
 func TestAccessLogRecordsStatusAndPath(t *testing.T) {
 	root := newSpace(t, nil)
 	var buf bytes.Buffer
@@ -570,6 +604,11 @@ func TestFilesListsEntriesInNameOrder(t *testing.T) {
 	rec := do(t, srv, http.MethodGet, base+"/files?path=.", "uid-1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	// A listing names a space the caller may lose access to; like a preview it must
+	// never be cached.
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("cache-control = %q, want no-store", cc)
 	}
 	body := decodeList(t, rec)
 	if body.Path != "." {
@@ -717,8 +756,10 @@ func TestFilesCursorPastMissingNameStillLists(t *testing.T) {
 }
 
 // TestFilesWindowLimitedPagingReachesTerminal drives the clipped-window path: a
-// scan budget smaller than the directory makes the first page window-limited and
-// paging ends on an empty window-exhausted page that carries no cursor.
+// scan budget smaller than the directory makes the first page window-limited, and
+// paging ends on the short window-exhausted page that follows. That page still
+// carries entries, but windowExhausted is terminal: it must come back without a
+// cursor, because the window holds no unconsumed names.
 func TestFilesWindowLimitedPagingReachesTerminal(t *testing.T) {
 	root := newSpace(t, map[string][]byte{
 		"a": []byte("a"), "b": []byte("b"), "c": []byte("c"), "d": []byte("d"),
@@ -769,9 +810,49 @@ func TestFilesWindowLimitedPagingReachesTerminal(t *testing.T) {
 			t.Fatal("paging did not terminate")
 		}
 	}
-	if last.Status != "windowExhausted" || len(last.Entries) != 0 || last.NextCursor != "" {
-		t.Errorf("terminal page = %v, status %q, cursor %q; want empty + windowExhausted + no cursor",
+	if pages != 2 {
+		t.Fatalf("pages = %d, want 2: the short windowExhausted page is terminal", pages)
+	}
+	// The second page holds the last unconsumed name in the window (one entry, as
+	// the window had three names and the first page consumed two), reports
+	// windowExhausted and, being terminal, offers no cursor.
+	if last.Status != "windowExhausted" || len(last.Entries) != 1 || last.NextCursor != "" {
+		t.Errorf("terminal page = %v, status %q, cursor %q; want 1 entry + windowExhausted + no cursor",
 			entryNames(last.Entries), last.Status, last.NextCursor)
+	}
+}
+
+// TestFilesCursorPastWindowReturnsEmptyTerminal is the other terminal shape: once
+// the cursor sorts past every name in the clipped window the window is empty, so
+// the page must come back empty with windowExhausted and no cursor rather than
+// keep offering more.
+func TestFilesCursorPastWindowReturnsEmptyTerminal(t *testing.T) {
+	root := newSpace(t, map[string][]byte{
+		"a": []byte("a"), "b": []byte("b"), "c": []byte("c"), "d": []byte("d"),
+		"e": []byte("e"), "f": []byte("f"), "g": []byte("g"), "h": []byte("h"),
+	})
+	srv := New(&stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, Config{
+		MountRoot:       root,
+		PreviewMaxBytes: 1024,
+		MaxDirEntries:   2,
+		MaxDirDepth:     4,
+		MaxZipEntries:   100,
+		MaxDirScan:      3,
+		MaxConcurrent:   2,
+		OpTimeout:       5 * time.Second,
+	}, discardLogger())
+
+	// "z" sorts after every name in the directory, so it sorts past the whole
+	// clipped window whatever readdir's order put in it.
+	cursor := base64.RawURLEncoding.EncodeToString([]byte("z"))
+	rec := do(t, srv, http.MethodGet, base+"/files?path=.&after="+cursor, "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body := decodeList(t, rec)
+	if body.Status != "windowExhausted" || len(body.Entries) != 0 || body.NextCursor != "" {
+		t.Errorf("page = %v, status %q, cursor %q; want empty + windowExhausted + no cursor",
+			entryNames(body.Entries), body.Status, body.NextCursor)
 	}
 }
 
