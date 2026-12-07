@@ -356,6 +356,29 @@ func TestOpenFileRefusesFIFOWithoutBlocking(t *testing.T) {
 	}
 }
 
+// TestReadDirRefusesFIFOWithoutBlocking: listing a FIFO must be refused without
+// opening it in a way that waits for a writer. The goroutine plus timeout turns
+// a regression into a failure instead of a hang.
+func TestReadDirRefusesFIFOWithoutBlocking(t *testing.T) {
+	f := openTree(t)
+	defer f.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.ReadDir(context.Background(), "pipe", "", 10, 100)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUnsupportedType) {
+			t.Errorf("err = %v, want ErrUnsupportedType", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadDir blocked on a FIFO instead of refusing it")
+	}
+}
+
 func TestWalkRespectsDepthAndSkipsSymlinks(t *testing.T) {
 	f := openTree(t)
 	defer f.Close()

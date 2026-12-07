@@ -184,11 +184,22 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 	if !info.IsDir() {
 		return Page{}, fmt.Errorf("%w: %s is not a directory", ErrBadPath, rel)
 	}
-	dir, err := f.root.Open(rel)
+	// O_NONBLOCK so a path swapped for a FIFO cannot make the open wait for a
+	// writer that never comes; a directory ignores it.
+	dir, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return Page{}, err
 	}
 	defer dir.Close()
+	// The pre-check is Lstat-based; re-check the descriptor that was actually
+	// opened so a path replaced after the check is refused, not read.
+	di, err := dir.Stat()
+	if err != nil {
+		return Page{}, err
+	}
+	if !di.IsDir() {
+		return Page{}, fmt.Errorf("%w: %s is not a directory", ErrBadPath, rel)
+	}
 
 	// Scan pass: collect names only. The window holds at most scanBudget names,
 	// so a pathological directory is never materialized in memory.
