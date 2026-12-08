@@ -1,16 +1,23 @@
 # 在真集群验证文件服务（只读链路）
 
 在 operator 的 catalog 条目（cubestack-operator#385）落地之前，用本地 chart 直接装一次即可
-验证整条只读链路。先在 10.66.3.x 那套（KubeVirt + Rook Ceph）上做，它已有 CephFS 与
-`/volumes/csi` 前缀。
+验证整条只读链路。在一套已经运行 Rook CephFS、且有 `/volumes/csi` 前缀的集群上做。
 
 **两条执行约定**：文中所有命令都在 `fileservice/`（本模块根目录）下执行；所有命令都在**同一个
-shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$DBG`、`$P`、`$PVC_UID`、`$REL`、`$DIR` 等），
-另开一个 shell 会丢掉它们，§3/§6 的探针就会落到父目录、文档写的状态码也不再出现。
+shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$P`、`$FSAPI_POD`、`$PVC_UID`、`$REL`、`$DIR` 等），
+另开一个 shell 会丢掉它们，Portal 的 URL 会拼错，`${REL:?}` / `${DIR:?}` 也会让命令当场失败。
 
-运行镜像基于 distroless（只有二进制的静态镜像，没有 shell / curl / ls / stat），所以**不能
-直接 exec 进服务 Pod 敲命令**。需要动文件和发请求的步骤统一用一个辅助 Pod：它挂同一个静态
-PVC、且带 Portal 的标签以便通过 NetworkPolicy。下面的 `$DBG` 即该 Pod。
+**两个视角，都是集群里已有的**：
+
+- **API 从 Portal 发**：Portal 是真实调用方，和文件服务同在 `cubestack-system`，镜像基于
+  `node:22-alpine`，自带 busybox 的 `sh` / `ls` / `wget`（没有 curl）。
+- **文件系统在 file-api Pod 里看**：给服务 Pod 加一个临时的 ephemeral container，挂上它自己的
+  静态卷（chart 的 `cephfs-parent`），看到的就是服务进程的真实挂载。不能直接 `kubectl exec`
+  进服务容器——镜像 `distroless/static` 只有二进制，没有 shell。
+
+不要另起一个长期存活的辅助 Pod 再把标签伪装成 Portal：那样挂的是"长得一样"的卷，还留下一个
+绕过 NetworkPolicy 的常驻入口，证明不了真实调用方和真实挂载。Portal 还没装时，同一个
+ephemeral container 也能做 API 检查（`localhost:8080` 与 Pod 共享网络命名空间）。
 
 哪些步骤本地能做、哪些必须上集群：
 
@@ -37,19 +44,19 @@ PVC、且带 Portal 的标签以便通过 NetworkPolicy。下面的 `$DBG` 即�
 helm lint helm/cubestack-file-api-chart
 make helm-template >/dev/null && echo "render ok"
 helm template cubestack-file-api helm/cubestack-file-api-chart \
-  --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
+  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   | grep -B2 -A2 terminationGracePeriodSeconds
 ```
 
-期望：`helm lint` 无 error；渲染成功；`terminationGracePeriodSeconds` 出现在 Deployment 的
-`spec.template.spec` 下，值为 `40`。
+`192.0.2.10` / `192.0.2.11` 是 RFC 5737 的文档地址，只作占位；实际执行时换成目标集群自己的
+monitor 地址。期望：`helm lint` 无 error；渲染成功；`terminationGracePeriodSeconds` 出现在
+Deployment 的 `spec.template.spec` 下，值为 `40`。
 
 ## 1. 前提
 
-同一个 shell，先设好入口：
+把 `KUBECONFIG` 指向目标集群（一套已经在跑 Rook CephFS 的集群）。同一个 shell，先设好入口：
 
 ```bash
-export KUBECONFIG=~/tmp/vms.config
 SVC=http://cubestack-file-api.cubestack-system.svc
 # 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；直连某个 Pod IP 时用这个端口
 PORT=8080
@@ -71,14 +78,14 @@ export IMAGE_TAG=sha-1a2b3c4
 
 ```bash
 helm template cubestack-file-api helm/cubestack-file-api-chart \
-  --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
+  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG" \
   | grep -m1 'image:'
 ```
 
-mon 地址：Rook 把 monitor 记成 `g=10.66.3.43:6789,f=…` 这种带字母前缀的形式存在
+mon 地址：Rook 把 monitor 记成 `g=192.0.2.10:6789,f=…` 这种带字母前缀的形式存在
 `rook-ceph-mon-endpoints` ConfigMap 里；CSI driver **不接受**字母前缀，必须去掉。下面这条
 命令产出干净的 `host:port,host:port` 列表（`data` 末尾可能带逗号，会先滤掉空项，否则末尾会
 多一个空元素）：
@@ -98,7 +105,7 @@ kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}' \
 ```bash
 helm install cubestack-file-api helm/cubestack-file-api-chart \
   -n cubestack-system --create-namespace \
-  --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
+  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG"
@@ -119,46 +126,36 @@ kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-
 
 ## 3. 静态卷可读写
 
-建辅助 Pod（挂同一个静态 PVC，带 Portal 标签以便通过 NetworkPolicy）：
+文件系统检查跑在 file-api Pod 的 ephemeral container 里。先把 `--custom` 的片段存到本地：
+`kubectl` 接受的是**容器级** partial spec（不是 Pod spec），它会把这段合进生成的 debug 容器。
+`--image` 和 `-- sh` 分别给镜像和命令，`-i` 负责把输出带回来、并把远程退出码变成 kubectl 的
+退出码。
 
 ```bash
-kubectl -n cubestack-system apply -f - <<'YAML'
-apiVersion: v1
-kind: Pod
-metadata:
-  name: fs-verify
-  namespace: cubestack-system
-  labels:
-    # 伪装成 Portal：NetworkPolicy 只放行带该标签的 Pod，内部 API 那几步要靠它通过
-    app.kubernetes.io/name: cubestack-portal
-spec:
-  restartPolicy: Never
-  securityContext:
-    runAsUser: 0
-  containers:
-    - name: shell
-      # 需要 sh 加少量 coreutils（各步用到的：ls / touch / rm / stat / ln / chown / chmod / dd / head / yes / printf）。
-      # alpine 基础的 curlimages/curl 够用；若集群有内网镜像，换成同功能镜像并把版本固定到 tag 或 digest。
-      image: curlimages/curl:8.11.1
-      command: ["sh", "-c", "sleep 86400"]
-      volumeMounts:
-        - name: cephfs-parent
-          mountPath: /cephfs
-  volumes:
-    - name: cephfs-parent
-      persistentVolumeClaim:
-        claimName: cubestack-file-api-cephfs
-YAML
+cat > /tmp/fsapi-debug.json <<'JSON'
+{"securityContext":{"runAsUser":0,"runAsGroup":0},"volumeMounts":[{"name":"cephfs-parent","mountPath":"/cephfs"}]}
+JSON
+```
 
-DBG=fs-verify
-kubectl -n cubestack-system wait --for=condition=Ready pod/$DBG --timeout=120s
+再取一个服务 Pod 的名字。`kubectl debug` 每次都会新建一个临时容器（名字自动生成；临时容器
+结束后 Pod 不受影响），它**只能挂 Pod 已经定义的卷**——所以挂载名必须是 chart Deployment 里
+的 `cephfs-parent`。`busybox:1.36` 要能被 kubelet 拉到；内网集群可换成同功能的镜像并固定
+tag 或 digest：
+
+```bash
+FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
+  -o jsonpath='{.items[0].metadata.name}')
 ```
 
 列出挂载的父目录，再写一次探针文件并删掉：
 
 ```bash
-kubectl -n cubestack-system exec $DBG -- ls -la /cephfs | head
-kubectl -n cubestack-system exec $DBG -- sh -c 'touch /cephfs/.probe && ls -l /cephfs/.probe && rm /cephfs/.probe'
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c 'ls -la /cephfs | head'
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c 'touch /cephfs/.probe && ls -l /cephfs/.probe && rm /cephfs/.probe'
 ```
 
 期望：能看到各子卷目录；`touch` / `ls` / `rm` 全部成功。
@@ -182,21 +179,29 @@ P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
 
 ```bash
 # file-access：解析 + 打开空间根，返回 {"state":"Ready"}
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/file-access"; echo
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/file-access"; echo
 
 # files：列目录
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=50"; echo
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=50"; echo
 ```
 
 ```bash
 # 从上面 files 的输出里挑一个真实文本文件（例如某个 .txt / .json）设给 FILE
 FILE=替换成空间里真实存在的文件名
 
-# preview：文本预览（Content-Type: text/plain; charset=utf-8）
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$FILE"; echo
+# preview：文本预览（Content-Type: text/plain; charset=utf-8；直接打印文本）
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$FILE"; echo
 
-# download：流式下载（文件 octet-stream，目录 application/zip）
-kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UID: $PVC_UID" "$P/download?path=$FILE"
+# download：流式下载（文件 octet-stream，目录 application/zip）；
+# 落到 Portal 的 /tmp 再量大小（-O 是写出文件，-O- 才是打到 stdout）
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -q -O /tmp/cubestack-verify-download \
+  --header="X-PVC-UID: $PVC_UID" "$P/download?path=$FILE"
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wc -c /tmp/cubestack-verify-download
 ```
 
 期望：`file-access` 返回 `{"state":"Ready"}`；列表里**不出现** `.meta`、也不出现裸的 uuid
@@ -213,10 +218,12 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UI
 
 ```bash
 # 第一页（limit=2 以便在小目录上也能翻页）
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2"; echo
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2"; echo
 # 从上面的响应里复制 nextCursor，作为下一页的 after
 NEXT=替换成上一页响应里的nextCursor
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2&after=$NEXT"; echo
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2&after=$NEXT"; echo
 ```
 
 响应里的 `status` 是列表的整套"词汇"：
@@ -233,7 +240,8 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/f
 - **列表永远不会因为"目录太大"报错**——太大只体现为 `status`，不体现为 4xx/5xx；
 - `windowExhausted` 是**终态**：不给 `nextCursor`，即便响应里还有 entries 也不再有下一页。
   重复请求同一页会重新扫描同样的"前 N 个名字"窗口，无法前进，所以不要把它当成 `more`；
-- 响应带 `Cache-Control: no-store`。
+- 响应带 `Cache-Control: no-store`；要看响应头时给 `wget` 加 `-S`（状态行和 headers 打到
+  stderr）。
 
 ## 5. 数据一致性
 
@@ -245,8 +253,10 @@ PV=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.spec.volumeName}')
 SUB=$(kubectl get pv $PV -o jsonpath='{.spec.csi.volumeAttributes.subvolumePath}')
 REL=${SUB#/volumes/csi}          # 去掉 /volumes/csi 前缀，得到容器内 /cephfs 下的相对路径
 
-# 文件服务侧解析出的空间根（经同一 CephFS 挂载取 inode）
-kubectl -n cubestack-system exec $DBG -- stat -c '%i' "/cephfs$REL"
+# 文件服务侧解析出的空间根（ephemeral container 挂的就是服务 Pod 的同一份静态卷）
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "stat -c '%i' '/cephfs$REL'"
 
 # 业务 Pod 里同一 PVC 的挂载根（先把下面两个变量设成实际值）
 BIZ_POD=替换成业务Pod名
@@ -254,20 +264,20 @@ BIZ_MOUNT=替换成业务Pod里的挂载点
 kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 ```
 
-期望：两个 inode 相同。inode 是 CephFS 的属性，任何客户端挂载看到的都一致，所以用辅助 Pod
-的挂载代表服务解析出的根即可。这一步证明的只是**两个挂载看到同一个目录**（`$REL` 指向的空间根
-就是业务 Pod 的挂载根）；至于**服务进程确实按 `subvolumePath` 解析、而不是按名字猜**，那是由
-§7 经 API 读文件的结果证明的另一件事。
+期望：两个 inode 相同。inode 是 CephFS 的属性，任何客户端挂载看到的都一致，所以用服务 Pod
+里的 ephemeral container 代表服务解析出的根即可。这一步证明的只是**两个挂载看到同一个目录**
+（`$REL` 指向的空间根就是业务 Pod 的挂载根）；至于**服务进程确实按 `subvolumePath` 解析、
+而不是按名字猜**，那是由 §7 经 API 读文件的结果证明的另一件事。
 
 ## 6. 拒绝场景
 
-错误响应体是 `{"code":…,"message":…}`。每条都要看到预期的状态码与 code：
+错误响应体是 `{"code":…,"message":…}`。每条都要看到预期的状态码（`code` 见下表）：
 
 | 场景 | 请求 | 期望 |
 |-|-|-|
 | 不带 `X-PVC-UID` | `GET $P/files?path=.`（无 header） | 400 `INVALID_PATH` |
 | 路径穿越 | `GET $P/files?path=../../etc/passwd` | 400 `INVALID_PATH` |
-| UID 与真实 PVC 不符 | `-H "X-PVC-UID: 与真实 PVC 不符的 UID"` | 409 `PVC_UID_MISMATCH` |
+| UID 与真实 PVC 不符 | `--header="X-PVC-UID: 与真实 PVC 不符的 UID"` | 409 `PVC_UID_MISMATCH` |
 | PVC 无 `data-space` 标签 | 对一个无标签的 PVC 请求，header 带**该 PVC 自己**的 UID | 404 `NOT_A_DATA_SPACE` |
 | PVC 处于 Terminating | 删受管 PVC 后立刻请求 | 409 `DATA_SPACE_DELETING` |
 | 路径里任意一段是符号链接（指向空间外或空间内都拒） | `?path=符号链接路径` | 400 `INVALID_PATH` |
@@ -275,42 +285,59 @@ kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 | 二进制文件预览 | 预览非 UTF-8 文件 | 415 `PREVIEW_UNSUPPORTED_TYPE` |
 | 非法游标 | `?after=***`（非 base64url） | 400 `INVALID_CURSOR` |
 
-示例（`-w` 打印状态码便于核对）：
+示例（busybox 的 `wget` 没有 curl 的 `-w`；`-S` 把响应状态行打到 stderr。4xx 时 busybox 不
+输出 body，所以这里核对状态码，`code` 以上表为准；需要完整 body 时换一个带 curl 的客户端）：
 
 ```bash
 # 缺 header → 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' "$P/files?path=."
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- "$P/files?path=."
 # 穿越 → 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/files?path=../../etc/passwd"
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/files?path=../../etc/passwd"
 # UID 不符 → 409 PVC_UID_MISMATCH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: 00000000-0000-0000-0000-000000000000" "$P/files?path=."
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: 11111111-1111-1111-1111-111111111111" "$P/files?path=."
 # 非法游标 → 400 INVALID_CURSOR
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&after=***"
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&after=***"
 ```
 
-符号链接、超限文本、二进制文件需要先在空间里造出来（辅助 Pod 内）。任何一段是符号链接都会被
-拒，所以内指的链接也一样。**所有探针都写进本次运行专用的 `$DIR`，绝不在空间根写**：根目录里是
-租户自己的文件，按固定名字覆盖它们就是破坏数据。`$DIR` 用时间戳命名并由 `mkdir` 独占创建
-（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西；失败即停止本次验证）：
+符号链接、超限文本、二进制文件需要先在空间里造出来（file-api Pod 的 ephemeral container 内）。
+任何一段是符号链接都会被拒，所以内指的链接也一样。**所有探针都写进本次运行专用的 `$DIR`，
+绝不在空间根写**：根目录里是租户自己的文件，按固定名字覆盖它们就是破坏数据。`$DIR` 用时间戳
+命名并由 `mkdir` 独占创建（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西；失败即停止本次
+验证）：
 
 ```bash
 # 本次运行专用的探针目录；其后 §6/§7/§9 的写入和读取路径都以 $DIR 为前缀
 # ${REL:?} 兜底：$REL 没设就让命令当场失败，绝不误建到父目录或空间根
 DIR=_verify-$(date +%s)
-kubectl -n cubestack-system exec $DBG -- mkdir "/cephfs${REL:?}/$DIR" \
-  || { echo "探针目录 $DIR 已存在或 mkdir 失败，停止：不要写入或清理不属于本次运行的目录"; exit 1; }
-DIR_CREATED=1
+if kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "mkdir '/cephfs${REL:?}/$DIR'"; then
+  DIR_CREATED=1
+else
+  echo "探针目录 $DIR 已存在或 mkdir 失败，停止：不要写入或清理不属于本次运行的目录"
+  exit 1
+fi
 
-kubectl -n cubestack-system exec $DBG -- sh -c "
-  ln -s /etc/passwd /cephfs$REL/$DIR/link-out               # 指向空间外
-  ln -s bin.dat     /cephfs$REL/$DIR/link-in                # 指向空间内，同样被拒
-  yes | head -c $((2*1024*1024)) > /cephfs$REL/$DIR/big.txt  # > 1 MiB 文本
-  printf 'a\0b' > /cephfs$REL/$DIR/bin.dat                  # 含 NUL，非 UTF-8
-"
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-out"   # 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-in"    # 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/big.txt"    # 413 FILE_TOO_LARGE
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "
+    ln -s /etc/passwd '/cephfs$REL/$DIR/link-out'                # 指向空间外
+    ln -s bin.dat     '/cephfs$REL/$DIR/link-in'                 # 指向空间内，同样被拒
+    yes | head -c $((2*1024*1024)) > '/cephfs$REL/$DIR/big.txt'  # > 1 MiB 文本
+    printf 'a\0b' > '/cephfs$REL/$DIR/bin.dat'                   # 含 NUL，非 UTF-8
+  "
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-out"   # 400 INVALID_PATH
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-in"    # 400 INVALID_PATH
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/big.txt"    # 413 FILE_TOO_LARGE
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
 ```
 
 "PVC 无标签"和"Terminating"用可丢弃的 PVC 验证。无标签那条要带**这个 PVC 自己的 UID**：
@@ -330,22 +357,26 @@ virtiofs 身份）。这是只有真集群才能证明的设计假设：两种�
 
 ```bash
 # 在空间里造两个探针，chown 到两种属主，并 chmod 600 收紧到只属主可读（同样放进 $DIR）
-kubectl -n cubestack-system exec $DBG -- sh -c "
-  echo hello-1000 > /cephfs$REL/$DIR/own-1000.txt && chown 1000:1000 /cephfs$REL/$DIR/own-1000.txt && chmod 600 /cephfs$REL/$DIR/own-1000.txt
-  echo hello-107  > /cephfs$REL/$DIR/own-107.txt  && chown 107:107   /cephfs$REL/$DIR/own-107.txt  && chmod 600 /cephfs$REL/$DIR/own-107.txt
-  ls -ln /cephfs$REL/$DIR/own-1000.txt /cephfs$REL/$DIR/own-107.txt
-"
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "
+    echo hello-1000 > '/cephfs$REL/$DIR/own-1000.txt' && chown 1000:1000 '/cephfs$REL/$DIR/own-1000.txt' && chmod 600 '/cephfs$REL/$DIR/own-1000.txt'
+    echo hello-107  > '/cephfs$REL/$DIR/own-107.txt'  && chown 107:107   '/cephfs$REL/$DIR/own-107.txt'  && chmod 600 '/cephfs$REL/$DIR/own-107.txt'
+    ls -ln '/cephfs$REL/$DIR/own-1000.txt' '/cephfs$REL/$DIR/own-107.txt'
+  "
 
 # 经服务进程（root 身份 + DAC_OVERRIDE 能力）读这两个文件
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-1000.txt"
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-107.txt"
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-1000.txt"; echo
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-107.txt"; echo
 ```
 
 期望：`ls -ln` 显示属主分别为 `1000:1000` 与 `107:107`、权限都是 `-rw-------`；两次 `preview`
-都返回 200 且 body 为 `hello-1000` / `hello-107`。探针统一由 §10 删掉 `$DIR`。
+都成功（wget 以 0 退出）且 body 为 `hello-1000` / `hello-107`。探针统一由 §10 删掉 `$DIR`。
 
-（读的是**服务进程**的身份与能力，所以走 API 而不是在辅助 Pod 里 `cat`——后者只证明凭据，
-证明不了进程的身份与所持有的 capability。）
+（读的是**服务进程**的身份与能力，所以走 API 而不是在 ephemeral container 里 `cat`——后者只
+证明凭据，证明不了进程的身份与所持有的 capability。）
 
 ## 8. 网络边界
 
@@ -353,17 +384,18 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 必须超时或被拒：
 
 ```bash
-kubectl -n default run probe --rm -it --image=curlimages/curl:8.11.1 --restart=Never -- \
-  curl -sS -m 5 "$SVC/healthz"; echo "exit=$?"
+kubectl -n default run probe --rm -it --image=busybox:1.36 --restart=Never -- \
+  timeout 10 wget -qO- "$SVC/healthz"; echo "exit=$?"
 ```
 
-期望：超时（`exit=28`）或连接被拒（`exit=7`）。**若能通，立即停下先修 NetworkPolicy，别继续**
-——一期的隔离全靠它。
+期望：非 0 退出（被 drop 时 `timeout` 以 124 结束，被 reject 时 `wget` 以 1 结束）。
+**若能打印出 healthz 的内容，立即停下先修 NetworkPolicy，别继续**——一期的隔离全靠它。
 
-正向对照：在 `cubestack-system` 里、带 Portal 标签的辅助 Pod（`$DBG`）应能拿到 200：
+正向对照：Portal（带 Portal 标签、与文件服务同命名空间）应能拿到 200：
 
 ```bash
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' "$SVC/healthz"
+kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+  wget -qO- "$SVC/healthz"; echo
 kubectl -n cubestack-system get networkpolicy cubestack-file-api -o yaml
 ```
 
@@ -374,39 +406,50 @@ kubectl -n cubestack-system get networkpolicy cubestack-file-api -o yaml
 
 ```bash
 # 造一个大文件（256 MiB），放在本次运行的 $DIR 里
-kubectl -n cubestack-system exec $DBG -- sh -c 'dd if=/dev/zero of=/cephfs'"$REL"'/'"$DIR"'/big.bin bs=1M count=256'
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+  --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "dd if=/dev/zero of='/cephfs$REL/$DIR/big.bin' bs=1M count=256"
 
 # 明确选一个 Pod 并取它的 Pod IP。chart 跑两个副本，Service 会把下载负载到任意一个副本——
-# 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以下载直接打到这个 Pod：
-# 辅助 Pod 带 Portal 标签，NetworkPolicy 放行它到容器的 $PORT；随后删的也是同一个 Pod。
+# 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以下载直接打到这个 Pod。
 POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
   -o jsonpath='{.items[0].metadata.name}')
 POD_IP=$(kubectl -n cubestack-system get pod "$POD" -o jsonpath='{.status.podIP}')
 
-# 后台限速下载，打到该 Pod 的 Pod IP（--limit-rate 让传输持续到 SIGTERM 之后）。
-# 落盘到辅助 Pod 的 /tmp 而不是 /dev/null，下面才能轮询到已收到的字节数。
-kubectl -n cubestack-system exec $DBG -- curl -sS --limit-rate 1m -o /tmp/verify-download.bin \
-  -w '%{http_code} %{size_download}\n' -H "X-PVC-UID: $PVC_UID" \
-  "http://$POD_IP:$PORT/internal/v1/namespaces/$NS/pvcs/$NAME/download?path=$DIR/big.bin" \
-  > /tmp/verify-download.out 2>&1 &
-CURL_PID=$!
+# 从 Portal（真实调用方）后台下载，落盘到 Portal 的 /tmp。
+# busybox wget 没有 --limit-rate，所以远端用 dd 每次读 1 MiB、sleep 1s 压速，
+# 让传输持续到 SIGTERM 之后；文件路径带上 $DIR，避免上一轮的残留。
+OUT=/tmp/verify-download-$DIR.bin
+kubectl -n cubestack-system exec deploy/cubestack-portal -i -- sh -s \
+  > /tmp/verify-download.out 2>&1 <<EOF &
+wget -qO- --header="X-PVC-UID: $PVC_UID" \
+  "http://$POD_IP:$PORT/internal/v1/namespaces/$NS/pvcs/$NAME/download?path=$DIR/big.bin" | {
+  while :; do
+    n=\$(dd bs=1M count=1 2>/dev/null | tee -a "$OUT" | wc -c)
+    [ "\$n" -eq 0 ] && break
+    sleep 1
+  done
+}
+EOF
+DL_PID=$!
 
 # 后台跟随这个 Pod 的日志（`logs -f` 放前台会挡住下一行的 delete）
 kubectl -n cubestack-system logs -f "$POD" > /tmp/verify-logs.out 2>&1 &
 LOGS_PID=$!
 
 # 删 Pod 前必须确认下载真的在收数据：kubectl exec 建连耗时不定，只 sleep 几秒的话
-# 删 Pod 可能落在传输开始之前，这一步就什么也证明不了。轮询辅助 Pod 里已落盘的字节数。
+# 删 Pod 可能落在传输开始之前，这一步就什么也证明不了。轮询 Portal 里已落盘的字节数。
 GOT=0
 for _ in $(seq 1 30); do
-  GOT=$(kubectl -n cubestack-system exec $DBG -- stat -c %s /tmp/verify-download.bin 2>/dev/null | tr -dc '0-9')
+  GOT=$(kubectl -n cubestack-system exec deploy/cubestack-portal -- \
+    stat -c %s "$OUT" 2>/dev/null | tr -dc '0-9')
   [ "${GOT:-0}" -gt 262144 ] && break
   sleep 1
 done
 
 if [ "${GOT:-0}" -le 262144 ]; then
   echo "30s 内下载没有收到 256 KiB，停止：此时删 Pod 证明不了中断了进行中的传输"
-  kill "$CURL_PID" "$LOGS_PID" 2>/dev/null || true
+  kill "$DL_PID" "$LOGS_PID" 2>/dev/null || true
   exit 1
 fi
 
@@ -415,18 +458,17 @@ START=$(date +%s)
 kubectl -n cubestack-system delete pod "$POD"
 END=$(date +%s)
 
-# 收起两个后台任务：下载已被切断（curl 非 0 退出），日志跟随也一并停掉
-wait "$CURL_PID" || true
+# 收起两个后台任务：下载已被切断，日志跟随也一并停掉
+wait "$DL_PID" || true
 kill "$LOGS_PID" 2>/dev/null
 wait "$LOGS_PID" 2>/dev/null || true
 echo "delete to pod gone: $((END - START))s"
 grep -F '"shutting down"' /tmp/verify-logs.out
-cat /tmp/verify-download.out
+kubectl -n cubestack-system exec deploy/cubestack-portal -- stat -c %s "$OUT"
 ```
 
-期望：日志出现 `"shutting down"`；后台的下载在 ≤ 30s（shutdown deadline）内被切断
-（`size_download` 明显小于整文件，curl 非 0 退出）。`delete to pod gone` 的秒数应为正数且小于
-终止宽限期。
+期望：日志出现 `"shutting down"`；后台下载在 ≤ 30s（shutdown deadline）内被切断（最终字节数
+远小于整文件 256 MiB）；`delete to pod gone` 的秒数应为正数且小于终止宽限期。
 
 **时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-api/main.go`），
 这就是 wait 的上界，不需要再加别的时间项。`ReadHeaderTimeout(10s)` 不算进这个上界，它只是给
@@ -437,15 +479,21 @@ deadline，本值要同步调大。
 ## 10. 清理
 
 ```bash
+# §9 删掉了一个 Pod，先等 Deployment 把副本补回来，再重新取一个可调试的 Pod 名
+kubectl -n cubestack-system rollout status deploy/cubestack-file-api --timeout=180s
+FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
+  -o jsonpath='{.items[0].metadata.name}')
+
 # 先清掉本次运行在租户空间里留下的探针目录（整个 $DIR 一起删，绝不动空间根的其他文件）。
 # 只有 §6 里 mkdir 成功过（DIR_CREATED=1）才删：同名目录可能是别人早已建好的，不能替它清掉。
 # ${REL:?} 与 ${DIR:?} 兜底：任一为空则命令不执行，避免退化成 rm -rf /cephfs
 if [ "${DIR_CREATED:-}" = 1 ]; then
-  kubectl -n cubestack-system exec $DBG -- rm -rf "/cephfs${REL:?}/${DIR:?}"
+  kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+    --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
+    -- sh -c "rm -rf '/cephfs${REL:?}/${DIR:?}'"
 else
   echo "跳过清理：$DIR 不是本次运行创建的"
 fi
-kubectl -n cubestack-system delete pod fs-verify --ignore-not-found
 helm uninstall cubestack-file-api -n cubestack-system
 ```
 
@@ -462,7 +510,8 @@ kubectl delete pv cubestack-file-api-cephfs --ignore-not-found
 ```
 
 探针文件（`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）都在 `$DIR` 下，
-上面那条 `rm -rf` 一次清掉；§3 在父目录写的 `.probe` 当场就删了。
+上面那条 `rm -rf` 一次清掉；§3 在父目录写的 `.probe` 当场就删了。§9 在 Portal 里留下的
+`/tmp/verify-download-$DIR.bin` 随 Portal Pod 生命周期存在，不影响租户空间。
 
 注意：这批对象在 operator 接管后由 keepKinds 保护（cubestack-operator#385），手工删会被它重建；
 本地 `helm uninstall`（operator 未接管时）不受该保护，才需要上面的手动清理。

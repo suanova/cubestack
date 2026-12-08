@@ -11,11 +11,12 @@ ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，
 ```bash
 helm install cubestack-file-api fileservice/helm/cubestack-file-api-chart \
   -n cubestack-system --create-namespace \
-  --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"'
+  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"'
 ```
 
 用 `--set-json`（而非 `--set`）传 mon 列表：`--set` 按逗号切分，多个 mon 会报
-`key "47:6789" has no value`。
+`key "11:6789" has no value`。示例里的 `192.0.2.x` 是 RFC 5737 文档地址，替换成目标集群
+自己的 monitor 地址。
 
 mon 地址来自 `kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}'`。
 
