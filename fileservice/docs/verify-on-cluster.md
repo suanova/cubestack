@@ -7,10 +7,14 @@
 shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$P`、`$FSAPI_POD`、`$PVC_UID`、`$REL`、`$DIR` 等），
 另开一个 shell 会丢掉它们，Portal 的 URL 会拼错，`${REL:?}` / `${DIR:?}` 也会让命令当场失败。
 
-**两个视角，都是集群里已有的**：
+**三个视角**：
 
 - **API 从 Portal 发**：Portal 是真实调用方，和文件服务同在 `cubestack-system`，镜像基于
-  `node:22-alpine`，自带 busybox 的 `sh` / `ls` / `wget`（没有 curl）。
+  `node:22-alpine`，自带 busybox 的 `sh` / `ls` / `wget`（没有 curl）。只做流式到 stdout 的检查
+  （授权、路由、状态码），不往文件里写。
+- **下载在工作站落盘**：Portal 的根文件系统只读（`readOnlyRootFilesystem: true`，也没有可写的
+  `/tmp`），需要文件落盘的步骤改在工作站经 `kubectl port-forward` 转发到本地，由本地 `curl`
+  写工作站 `/tmp`。
 - **文件系统在 file-api Pod 里看**：给服务 Pod 加一个临时的 ephemeral container，挂上它自己的
   静态卷（chart 的 `cephfs-parent`），看到的就是服务进程的真实挂载。不能直接 `kubectl exec`
   进服务容器——镜像 `distroless/static` 只有二进制，没有 shell。
@@ -58,7 +62,7 @@ Deployment 的 `spec.template.spec` 下，值为 `40`。
 
 ```bash
 SVC=http://cubestack-file-api.cubestack-system.svc
-# 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；直连某个 Pod IP 时用这个端口
+# 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；port-forward 到 Pod 时用它
 PORT=8080
 ```
 
@@ -195,13 +199,26 @@ FILE=替换成空间里真实存在的文件名
 kubectl -n cubestack-system exec deploy/cubestack-portal -- \
   wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/preview?path=$FILE"; echo
 
-# download：流式下载（文件 octet-stream，目录 application/zip）；
-# 落到 Portal 的 /tmp 再量大小（-O 是写出文件，-O- 才是打到 stdout）
-kubectl -n cubestack-system exec deploy/cubestack-portal -- \
-  wget -q -O /tmp/cubestack-verify-download \
-  --header="X-PVC-UID: $PVC_UID" "$P/download?path=$FILE"
-kubectl -n cubestack-system exec deploy/cubestack-portal -- \
-  wc -c /tmp/cubestack-verify-download
+# download：流式下载（文件 octet-stream，目录 application/zip）。Portal 的根文件系统只读
+# （readOnlyRootFilesystem: true，也没有可写的 /tmp），落盘检查放到工作站：经 Service 转发到
+# 本地，由本地 curl 写工作站 /tmp 再量大小。
+PF_PORT=18080
+kubectl -n cubestack-system port-forward svc/cubestack-file-api "$PF_PORT:80" \
+  >/tmp/verify-pf-svc.out 2>&1 &
+PF_PID=$!
+LOCAL="http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/$NAME"
+for _ in $(seq 1 50); do
+  curl -fsS -o /dev/null "http://127.0.0.1:$PF_PORT/healthz" 2>/dev/null && break
+  sleep 0.2
+done
+
+DL=/tmp/cubestack-verify-download-$PVC_UID
+curl -fsS --header="X-PVC-UID: $PVC_UID" "$LOCAL/download?path=$FILE" -o "$DL"
+wc -c "$DL"
+
+# 收掉本次转发；curl 失败时下面几行照样执行，失败路径也不留后台进程
+kill "$PF_PID" 2>/dev/null
+wait "$PF_PID" 2>/dev/null || true
 ```
 
 期望：`file-access` 返回 `{"state":"Ready"}`；列表里**不出现** `.meta`、也不出现裸的 uuid
@@ -313,14 +330,18 @@ kubectl -n cubestack-system exec deploy/cubestack-portal -- \
 # 本次运行专用的探针目录；其后 §6/§7/§9 的写入和读取路径都以 $DIR 为前缀
 # ${REL:?} 兜底：$REL 没设就让命令当场失败，绝不误建到父目录或空间根
 DIR=_verify-$(date +%s)
-if kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
+# 不能信 kubectl debug 的退出码：它在该命令非零退出时仍可能返回 0（attach 失败会回退去读
+# 已终止容器的日志）。所以让 mkdir 成功后才打印本次运行专属的标记，按标记判定。
+out=$(kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
   --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
-  -- sh -c "mkdir '/cephfs${REL:?}/$DIR'"; then
-  DIR_CREATED=1
-else
-  echo "探针目录 $DIR 已存在或 mkdir 失败，停止：不要写入或清理不属于本次运行的目录"
-  exit 1
-fi
+  -- sh -c "mkdir '/cephfs${REL:?}/$DIR' && echo CREATED:$DIR")
+case "$out" in
+  *"CREATED:$DIR"*) DIR_CREATED=1 ;;
+  *)
+    echo "探针目录 $DIR 已存在或 mkdir 失败，停止：不要写入或清理不属于本次运行的目录"
+    exit 1
+    ;;
+esac
 
 kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
   --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
@@ -410,46 +431,45 @@ kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
   --image=busybox:1.36 --profile=general --custom=/tmp/fsapi-debug.json \
   -- sh -c "dd if=/dev/zero of='/cephfs$REL/$DIR/big.bin' bs=1M count=256"
 
-# 明确选一个 Pod 并取它的 Pod IP。chart 跑两个副本，Service 会把下载负载到任意一个副本——
-# 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以下载直接打到这个 Pod。
+# 明确选一个 Pod 并 port-forward 到它。chart 跑两个副本，Service 会把下载负载分到任意副本——
+# 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以转发直接指向这个 Pod，删的也是它。
 POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
   -o jsonpath='{.items[0].metadata.name}')
-POD_IP=$(kubectl -n cubestack-system get pod "$POD" -o jsonpath='{.status.podIP}')
+PF_PORT=18081
+kubectl -n cubestack-system port-forward "pod/$POD" "$PF_PORT:$PORT" \
+  >/tmp/verify-pf-pod.out 2>&1 &
+PF_PID=$!
+LOCAL="http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/$NAME"
 
-# 从 Portal（真实调用方）后台下载，落盘到 Portal 的 /tmp。
-# busybox wget 没有 --limit-rate，所以远端用 dd 每次读 1 MiB、sleep 1s 压速，
-# 让传输持续到 SIGTERM 之后；文件路径带上 $DIR，避免上一轮的残留。
+# 等转发就绪（healthz 有响应）再开始下载
+for _ in $(seq 1 50); do
+  curl -fsS -o /dev/null "http://127.0.0.1:$PF_PORT/healthz" 2>/dev/null && break
+  sleep 0.2
+done
+
+# 工作站本地 curl 限速下载，让传输持续到 SIGTERM 之后；落盘到工作站 /tmp。
+# Portal 的根文件系统只读，不能在里面落盘，所以这一条不再走 Portal。
 OUT=/tmp/verify-download-$DIR.bin
-kubectl -n cubestack-system exec deploy/cubestack-portal -i -- sh -s \
-  > /tmp/verify-download.out 2>&1 <<EOF &
-wget -qO- --header="X-PVC-UID: $PVC_UID" \
-  "http://$POD_IP:$PORT/internal/v1/namespaces/$NS/pvcs/$NAME/download?path=$DIR/big.bin" | {
-  while :; do
-    n=\$(dd bs=1M count=1 2>/dev/null | tee -a "$OUT" | wc -c)
-    [ "\$n" -eq 0 ] && break
-    sleep 1
-  done
-}
-EOF
+curl -sS --limit-rate 1M --header="X-PVC-UID: $PVC_UID" \
+  "$LOCAL/download?path=$DIR/big.bin" -o "$OUT" &
 DL_PID=$!
 
 # 后台跟随这个 Pod 的日志（`logs -f` 放前台会挡住下一行的 delete）
 kubectl -n cubestack-system logs -f "$POD" > /tmp/verify-logs.out 2>&1 &
 LOGS_PID=$!
 
-# 删 Pod 前必须确认下载真的在收数据：kubectl exec 建连耗时不定，只 sleep 几秒的话
-# 删 Pod 可能落在传输开始之前，这一步就什么也证明不了。轮询 Portal 里已落盘的字节数。
+# 删 Pod 前必须确认下载真的在收数据：转发建连耗时不定，只 sleep 几秒的话删 Pod 可能落在
+# 传输开始之前，这一步就什么也证明不了。轮询工作站上已落盘的字节数。
 GOT=0
 for _ in $(seq 1 30); do
-  GOT=$(kubectl -n cubestack-system exec deploy/cubestack-portal -- \
-    stat -c %s "$OUT" 2>/dev/null | tr -dc '0-9')
+  GOT=$(wc -c "$OUT" 2>/dev/null | awk '{print $1}')
   [ "${GOT:-0}" -gt 262144 ] && break
   sleep 1
 done
 
 if [ "${GOT:-0}" -le 262144 ]; then
   echo "30s 内下载没有收到 256 KiB，停止：此时删 Pod 证明不了中断了进行中的传输"
-  kill "$DL_PID" "$LOGS_PID" 2>/dev/null || true
+  kill "$DL_PID" "$LOGS_PID" "$PF_PID" 2>/dev/null || true
   exit 1
 fi
 
@@ -458,13 +478,14 @@ START=$(date +%s)
 kubectl -n cubestack-system delete pod "$POD"
 END=$(date +%s)
 
-# 收起两个后台任务：下载已被切断，日志跟随也一并停掉
+# 收起后台任务：下载已被切断，日志跟随与转发也一并停掉
 wait "$DL_PID" || true
-kill "$LOGS_PID" 2>/dev/null
+kill "$LOGS_PID" "$PF_PID" 2>/dev/null
 wait "$LOGS_PID" 2>/dev/null || true
+wait "$PF_PID" 2>/dev/null || true
 echo "delete to pod gone: $((END - START))s"
 grep -F '"shutting down"' /tmp/verify-logs.out
-kubectl -n cubestack-system exec deploy/cubestack-portal -- stat -c %s "$OUT"
+wc -c "$OUT"
 ```
 
 期望：日志出现 `"shutting down"`；后台下载在 ≤ 30s（shutdown deadline）内被切断（最终字节数
@@ -510,8 +531,8 @@ kubectl delete pv cubestack-file-api-cephfs --ignore-not-found
 ```
 
 探针文件（`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）都在 `$DIR` 下，
-上面那条 `rm -rf` 一次清掉；§3 在父目录写的 `.probe` 当场就删了。§9 在 Portal 里留下的
-`/tmp/verify-download-$DIR.bin` 随 Portal Pod 生命周期存在，不影响租户空间。
+上面那条 `rm -rf` 一次清掉；§3 在父目录写的 `.probe` 当场就删了。§4/§9 下载时写在工作站本地的
+`/tmp/cubestack-verify-download-*` 与 `/tmp/verify-download-*.bin` 在集群之外，按需自行删除即可。
 
 注意：这批对象在 operator 接管后由 keepKinds 保护（cubestack-operator#385），手工删会被它重建；
 本地 `helm uninstall`（operator 未接管时）不受该保护，才需要上面的手动清理。
