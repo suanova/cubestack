@@ -94,9 +94,10 @@ spec:
           volumeMounts:
             - name: cephfs-parent
               mountPath: {{ .Values.storage.mountPath }}
-              # Read-write on purpose: phase 1 only reads, but the credential
-              # check for the static volume (#597) writes to the subtree.
-              readOnly: false
+              # Read-only this phase: the API has no write path, so the mount
+              # rules out modifying any space even if the process is compromised.
+              # A future write path must flip this deliberately.
+              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz

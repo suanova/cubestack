@@ -20,11 +20,43 @@ func TestDownloadStreamsFileBytes(t *testing.T) {
 	defer func() { _ = file.Close() }()
 
 	var buf bytes.Buffer
-	if err := DownloadFile(file, &buf); err != nil {
+	if err := DownloadFile(file, int64(len("hello world")), &buf); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 	if buf.String() != "hello world" {
 		t.Errorf("body = %q", buf.String())
+	}
+}
+
+func TestDownloadStopsAtAdvertisedSize(t *testing.T) {
+	space := openSpace(t, map[string][]byte{"a.txt": []byte("hello")})
+
+	file, err := space.OpenFile("a.txt")
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+
+	// Grow the inode after the caller sized it: the copy must still send only
+	// the advertised bytes, never the newly appended ones.
+	path := filepath.Join(spaceRoot(space), "a.txt")
+	appendFile, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open for append: %v", err)
+	}
+	if _, err := appendFile.WriteString("EXTRA"); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := appendFile.Close(); err != nil {
+		t.Fatalf("close append: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := DownloadFile(file, int64(len("hello")), &buf); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if buf.String() != "hello" {
+		t.Errorf("body = %q, want exactly the advertised size", buf.String())
 	}
 }
 

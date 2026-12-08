@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -105,5 +106,19 @@ func TestPreviewRejectsDirectories(t *testing.T) {
 
 	if _, err := Preview(space, "dir", 1024); !errors.Is(err, vfs.ErrBadPath) {
 		t.Errorf("err = %v, want ErrBadPath", err)
+	}
+}
+
+// The look-ahead byte must not overflow to a negative limit at MaxInt64, which
+// would make LimitReader return EOF and preview a small file as empty.
+func TestPreviewAtMaxInt64Limit(t *testing.T) {
+	space := openSpace(t, map[string][]byte{"note.md": []byte("content")})
+
+	data, err := Preview(space, "note.md", math.MaxInt64)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if string(data) != "content" {
+		t.Errorf("data = %q, want the file content", data)
 	}
 }

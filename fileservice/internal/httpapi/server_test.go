@@ -230,7 +230,7 @@ func TestDownloadPassesCleanedPath(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	var got string
-	srv.downloadFile = func(file *os.File, w io.Writer) error {
+	srv.downloadFile = func(file *os.File, _ int64, w io.Writer) error {
 		got = file.Name()
 		_, err := io.WriteString(w, "B")
 		return err
@@ -251,7 +251,7 @@ func TestDownloadContentLengthMatchesStreamedDescriptor(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	srv.downloadFile = func(file *os.File, w io.Writer) error {
+	srv.downloadFile = func(file *os.File, _ int64, w io.Writer) error {
 		info, err := file.Stat()
 		if err != nil {
 			return err
@@ -351,7 +351,7 @@ func TestArchiveFailureAbortsTheConnection(t *testing.T) {
 func TestDownloadFailureAbortsTheConnection(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
-	srv.downloadFile = func(_ *os.File, w io.Writer) error {
+	srv.downloadFile = func(_ *os.File, _ int64, w io.Writer) error {
 		if _, err := io.WriteString(w, "hel"); err != nil {
 			return err
 		}

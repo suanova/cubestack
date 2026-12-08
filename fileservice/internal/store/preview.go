@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"unicode/utf8"
 
 	"github.com/suanova/cubestack/fileservice/internal/vfs"
@@ -36,7 +37,13 @@ func Preview(fsys *vfs.FS, rel string, maxBytes int64) ([]byte, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	// Read one byte past the limit so an over-limit file is detected exactly,
+	// without overflowing to a negative limit when maxBytes is MaxInt64.
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit))
 	if err != nil {
 		return nil, err
 	}

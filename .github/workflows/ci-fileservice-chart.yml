@@ -107,8 +107,8 @@ jobs:
           HARBOR_PASSWORD: ${{ secrets.CI_BOT_PASSWORD }}
         run: |
           set -euo pipefail
-          helm registry login harbor.isuanova.com \
-            -u "$HARBOR_USERNAME" -p "$HARBOR_PASSWORD"
+          printf '%s' "$HARBOR_PASSWORD" | helm registry login harbor.isuanova.com \
+            -u "$HARBOR_USERNAME" --password-stdin
           printf '%s' "$HARBOR_PASSWORD" | oras login harbor.isuanova.com \
             -u "$HARBOR_USERNAME" --password-stdin
       - name: Package the chart

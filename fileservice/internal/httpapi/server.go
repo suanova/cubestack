@@ -54,7 +54,7 @@ type Server struct {
 	// (downloadFile, not download: the route handler is named download.)
 	open         func(dir string) (*vfs.FS, error)
 	zip          func(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits store.Limits) error
-	downloadFile func(file *os.File, w io.Writer) error
+	downloadFile func(file *os.File, size int64, w io.Writer) error
 	sem          chan struct{}
 }
 
@@ -349,7 +349,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", contentDisposition(path.Base(rel)))
 		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 		w.WriteHeader(http.StatusOK)
-		if err := s.downloadFile(file, w); err != nil {
+		if err := s.downloadFile(file, fi.Size(), w); err != nil {
 			s.abortAfterWrite("download aborted", rel, err)
 		}
 	})

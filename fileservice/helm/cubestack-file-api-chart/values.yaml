@@ -13,8 +13,9 @@ image:
   # Empty means the chart's appVersion, which a bare install follows as `latest`.
   # A release pins the immutable tag it locked, and the operator injects that tag.
   tag: ""
-  # Always is what makes the default `latest` channel advance on a chart upgrade
-  # instead of reusing a node's cached image.
+  # Always pulls when a pod does start. A bare `helm upgrade` does not roll the
+  # pods while the rendered template is unchanged; the operator-driven install
+  # changes the injected tag and therefore does roll them.
   pullPolicy: Always
 
 # Two replicas spread across nodes: the parent mount is shared read-only-ish
@@ -78,7 +79,8 @@ port: 8080
 # is one FILE_SERVICE_* variable internal/config reads, and every numeric one
 # must stay positive: the config layer rejects a zero instead of widening.
 storage:
-  # Where the static management claim below is mounted in the container.
+  # Where the static management claim below is mounted in the container. The
+  # mount is read-only this phase; a future write path must flip it deliberately.
   mountPath: /cephfs
   # The approved CephFS parent directory. Space directories are resolved beneath
   # it; anything outside is refused (design §7.2).

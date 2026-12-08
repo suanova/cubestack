@@ -57,6 +57,10 @@ func run() error {
 		// A download may legitimately run for minutes, so there is deliberately
 		// no WriteTimeout; ReadHeaderTimeout still bounds a stalled client.
 		ReadHeaderTimeout: 10 * time.Second,
+		// Idle time between requests, not transfer time: an open download is
+		// never idle, but an accepted keep-alive connection would otherwise live
+		// forever and hold an fd and goroutine.
+		IdleTimeout: 60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
