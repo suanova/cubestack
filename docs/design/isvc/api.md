@@ -324,7 +324,7 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
 | `name` | string | L0：必填 | 引擎名，例如 `sglang` / `vllm`。用于 GPU 目录查询（`gpuTypes[].engines.<name>`）与 status 回显（`status.runtime.engine`）。 |
-| `version` | string | L0：可选；L1：构建线格式 `^[0-9]+[.][0-9]+[.][0-9]+([-.][a-zA-Z0-9]+)*$`，且不含 MACA/厂商词（`maca`/`metax`/`nvidia`/`cuda`/`rocm`）；该 L1 规则在 CREATE 与 UPDATE 上都执行 | 引擎构建线（build line），例如 `0.5.14`、`0.5.12-h3-patch`；不携带 MACA 或厂商信息。省略 = 跟随 GPU 目录：该卡型上该引擎恰好一条构建线则用它，否则取目录条目的 `default`，没有 `default` 时 `Resolved=False, reason=EngineVersionRequired`；显式指定 = pin 到该构建线，目录中不存在时 `EngineVersionUnavailable`。显式指定只固定构建线，不固定线内构建：installer 更新该线映射的镜像或 entrypoint 时服务仍按模板 hash 滚动（§5.1）。版本是服务级事实：一个 PD 服务的全部 role 必须解析到同一条构建线（`PDVersionMismatch`）。 |
+| `version` | string | L0：可选；L1：构建线格式 `^[0-9]+[.][0-9]+[.][0-9]+([-.][a-zA-Z0-9]+)*$`，且不含 MACA/厂商词（`maca`/`metax`/`nvidia`/`cuda`/`rocm`）；该 L1 规则在 CREATE 与 UPDATE 上都执行 | 引擎构建线（build line），例如 `0.5.14`、`0.5.12-h3-patch`；不携带 MACA 或厂商信息。省略 = 跟随 GPU 目录：该卡型上该引擎恰好一条构建线则用它，否则取目录条目的 `default`；没有 `default` 时由 Profile 的 asset 槽位名裁决（恰好一条构建的 `entrypoints` 声明了 Profile 的至少一个槽位），仍不唯一 → `Resolved=False, reason=EngineVersionRequired`；显式指定 = pin 到该构建线，目录中不存在时 `EngineVersionUnavailable`。显式指定只固定构建线，不固定线内构建：installer 更新该线映射的镜像或 entrypoint 时服务仍按模板 hash 滚动（§5.1）。版本是服务级事实：一个 PD 服务的全部 role 必须解析到同一条构建线（`PDVersionMismatch`）。 |
 
 ##### modelRequirements
 
@@ -342,12 +342,12 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 
 ##### assets[]
 
-`assets[]` 定义 `InferenceRuntimeProfile` 使用的 `ConfigMap` 模板。每个 asset 是一个槽位：有 `configMapRef` 时 source 由 Profile 显式固定；无 `configMapRef` 时 source 由 controller 从该服务解析出的引擎构建的 `entrypoints[<asset.name>]` 取得（§3.3、§4.4）。Controller 读取 `cubestack-system` 中的源 `ConfigMap`，以服务级变量渲染其 data，并在服务所在 `namespace` 创建副本。Pod 使用的是该副本，源 `ConfigMap` 不会被修改。
+`assets[]` 定义 `InferenceRuntimeProfile` 使用的 `ConfigMap` 模板。每个 asset 是一个槽位，source 由 controller 依次确定：该服务解析出的构建声明了该槽位（`entrypoints[<asset.name>]`）时用构建的映射，并**覆盖** `configMapRef`；否则用 `configMapRef`；两者都没有 → `EntrypointNotFound`（§3.3、§4.4）。覆盖是服务级的：asset 对所有 role 生效，所以只要任一经解析出的构建声明了该槽位，它就替换 `configMapRef`。`custom` 引擎，以及所有 role 镜像都显式且每个 asset 都有 `configMapRef` 的非 PD 服务不解析构建，因此不会发生覆盖。Controller 读取 `cubestack-system` 中的源 `ConfigMap`，以服务级变量渲染其 data，并在服务所在 `namespace` 创建副本。Pod 使用的是该副本，源 `ConfigMap` 不会被修改。
 
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
 | `name` | string | L0：必填；L1：Profile 内唯一 | 该 asset 在 Profile 内的别名，供 `envFromAssets[]` 等引用；同时是 GPU 目录 `builds.<build>.entrypoints` 的槽位 key。渲染后的 ConfigMap 名称为 `<isvc>-<name>`。 |
-| `configMapRef.name` | string | L0：可选；L1：声明时必须是合法的 ConfigMap 名（小写 DNS 子域，版本后缀可选） | 显式 source（custom 引擎或固定脚本的逃生口）。固定从 `cubestack-system` 读取，因此不需要也不允许指定 namespace。省略时为**槽位**：source 由 GPU 目录按（构建, 槽位名）解析；构建缺少该槽位 → `Resolved=False, reason=EntrypointNotFound`。 |
+| `configMapRef.name` | string | L0：可选；L1：声明时必须是合法的 ConfigMap 名（小写 DNS 子域，版本后缀可选） | 显式 source（custom 引擎或固定脚本的逃生口）。固定从 `cubestack-system` 读取，因此不需要也不允许指定 namespace。构建声明了该槽位时，source 取构建的映射并**覆盖**此值；构建未声明该槽位时使用此值；两者都没有 → `Resolved=False, reason=EntrypointNotFound`。 |
 | `mount` / `envFrom` | object / bool | L0：二选一（oneOf） | `mount` 指定 `path` 和 `mode`，将副本作为文件挂载；`envFrom: true` 将副本中的键值作为环境变量注入。两种方式都对所有 role 的 Pod 生效。 |
 
 **约束**
@@ -397,7 +397,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
-| `image` | string | L0：可选 | 容器镜像。为空时由 GPU 目录注入该 role 解析出的构建镜像；有显式值时优先使用（`custom` 引擎必须显式声明）。镜像与 entrypoint source 必须来自同一构建（`EntrypointBuildMismatch`，§3.3、§4.4）。 |
+| `image` | string | L0：可选 | 容器镜像。为空时由 GPU 目录注入该 role 解析出的构建镜像；有显式值时优先使用（`custom` 引擎必须显式声明），但必须等于该构建的镜像，否则 `EntrypointBuildMismatch`（§3.3、§4.4）。 |
 | `imagePullPolicy` / `workingDir` | - | — | 与 Kubernetes 含义相同。 |
 | `imagePullSecrets[]` | list | — | 与 Kubernetes 含义相同，用于引用私有镜像仓库的拉取凭证。 |
 | `command` / `args` | list | — | 支持 `{{ }}` 渲染，也支持运行期的 `$()` 和 `${}` 变量。 |
@@ -689,12 +689,12 @@ status:
 | 8 | `GPUTypeNotFound` | value 未命中任何目录 pattern，或命中多个同等具体的 pattern |
 | 9 | `PDVersionUnverified` | PD 的 GPU role 完全显式（image 与全部 asset source 都显式），构建线无法验证；`custom` 引擎的 PD 同样无法验证 |
 | 10 | `EngineUnavailable` | 目录中该卡型没有 Profile 的引擎；`custom` 引擎下为某个 role 缺显式 image |
-| 11 | `EngineVersionRequired` | `engine.version` 省略，该卡型上该引擎的构建线不是恰好一条且目录条目没有 `default`（含零条线） |
+| 11 | `EngineVersionRequired` | `engine.version` 省略，该卡型上该引擎的构建线不是恰好一条、目录条目没有 `default`，且没有恰好一条构建的 `entrypoints` 声明了 Profile 的槽位（含零条线） |
 | 12 | `EngineVersionUnavailable` | 显式 `engine.version` 不在该卡型该引擎的 `versions` 中 |
 | 13 | `CatalogInvalid` | 目录条目引用的 build ID 未在 `builds` 中定义（构建解析阶段） |
 | 14 | `EntrypointNotFound` | 构建缺少 Profile 声明的 asset 槽位，或没有可用的构建来解析槽位；`custom` 引擎下为 asset 缺显式 `configMapRef` |
 | 15 | `GPUInteropUnsupported` | 同一服务解析出的多个构建把同一槽位映射到不同 ConfigMap |
-| 16 | `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
+| 16 | `EntrypointBuildMismatch` | 同一 role 的显式 image 与它解析出的构建镜像不同（槽位 source 由构建声明时始终取构建的，不再与 profile 冲突） |
 | 17 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务内没有唯一可继承的构建 |
 | 18 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条构建线（`engine.version`） |
 | 19 | `GPUInteropUnsupported` | 跨 vendor PD 的构建 `kvInteropGroup` 缺失或彼此不一致 |
@@ -805,7 +805,7 @@ Controller 监听 `InferenceService` 及其引用关系的变化、解析引用�
 | 构建 | 目录 `builds.<buildID>` | 构建线（`version`）、`image`、`entrypoints[<槽位>]`、可选 `kvInteropGroup` | 一次构建的镜像与 entrypoint ConfigMap 绑定在同一条构建线上 |
 | 服务（回显） | `status.runtime`、`status.roles[].gpuType`/`.image` | 解析结果 | 排障与审计：Profile 看不到最终镜像 |
 
-解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像；槽位有 `configMapRef` 时优先于目录 source，二者必须来自同一构建（`EntrypointBuildMismatch`，见 §3.3 reason 表）。
+解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像，但必须等于该构建镜像；asset 槽位由构建声明时取构建 source 并覆盖 `configMapRef`（作用于全部 role），构建未声明时用 `configMapRef`（`EntrypointBuildMismatch` 见 §3.3 reason 表）。
 
 **路由生命周期**："端点可达后再配路由"仅约束首次创建。目录条目创建后，其生命周期跟随 Service：即使 `EndpointReady` 后续变为 False（如滚动更新期间 endpoints 抖动），也不删除已创建的目录对象，由 Agent Router 的健康检查完成摘流；否则滚动期间删除条目会让该模型在目录入口直接 `404`。
 
@@ -878,7 +878,7 @@ env:
 
 ### 4.4 asset 创建规则
 
-- 每个 asset 的源 ConfigMap 按以下顺序确定：`assets[].configMapRef.name` 显式声明时用它；否则是**槽位**，由 controller 取该服务解析出的构建的 `entrypoints[<asset 别名>]`。同一服务解析出多个构建时，全部构建必须把该槽位映射到同一个 ConfigMap（不同 → `Resolved=False, reason=GPUInteropUnsupported`）；构建缺少该槽位 → `EntrypointNotFound`。
+- 每个 asset 的源 ConfigMap 按以下顺序确定：该服务解析出的构建声明了该槽位（`entrypoints[<asset 别名>]`）时用它；否则用 `assets[].configMapRef.name`；两者都没有 → `EntrypointNotFound`。同一服务解析出多个构建时，所有声明了该槽位的构建必须映射到同一个 ConfigMap（不同 → `Resolved=False, reason=GPUInteropUnsupported`）。
 - Controller 只读取 `cubestack-system` 中的源 ConfigMap，不会修改它。显式 `configMapRef` 必须是合法的 ConfigMap 名（L1，VAP；版本后缀可选）且源 ConfigMap 设置 `immutable: true`（L2，`AssetsResolved`）；目录槽位的 source 由 installer 维护，命名不经过 Profile VAP。渲染 data 后，在服务所在 namespace 创建副本 `<isvc>-<asset 别名>`。
 - 副本的 ownerReference 指向 InferenceService；annotation 记录源名称和 data hash，并在 `status.assets` 中回显。源 ConfigMap 名（显式或目录解析）参与 asset hash：目录把槽位重指到内容相同的另一个 ConfigMap 时同样触发滚动。
 - `mount` 类型的副本以 `defaultMode: <mode>` 只读挂载到声明的路径，对所有 role 生效。生成的卷名固定为 `asset-<asset 别名>`，因此 asset 别名必须是 DNS label（只能小写字母、数字和 `-`，不能含 `.`）：`asset-`、`model-` 是平台保留卷名前缀（模型卷 `model-<key>` 与 S3 凭据卷固定名同理），`podTemplate.volumes` 不得声明以它们开头或与平台固定卷名同名的卷名（同名卷会在工作负载创建时被 apiserver 拒绝，报错浮现在工作负载 reconcile 失败中）。

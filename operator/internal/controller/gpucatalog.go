@@ -213,10 +213,12 @@ func isCatalogParseError(err error) bool {
 	return errors.As(err, &parseErr)
 }
 
-// resolveBuild resolves a build for (entry, engine, version). reason is ""
+// resolveBuild resolves a build for (entry, engine, version). slots are the
+// profile's asset names: with no version, no default and several lines, the
+// one line whose build declares any of those slots picks itself. reason is ""
 // on success, else one of EngineUnavailable, EngineVersionUnavailable,
 // EngineVersionRequired, CatalogInvalid.
-func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (buildID string, build *gpuCatalogBuild, reason, msg string) {
+func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string, slots []string) (buildID string, build *gpuCatalogBuild, reason, msg string) {
 	if t == nil {
 		return "", nil, reasonCatalogInvalid, "no GPU catalog entry given"
 	}
@@ -229,7 +231,8 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	}
 
 	// Resolve the version line: an explicit version pins one, otherwise the
-	// engine entry must name a single line or a default.
+	// engine entry must name a single line, or a default, or hold exactly one
+	// line whose build declares one of the profile's slots.
 	line := version
 	switch {
 	case version != "":
@@ -240,9 +243,23 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	case entry.Default != "":
 		line = entry.Default
 	default:
-		return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
-			"GPU type %q engine %q has no default version and engine.version is empty (versions: %s); set engine.version",
-			t.Pattern, engine, sortedMapKeys(entry.Versions))
+		// No default to fall back on. The profile's slot names are the other
+		// discriminator: a build that declares one of them carries a script
+		// the profile asks for, so it is the line the profile was written
+		// against. Ambiguity is an error, not a guess.
+		matches := c.linesDeclaringSlots(entry.Versions, slots)
+		switch len(matches) {
+		case 1:
+			line = matches[0]
+		case 0:
+			return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
+				"GPU type %q engine %q has no default version, engine.version is empty and none of the versions (%s) declares the profile's entrypoint slots (%s); set engine.version",
+				t.Pattern, engine, sortedMapKeys(entry.Versions), sortedList(slots))
+		default:
+			return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
+				"GPU type %q engine %q has no default version and engine.version is empty, and several versions (%s) declare the profile's entrypoint slots; set engine.version",
+				t.Pattern, engine, strings.Join(matches, ", "))
+		}
 	}
 
 	id, ok := entry.Versions[line]
@@ -272,6 +289,37 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	}
 
 	return id, &resolved, "", ""
+}
+
+// linesDeclaringSlots returns, sorted, the version lines whose build declares
+// at least one of slots in its entrypoints.
+func (c *gpuCatalog) linesDeclaringSlots(versions map[string]string, slots []string) []string {
+	var lines []string
+	for line, id := range versions {
+		build, ok := c.Builds[id]
+		if !ok {
+			continue
+		}
+		for _, slot := range slots {
+			if _, declared := build.Entrypoints[slot]; declared {
+				lines = append(lines, line)
+				break
+			}
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// sortedList returns items sorted alphabetically, or "none" for an empty
+// slice, for use in error messages.
+func sortedList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	out := slices.Clone(items)
+	slices.Sort(out)
+	return strings.Join(out, ", ")
 }
 
 // sortedMapKeys returns the keys of m sorted alphabetically, or "none" for an
