@@ -27,7 +27,7 @@ const OPTIONS = {
   // What the cluster's nodes advertise, in each vendor's device-plugin spelling.
   // More than one model per vendor, so the list's order — not just its contents —
   // is something a case can assert.
-  gpuModels: { nvidia: ["A100", "H200"], metax: ["MXC500", "MXC550"] },
+  gpuModels: { nvidia: ["A100", "H200"], metax: ["MXC500", "MXC550"], thead: ["ZW-M890P"] },
   // The nodes the wizard may pin to, with the vendors each advertises — one CPU
   // node, one of each vendor, and one carrying both, so the option text can be
   // asserted for every shape it takes.
@@ -212,6 +212,24 @@ describe("dev environments page", () => {
     // The GPU environment's accelerator, and the stopped one's absence of one.
     expect(container.textContent).toContain("1 × nvidia");
     expect(container.textContent).toContain("无加速卡");
+
+    act(() => root.unmount());
+  });
+
+  it("names the T-Head vendor in the accelerator cell instead of the generic GPU label", async () => {
+    stubData([
+      devEnvironmentSummary({
+        name: "ppu-training",
+        resources: { gpu: { vendor: "thead", count: 2, model: "ZW-M890P" }, cpu: "16", memory: "64Gi" },
+      }),
+    ]);
+    const { container, root } = renderPage();
+    await act(async () => {});
+    await act(async () => {});
+
+    // Only nvidia keeps the historical generic "GPU"; a vendor added after it is
+    // named, so the cell cannot silently read as an NVIDIA environment.
+    expect(container.querySelector('[data-od-id="dev-row-ppu-training"]')?.textContent).toContain("2 × thead · ZW-M890P");
 
     act(() => root.unmount());
   });
@@ -1814,6 +1832,28 @@ describe("create wizard", () => {
     const body = createdBody();
     expect(body).toMatchObject({ accelerator: "metax" });
     expect(body).not.toHaveProperty("gpuModel");
+
+    act(() => root.unmount());
+  });
+
+  it("offers the T-Head vendor and the boards its plugin advertises", async () => {
+    const { container, root } = renderWithBoth();
+    await act(async () => {});
+    await toStep2(container);
+
+    await selectOption(acceleratorSelect(), "thead");
+    // The board is the value T-Head's device plugin writes to its board-type
+    // label; the wizard offers it as read and sends it back unchanged.
+    expect(await selectOption(gpuModelSelect(), "ZW-M890P")).toEqual(["任意(不限定型号)", "ZW-M890P"]);
+
+    await nextStep();
+    await nextStep();
+    await act(async () => {
+      (document.body.querySelector('[data-od-id="wizard-create"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+
+    expect(createdBody()).toMatchObject({ accelerator: "thead", gpuCount: 1, gpuModel: "ZW-M890P" });
 
     act(() => root.unmount());
   });

@@ -51,7 +51,7 @@ function stubPrometheus(payload: object | null) {
   );
 }
 
-/** The operator CR fixtures: 2 vendors / 20 cards, 2 isvc, 3 devenv, 1 profile. */
+/** The operator CR fixtures: 3 vendors / 28 cards, 2 isvc, 3 devenv, 1 profile. */
 function stubCluster() {
   listNode.mockResolvedValue({
     items: [
@@ -67,6 +67,14 @@ function stubCluster() {
           conditions: [{ type: "Ready", status: "True" }],
           allocatable: { "metax-tech.com/gpu": "4" },
           capacity: { "metax-tech.com/gpu": "4" },
+        },
+      },
+      {
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          // T-Head's whole-card resource does not end in /gpu, and the sliced
+          // resource beside it is not a whole card — it must not count.
+          allocatable: { "alibabacloud.com/ppu": "8", "alibabacloud.com/ppu-4u.4g48gb": "2" },
         },
       },
       {
@@ -151,14 +159,14 @@ describe("overview route", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).toMatchObject({
-      nodes: { total: 3, ready: 2, version: "v1.29" },
+      nodes: { total: 4, ready: 3, version: "v1.29" },
       gpu: {
-        vendors: 2,
-        totalCards: 20, // 16 nvidia + 4 metax
+        vendors: 3,
+        totalCards: 28, // 16 nvidia + 4 metax + 8 T-Head whole cards
         compute: 3, // 2 + the count-less block's default of 1; the CPU-only env adds nothing
         inference: 8, // 4 + 4
         allocated: 11,
-        free: 9,
+        free: 17,
       },
       inference: { total: 2, ready: 1, progressing: 1 },
       devenv: { total: 3, running: 2, stopped: 1 },
@@ -179,7 +187,7 @@ describe("overview route", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.trend).toBeNull();
-    expect(body.nodes.total).toBe(3);
+    expect(body.nodes.total).toBe(4);
     expect(body.inference.total).toBe(2);
   });
 
