@@ -133,7 +133,7 @@ type RoleStatus struct {
 | `GPUTypeNotFound` | value 未命中 GPU 目录 |
 | `EngineUnavailable` | 目录条目中没有 profile 的引擎 |
 | `EngineVersionUnavailable` | profile 显式指定的构建线在该卡型的引擎条目中不存在 |
-| `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线但没有 `default` |
+| `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线、没有 `default`，同时声明了 profile 任一槽位的构建不是恰好一条（0 条或多条；唯一命中会成功） |
 | `EntrypointNotFound` | 引擎构建缺少 profile 声明的 asset 槽位 |
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
 | `EntrypointBuildMismatch` | 同一 role 的显式 image 与它解析出的构建镜像不同（槽位 source 由构建声明时始终取构建的，不再与 profile 冲突） |

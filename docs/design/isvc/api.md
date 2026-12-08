@@ -342,7 +342,7 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 
 ##### assets[]
 
-`assets[]` 定义 `InferenceRuntimeProfile` 使用的 `ConfigMap` 模板。每个 asset 是一个槽位：有 `configMapRef` 时 source 由 Profile 显式固定；无 `configMapRef` 时 source 由 controller 从该服务解析出的引擎构建的 `entrypoints[<asset.name>]` 取得（§3.3、§4.4）。Controller 读取 `cubestack-system` 中的源 `ConfigMap`，以服务级变量渲染其 data，并在服务所在 `namespace` 创建副本。Pod 使用的是该副本，源 `ConfigMap` 不会被修改。
+`assets[]` 定义 `InferenceRuntimeProfile` 使用的 `ConfigMap` 模板。每个 asset 是一个槽位，source 由 controller 依次确定：该服务解析出的构建声明了该槽位（`entrypoints[<asset.name>]`）时用构建的映射，并**覆盖** `configMapRef`；否则用 `configMapRef`；两者都没有 → `EntrypointNotFound`（§3.3、§4.4）。覆盖是服务级的：asset 对所有 role 生效，所以只要任一经解析出的构建声明了该槽位，它就替换 `configMapRef`。`custom` 引擎，以及所有 role 镜像都显式且每个 asset 都有 `configMapRef` 的非 PD 服务不解析构建，因此不会发生覆盖。Controller 读取 `cubestack-system` 中的源 `ConfigMap`，以服务级变量渲染其 data，并在服务所在 `namespace` 创建副本。Pod 使用的是该副本，源 `ConfigMap` 不会被修改。
 
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
@@ -805,7 +805,7 @@ Controller 监听 `InferenceService` 及其引用关系的变化、解析引用�
 | 构建 | 目录 `builds.<buildID>` | 构建线（`version`）、`image`、`entrypoints[<槽位>]`、可选 `kvInteropGroup` | 一次构建的镜像与 entrypoint ConfigMap 绑定在同一条构建线上 |
 | 服务（回显） | `status.runtime`、`status.roles[].gpuType`/`.image` | 解析结果 | 排障与审计：Profile 看不到最终镜像 |
 
-解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像，但必须等于该构建镜像；asset 槽位由构建声明时取构建 source 并覆盖 `configMapRef`，构建未声明时用 `configMapRef`（`EntrypointBuildMismatch` 见 §3.3 reason 表）。
+解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像，但必须等于该构建镜像；asset 槽位由构建声明时取构建 source 并覆盖 `configMapRef`（作用于全部 role），构建未声明时用 `configMapRef`（`EntrypointBuildMismatch` 见 §3.3 reason 表）。
 
 **路由生命周期**："端点可达后再配路由"仅约束首次创建。目录条目创建后，其生命周期跟随 Service：即使 `EndpointReady` 后续变为 False（如滚动更新期间 endpoints 抖动），也不删除已创建的目录对象，由 Agent Router 的健康检查完成摘流；否则滚动期间删除条目会让该模型在目录入口直接 `404`。
 

@@ -659,13 +659,41 @@ var _ = Describe("runtime resolution", func() {
 	It("lets the inherited build override a CPU role's explicit slot source", func() {
 		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
-		}, testGPURole(runtimeWorkerRole, runtimeCustomImage), testCPURole(runtimeRouterRole, ""))
+		}, testGPURole(runtimeWorkerRole, runtimeMainImage), testCPURole(runtimeRouterRole, ""))
 		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
 
 		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeEntrypointCM))
+	})
+
+	It("rejects an explicit image the build's overriding source does not belong to", func() {
+		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, testGPURole(runtimeWorkerRole, runtimeCustomImage), testCPURole(runtimeRouterRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
+
+		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomImage))
+	})
+
+	It("polls only for a source the profile does not name", func() {
+		ref := testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource)
+
+		origin, poll := assetMissingOrigin(ref, runtimeCustomSource)
+		Expect(origin).To(ContainSubstring("configMapRef"))
+		Expect(poll).To(BeFalse())
+
+		origin, poll = assetMissingOrigin(ref, runtimeEntrypointCM)
+		Expect(origin).To(ContainSubstring("catalog entrypoint"))
+		Expect(poll).To(BeTrue())
+
+		origin, poll = assetMissingOrigin(testSlotAsset(runtimeEntrypointSlot), runtimeEntrypointCM)
+		Expect(origin).To(ContainSubstring("catalog entrypoint"))
+		Expect(poll).To(BeTrue())
 	})
 
 	It("accepts an explicit slot source the inherited build does not declare", func() {

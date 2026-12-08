@@ -216,7 +216,7 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	resolveAssetSources(profile, builds, &rr)
 
 	// Rule 8: resolve the effective image of every role.
-	resolveRoleImages(profile, targets, roleBuilds, allAssetsExplicit, builds, &rr)
+	resolveRoleImages(profile, targets, roleBuilds, builds, &rr)
 
 	// Rule 9: verify the PD version line and cross-vendor KV interoperability.
 	if isPD {
@@ -291,6 +291,18 @@ func profileAssetNames(profile *aiv1alpha1.InferenceRuntimeProfile) []string {
 	return names
 }
 
+// sourcesFromProfile reports whether every asset's resolved source is still the
+// profile's own configMapRef. A build that declares a slot replaces the ref, so
+// from then on the image-and-source pair is the build's to guarantee.
+func sourcesFromProfile(profile *aiv1alpha1.InferenceRuntimeProfile, rr *runtimeResolution) bool {
+	for _, asset := range profile.Spec.Assets {
+		if asset.ConfigMapRef == nil || rr.assetSources[asset.Name] != asset.ConfigMapRef.Name {
+			return false
+		}
+	}
+	return true
+}
+
 // resolveAssetSources fills assetSources. The catalog owns the source of every
 // slot a resolved build declares: that mapping belongs to the build, so it wins
 // over the profile's own configMapRef and keeps image and script on one build
@@ -335,11 +347,12 @@ func resolveAssetSources(profile *aiv1alpha1.InferenceRuntimeProfile, builds []r
 // build declares now comes from the build (resolveAssetSources), so the only
 // remaining build-consistency question is an explicit image that disagrees with
 // the build it resolved: image and script must belong to one build line.
-func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, roleBuilds map[string]roleBuild, allAssetsExplicit bool, builds []roleBuild, rr *runtimeResolution) {
+func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, roleBuilds map[string]roleBuild, builds []roleBuild, rr *runtimeResolution) {
+	fromProfile := sourcesFromProfile(profile, rr)
 	for _, target := range targets {
 		role := target.role
 		rb, hasBuild := roleBuilds[role.Name]
-		if role.PodTemplate.Image != "" && hasBuild && !allAssetsExplicit &&
+		if role.PodTemplate.Image != "" && hasBuild && !fromProfile &&
 			role.PodTemplate.Image != rb.build.Image {
 			rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
 				"role %q declares image %q but build %s provides %q", role.Name, role.PodTemplate.Image, rb.id, rb.build.Image))

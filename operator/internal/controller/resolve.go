@@ -161,12 +161,8 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 			cm := &corev1.ConfigMap{}
 			if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: source}, cm); err != nil {
 				if apierrors.IsNotFound(err) {
-					origin := fmt.Sprintf("catalog entrypoint of asset %q", asset.Name)
-					if asset.ConfigMapRef != nil {
-						origin = fmt.Sprintf("configMapRef of asset %q", asset.Name)
-					} else {
-						// A catalog slot source: no index maps its recreation to
-						// the service, so Reconcile must poll for it.
+					origin, poll := assetMissingOrigin(asset, source)
+					if poll {
 						rr.slotSourceMissing = true
 					}
 					rr.failures = append(rr.failures, fmt.Sprintf(
@@ -202,6 +198,18 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	return rr, nil
+}
+
+// assetMissingOrigin names a missing asset source in the failure message and
+// reports whether only a poll can notice its recreation. The profile index maps
+// configMapRef names; any other source (a catalog slot, or a build mapping that
+// replaced the ref) lives only in status.assets, which an unresolved service
+// clears, so no watch can attribute it back to the service.
+func assetMissingOrigin(asset aiv1alpha1.Asset, source string) (origin string, poll bool) {
+	if asset.ConfigMapRef != nil && asset.ConfigMapRef.Name == source {
+		return fmt.Sprintf("configMapRef of asset %q", asset.Name), false
+	}
+	return fmt.Sprintf("catalog entrypoint of asset %q", asset.Name), true
 }
 
 // resolveRuntime merges the per-role runtime resolution into rr. The GPU
