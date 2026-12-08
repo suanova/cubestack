@@ -89,7 +89,7 @@ jobs:
         run: make -C fileservice helm-template
 
   result:
-    needs: [lint, test]
+    needs: [changes, lint, test]
     if: always()
     runs-on: ubuntu-latest
     steps:

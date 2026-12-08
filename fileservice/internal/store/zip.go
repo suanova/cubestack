@@ -16,6 +16,10 @@ import (
 // ErrArchiveTooLarge reports that the tree does not fit in Limits.MaxEntries.
 var ErrArchiveTooLarge = errors.New("archive has too many entries")
 
+// ErrUnsafeArchiveName reports an entry name that an extractor treating a
+// backslash as a separator would read as a traversal.
+var ErrUnsafeArchiveName = errors.New("archive entry name contains a backslash")
+
 // Limits bounds what one archive may contain. MaxDepth and ScanBudget bound the
 // walk; MaxEntries bounds the archive as a whole. All are enforced rather than
 // truncating: a short archive that looks complete is worse than an error.
@@ -59,6 +63,12 @@ func Zip(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits Limi
 			entryName := name(p)
 			if entryName == "" {
 				return nil // the space root itself has no entry
+			}
+			// A backslash is an ordinary Linux name byte, so the tree can carry
+			// "dir/..\..\x"; extractors that treat it as a separator would see a
+			// traversal. Refuse rather than encode and let the client guess.
+			if strings.Contains(entryName, `\`) {
+				return fmt.Errorf("%w: %q", ErrUnsafeArchiveName, entryName)
 			}
 			count++
 			if count > limits.MaxEntries {

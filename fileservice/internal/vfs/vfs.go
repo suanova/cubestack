@@ -235,9 +235,11 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 	// from "clipped before the end" — a directory of exactly scanBudget entries
 	// must still report StatusComplete.
 	if !eofSeen {
-		if _, err := dir.ReadDir(1); errors.Is(err, io.EOF) {
-			eofSeen = true
+		done, err := probeEOF(dir.ReadDir)
+		if err != nil {
+			return Page{}, err
 		}
+		eofSeen = done
 	}
 	clipped := scanned >= scanBudget && !eofSeen
 
@@ -304,6 +306,21 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		p.Status = StatusComplete
 	}
 	return p, nil
+}
+
+// probeEOF performs the one-entry read that observes a directory's end after a
+// budget-bounded scan. A non-EOF error is a storage fault and must surface, not
+// be read as "not EOF", which would turn a failed scan into a successful clipped
+// listing.
+func probeEOF(read func(int) ([]os.DirEntry, error)) (bool, error) {
+	_, err := read(1)
+	switch {
+	case errors.Is(err, io.EOF):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return false, nil
 }
 
 // OpenFile opens a regular file for reading. The type is re-checked on the open

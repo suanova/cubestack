@@ -43,8 +43,8 @@ func Load() (Config, error) { return load(os.LookupEnv) }
 func load(getenv lookup) (Config, error) {
 	cfg := Config{
 		ListenAddr:     str(getenv, "FILE_SERVICE_LISTEN_ADDR", ":8080"),
-		MountRoot:      str(getenv, "FILE_SERVICE_MOUNT_ROOT", "/cephfs"),
-		RootPathPrefix: str(getenv, "FILE_SERVICE_ROOT_PATH_PREFIX", "/volumes/csi"),
+		MountRoot:      strSet(getenv, "FILE_SERVICE_MOUNT_ROOT", "/cephfs"),
+		RootPathPrefix: strSet(getenv, "FILE_SERVICE_ROOT_PATH_PREFIX", "/volumes/csi"),
 		FSName:         strSet(getenv, "FILE_SERVICE_FS_NAME", "cephfs"),
 		CSIDriver:      strSet(getenv, "FILE_SERVICE_CSI_DRIVER", "rook-ceph.cephfs.csi.ceph.com"),
 		LogLevel:       str(getenv, "FILE_SERVICE_LOG_LEVEL", "info"),

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -229,16 +230,46 @@ func TestDownloadPassesCleanedPath(t *testing.T) {
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
 	var got string
-	srv.downloadFile = func(_ *vfs.FS, rel string, w io.Writer) error {
-		got = rel
+	srv.downloadFile = func(file *os.File, w io.Writer) error {
+		got = file.Name()
 		_, err := io.WriteString(w, "B")
 		return err
 	}
 	if rec := do(t, srv, base+"/download?path=dir//b.txt", "uid-1"); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if got != "dir/b.txt" {
-		t.Errorf("path handed to store = %q, want dir/b.txt", got)
+	if !strings.HasSuffix(got, filepath.Join("dir", "b.txt")) {
+		t.Errorf("file opened for streaming = %q, want the cleaned dir/b.txt", got)
+	}
+}
+
+// TestDownloadContentLengthMatchesStreamedDescriptor pins the stat-then-open
+// fix: the declared length comes from the same descriptor the bytes are read
+// from, never from a separate path stat that a concurrent replace could make
+// stale.
+func TestDownloadContentLengthMatchesStreamedDescriptor(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	srv.downloadFile = func(file *os.File, w io.Writer) error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		declared := w.(http.ResponseWriter).Header().Get("Content-Length")
+		if want := strconv.FormatInt(info.Size(), 10); declared != want {
+			t.Errorf("content-length = %q, want the streamed descriptor's size %q", declared, want)
+		}
+		_, err = io.Copy(w, file)
+		return err
+	}
+
+	rec := do(t, srv, base+"/download?path=a.txt", "uid-1")
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Errorf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if cl := rec.Header().Get("Content-Length"); cl != "5" {
+		t.Errorf("content-length = %q, want 5", cl)
 	}
 }
 
@@ -320,7 +351,7 @@ func TestArchiveFailureAbortsTheConnection(t *testing.T) {
 func TestDownloadFailureAbortsTheConnection(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("hello")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
-	srv.downloadFile = func(_ *vfs.FS, _ string, w io.Writer) error {
+	srv.downloadFile = func(_ *os.File, w io.Writer) error {
 		if _, err := io.WriteString(w, "hel"); err != nil {
 			return err
 		}

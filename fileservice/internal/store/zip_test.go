@@ -180,6 +180,23 @@ func TestZipTruncatedArchiveIsNotValidZip(t *testing.T) {
 	}
 }
 
+// TestZipRefusesBackslashInEntryName: on Linux a backslash is an ordinary name
+// byte, so a tenant can create "dir/..\..\x". Extractors that treat it as a
+// separator would read that as a traversal, so the archive must fail rather than
+// carry the name.
+func TestZipRefusesBackslashInEntryName(t *testing.T) {
+	space := openSpace(t, map[string][]byte{`dir/..\..\x`: []byte("x")})
+
+	var buf bytes.Buffer
+	err := Zip(context.Background(), space, "dir", &buf, Limits{MaxDepth: 8, MaxEntries: 100, ScanBudget: testScanBudget})
+	if !errors.Is(err, ErrUnsafeArchiveName) {
+		t.Fatalf("err = %v, want ErrUnsafeArchiveName", err)
+	}
+	if _, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); err == nil {
+		t.Fatal("an archive carrying a backslash name was finalised")
+	}
+}
+
 func TestZipEnforcesDepthLimit(t *testing.T) {
 	space := openSpace(t, map[string][]byte{"dir/a/b/c.txt": []byte("deep")})
 

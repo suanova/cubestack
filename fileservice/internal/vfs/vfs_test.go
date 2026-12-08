@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -295,6 +296,26 @@ func TestReadDirAfterMissingNameStartsAtNext(t *testing.T) {
 	}
 	if pg.Status != StatusComplete {
 		t.Errorf("status = %v, want StatusComplete", pg.Status)
+	}
+}
+
+// TestProbeEOFRefusesToSwallowStorageErrors: a non-EOF read error after the
+// scan budget must fail the listing rather than pass as "not EOF", which would
+// report a failed scan as a successfully clipped window. The synthetic read
+// makes this deterministic; a real directory cannot be made to fail on demand.
+func TestProbeEOFRefusesToSwallowStorageErrors(t *testing.T) {
+	want := errors.New("storage failed")
+	eof, err := probeEOF(func(int) ([]os.DirEntry, error) { return nil, want })
+	if !errors.Is(err, want) {
+		t.Fatalf("err = %v, want %v", err, want)
+	}
+	if eof {
+		t.Error("eof = true on a storage error")
+	}
+
+	eof, err = probeEOF(func(int) ([]os.DirEntry, error) { return nil, io.EOF })
+	if err != nil || !eof {
+		t.Errorf("EOF probe = (%v, %v), want (true, nil)", eof, err)
 	}
 }
 

@@ -86,6 +86,8 @@ func TestLoadRejectsBadValues(t *testing.T) {
 	cases := map[string]map[string]string{
 		"relative mount root": {"FILE_SERVICE_MOUNT_ROOT": "cephfs"},
 		"relative prefix":     {"FILE_SERVICE_ROOT_PATH_PREFIX": "volumes/csi"},
+		"empty mount root":    {"FILE_SERVICE_MOUNT_ROOT": ""},
+		"empty prefix":        {"FILE_SERVICE_ROOT_PATH_PREFIX": ""},
 		"zero cache ttl":      {"FILE_SERVICE_CACHE_TTL": "0s"},
 		"zero preview bytes":  {"FILE_SERVICE_PREVIEW_MAX_BYTES": "0"},
 		"zero dir entries":    {"FILE_SERVICE_MAX_DIR_ENTRIES": "0"},
@@ -112,5 +114,22 @@ func TestLoadErrorNamesTheVariable(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "FILE_SERVICE_CACHE_TTL") {
 		t.Errorf("error %q does not name the variable", err)
+	}
+}
+
+// TestLoadRejectsEmptyApprovedStoragePaths: these two define the approved
+// storage subtree, so an explicitly empty value must fail at startup instead of
+// silently falling back to the default (which would serve a different tree).
+func TestLoadRejectsEmptyApprovedStoragePaths(t *testing.T) {
+	for _, key := range []string{"FILE_SERVICE_MOUNT_ROOT", "FILE_SERVICE_ROOT_PATH_PREFIX"} {
+		t.Run(key, func(t *testing.T) {
+			_, err := load(env(map[string]string{key: ""}))
+			if err == nil {
+				t.Fatalf("%s explicitly empty: want an error", key)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q does not name %s", err, key)
+			}
+		})
 	}
 }

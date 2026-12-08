@@ -13,9 +13,15 @@ import (
 func TestDownloadStreamsFileBytes(t *testing.T) {
 	space := openSpace(t, map[string][]byte{"a.txt": []byte("hello world")})
 
+	file, err := space.OpenFile("a.txt")
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+
 	var buf bytes.Buffer
-	if err := Download(space, "a.txt", &buf); err != nil {
-		t.Fatalf("Download: %v", err)
+	if err := DownloadFile(file, &buf); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
 	}
 	if buf.String() != "hello world" {
 		t.Errorf("body = %q", buf.String())
@@ -25,7 +31,7 @@ func TestDownloadStreamsFileBytes(t *testing.T) {
 func TestDownloadRejectsDirectories(t *testing.T) {
 	space := openSpace(t, map[string][]byte{"dir/x.txt": []byte("x")})
 
-	if err := Download(space, "dir", &bytes.Buffer{}); !errors.Is(err, vfs.ErrBadPath) {
+	if _, err := space.OpenFile("dir"); !errors.Is(err, vfs.ErrBadPath) {
 		t.Errorf("err = %v, want ErrBadPath", err)
 	}
 }

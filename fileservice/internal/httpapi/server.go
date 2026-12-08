@@ -54,7 +54,7 @@ type Server struct {
 	// (downloadFile, not download: the route handler is named download.)
 	open         func(dir string) (*vfs.FS, error)
 	zip          func(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits store.Limits) error
-	downloadFile func(fsys *vfs.FS, rel string, w io.Writer) error
+	downloadFile func(file *os.File, w io.Writer) error
 	sem          chan struct{}
 }
 
@@ -77,7 +77,7 @@ func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 		log:          log,
 		open:         vfs.Open,
 		zip:          store.Zip,
-		downloadFile: store.Download,
+		downloadFile: store.DownloadFile,
 		sem:          make(chan struct{}, cfg.MaxConcurrent),
 	}
 }
@@ -330,11 +330,26 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Open before sizing: the space is shared and writable, so a stat-then-open
+		// lets a tenant resize the file between them and desync the declared length
+		// from the bytes sent (a shrink truncates, a growth cuts the connection).
+		file, err := fsys.OpenFile(rel)
+		if err != nil {
+			s.writePathError(w, err)
+			return
+		}
+		defer func() { _ = file.Close() }()
+		fi, err := file.Stat()
+		if err != nil {
+			s.writePathError(w, err)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDisposition(path.Base(rel)))
-		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 		w.WriteHeader(http.StatusOK)
-		if err := s.downloadFile(fsys, rel, w); err != nil {
+		if err := s.downloadFile(file, w); err != nil {
 			s.abortAfterWrite("download aborted", rel, err)
 		}
 	})

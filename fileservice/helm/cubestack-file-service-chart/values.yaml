@@ -10,11 +10,12 @@ image:
   # has a registry to replace (the operator cannot read this file).
   registry: harbor.isuanova.com
   repository: suanova/cubestack-file-service
-  # Empty means the chart's appVersion. A release pins the tag it locked.
+  # Empty means the chart's appVersion, which a bare install follows as `latest`.
+  # A release pins the immutable tag it locked, and the operator injects that tag.
   tag: ""
-  # The service never rolls with `latest` on its own: the release manifest names
-  # the tag it packaged, and a node keeps that copy.
-  pullPolicy: IfNotPresent
+  # Always is what makes the default `latest` channel advance on a chart upgrade
+  # instead of reusing a node's cached image.
+  pullPolicy: Always
 
 # Two replicas spread across nodes: the parent mount is shared read-only-ish
 # state, and each replica keeps its own directory cache (design §4.2).
