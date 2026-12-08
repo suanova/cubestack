@@ -1615,6 +1615,10 @@ interface DeployDraft {
   // The concrete GPU product type per GPU role (spec.gpuTypes); candidates
   // come from the cluster's nodes.
   gpuTypes: Record<string, string>;
+  // The RDMA fabric each extendedResources override was set to through the
+  // picker, kept apart from the count its nodes derive: changing the GPU type
+  // recomputes the count without losing the fabric the user chose.
+  rdmaFabricChoices: Record<string, RdmaFabricId>;
   overrides: Record<string, OverrideValue>;
   env: EnvVar[];
   // Publishing to the model catalog is mandatory, so the route is always set.
@@ -1764,6 +1768,7 @@ function DeployWizard({
     profileRef: "",
     modelRef: "",
     gpuTypes: {},
+    rdmaFabricChoices: {},
     overrides: {},
     env: [],
     aigatewayRouter: AIGATEWAY_ROUTER_PRIVATE,
@@ -1844,6 +1849,9 @@ function DeployWizard({
   // the schedulable nodes advertise (design §8.3), never a profile declaration
   // or a catalog pattern.
   const gpuTypeOptions = options?.gpuTypes ?? [];
+  // The node read is best-effort; when it fails the response says so, and the
+  // wizard lets the user name the model instead of offering a list.
+  const gpuDiscoveryFailed = options?.nodeDiscoveryFailed ?? false;
   // A GPU role is one whose pod template sets gpuPerPod; the wizard asks for a
   // concrete GPU type per such role (heterogeneous roles are allowed).
   const gpuRoles = (profile?.roles ?? []).filter((r) => r.gpu);
@@ -1971,6 +1979,10 @@ function DeployWizard({
     name: string,
     node: CreateOptionsResponse["nodes"][number],
   ): boolean => {
+    // A CPU role is not pinned to a GPU model: only a GPU role's selected type
+    // narrows the node list. Returning the sole GPU candidate here would hide
+    // every CPU node from a router's own nodeSelector.
+    if (!gpuRoles.some((r) => r.name === name)) return true;
     const model = gpuTypeOf(name);
     if (!model) return true;
     const vendor = gpuVendorOf(name);
@@ -2018,12 +2030,27 @@ function DeployWizard({
     return fabrics;
   };
 
-  // The fabric the wizard injects without the user touching the field:
-  // InfiniBand when the nodes offer it, otherwise the only available fabric.
-  // A profile default is the site's own choice and wins; an empty default —
-  // "" or [] — is "nothing declared", so the wizard still picks.
+  // The fabric the user picked from the fabric picker, if that fabric is still
+  // offered by the nodes for the current GPU type. The count is never stored:
+  // it is derived again below, so switching the GPU type cannot leave a stale
+  // count in the request.
+  const pickedFabric = (o: OverrideDecl): RdmaFabric | undefined => {
+    const id = draft.rdmaFabricChoices[o.name];
+    if (!id) return undefined;
+    return rdmaFabrics(o)?.find((f) => f.id === id);
+  };
+
+  // The fabric the wizard can write without the user touching the field: the
+  // user's picker choice first, then InfiniBand when the nodes offer it,
+  // otherwise the only available fabric. A profile default is the site's own
+  // choice and wins over the implicit pick. An empty default — "" or [] — is
+  // "nothing declared", so the wizard still picks.
   const autoOverrideValue = (o: OverrideDecl): OverrideValue | undefined => {
     if (draft.overrides[o.name] !== undefined) return undefined;
+    const fabrics = rdmaFabrics(o);
+    if (!fabrics) return undefined;
+    const picked = pickedFabric(o);
+    if (picked) return fabricOverrideValue(o, picked);
     const declared = o.default;
     const hasDefault = !(
       declared === null ||
@@ -2032,8 +2059,6 @@ function DeployWizard({
       (Array.isArray(declared) && declared.length === 0)
     );
     if (hasDefault) return undefined;
-    const fabrics = rdmaFabrics(o);
-    if (!fabrics) return undefined;
     const preferred =
       fabrics.find((f) => f.id === "infiniband") ?? (fabrics.length === 1 ? fabrics[0] : undefined);
     return preferred ? fabricOverrideValue(o, preferred) : undefined;
@@ -2089,7 +2114,26 @@ function DeployWizard({
           )}
           anyNodes={allNodes.length > 0}
           fabrics={rdmaFabrics(o)}
-          onChange={(v) => setDraft((prev) => ({ ...prev, overrides: { ...prev.overrides, [o.name]: v } }))}
+          onChange={(v) =>
+            setDraft((prev) => {
+              // A typed value is the site's own, so drop any picker choice:
+              // it must not override what the user entered when the GPU type
+              // changes.
+              const choices = { ...prev.rdmaFabricChoices };
+              delete choices[o.name];
+              return { ...prev, overrides: { ...prev.overrides, [o.name]: v }, rdmaFabricChoices: choices };
+            })
+          }
+          onFabricChange={(id) =>
+            setDraft((prev) => {
+              // Keep only the fabric; the count is derived from the nodes for
+              // whatever GPU type is selected when the field is rendered or
+              // submitted.
+              const overrides = { ...prev.overrides };
+              delete overrides[o.name];
+              return { ...prev, overrides, rdmaFabricChoices: { ...prev.rdmaFabricChoices, [o.name]: id } };
+            })
+          }
         />
       </Box>
     );
@@ -2288,7 +2332,7 @@ function DeployWizard({
                   )}
                 </WizField>
                 <WizField label={t("inf.deploy.profile")} hint={profile ? profileSummary(profile) : undefined}>
-                  <Select size="small" fullWidth value={draft.profileRef} onChange={(e) => setDraft((prev) => ({ ...prev, profileRef: e.target.value, modelRef: "", gpuTypes: {}, overrides: {}, env: [] }))}>
+                  <Select size="small" fullWidth value={draft.profileRef} onChange={(e) => setDraft((prev) => ({ ...prev, profileRef: e.target.value, modelRef: "", gpuTypes: {}, rdmaFabricChoices: {}, overrides: {}, env: [] }))}>
                     {(options?.profiles ?? []).map((p) => (
                       <MenuItem key={p.name} value={p.name}>{p.name}</MenuItem>
                     ))}
@@ -2335,11 +2379,13 @@ function DeployWizard({
                               label={roleLabel(role.name)}
                               error={gpuError && gpuTypeOf(role.name) === ""}
                               errorText={t("inf.deploy.errGpu")}
+                              hint={gpuDiscoveryFailed ? t("inf.deploy.gpuDiscoveryHint") : undefined}
                             >
                               <GpuTypeSelect
                                 id={`wizard-gpu-${role.name}`}
                                 value={gpuTypeOf(role.name)}
                                 options={gpuTypeOptions}
+                                discoveryFailed={gpuDiscoveryFailed}
                                 onChange={(value) => {
                                   setGpuError(false);
                                   setDraft((prev) => ({ ...prev, gpuTypes: { ...prev.gpuTypes, [role.name]: value } }));
@@ -2353,11 +2399,17 @@ function DeployWizard({
                         </Typography>
                       </>
                     ) : (
-                      <WizField label={t("inf.deploy.gpu")} error={gpuError} errorText={t("inf.deploy.errGpu")}>
+                      <WizField
+                        label={t("inf.deploy.gpu")}
+                        error={gpuError}
+                        errorText={t("inf.deploy.errGpu")}
+                        hint={gpuDiscoveryFailed ? t("inf.deploy.gpuDiscoveryHint") : undefined}
+                      >
                         <GpuTypeSelect
                           id="wizard-gpu"
                           value={gpuTypeOf(gpuRoles[0].name)}
                           options={gpuTypeOptions}
+                          discoveryFailed={gpuDiscoveryFailed}
                           onChange={(value) => {
                             setGpuError(false);
                             setDraft((prev) => ({ ...prev, gpuTypes: { ...prev.gpuTypes, [gpuRoles[0].name]: value } }));
@@ -2589,14 +2641,33 @@ function GpuTypeSelect({
   id,
   value,
   options,
+  discoveryFailed,
   onChange,
 }: {
   id: string;
   value: string;
   options: CreateOptionsResponse["gpuTypes"];
+  /** Whether the node read failed, so there is no list to choose from. */
+  discoveryFailed: boolean;
   onChange: (value: string) => void;
 }) {
   const { t } = useI18n();
+  // A failed node discovery leaves no candidates, but the service still needs
+  // a concrete type: let the user enter the model the cluster's nodes
+  // advertise. It is the environment's fact, not a profile declaration, and
+  // the operator rejects one the catalog cannot resolve.
+  if (discoveryFailed && options.length === 0) {
+    return (
+      <TextField
+        size="small"
+        fullWidth
+        data-od-id={id}
+        placeholder={t("inf.deploy.gpuManualPlaceholder")}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    );
+  }
   return (
     <Select
       size="small"
@@ -2775,6 +2846,7 @@ function OverrideInput({
   decl,
   value,
   onChange,
+  onFabricChange,
   nodes,
   anyNodes,
   fabrics,
@@ -2782,6 +2854,8 @@ function OverrideInput({
   decl: OverrideDecl;
   value: OverrideValue;
   onChange: (v: OverrideValue) => void;
+  /** A pick from the RDMA fabric select; the count is derived by the wizard. */
+  onFabricChange: (id: RdmaFabricId) => void;
   nodes: Array<{ name: string }>;
   /** Whether the cluster offered any node at all; `nodes` may be filtered to none. */
   anyNodes: boolean;
@@ -2825,7 +2899,7 @@ function OverrideInput({
           data-od-id={`override-${decl.name}`}
           onChange={(e) => {
             const chosen = options.find((f) => f.id === e.target.value);
-            if (chosen) onChange(fabricOverrideValue(decl, chosen));
+            if (chosen) onFabricChange(chosen.id);
           }}
         >
           {options.map((f) => (

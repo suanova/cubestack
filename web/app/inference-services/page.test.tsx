@@ -1090,6 +1090,7 @@ const OPTIONS = {
   // One candidate keeps the unrelated wizard tests simple (the selection is
   // implicit); the GPU-specific tests override this list.
   gpuTypes: [{ vendor: "metax", model: "MXC500" }],
+  nodeDiscoveryFailed: false,
   profiles: [
     {
       name: "metax-sglang-dsv4-pd",
@@ -1739,6 +1740,170 @@ describe("deploy wizard", () => {
     await openPicker();
     expect(offered()).toContain("worker-b");
     expect(offered()).not.toContain("worker-a");
+
+    act(() => root.unmount());
+  });
+
+  it("does not narrow a CPU role's node selector to the GPU model", async () => {
+    // The cluster offers a single GPU candidate, which the wizard picks
+    // implicitly for the GPU role. A router is not a GPU role: its selector
+    // must still offer the CPU nodes, not the GPU node the implicit pick names.
+    const opts = {
+      ...OPTIONS,
+      nodes: [
+        { name: "gpu-node", gpuModels: { metax: "MXC500" } },
+        { name: "cpu-node", gpuModels: {} },
+      ],
+      profiles: [
+        {
+          ...OPTIONS.profiles[0],
+          servingMode: "standard",
+          roles: [
+            { name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] },
+            { name: "router", gpu: false, gpuPerPod: null, envNames: [] },
+          ],
+          overrides: [
+            { name: "router_nodeSelector", type: "string", min: null, max: null, enum: null, default: "", description: null },
+          ],
+        },
+      ],
+    };
+    const { container, root } = renderWithBoth(opts);
+    await act(async () => {});
+    await act(async () => {
+      (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const picker = step2.querySelector('[data-od-id="override-router_nodeSelector"]') as HTMLElement;
+    await act(async () => {
+      (picker.querySelector('[role="combobox"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true }),
+      );
+    });
+    const offered = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (o) => o.textContent ?? "",
+    );
+    expect(offered).toContain("gpu-node");
+    expect(offered).toContain("cpu-node");
+
+    act(() => root.unmount());
+  });
+
+  it("lets the user type a GPU model when node discovery fails", async () => {
+    // A principal without `list nodes` gets no candidates, but it can still
+    // create a GPU service: the wizard asks for the model its nodes advertise
+    // instead of blocking on a list it cannot read.
+    const opts = {
+      ...OPTIONS,
+      nodes: [],
+      gpuTypes: [],
+      nodeDiscoveryFailed: true,
+      profiles: [
+        {
+          ...OPTIONS.profiles[0],
+          servingMode: "standard",
+          roles: [{ name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] }],
+          overrides: [],
+        },
+      ],
+    };
+    const { container, root, calls } = renderWithBoth(opts);
+    await act(async () => {});
+    await act(async () => {
+      (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const field = step2.querySelector('[data-od-id="wizard-gpu"]') as HTMLElement;
+    expect(field.querySelector('[role="combobox"]')).toBeNull();
+    expect(step2.textContent).toContain("无法读取集群节点列表");
+    await typeInto(field.querySelector("input") as HTMLInputElement, "MXC550");
+
+    await pickModelAndCreate();
+    expect((calls.find((c) => c.method === "POST")?.body as { gpuTypes?: unknown }).gpuTypes).toEqual({
+      vllm: "MXC550",
+    });
+
+    act(() => root.unmount());
+  });
+
+  it("recomputes the RDMA count when the GPU type changes", async () => {
+    // The fabric the user picked stays picked, but the count belongs to the
+    // new type's nodes: 100 shares on the metax nodes, 25 on the H200 ones.
+    const opts = {
+      ...OPTIONS,
+      nodes: [
+        {
+          name: "metax-node",
+          gpuModels: { metax: "MXC500" },
+          allocatable: { gpu: { metax: 8 }, rdma: { roce: 100, infiniband: 0 } },
+        },
+        {
+          name: "nvidia-node",
+          gpuModels: { nvidia: "H200" },
+          allocatable: { gpu: { nvidia: 8 }, rdma: { roce: 25, infiniband: 0 } },
+        },
+      ],
+      gpuTypes: [
+        { vendor: "metax", model: "MXC500" },
+        { vendor: "nvidia", model: "H200" },
+      ],
+      profiles: [
+        {
+          ...OPTIONS.profiles[0],
+          servingMode: "standard",
+          roles: [{ name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] }],
+          overrides: [
+            { name: "extendedResources", type: "stringList", min: null, max: null, enum: null, default: [], description: null },
+          ],
+        },
+      ],
+    };
+    const { container, root, calls } = renderWithBoth(opts);
+    await act(async () => {});
+    await act(async () => {
+      (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const open = async (field: HTMLElement) => {
+      await act(async () => {
+        (field.querySelector('[role="combobox"]') as HTMLElement).dispatchEvent(
+          new MouseEvent("mousedown", { bubbles: true }),
+        );
+      });
+    };
+    const choose = async (label: string) => {
+      const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+        (o) => o.textContent === label,
+      ) as HTMLElement;
+      await act(async () => {
+        option.click();
+      });
+      await act(async () => {});
+    };
+
+    await open(step2.querySelector('[data-od-id="wizard-gpu"]') as HTMLElement);
+    await choose("metax / MXC500");
+    // The picker would auto-select the only fabric; pick it explicitly so the
+    // old stored count is what the test would otherwise submit.
+    await open(step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement);
+    await choose("RoCE");
+
+    await open(step2.querySelector('[data-od-id="wizard-gpu"]') as HTMLElement);
+    await choose("nvidia / H200");
+
+    await pickModelAndCreate();
+    expect((calls.find((c) => c.method === "POST")?.body as { overrides?: unknown }).overrides).toEqual({
+      extendedResources: ["rdma/roce_shared_devices=25"],
+    });
 
     act(() => root.unmount());
   });

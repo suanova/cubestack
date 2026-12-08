@@ -131,6 +131,20 @@ gpuTypes:
 		Expect(msg).To(ContainSubstring("MXC55*"))
 	})
 
+	It("accepts the T-Head vendor", func() {
+		catalog := parse(`
+gpuTypes:
+- pattern: "M890P*"
+  vendor: thead
+`)
+
+		entry, msg := catalog.matchGPUType("M890P")
+
+		Expect(msg).To(BeEmpty())
+		Expect(entry).NotTo(BeNil())
+		Expect(entry.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorTHead))
+	})
+
 	It("rejects a wildcard input", func() {
 		catalog := parse(gpuCatalogExample)
 

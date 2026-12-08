@@ -103,6 +103,13 @@ export interface CreateOptionsResponse {
    * environment fact, never a profile declaration or a catalog pattern.
    */
   gpuTypes: Array<{ vendor: string; model: string }>;
+  /**
+   * Whether the best-effort node read failed. An empty `gpuTypes` alone cannot
+   * tell the wizard between "discovery was forbidden" and "the cluster has no
+   * schedulable GPU nodes": only the former lets the user enter a concrete
+   * model, because there is nothing for the wizard to discover from.
+   */
+  nodeDiscoveryFailed: boolean;
   profiles: Array<{
     name: string;
     engine: string | null;
@@ -258,9 +265,11 @@ export const GET = withAuth(async () => {
     // best-effort: a principal without `list nodes` can still create a service
     // that lets the scheduler choose.
     let nodes: V1Node[] = [];
+    let nodeDiscoveryFailed = false;
     try {
       nodes = (await core.listNode()).items ?? [];
     } catch (err) {
+      nodeDiscoveryFailed = true;
       // Logged rather than swallowed: an empty picker is otherwise
       // indistinguishable from a cluster with no schedulable nodes.
       console.warn("Failed to read the cluster's nodes:", err);
@@ -283,6 +292,7 @@ export const GET = withAuth(async () => {
       defaultNamespace: defaultNamespaceOf(names),
       nodes: nodeOptions,
       gpuTypes: offeredGpuTypes(nodeOptions),
+      nodeDiscoveryFailed,
       profiles: profiles.map((p) => {
         const spec = p.spec ?? {};
         return {

@@ -145,6 +145,7 @@ describe("inference services create options route", () => {
       { vendor: "metax", model: "MXC500" },
       { vendor: "metax", model: "MXC550" },
     ]);
+    expect(body.nodeDiscoveryFailed).toBe(false);
 
     expect(body.profiles).toHaveLength(1);
     const profile = body.profiles[0];
@@ -216,7 +217,11 @@ describe("inference services create options route", () => {
       const { GET } = await import("./route");
       const res = await GET(await authedGet(), undefined);
       expect(res.status).toBe(200);
-      expect((await res.json()).nodes).toEqual([]);
+      const body = await res.json();
+      expect(body.nodes).toEqual([]);
+      // The wizard can tell a forbidden node read from a cluster with no GPU
+      // nodes, and lets the user name the model by hand.
+      expect(body.nodeDiscoveryFailed).toBe(true);
       expect(warn).toHaveBeenCalled();
     } finally {
       warn.mockRestore();
