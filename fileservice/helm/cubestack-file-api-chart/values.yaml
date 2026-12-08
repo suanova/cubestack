@@ -110,9 +110,6 @@ staticVolume:
   name: cubestack-file-api-cephfs
   capacity: 1Gi
   clusterID: rook-ceph
-  # Ceph monitors, comma-separated "host:port". Required when enabled: a static
-  # CSI volume does not inherit them from the StorageClass.
-  monitors: ""
   # CephX identity the CSI node plugin mounts the parent directory with. This is
   # the platform's existing node credential for now; a path-restricted user
   # (mds allow rw path=/volumes/csi) is the pre-GA replacement — issue #597.

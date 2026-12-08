@@ -5,9 +5,6 @@ may supply that volume itself. The Deployment references the claim
 unconditionally, hence the reference lives outside this guard.
 */ -}}
 {{- if .Values.staticVolume.enabled }}
-{{- if not .Values.staticVolume.monitors }}
-{{- fail "staticVolume.monitors is required: a static CephFS volume does not inherit the monitors from its StorageClass" }}
-{{- end }}
 # Points at the approved parent directory inside an existing CephFS. It carries
 # no business data of its own and is never provisioned, expanded or reclaimed
 # with a claim: Retain plus a pre-bound claim mean deleting either object leaves
@@ -47,7 +44,6 @@ spec:
       fsName: {{ .Values.storage.fsName | quote }}
       staticVolume: "true"
       rootPath: {{ .Values.storage.rootPath | quote }}
-      monitors: {{ .Values.staticVolume.monitors | quote }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

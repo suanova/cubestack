@@ -28,7 +28,7 @@ ephemeral container 也能做 API 检查（`localhost:8080` 与 Pod 共享网络
 | 章节 | 本地 | 集群 |
 |-|-|-|
 | 0 本地预检 | ✅ | |
-| 1 前提 | | ✅（`mon` 提取要能连集群） |
+| 1 前提 | | ✅ |
 | 2 安装 | | ✅ |
 | 3 静态卷可读写 | | ✅ |
 | 4 内部 API | | ✅ |
@@ -48,13 +48,11 @@ ephemeral container 也能做 API 检查（`localhost:8080` 与 Pod 共享网络
 helm lint helm/cubestack-file-api-chart
 make helm-template >/dev/null && echo "render ok"
 helm template cubestack-file-api helm/cubestack-file-api-chart \
-  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   | grep -B2 -A2 terminationGracePeriodSeconds
 ```
 
-`192.0.2.10` / `192.0.2.11` 是 RFC 5737 的文档地址，只作占位；实际执行时换成目标集群自己的
-monitor 地址。期望：`helm lint` 无 error；渲染成功；`terminationGracePeriodSeconds` 出现在
-Deployment 的 `spec.template.spec` 下，值为 `40`。
+期望：`helm lint` 无 error；渲染成功；`terminationGracePeriodSeconds` 出现在 Deployment 的
+`spec.template.spec` 下，值为 `40`。
 
 ## 1. 前提
 
@@ -76,40 +74,27 @@ export IMAGE_REPOSITORY=suanova/cubestack-file-api
 export IMAGE_TAG=sha-1a2b3c4
 ```
 
-下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用。它和安装一样必须传 `monitors`：静态卷
-缺了它，chart 的 `fail` 会中断渲染——`helm template` 会把 fail 信息打到 stderr 并以非 0 退出，
-只有管道里的 `image:` 那行是空的。
+下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用：
 
 ```bash
 helm template cubestack-file-api helm/cubestack-file-api-chart \
-  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG" \
   | grep -m1 'image:'
 ```
 
-mon 地址：Rook 把 monitor 记成 `g=192.0.2.10:6789,f=…` 这种带字母前缀的形式存在
-`rook-ceph-mon-endpoints` ConfigMap 里；CSI driver **不接受**字母前缀，必须去掉。下面这条
-命令产出干净的 `host:port,host:port` 列表（`data` 末尾可能带逗号，会先滤掉空项，否则末尾会
-多一个空元素）：
-
-```bash
-kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}' \
-  | tr ',' '\n' | cut -d= -f2 | grep -v '^$' | paste -sd, -
-```
-
-把它的输出原样传给 `--set-json staticVolume.monitors=…`。
+静态卷不写 `monitors`：Ceph monitor 由 PV 的 `clusterID` 在集群 CSI 配置里解析（Rook 维护
+`rook-ceph/ceph-csi-config`，按 clusterID 映射 mon 列表）。前提是 `staticVolume.clusterID`
+与那份配置的 key 同值，本仓库默认 `rook-ceph`。
 
 ## 2. 安装
 
-用 `--set-json` 传 mon 列表（`--set` 会按逗号切分，多 mon 集群会报 `key "…" has no value`）；
-值是一个 JSON 字符串，所以里面的逗号得以保留。镜像沿用第 1 节 `export` 的三个变量：
+镜像沿用第 1 节 `export` 的三个变量：
 
 ```bash
 helm install cubestack-file-api helm/cubestack-file-api-chart \
   -n cubestack-system --create-namespace \
-  --set-json 'staticVolume.monitors="192.0.2.10:6789,192.0.2.11:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG"
@@ -125,8 +110,9 @@ kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-
 - PV/PVC 都是 **`Bound`**；
 - PV 的 `persistentVolumeReclaimPolicy` 为 **`Retain`**、`storageClassName` 为**空字符串**。
 
-`--set-json` 与上面的 mon 提取命令是 chart README 现在文档化的形式；`helm lint` 不会因为缺
-`monitors` 而报错（fail 只记在 INFO 日志、退出码仍是 0），别把 lint 当成这道校验。
+如果 Pod 卡在 `ContainerCreating`、事件里是 CSI 的 `could not find monitors` 一类错误，先核对
+`staticVolume.clusterID` 与 `kubectl -n rook-ceph get cm ceph-csi-config -o jsonpath='{.data.config\.json}'`
+里的 clusterID 是否同值。
 
 ## 3. 静态卷可读写
 
