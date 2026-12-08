@@ -13,6 +13,9 @@
 #                 whose default python3 (and torch) must be the vendor's own
 #   cuda-pytorch     the NVIDIA NGC PyTorch family, the same layer on NVIDIA's base,
 #                 whose account python3 imports the vendor torch
+#   ppu-pytorch      the T-Head PPU family, the same layer on the vendor base, whose
+#                 default python3 is the interpreter the vendor built and installed its
+#                 own SAIL torch with, under /usr/local rather than /usr/bin
 #
 # Each family is run five ways, because the mode is no longer something the image
 # bakes:
@@ -55,8 +58,8 @@
 # /run/ssh is absolute: outside $HOME, which a workspace claim may cover and make
 # unwritable.
 #
-# Reads IMG_CPU_PYTORCH / IMG_MACA / IMG_CUDA from the environment (the Makefile sets them).
-# Usage: hack/smoke.sh [--cpu-pytorch|--maca-pytorch|--cuda-pytorch]   (default: all)
+# Reads IMG_CPU_PYTORCH / IMG_MACA / IMG_CUDA / IMG_PPU from the environment (the Makefile sets them).
+# Usage: hack/smoke.sh [--cpu-pytorch|--maca-pytorch|--cuda-pytorch|--ppu-pytorch]   (default: all)
 set -euo pipefail
 
 # Resolved before the cd: --help prints this file, and $0 is relative to wherever the
@@ -74,15 +77,21 @@ IMG_MACA="${IMG_MACA:-harbor.isuanova.com/suanova/maca-pytorch:3.8.5.2-py312-tor
 # One axis, not three: the NGC release pins python, torch and CUDA together, so CUDA_TAG is that
 # release and nothing else.
 IMG_CUDA="${IMG_CUDA:-harbor.isuanova.com/suanova/cuda-pytorch:26.10-$TAG}"
+# Three of the vendor tag's six fields, which is what PPU_TAG_AXES reads out of it: the SDK
+# release, the python and the torch. The distro, the HGCRT runtime and the vendor's own build
+# date stay out of the tag, as they do for the MACA image.
+IMG_PPU="${IMG_PPU:-harbor.isuanova.com/suanova/ppu-pytorch:sdk2.2.1-py312-torch2.13.0-$TAG}"
 CONTAINER_TOOL="${CONTAINER_TOOL:-docker}"
 
 run_cpu_pytorch=1
 run_maca_pytorch=1
 run_cuda_pytorch=1
+run_ppu_pytorch=1
 case "${1:-}" in
-  --cpu-pytorch) run_maca_pytorch=0; run_cuda_pytorch=0 ;;
-  --maca-pytorch) run_cpu_pytorch=0; run_cuda_pytorch=0 ;;
-  --cuda-pytorch) run_cpu_pytorch=0; run_maca_pytorch=0 ;;
+  --cpu-pytorch) run_maca_pytorch=0; run_cuda_pytorch=0; run_ppu_pytorch=0 ;;
+  --maca-pytorch) run_cpu_pytorch=0; run_cuda_pytorch=0; run_ppu_pytorch=0 ;;
+  --cuda-pytorch) run_cpu_pytorch=0; run_maca_pytorch=0; run_ppu_pytorch=0 ;;
+  --ppu-pytorch) run_cpu_pytorch=0; run_maca_pytorch=0; run_cuda_pytorch=0 ;;
   -h | --help) awk 'NR > 1 && /^set -euo pipefail$/ { exit } NR > 1' "$self"; exit 0 ;;
   "") ;;
   *) echo "cubestack smoke: unknown option '$1'" >&2; exit 1 ;;
@@ -689,6 +698,30 @@ check_torch() {
   fi
 }
 
+# check_torch_over_ssh <port> <client key> <label> — check_torch's fact asked of the third entry
+# point: an ssh command rather than the container's own environment.
+#
+# It is a separate fact because sshd replaces a session's environment with its own SetEnv, so which
+# interpreter `ssh host python3 -c ...` reaches is decided by the image's sshd drop-in and not by the
+# config environment docker exec reads. The vendor families disagree exactly here — the MACA image
+# once shipped a login that found a different python from the container's own — and nothing else in
+# this script would notice. The command is non-interactive, so no profile or rc file can paper over
+# the difference; `check_session_env` compares the two environments name by name, and this compares
+# what they resolve to.
+check_torch_over_ssh() {
+  local port=$1 key=$2 label=$3 version
+  version="$(ssh -i "$key" \
+    -p "$port" \
+    -o BatchMode=yes -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes \
+    ubuntu@127.0.0.1 'python3 -c "import torch; print(torch.__version__)"' 2>/dev/null || true)"
+  if [ -n "$version" ]; then
+    ok "$label ssh session's python3 imports torch ($version)"
+  else
+    bad "$label python3 over ssh cannot import torch"
+  fi
+}
+
 # check_notebook_kernel <container> <label> — that a *cell* runs on that same interpreter.
 #
 # The base's kernelspec names a bare `python`, which jupyter_client rewrites to the server's own
@@ -1045,6 +1078,114 @@ if [ "$run_cuda_pytorch" = 1 ]; then
     "cuda-pytorch as root: jupyter serves the derived home, /root"
   check_jupyter_home "$IMG_CUDA" /workspace/home \
     "cuda-pytorch as root: a declared HOME is served instead" \
+    -e HOME=/workspace/home
+fi
+
+# ---------------------------------------------------------------------------
+# ppu-pytorch (platform layer on the T-Head PPU base: jupyter + sshd)
+#
+# The same contract and the same assertions as cpu-pytorch — the overlay is what differs, not the
+# operator-facing behaviour it has to satisfy. What this family adds is that the vendor stack is
+# reachable by the account that runs the container, and there is no readable-tree check standing in
+# for it: the vendor's interpreter *is* the image's python3, so the stack is asserted by running it
+# at all three entry points the image promises it to — the container's own environment, a notebook
+# cell, and an ssh command.
+# ---------------------------------------------------------------------------
+if [ "$run_ppu_pytorch" = 1 ]; then
+  echo "== smoke: $IMG_PPU (ppu-pytorch) =="
+  base="/dev/ns/env"
+
+  ppu_cont="cs-smoke-ppu-$$"
+  make_secret "$tmp/ppussh"
+  ensure_mount_readable "$IMG_PPU" "$tmp/ppussh/host/ssh_host_ed25519_key"
+
+  start "$ppu_cont" \
+    --user 1000:1000 \
+    -p 127.0.0.1::8888 \
+    -p 127.0.0.1::2222 \
+    -e JUPYTER_TOKEN=testtoken \
+    -e NOTEBOOK_ARGS="--ServerApp.base_url=$base/" \
+    -v "$tmp/ppussh/host/ssh_host_ed25519_key:/etc/ssh/ssh_host_ed25519_key:ro" \
+    -v "$tmp/ppussh/keys:/run/ssh:ro" \
+    "$IMG_PPU"
+  ppu_port="$(port_of "$ppu_cont" 8888)"
+  ppu_ssh_port="$(port_of "$ppu_cont" 2222)"
+
+  # 120s, as for the MACA family: this base's notebook is a pip install onto a vendor interpreter
+  # rather than a stack the base ships ready to run.
+  wait_jupyter "$ppu_cont" "$ppu_port" "$base" 120 "ppu-pytorch"
+  check_jupyter_http "$ppu_port" "$base" "ppu-pytorch"
+
+  id_out="$("$CONTAINER_TOOL" exec "$ppu_cont" sh -c 'printf "%s %s" "$(id -u)" "$(id -g)"' 2>/dev/null || true)"
+  if [ "$id_out" = "1000 1000" ]; then
+    ok "ppu-pytorch container runs as uid 1000 gid 1000"
+  else
+    bad "ppu-pytorch expected '1000 1000', got '$id_out'"
+  fi
+
+  check_sudo "$IMG_PPU" "ppu-pytorch"
+
+  # The account's group membership, which the alixpu device nodes need. Asked of the image's *own*
+  # default identity — no --user, unlike the container above — because that is where the image states
+  # it: a numeric `USER uid:gid` gives a process no supplementary groups at all, while naming the
+  # account resolves them from /etc/group. The platform is not affected either way (it states
+  # runAsUser/runAsGroup numerically and containerd resolves the numeric uid against the image's
+  # /etc/passwd and merges the image's /etc/group), so this asserts the image's default rather than a
+  # platform behaviour.
+  grp="$("$CONTAINER_TOOL" run --rm --entrypoint /usr/bin/id "$IMG_PPU" -nG 2>/dev/null || true)"
+  case " $grp " in
+    *" video "*) ok "ppu-pytorch default account is in the video group ($grp)" ;;
+    *) bad "ppu-pytorch default groups are '${grp:-<none>}', expected video among them" ;;
+  esac
+
+  check_torch "$ppu_cont" "ppu-pytorch"
+  check_notebook_kernel "$ppu_cont" "ppu-pytorch"
+
+  # The vendor's build, not an upstream torch that satisfies the same import: torch's own
+  # __version__ prints 2.13.0 either way, while the wheel's metadata keeps the local version the
+  # vendor gave it (torch-2.13.0+v0.2.0.sail2.2.1). One assertion covers all three entry points —
+  # the kernel was just pinned to this interpreter, and ssh reaches it through the drop-in's PATH.
+  sail="$("$CONTAINER_TOOL" exec "$ppu_cont" python3 -c \
+    'from importlib.metadata import version; print(version("torch"))' 2>/dev/null || true)"
+  case "$sail" in
+    *sail*) ok "ppu-pytorch torch is the vendor's SAIL build ($sail)" ;;
+    *) bad "ppu-pytorch torch metadata is '${sail:-<none>}', expected the vendor's sail build" ;;
+  esac
+
+  check_jupyter_ssh "$ppu_cont" "$ppu_ssh_port" "$tmp/ppussh" "ppu-pytorch"
+  "$CONTAINER_TOOL" rm -f "$ppu_cont" >/dev/null 2>&1 || true
+
+  check_jupyter_only "$IMG_PPU" "cs-smoke-ppu-juponly-$$" "ppu-pytorch jupyter-only"
+
+  ppu_ssh_cont="cs-smoke-ppu-ssh-$$"
+  check_ssh_mode "$IMG_PPU" "$ppu_ssh_cont" "$tmp/ppusshonly" "ppu-pytorch ssh-only"
+  check_torch "$ppu_ssh_cont" "ppu-pytorch ssh-only"
+  # The ssh entry point's own half, asked of the session an ssh-type environment actually gets
+  # (check_ssh_mode leaves the container up for exactly this).
+  check_torch_over_ssh "$(port_of "$ppu_ssh_cont" 2222)" "$tmp/ppusshonly/client/id_ed25519" \
+    "ppu-pytorch ssh-only"
+  "$CONTAINER_TOOL" rm -f "$ppu_ssh_cont" >/dev/null 2>&1 || true
+
+  check_ssh_requires_key "$IMG_PPU" "ppu-pytorch"
+
+  # Running as root costs the jupyter arm one flag: jupyter-server refuses to start as root
+  # without --allow-root. The controller injects it for a root DevEnvironment
+  # (::withRootLauncherEnv), and a bare container has no controller, so the run is handed what
+  # the pod would carry — this launcher reads NOTEBOOK_ARGS and none of the NB_* trio.
+  check_root_ssh "$IMG_PPU" "$tmp/ppuroot" "cs-smoke-ppuroot-$$" \
+    "ppu-pytorch jupyter as root" -e NOTEBOOK_ARGS="--allow-root"
+  check_root_ssh "$IMG_PPU" "$tmp/ppurootssh" "cs-smoke-ppurootssh-$$" \
+    "ppu-pytorch ssh as root" -e CUBSTACK_TYPE=ssh
+
+  # Where a root environment's workspace is. The image bakes the uid-1000 account's home, so the
+  # launcher has to decide this itself: a root container's own home is /root, the one the platform
+  # derives for runAsUser: 0 and mounts the claim at. Both halves are asserted — the derived home,
+  # and the declared one the launcher must leave standing, since that is where the claim really is
+  # when a spec names it.
+  check_jupyter_home "$IMG_PPU" /root \
+    "ppu-pytorch as root: jupyter serves the derived home, /root"
+  check_jupyter_home "$IMG_PPU" /workspace/home \
+    "ppu-pytorch as root: a declared HOME is served instead" \
     -e HOME=/workspace/home
 fi
 

@@ -43,6 +43,11 @@ MACA_PLATFORM ?= linux/amd64
 # arm64 layer to build an arm64 manifest from either. Kept out of PLATFORMS and named here.
 CUDA_PLATFORM ?= linux/amd64
 
+# The ppu-pytorch image is single-platform for the same reason: the T-Head package is amd64 and the
+# mirror serves one linux/amd64 manifest, so there is no arm64 layer to build an arm64 manifest from
+# either. Kept out of PLATFORMS and named here.
+PPU_PLATFORM ?= linux/amd64
+
 # Buildkit's provenance and SBOM attestations are off. Harbor rejects an index carrying
 # them with a 404 on the manifest PUT — "artifact ... not found" — even when every
 # manifest it references resolves on its own (seen 2026-09-21 publishing
@@ -73,13 +78,15 @@ TORCH_INDEX_URL ?=
 # and in operator/Makefile's BASE_MIRRORS (the map the e2e's own builds and the mirror script
 # read — the two must name the same bases), then re-run the mirror script, which fails if a
 # mirrored tag no longer hashes to the digest it is listed under. Pass `BASE_ARGS=` to resolve
-# FROM upstream instead, unpinned — which covers the ubuntu base only: neither vendor base has an
-# upstream a build here reaches, so a MACA or CUDA build needs an explicit
-# `--build-arg MACA_BASE=<ref>` / `--build-arg CUDA_BASE=<ref>` in its place.
+# FROM upstream instead, unpinned — which covers the ubuntu base only: no vendor base has an
+# upstream a build here reaches, so a MACA, CUDA or PPU build needs an explicit
+# `--build-arg MACA_BASE=<ref>` / `--build-arg CUDA_BASE=<ref>` / `--build-arg PPU_BASE=<ref>`
+# in its place.
 BASE_ARGS ?= \
 	--build-arg UBUNTU_BASE=$(UBUNTU_BASE) \
 	--build-arg MACA_BASE=$(MACA_BASE) \
-	--build-arg CUDA_BASE=$(CUDA_BASE)
+	--build-arg CUDA_BASE=$(CUDA_BASE) \
+	--build-arg PPU_BASE=$(PPU_BASE)
 
 # Base release of the cpu-pytorch family image — the CPU image, built on plain ubuntu:<version>.
 # It selects the build base and nothing else; it is looked up in UBUNTU_BASE_DIGESTS below, so
@@ -130,6 +137,24 @@ CUDA_BASE_DIGESTS = pytorch:26.10-py3=sha256:e0f31cd806303e97b656f583182472d811f
 CUDA_BASE_DIGEST = $(patsubst $(CUDA_PACKAGE)=%,%,$(filter $(CUDA_PACKAGE)=%,$(CUDA_BASE_DIGESTS)))
 CUDA_BASE = $(REGISTRY)/$(MIRROR_PROJECT)/nvcr.io/nvidia/$(CUDA_PACKAGE)@$(CUDA_BASE_DIGEST)
 
+# The PPU base, pinned the same way and outside $(PROJECT) for the same reason as the other two: the
+# T-Head package was mirrored as it stands, under the vendor host as the first path segment of the
+# upstream reference. It differs from the other two in shape: its tag is the vendor's own build name,
+# sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123 — the PPU SDK release, the torch release, the
+# distro, the HGCRT runtime, the python and the vendor's build date in one tag — rather than a vendor
+# release name of our own choosing.
+#
+# A table rather than an inline digest, for the reason UBUNTU_BASE_DIGESTS gives: PPU_PACKAGE selects
+# the base *and* is read for the tag, so a package bumped on its own would carry its name onto the
+# previous package's digest — and the digest is what the build resolves, so the published reference
+# would claim a package its layers do not come from. One entry per mirrored package; a package with no
+# entry stops in check-ppu-pytorch instead. Nothing mirrors the vendor bases, so the entry is added by
+# hand.
+PPU_PACKAGE = pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+PPU_BASE_DIGESTS = pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123=sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
+PPU_BASE_DIGEST = $(patsubst $(PPU_PACKAGE)=%,%,$(filter $(PPU_PACKAGE)=%,$(PPU_BASE_DIGESTS)))
+PPU_BASE = $(REGISTRY)/$(MIRROR_PROJECT)/download.t-head.cn/docker_release/$(PPU_PACKAGE)@$(PPU_BASE_DIGEST)
+
 APT_MIRROR_ARG    = $(if $(APT_MIRROR),--build-arg APT_MIRROR=$(APT_MIRROR))
 PIP_INDEX_URL_ARG = $(if $(PIP_INDEX_URL),--build-arg PIP_INDEX_URL=$(PIP_INDEX_URL))
 TORCH_INDEX_URL_ARG = $(if $(TORCH_INDEX_URL),--build-arg TORCH_INDEX_URL=$(TORCH_INDEX_URL))
@@ -166,11 +191,12 @@ TAG      ?= $(shell git rev-parse --short HEAD 2>/dev/null)
 # are build details the repository name does not repeat. It was `minimal` (named for its size)
 # and then `cpu-base`; `base` means "the family with no framework", which is not what this is.
 CPU_PYTORCH_REPO = $(REGISTRY)/$(PROJECT)/cpu-pytorch
-# The vendor families are named `maca-pytorch` and `cuda-pytorch`: they carry the vendor's stack on
-# top of the vendor base, and a base package bump (MACA_PACKAGE / CUDA_PACKAGE below) moves
-# the layers without moving the name.
+# The vendor families are named `maca-pytorch`, `cuda-pytorch` and `ppu-pytorch`: they carry the vendor's
+# stack on top of the vendor base, and a base package bump (MACA_PACKAGE / CUDA_PACKAGE / PPU_PACKAGE
+# below) moves the layers without moving the name.
 MACA_REPO   = $(REGISTRY)/$(PROJECT)/maca-pytorch
 CUDA_REPO   = $(REGISTRY)/$(PROJECT)/cuda-pytorch
+PPU_REPO    = $(REGISTRY)/$(PROJECT)/ppu-pytorch
 
 # The CPU image's tag carries the stack axes it was built from, derived rather than typed for
 # the same reason the vendor tags are: a deployment naming this image should be able to tell
@@ -212,15 +238,33 @@ MACA_TAG        ?= $(MACA_TAG_AXES)-$(TAG)
 CUDA_PKG_VERSION = $(firstword $(subst -, ,$(lastword $(subst :, ,$(CUDA_PACKAGE)))))
 CUDA_TAG        ?= $(CUDA_PKG_VERSION)-$(TAG)
 
+# The ppu-pytorch image's tag carries its vendor axes for the same reason, read out of PPU_PACKAGE the
+# way MACA_TAG is — but the vendor's tag has a field order and a spelling of its own, so the
+# derivation is not the same one. `pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123` becomes
+# 'sdk2.2.1-py312-torch2.13.0': the PPU SDK release is the compatibility contract of the whole stack and
+# what a user picks between, the python axis comes first as §5 puts it, and the torch release needs the
+# name the vendor's bare field does not carry. The distro, HGCRT and build-date fields are dropped —
+# the distro is a build input rather than an axis, HGCRT is what the SDK release numbers, and the date
+# is the vendor's build stamp. The commit still ends the tag, so re-building this overlay on an
+# unchanged base moves the reference instead of redefining it.
+PPU_PKG_FIELDS  = $(subst -, ,$(lastword $(subst :, ,$(PPU_PACKAGE))))
+PPU_PKG_SDK     = $(word 1,$(PPU_PKG_FIELDS))
+PPU_PKG_TORCH   = $(word 2,$(PPU_PKG_FIELDS))
+PPU_PKG_PY      = $(filter py%,$(PPU_PKG_FIELDS))
+PPU_TAG_AXES    = $(PPU_PKG_SDK)-$(PPU_PKG_PY)-torch$(PPU_PKG_TORCH)
+PPU_TAG        ?= $(PPU_TAG_AXES)-$(TAG)
+
 IMG_CPU_PYTORCH ?= $(CPU_PYTORCH_REPO):$(CPU_TAG)
 IMG_MACA    ?= $(MACA_REPO):$(MACA_TAG)
 IMG_CUDA    ?= $(CUDA_REPO):$(CUDA_TAG)
+IMG_PPU     ?= $(PPU_REPO):$(PPU_TAG)
 
 # The moving publish tag: added by `make push`, never produced by `make build`, so a
 # local :latest means it came from a publish.
 LATEST_CPU_PYTORCH = $(CPU_PYTORCH_REPO):latest
 LATEST_MACA    = $(MACA_REPO):latest
 LATEST_CUDA    = $(CUDA_REPO):latest
+LATEST_PPU     = $(PPU_REPO):latest
 
 # Whether `make push` also moves :latest. A caller that may not move it — CI, which
 # only moves :latest when the run's commit is still the head of main — passes
@@ -232,10 +276,11 @@ PUSH_LATEST ?= 1
 LATEST_ARG_CPU_PYTORCH = $(if $(filter 1,$(PUSH_LATEST)),-t $(LATEST_CPU_PYTORCH))
 LATEST_ARG_MACA    = $(if $(filter 1,$(PUSH_LATEST)),-t $(LATEST_MACA))
 LATEST_ARG_CUDA    = $(if $(filter 1,$(PUSH_LATEST)),-t $(LATEST_CUDA))
+LATEST_ARG_PPU     = $(if $(filter 1,$(PUSH_LATEST)),-t $(LATEST_PPU))
 
-.PHONY: help check-tag check-platform check-platforms check-push-latest check-ubuntu-base check-cpu-pytorch check-maca-pytorch check-cuda-pytorch check-deps check-select build build-cpu-pytorch build-maca-pytorch build-cuda-pytorch \
-	smoke smoke-cpu-pytorch smoke-maca-pytorch smoke-cuda-pytorch push push-cpu-pytorch push-maca-pytorch push-cuda-pytorch retag-latest \
-	retag-latest-cpu-pytorch retag-latest-maca-pytorch retag-latest-cuda-pytorch print-images
+.PHONY: help check-tag check-platform check-platforms check-push-latest check-ubuntu-base check-cpu-pytorch check-maca-pytorch check-cuda-pytorch check-ppu-pytorch check-deps check-select build build-cpu-pytorch build-maca-pytorch build-cuda-pytorch build-ppu-pytorch \
+	smoke smoke-cpu-pytorch smoke-maca-pytorch smoke-cuda-pytorch smoke-ppu-pytorch push push-cpu-pytorch push-maca-pytorch push-cuda-pytorch push-ppu-pytorch retag-latest \
+	retag-latest-cpu-pytorch retag-latest-maca-pytorch retag-latest-cuda-pytorch retag-latest-ppu-pytorch print-images
 
 .DEFAULT_GOAL := help
 
@@ -352,6 +397,33 @@ check-cuda-pytorch:
 		echo "                then verify the digest against the mirror rather than the tag." >&2; \
 		exit 1; }
 
+# PPU_TAG is read out of PPU_PACKAGE too, and its derivation reads the vendor tag's first two fields —
+# so a re-tagged or renamed package would publish '-py312-torch-<sha>', a name with no vendor release in
+# it at all. Stop instead; the fix is the derivation above. The SDK field is spelled with its own prefix
+# by the vendor, so it needs no shape check; the torch field is bare and positional, so it has one.
+#
+# The package also selects the base, so that lookup is checked the way check-ubuntu-base checks its
+# release — and likewise only for the defaulted BASE_ARGS: a caller who passed their own chose their own
+# base, and this file has nothing to check it against. The message differs from that guard's in one
+# respect, the same one check-maca-pytorch and check-cuda-pytorch differ in: `BASE_ARGS=` resolves FROM
+# upstream, and this base is a mirrored copy with no upstream a build here reaches.
+check-ppu-pytorch:
+	@test -n "$(PPU_PKG_SDK)" && test -n "$(PPU_PKG_PY)" || { \
+		echo "make -C images: cannot read the vendor axes out of PPU_PACKAGE=$(PPU_PACKAGE)." >&2; \
+		echo "                Expected <ppu-sdk>-<torch>-<distro>-<hgcrt>-<python>-<date>." >&2; \
+		exit 1; }
+	@case "$(PPU_PKG_TORCH)" in \
+		[0-9]*.[0-9]*) ;; \
+		*) echo "make -C images: PPU_PACKAGE=$(PPU_PACKAGE) names a torch that does not parse ('$(PPU_PKG_TORCH)')." >&2; \
+		   echo "                The published tag is built from that field." >&2; \
+		   exit 1;; \
+	esac
+	@test "$(origin BASE_ARGS)" != file || test -n "$(PPU_BASE_DIGEST)" || { \
+		echo "make -C images: PPU_PACKAGE=$(PPU_PACKAGE) has no pinned base in PPU_BASE_DIGESTS." >&2; \
+		echo "                Add '<package>=sha256:<digest>' for the mirror's copy of that package," >&2; \
+		echo "                then verify the digest against the mirror rather than the tag." >&2; \
+		exit 1; }
+
 # The two assertions the image-selection rule rests on. Neither builds anything — no
 # registry, no network, no cluster — so both run in a moment, here and in CI.
 #
@@ -367,7 +439,7 @@ check-deps: ## Assert no Dockerfile reads from outside common/ and its own direc
 check-select: ## Run the image-selection rule's fixtures
 	hack/changed-images.test.sh
 
-build: build-cpu-pytorch build-maca-pytorch build-cuda-pytorch ## Build every image
+build: build-cpu-pytorch build-maca-pytorch build-cuda-pytorch build-ppu-pytorch ## Build every image
 
 build-cpu-pytorch: check-tag check-platform check-ubuntu-base check-cpu-pytorch ## Build the CPU (cpu-pytorch) image
 	$(CONTAINER_TOOL) build --platform "$(PLATFORM)" $(BASE_ARGS) $(APT_MIRROR_ARG) $(PIP_INDEX_URL_ARG) $(TORCH_INDEX_URL_ARG) \
@@ -388,19 +460,28 @@ build-cuda-pytorch: check-tag check-cuda-pytorch ## Build the NVIDIA (cuda-pytor
 	$(CONTAINER_TOOL) build --platform "$(CUDA_PLATFORM)" $(BASE_ARGS) $(APT_MIRROR_ARG) \
 		-f cuda-pytorch/Dockerfile -t $(IMG_CUDA) .
 
+# PPU_PLATFORM, for the same reason. PIP_INDEX_URL_ARG is here because this base's JupyterLab is a pip
+# install onto the vendor's interpreter, as on MACA.
+build-ppu-pytorch: check-tag check-ppu-pytorch ## Build the T-Head (ppu-pytorch) image (linux/amd64 only)
+	$(CONTAINER_TOOL) build --platform "$(PPU_PLATFORM)" $(BASE_ARGS) $(APT_MIRROR_ARG) $(PIP_INDEX_URL_ARG) \
+		-f ppu-pytorch/Dockerfile -t $(IMG_PPU) .
+
 smoke: build ## Build and run the full local Docker smoke
-	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) hack/smoke.sh
+	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) IMG_PPU=$(IMG_PPU) hack/smoke.sh
 
 smoke-cpu-pytorch: build-cpu-pytorch ## Build and smoke only the cpu-pytorch image
-	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) hack/smoke.sh --cpu-pytorch
+	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) IMG_PPU=$(IMG_PPU) hack/smoke.sh --cpu-pytorch
 
 smoke-maca-pytorch: build-maca-pytorch ## Build and smoke only the Metax (maca-pytorch) image
-	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) hack/smoke.sh --maca-pytorch
+	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) IMG_PPU=$(IMG_PPU) hack/smoke.sh --maca-pytorch
 
 smoke-cuda-pytorch: build-cuda-pytorch ## Build and smoke only the NVIDIA (cuda-pytorch) image
-	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) hack/smoke.sh --cuda-pytorch
+	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) IMG_PPU=$(IMG_PPU) hack/smoke.sh --cuda-pytorch
 
-push: push-cpu-pytorch push-maca-pytorch push-cuda-pytorch ## Publish every image (TAG + :latest)
+smoke-ppu-pytorch: build-ppu-pytorch ## Build and smoke only the T-Head (ppu-pytorch) image
+	IMG_CPU_PYTORCH=$(IMG_CPU_PYTORCH) IMG_MACA=$(IMG_MACA) IMG_CUDA=$(IMG_CUDA) IMG_PPU=$(IMG_PPU) hack/smoke.sh --ppu-pytorch
+
+push: push-cpu-pytorch push-maca-pytorch push-cuda-pytorch push-ppu-pytorch ## Publish every image (TAG + :latest)
 
 push-cpu-pytorch: check-tag check-platforms check-push-latest check-ubuntu-base check-cpu-pytorch ## Publish the cpu-pytorch image as a multi-arch index (TAG, and :latest unless PUSH_LATEST=0)
 	$(CONTAINER_TOOL) buildx build $(PLATFORMS_ARG) $(BUILDX_ATTEST) $(BASE_ARGS) $(APT_MIRROR_ARG) $(PIP_INDEX_URL_ARG) $(TORCH_INDEX_URL_ARG) \
@@ -417,6 +498,13 @@ push-cuda-pytorch: check-tag check-cuda-pytorch check-push-latest ## Publish the
 	$(CONTAINER_TOOL) buildx build --platform "$(CUDA_PLATFORM)" $(BUILDX_ATTEST) $(BASE_ARGS) $(APT_MIRROR_ARG) \
 		-f cuda-pytorch/Dockerfile -t $(IMG_CUDA) $(LATEST_ARG_CUDA) --push .
 
+# check-platforms would be checking PLATFORMS, which this target deliberately does not read; PPU_PLATFORM
+# is the whole of what it publishes, and PLATFORMS_ARG is what would break it. The same shape as the two
+# other vendor pushes.
+push-ppu-pytorch: check-tag check-ppu-pytorch check-push-latest ## Publish the T-Head (ppu-pytorch) image (linux/amd64 only, TAG and :latest unless PUSH_LATEST=0)
+	$(CONTAINER_TOOL) buildx build --platform "$(PPU_PLATFORM)" $(BUILDX_ATTEST) $(BASE_ARGS) $(APT_MIRROR_ARG) $(PIP_INDEX_URL_ARG) \
+		-f ppu-pytorch/Dockerfile -t $(IMG_PPU) $(LATEST_ARG_PPU) --push .
+
 # Repoint :latest at a TAG already in the registry rather than rebuilding: imagetools
 # writes an index naming the same manifests, so this cannot publish anything the build
 # did not produce. It is how a caller that withheld :latest from `push` moves it after
@@ -426,7 +514,7 @@ push-cuda-pytorch: check-tag check-cuda-pytorch check-push-latest ## Publish the
 # the rest: the ref a skipped image would name is one this run never pushed, so its retag
 # would fail on a missing manifest, and a tag that another run published is that run's to
 # move. Defaults to every image, which is what a human means.
-RETAG ?= cpu-pytorch maca-pytorch cuda-pytorch
+RETAG ?= cpu-pytorch maca-pytorch cuda-pytorch ppu-pytorch
 
 retag-latest: $(addprefix retag-latest-,$(RETAG)) ## Repoint :latest at an already-published TAG (no rebuild; RETAG names the images)
 retag-latest-cpu-pytorch: check-tag
@@ -435,6 +523,8 @@ retag-latest-maca-pytorch: check-tag
 	$(CONTAINER_TOOL) buildx imagetools create -t $(LATEST_MACA) $(IMG_MACA)
 retag-latest-cuda-pytorch: check-tag
 	$(CONTAINER_TOOL) buildx imagetools create -t $(LATEST_CUDA) $(IMG_CUDA)
+retag-latest-ppu-pytorch: check-tag
+	$(CONTAINER_TOOL) buildx imagetools create -t $(LATEST_PPU) $(IMG_PPU)
 
 # The references `push-<image>` publishes, one `name=<ref>` per line, for a caller that
 # has just pushed them and needs to resolve their digests: the release pin records the
@@ -445,7 +535,8 @@ print-images: check-tag ## Print the references a publish is about, as name=ref 
 	@printf '%s\n' \
 		'cpu-pytorch=$(IMG_CPU_PYTORCH)' \
 		'maca-pytorch=$(IMG_MACA)' \
-		'cuda-pytorch=$(IMG_CUDA)'
+		'cuda-pytorch=$(IMG_CUDA)' \
+		'ppu-pytorch=$(IMG_PPU)'
 
 help: ## Show this help message
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
