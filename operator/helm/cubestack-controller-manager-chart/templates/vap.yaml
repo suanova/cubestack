@@ -85,8 +85,8 @@ spec:
 # L1 validation for InferenceRuntimeProfile per docs/design/isvc/api.md §3.2:
 # - metadata.name must start with <engine>- (CREATE)
 # - spec is immutable (UPDATE)
-# - assets[].name unique; assets[].configMapRef.name versioned when declared,
-#   e.g. *-v0.5.12-rc1
+# - assets[].name unique; assets[].configMapRef.name a valid ConfigMap name
+#   when declared (version suffix optional)
 # - engine.version is a build line without MACA or vendor tokens
 # - overrides[].name unique; enum excludes min/max; default must be in enum
 # - roles[].name unique; dependsOn must reference an existing role
@@ -131,11 +131,14 @@ spec:
   - expression: "!has(object.spec.assets) || object.spec.assets.all(a, object.spec.assets.exists_one(b, a.name == b.name))"
     message: "asset names must be unique within the profile"
     reason: Invalid
-  # The regex uses [.] instead of \. because CEL rejects the latter as an
-  # unknown escape sequence. An asset without configMapRef is a catalog slot,
-  # resolved per service, so only declared names are checked.
-  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, !has(a.configMapRef) || a.configMapRef.name.matches('^.+?-v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9]+)?$'))"
-    message: "asset configMapRef.name must use a versioned name, e.g. <name>-v0.5.12-rc1"
+  # The version suffix is no longer required: the GPU catalog owns build-line
+  # resolution, so a profile may pin a stable unversioned source instead. Only
+  # the ConfigMap name shape (lowercase DNS subdomain) is enforced. The regex
+  # uses [.] instead of \. because CEL rejects the latter as an unknown escape
+  # sequence. An asset without configMapRef is a catalog slot, resolved per
+  # service, so only declared names are checked.
+  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, !has(a.configMapRef) || a.configMapRef.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))"
+    message: "asset configMapRef.name must be a valid ConfigMap name (lowercase DNS subdomain)"
     reason: Invalid
   - expression: "!has(object.spec.overrides) || object.spec.overrides.all(o, object.spec.overrides.exists_one(p, o.name == p.name))"
     message: "override names must be unique within the profile"
