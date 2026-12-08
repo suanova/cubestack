@@ -38,7 +38,7 @@ export interface DevEnvImageOption {
    * that serve the environment type the user picked. */
   interface: "jupyter" | "ssh";
   /** The accelerator stack it carries; the wizard keeps it across a type change. */
-  vendor: "cpu" | "nvidia" | "metax";
+  vendor: "cpu" | "nvidia" | "metax" | "thead";
 }
 
 /** The vendors the wizard's accelerator select offers, in its own order. */
