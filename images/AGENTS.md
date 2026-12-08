@@ -18,13 +18,15 @@ image in each accelerator family, every one of them on the `pytorch` stack. Each
   PyTorch and JupyterLab on the system interpreter, and the shared launcher.
 - **`maca-pytorch`** — GPU, on a vendor Metax MACA base.
 - **`cuda-pytorch`** — GPU, on the vendor's NVIDIA NGC PyTorch base.
+- **`ppu-pytorch`** — GPU, on the vendor's T-Head PPU base: the platform layer plus JupyterLab, on the
+  interpreter and SAIL torch build that base already ships.
 
 The mode (`jupyter` vs `ssh`) is **not** baked per image: the controller injects `CUBSTACK_TYPE`
 from `spec.type`, and `common/entrypoint.sh` runs JupyterLab or sshd from it. The images exist per
 accelerator because offline installs ship every image, and splitting a family again by mode would
 repeat its whole base for a delta of a few MB — see `images/README.md`.
 
-All three ship the **same layout**, so the platform is configured identically for each: account
+All four ship the **same layout**, so the platform is configured identically for each: account
 `ubuntu`, uid/gid **1000:1000**, home/workdir **`/home/ubuntu`** (the platform default, so no spec
 needs a `runAsGroup` override). A vendor-base image is where the overlay's size varies most, because
 what the base already ships is what decides it. The MACA base ships the account (`ubuntu` 1000:1000
@@ -32,7 +34,14 @@ at `/home/ubuntu`) and an sshd, but no `ENTRYPOINT` and no launcher at all, so t
 there is the entrypoint, the sshd drop-in and the launch chain. The NGC PyTorch base ships the
 account (`ubuntu` 1000:1000 at `/home/ubuntu` — the
 platform default layout exactly), an `ENTRYPOINT`, JupyterLab, and an interpreter with torch already
-in it, so its overlay adds the sshd layer and the launcher and nothing else. Two consequences for a
+in it, so its overlay adds the sshd layer and the launcher and nothing else. The T-Head PPU base is a
+third shape again: the account (`ubuntu` 1000:1000 at `/home/ubuntu`, already in the `video` group
+the device nodes want — kept by naming that account rather than numbering it, since a numeric
+`USER uid:gid` carries no supplementary groups) and an `ENTRYPOINT`, one interpreter with the
+vendor's SAIL torch — compiled
+into `/usr/local` rather than the distro's — but neither an sshd nor JupyterLab, so its overlay is the
+sshd layer, the launcher and the `pip install jupyterlab` step, and it displaces the vendor
+entrypoint's two runtime constants into the image's `ENV`. Two consequences for a
 new image either way: the account the image runs under is the one the shared sshd drop-in is written
 for (the drop-in is a non-root configuration, so a base that ships none gets it added and a base
 that ships one must keep it), and the launch chain none of the bases provides is shared under
@@ -74,17 +83,18 @@ Every image:
   `docker buildx imagetools inspect --raw <ref>` rather than assuming the build host's architecture.
   A vendor base published per architecture cannot follow `$(PLATFORM)` at all: it has no layers for any
   other architecture to build from, so each vendor image names its own — `build-maca-pytorch`
-  (and its `push-` form) takes `$(MACA_PLATFORM)`, `build-cuda-pytorch` takes `$(CUDA_PLATFORM)` — and both
-  publish a single-platform index. The two read alike but say so differently: the MACA package
-  states it in the tag (`-amd64` is part of the tag, not a multi-arch index), the NGC PyTorch tag does
-  not and the mirror carries an amd64 manifest alone. That exception belongs to the
+  (and its `push-` form) takes `$(MACA_PLATFORM)`, `build-cuda-pytorch` takes `$(CUDA_PLATFORM)`,
+  `build-ppu-pytorch` takes `$(PPU_PLATFORM)` — and each
+  publishes a single-platform index. The three read alike but say so differently: the MACA package
+  states it in the tag (`-amd64` is part of the tag, not a multi-arch index), while the NGC PyTorch and
+  PPU tags do not, and their mirrors carry an amd64 manifest alone. That exception belongs to the
   image, not the host — do not fold it back into `PLATFORMS`.
 - **Keep ignore rules in `images/.dockerignore`** (deny-by-default). Docker only honors the
   context-root ignore file; a per-subdir `.dockerignore` is inert and misleading.
 - **Shared runtime logic lives in `common/`**: `entrypoint.sh` (mode selection + optional sshd +
   hand-off to the image CMD), `sshd/` (the drop-in, where the mount contract's paths are fixed, and
   the installer that fills it in) and `jupyter/` (the launcher, which expands `NOTEBOOK_ARGS` into
-  `--ServerApp.base_url` — one launcher for all three family images rather than a copy per family,
+  `--ServerApp.base_url` — one launcher for all four family images rather than a copy per family,
   since it reads the base's environment rather than naming it). The drop-in carries two per-family
   placeholders: the ssh login
   account `@SSH_USER@` (`ARG SSH_USER`) and the session environment `@SSH_ENV@`, which
@@ -95,7 +105,8 @@ Every image:
   *replaces* the session environment, so a fixed literal would hide whichever family's toolchain it did
   not name; and it reaches past `PATH`, since the vendor images need their loader and compiler
   variables there too (`MACA_CLANG_PATH` / `LD_LIBRARY_PATH` for one, `CUDA_HOME` / `LD_LIBRARY_PATH`
-  for the other). A missed `@SSH_USER@` fails *closed* (sshd denies every login, and the smoke says
+  for another, `PPU_SDK` / `PCCL_PATH` and `UMD_PLATFORM_TYPE` / `HGGC_DRIVER_CANDIDATE` for the
+  third). A missed `@SSH_USER@` fails *closed* (sshd denies every login, and the smoke says
   so); a missed `@SSH_ENV@` fails *quiet*, so the installer fails the build instead — keep every
   Dockerfile that copies the drop-in calling it. Dockerfiles assemble packages, the overlay deltas, and
   the substitutions. The drop-in admits the family account **only**: `root` is admitted by
@@ -139,23 +150,25 @@ make -C images push TAG=<tag>   # builds each image for every $(PLATFORMS) (defa
                                 # linux/amd64 linux/arm64) and pushes it as one multi-arch
                                 # index carrying :TAG and :latest
 make -C images build PLATFORM=linux/arm64   # another architecture (explicit opt-in)
-make -C images smoke-maca-pytorch # one image: --cpu-pytorch / --maca-pytorch / --cuda-pytorch select one
+make -C images smoke-maca-pytorch # one image: --cpu-pytorch / --maca-pytorch / --cuda-pytorch /
+                                 # --ppu-pytorch select one
 ```
 
 `PLATFORM` takes a single value; a list fails in `check-platform` with that reason. On a host of a
 different architecture the build (and the smoke's throwaway containers) run emulated — slower, but
-they exercise the artifact that is actually published. Both **vendor images** ignore all of this and
+they exercise the artifact that is actually published. The **vendor images** all ignore this and
 build their own single platform, `linux/amd64` by default, on every host and for every publish — see
 the platform rule. Their published names are the other exception: the tag carries the vendor
 axis read out of the base package with `$(TAG)` after it, not `$(TAG)` alone — `MACA_TAG`, three axes
-(`3.8.5.2-py312-torch2.8`), and `CUDA_TAG`, the NGC release on its own (`26.10`), because that release
+(`3.8.5.2-py312-torch2.8`), `PPU_TAG`, three too (`sdk2.2.1-py312-torch2.13.0`), and `CUDA_TAG`, the
+NGC release on its own (`26.10`), because that release
 pins python, torch and CUDA together instead of naming them as separable axes (README, Publish;
 decision doc §5).
 
 `PLATFORMS` is the publish list for the same reason, and `make push PLATFORMS=linux/amd64` narrows it
 back to one. `push` is a `buildx build --push`, so it needs a builder that can do more than one
-platform (Docker Desktop's can; otherwise `docker buildx create --use` plus QEMU) — `push-maca-pytorch`
-and `push-cuda-pytorch` are the targets that do not, since a single-platform push
+platform (Docker Desktop's can; otherwise `docker buildx create --use` plus QEMU) — `push-maca-pytorch`,
+`push-cuda-pytorch` and `push-ppu-pytorch` are the targets that do not, since a single-platform push
 builds on any builder. It does **not** push the
 image the local smoke ran — buildx cannot load a multi-platform result and push it in one invocation,
 so it builds a fresh one from the same source.
@@ -179,10 +192,10 @@ workflow that runs it — rebuilds nothing while re-verifying everything. `make 
 the run which gates the content, since on `main` it would smoke the tree the pull request already
 smoked — and a change that reaches no image skips it. It runs **one job per base image** — with one
 image per base today that is one job per image, so a CUDA-only pull request schedules one runner,
-not three, and a base the change did not reach has no leg at all. The grouping is kept because it is
+not four, and a base the change did not reach has no leg at all. The grouping is kept because it is
 the axis a leg is *sized* on, and because it is what would keep two images of one base from unpacking
-it twice if a base ever gained a second image; the two *different* vendor bases never share a leg,
-because one runner cannot hold both (see the disk paragraph below). A merge is what `ci-images.yml`
+it twice if a base ever gained a second image; the *different* vendor bases never share a leg,
+because one runner cannot hold them all (see the disk paragraph below). A merge is what `ci-images.yml`
 publishes, as
 **one job per image**, and it asks the same rule: the selection *is* the job matrix, so an image the
 merge did not reach has no job at all rather than a skipped one, claims no runner and enters no
@@ -196,10 +209,11 @@ itself needs no cluster and no registry credentials: every image is built for li
 throwaway containers on 127.0.0.1.
 
 That last point is where the vendor images are expensive: `maca-pytorch`'s base is a 10.5 GiB
-pull and about **33 GB unpacked**, `cuda-pytorch`'s about **38.6 GB** — that is what a runner has to
+pull and about **33 GB unpacked**, `cuda-pytorch`'s about **38.6 GB**, `ppu-pytorch`'s a 4.7 GiB
+pull and about **18.7 GB** — that is what a runner has to
 hold, twice over, if the image the smoke built and the one `push` builds land in different stores.
 That is what the steps answer: a vendor leg reclaims the runner's preinstalled SDKs first
-(`.github/actions/reclaim-disk`, because ~31 GB free is less than either of these images), and smokes
+(`.github/actions/reclaim-disk`, because ~31 GB free is less than any of these images), and smokes
 *before* `Set up Buildx`, so `docker build` loads into the engine's builder — the store `docker run`
 reads — and then pushes **out of that same builder**, because a vendor build is single-platform and
 the default `docker` driver both pushes one and builds in the engine's store. The push reads back
@@ -217,8 +231,8 @@ that the vendor images no longer share a runner's layer store, so a merge reachi
 their base's pull on two runners in parallel where one lane ran it twice on one; the exchange is the
 disk, the CPU legs' 1m41s and the fact that a merge reaching one of them pays for one. Every image is
 still in the `build` / `smoke` / `push` aggregators, because an image that is never built is never
-checked and a local `make smoke` still means all three, which is every vendor base unpacked on one
-machine (~72 GB) — if that cost ever outweighs the coverage, the lever is to drop the vendor images'
-`build-` targets from the aggregators and run `smoke-maca-pytorch` / `smoke-cuda-pytorch` by hand — not to leave
-their `push-` forms out of `push`, which would publish
+checked and a local `make smoke` still means all four, which is every vendor base unpacked on one
+machine (~90 GB) — if that cost ever outweighs the coverage, the lever is to drop the vendor images'
+`build-` targets from the aggregators and run `smoke-maca-pytorch` / `smoke-cuda-pytorch` /
+`smoke-ppu-pytorch` by hand — not to leave their `push-` forms out of `push`, which would publish
 nothing.

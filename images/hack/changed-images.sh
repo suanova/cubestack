@@ -55,6 +55,7 @@ IMAGE_ROWS=(
   cpu-pytorch:cpu-pytorch:cpu-pytorch
   maca-pytorch:maca-pytorch:maca-pytorch
   cuda-pytorch:cuda-pytorch:cuda-pytorch
+  ppu-pytorch:ppu-pytorch:ppu-pytorch
 )
 
 ALL_IMAGES=()
@@ -77,12 +78,12 @@ CI_PATHS=(
   .github/workflows/ci-images.yml
 )
 
-# Paths that reach every image. `images/common/` is COPYd by all three Dockerfiles;
+# Paths that reach every image. `images/common/` is COPYd by all four Dockerfiles;
 # images/Makefile holds the base digests and build args no Dockerfile names;
 # images/.dockerignore defines the context; the last three are this rule, its test, and the
 # checker of the COPY convention the rule is derived from — machinery that decides what
 # every one of those selections and gates *means*, rather than what the images contain. A
-# change to any of them is a change to all three, and leaving the checker out would also
+# change to any of them is a change to all four, and leaving the checker out would also
 # leave it unrun: ci-operator.yml's `images-check` job is gated on a non-empty selection.
 #
 # This list is read by `select`, and the CI half of it by `paths`.
@@ -150,8 +151,8 @@ image_base() {
 # the base rather than off a list of image names, so images of one base cannot come to
 # disagree about it — and so an image added on a new base is classified by the one
 # field that says what it is built from. The vendor bases unpack to tens of GB (MACA ~33 GB,
-# CUDA ~38.6 GB) against the ~31 GB a standard runner has free on /, where the CPU family is a
-# fraction of that (`cpu-pytorch` measures well under a GB). A base this does not recognise reads
+# CUDA ~38.6 GB, PPU ~13.4 GB) against the ~31 GB a standard runner has free on /, where the CPU family
+# is a fraction of that (`cpu-pytorch` measures well under a GB). A base this does not recognise reads
 # as a vendor base, which is the direction `select` fails in too: over-sizing costs a disk
 # reclaim and a longer leash, where under-sizing loses the runner part-way through a publish.
 vendor_of_base() {

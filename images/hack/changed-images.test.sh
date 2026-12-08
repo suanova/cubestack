@@ -20,7 +20,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.." # repository root: the paths below are the ones CI passes
 SUT=images/hack/changed-images.sh
-ALL="cpu-pytorch maca-pytorch cuda-pytorch"
+ALL="cpu-pytorch maca-pytorch cuda-pytorch ppu-pytorch"
 
 cases=0
 failures=0
@@ -80,6 +80,7 @@ check "markdown inside an image directory" "" "" images/cpu-pytorch/README.md
 check "the cpu-pytorch image's own file" cpu-pytorch cpu-pytorch images/cpu-pytorch/Dockerfile
 check "the maca-pytorch image's own file" maca-pytorch maca-pytorch images/maca-pytorch/Dockerfile
 check "the cuda-pytorch image's own file" cuda-pytorch cuda-pytorch images/cuda-pytorch/Dockerfile
+check "the ppu-pytorch image's own file" ppu-pytorch ppu-pytorch images/ppu-pytorch/Dockerfile
 
 check "a shared runtime file" "$ALL" "$ALL" images/common/sshd/install-dropin.sh
 # The jupyter launcher lives under common/ because every family image shares it, and
@@ -107,7 +108,7 @@ check "a stray file at images/ root" "$ALL" "$ALL" images/notes.txt
 check "two images' own files" "cpu-pytorch maca-pytorch" "cpu-pytorch maca-pytorch" \
   images/cpu-pytorch/Dockerfile images/maca-pytorch/Dockerfile
 
-# The same union across the two vendor legs.
+# The same union across two vendor legs.
 check "images on different bases" "maca-pytorch cuda-pytorch" "maca-pytorch cuda-pytorch" \
   images/maca-pytorch/Dockerfile images/cuda-pytorch/Dockerfile
 
@@ -140,9 +141,11 @@ check_groups "the cpu-pytorch image is one leg, and is not a vendor leg" \
   '[{"base":"cpu-pytorch","images":"cpu-pytorch","vendor":false}]' cpu-pytorch
 check_groups "a maca-pytorch-only selection schedules no other base's leg" \
   '[{"base":"maca-pytorch","images":"maca-pytorch","vendor":true}]' maca-pytorch
+check_groups "the ppu-pytorch image is one leg" \
+  '[{"base":"ppu-pytorch","images":"ppu-pytorch","vendor":true}]' ppu-pytorch
 check_groups "one leg per selected base, in the table's order" \
-  '[{"base":"cpu-pytorch","images":"cpu-pytorch","vendor":false},{"base":"maca-pytorch","images":"maca-pytorch","vendor":true},{"base":"cuda-pytorch","images":"cuda-pytorch","vendor":true}]' \
-  cpu-pytorch maca-pytorch cuda-pytorch
+  '[{"base":"cpu-pytorch","images":"cpu-pytorch","vendor":false},{"base":"maca-pytorch","images":"maca-pytorch","vendor":true},{"base":"cuda-pytorch","images":"cuda-pytorch","vendor":true},{"base":"ppu-pytorch","images":"ppu-pytorch","vendor":true}]' \
+  cpu-pytorch maca-pytorch cuda-pytorch ppu-pytorch
 check_groups "a repeated name does not repeat a leg" \
   '[{"base":"cuda-pytorch","images":"cuda-pytorch","vendor":true}]' cuda-pytorch cuda-pytorch
 

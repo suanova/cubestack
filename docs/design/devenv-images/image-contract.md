@@ -46,7 +46,7 @@ Every first-party image ships the same layout, and it is the platform default:
 - The workspace claim mounts at `spec.storage.mountPath`, else the home the runtime identity
   implies — `/home/ubuntu` here. The controller states that path as `HOME`, so a launcher must serve
   the home it is given rather than one the image bakes. An ssh session starts in the image's
-  workdir, which is `/home/ubuntu` on all three; a non-default `mountPath` moves `HOME` but is not
+  workdir, which is `/home/ubuntu` on all four; a non-default `mountPath` moves `HOME` but is not
   guaranteed to move that working directory.
 - The account must be able to **write** `$HOME`; the controller repairs the claim's ownership with
   an init container, but the image must not make the home unwritable itself (and must not `useradd`
@@ -129,6 +129,7 @@ controller probes only the one `spec.type` selects.
 | `cpu-pytorch` | `ubuntu:24.04` | `linux/amd64`, `linux/arm64` (multi-arch index) |
 | `cuda-pytorch` | NVIDIA NGC PyTorch (`nvcr.io/nvidia/pytorch:<release>-py3`, mirrored) | `linux/amd64` |
 | `maca-pytorch` | Metax MACA (`public-library/maca-pytorch:…`, mirrored) | `linux/amd64` |
+| `ppu-pytorch` | T-Head PPU PyTorch (`download.t-head.cn/docker_release/pytorch:…`, mirrored) | `linux/amd64` |
 
 The vendor bases publish one architecture only, so their images do too. A registry must receive the
 platform the nodes run; verify with `docker buildx imagetools inspect --raw <ref>` rather than

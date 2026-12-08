@@ -347,12 +347,12 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
 | `name` | string | L0：必填；L1：Profile 内唯一 | 该 asset 在 Profile 内的别名，供 `envFromAssets[]` 等引用；同时是 GPU 目录 `builds.<build>.entrypoints` 的槽位 key。渲染后的 ConfigMap 名称为 `<isvc>-<name>`。 |
-| `configMapRef.name` | string | L0：可选；L1：声明时必须使用版本化名称 | 显式 source（custom 引擎或固定脚本的逃生口）。固定从 `cubestack-system` 读取，因此不需要也不允许指定 namespace。构建声明了该槽位时，source 取构建的映射并**覆盖**此值；构建未声明该槽位时使用此值；两者都没有 → `Resolved=False, reason=EntrypointNotFound`。 |
+| `configMapRef.name` | string | L0：可选；L1：声明时必须是合法的 ConfigMap 名（小写 DNS 子域，版本后缀可选） | 显式 source（custom 引擎或固定脚本的逃生口）。固定从 `cubestack-system` 读取，因此不需要也不允许指定 namespace。构建声明了该槽位时，source 取构建的映射并**覆盖**此值；构建未声明该槽位时使用此值；两者都没有 → `Resolved=False, reason=EntrypointNotFound`。 |
 | `mount` / `envFrom` | object / bool | L0：二选一（oneOf） | `mount` 指定 `path` 和 `mode`，将副本作为文件挂载；`envFrom: true` 将副本中的键值作为环境变量注入。两种方式都对所有 role 的 Pod 生效。 |
 
 **约束**
 
-- 显式声明的源 ConfigMap 必须使用版本化名称，例如 `*-v0.5.12-rc1`（L1，VAP 只校验 `configMapRef`）；目录槽位解析出的 source 由 installer 维护，不经过该命名规则。
+- 显式声明的源 ConfigMap 必须是合法的 ConfigMap 名（小写 DNS 子域；版本后缀可选，L1，VAP 只校验 `configMapRef`）；目录槽位解析出的 source 由 installer 维护，不经过该命名规则。
 - 源 ConfigMap 必须设置 `immutable: true`（L2，`AssetsResolved` 对显式引用校验；VAP 无法查看其他对象）。
 - ConfigMap 的 data 值可以使用 `{{ }}` 占位符。渲染时只能使用服务级上下文，不能使用 `role.*` 等 role 级变量，确保所有 Pod 得到相同的内容。
 - Controller 校验解析出的源 ConfigMap 是否存在（L2，`Resolved`）；VAP 校验显式引用名称是否符合命名规范（L1）。
@@ -879,9 +879,9 @@ env:
 ### 4.4 asset 创建规则
 
 - 每个 asset 的源 ConfigMap 按以下顺序确定：该服务解析出的构建声明了该槽位（`entrypoints[<asset 别名>]`）时用它；否则用 `assets[].configMapRef.name`；两者都没有 → `EntrypointNotFound`。同一服务解析出多个构建时，所有声明了该槽位的构建必须映射到同一个 ConfigMap（不同 → `Resolved=False, reason=GPUInteropUnsupported`）。
-- Controller 只读取 `cubestack-system` 中的源 ConfigMap，不会修改它。显式 `configMapRef` 必须使用版本化名称（L1，VAP）且源 ConfigMap 设置 `immutable: true`（L2，`AssetsResolved`）；目录槽位的 source 由 installer 维护，命名不经过 Profile VAP。渲染 data 后，在服务所在 namespace 创建副本 `<isvc>-<asset 别名>`。
+- Controller 只读取 `cubestack-system` 中的源 ConfigMap，不会修改它。显式 `configMapRef` 必须是合法的 ConfigMap 名（L1，VAP；版本后缀可选）且源 ConfigMap 设置 `immutable: true`（L2，`AssetsResolved`）；目录槽位的 source 由 installer 维护，命名不经过 Profile VAP。渲染 data 后，在服务所在 namespace 创建副本 `<isvc>-<asset 别名>`。
 - 副本的 ownerReference 指向 InferenceService；annotation 记录源名称和 data hash，并在 `status.assets` 中回显。源 ConfigMap 名（显式或目录解析）参与 asset hash：目录把槽位重指到内容相同的另一个 ConfigMap 时同样触发滚动。
-- `mount` 类型的副本以 `defaultMode: <mode>` 只读挂载到声明的路径，对所有 role 生效。生成的卷名固定为 `asset-<asset 别名>`：`asset-`、`model-` 是平台保留卷名前缀（模型卷 `model-<key>` 与 S3 凭据卷固定名同理），`podTemplate.volumes` 不得声明以它们开头或与平台固定卷名同名的卷名（同名卷会在工作负载创建时被 apiserver 拒绝，报错浮现在工作负载 reconcile 失败中）。
+- `mount` 类型的副本以 `defaultMode: <mode>` 只读挂载到声明的路径，对所有 role 生效。生成的卷名固定为 `asset-<asset 别名>`，因此 asset 别名必须是 DNS label（只能小写字母、数字和 `-`，不能含 `.`）：`asset-`、`model-` 是平台保留卷名前缀（模型卷 `model-<key>` 与 S3 凭据卷固定名同理），`podTemplate.volumes` 不得声明以它们开头或与平台固定卷名同名的卷名（同名卷会在工作负载创建时被 apiserver 拒绝，报错浮现在工作负载 reconcile 失败中）。
 - `envFrom` 类型的副本作为环境变量注入所有 role 的 Pod。
 - 如果解析出的源 ConfigMap 被删除，Controller 会在下一次 reconcile 时设置 `Resolved=False, reason=AssetNotFound`（message 注明来源是显式引用还是目录槽位）。
 
