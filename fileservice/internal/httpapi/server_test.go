@@ -477,6 +477,63 @@ func TestMaxConcurrentBoundsInFlightRequests(t *testing.T) {
 	}
 }
 
+// TestAdmissionTimeoutReturnsServerBusy: a request that cannot get a concurrency
+// slot within AdmissionTimeout is declined with 503 SERVER_BUSY rather than left
+// waiting on the slot forever. A download holds its slot for the whole stream, so
+// without this bound a few long downloads would make every later request queue
+// indefinitely.
+func TestAdmissionTimeoutReturnsServerBusy(t *testing.T) {
+	root := newSpace(t, nil)
+	resolver := &gateResolver{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		vol:     &resolve.Volume{SpaceRoot: root},
+	}
+	srv := New(resolver, Config{
+		MountRoot:        root,
+		PreviewMaxBytes:  1024,
+		MaxDirEntries:    100,
+		MaxDirDepth:      4,
+		MaxZipEntries:    100,
+		MaxDirScan:       100,
+		MaxConcurrent:    1,
+		OpTimeout:        5 * time.Second,
+		AdmissionTimeout: 50 * time.Millisecond,
+	}, discardLogger())
+
+	// The first request holds the only concurrency slot inside Resolve.
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		do(t, srv, base+"/file-access", "uid-1")
+	}()
+	<-resolver.entered
+
+	start := time.Now()
+	rec := do(t, srv, base+"/file-access", "uid-1")
+	elapsed := time.Since(start)
+
+	close(resolver.release)
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request never finished")
+	}
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, body = %s; want 503", rec.Code, rec.Body)
+	}
+	if code := decodeError(t, rec).Code; code != codeServerBusy {
+		t.Errorf("code = %q, want %q", code, codeServerBusy)
+	}
+	if elapsed < 50*time.Millisecond {
+		t.Errorf("declined after %s, want the admission timeout to have fired", elapsed)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("declined after %s, want it bounded by the admission timeout", elapsed)
+	}
+}
+
 // ctxResolver only returns when the request context ends, so OpTimeout is what
 // unblocks it.
 type ctxResolver struct{ vol *resolve.Volume }

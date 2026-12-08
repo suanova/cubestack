@@ -37,6 +37,12 @@ type Config struct {
 	MaxDirScan      int
 	MaxConcurrent   int
 	OpTimeout       time.Duration
+	// AdmissionTimeout bounds how long a request waits for a concurrency slot
+	// before it is declined. It is separate from OpTimeout because a download
+	// holds its slot for the whole (write-timeout-free) stream, so a queue of
+	// them must be cut off rather than wait on the operation budget. Zero uses
+	// defaultAdmissionTimeout.
+	AdmissionTimeout time.Duration
 }
 
 type Server struct {
@@ -52,11 +58,18 @@ type Server struct {
 	sem          chan struct{}
 }
 
+// defaultAdmissionTimeout bounds a request's wait for a concurrency slot when the
+// caller leaves Config.AdmissionTimeout unset.
+const defaultAdmissionTimeout = 5 * time.Second
+
 func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 	// A zero-value Config would make the semaphore unbuffered, deadlocking every
 	// request; config validates it positive, but the constructor must not hang.
 	if cfg.MaxConcurrent < 1 {
 		cfg.MaxConcurrent = 1
+	}
+	if cfg.AdmissionTimeout <= 0 {
+		cfg.AdmissionTimeout = defaultAdmissionTimeout
 	}
 	return &Server{
 		resolver:     resolver,
@@ -101,10 +114,19 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 // the OpTimeout deadline. Every file endpoint goes through here, so the identity
 // checks cannot be forgotten on one route.
 func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx context.Context, fsys *vfs.FS, vol *resolve.Volume)) {
+	// Bound the wait for a concurrency slot: a download holds its slot for the
+	// whole (write-timeout-free) stream, so without a deadline a small number of
+	// long downloads would make every later request queue forever. r.Context()
+	// stays in the select so a client disconnect still aborts the wait.
+	admission, cancelAdmission := context.WithTimeout(r.Context(), s.cfg.AdmissionTimeout)
+	defer cancelAdmission()
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	case <-r.Context().Done():
+		return
+	case <-admission.Done():
+		writeError(w, http.StatusServiceUnavailable, codeServerBusy, "server is busy")
 		return
 	}
 

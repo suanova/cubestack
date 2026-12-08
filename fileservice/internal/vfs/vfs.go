@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"sort"
@@ -252,6 +253,11 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		if len(entries) == page {
 			break
 		}
+		// A cancelled request stops doing metadata calls instead of finishing the
+		// page first.
+		if err := ctx.Err(); err != nil {
+			return Page{}, err
+		}
 		consumed++
 		child := name
 		if rel != "." {
@@ -259,7 +265,13 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		}
 		ei, err := f.root.Lstat(child)
 		if err != nil {
-			continue // vanished between readdir and lstat
+			// Only a child that vanished between readdir and lstat is skipped.
+			// Any other error is a real fault (e.g. I/O): returning it aborts the
+			// archive instead of finalizing one that is silently missing a file.
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return Page{}, err
 		}
 		if checkKind(ei) != nil {
 			continue // symlink or special file: not servable

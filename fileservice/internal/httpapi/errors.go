@@ -15,14 +15,18 @@ const (
 	codeUnsupported = "UNSUPPORTED_STORAGE"
 	codeConfig      = "STORAGE_CONFIG_ERROR"
 	codeUnavailable = "STORAGE_UNAVAILABLE"
-	codeBadPath     = "INVALID_PATH"
-	codeNotText     = "PREVIEW_UNSUPPORTED_TYPE"
-	codeTooLarge    = "FILE_TOO_LARGE"
-	codeArchive     = "ARCHIVE_TOO_LARGE"
-	codeBadCursor   = "INVALID_CURSOR"
-	codeBadLimit    = "INVALID_LIMIT"
-	codeInternal    = "INTERNAL_ERROR"
-	codeTimeout     = "REQUEST_TIMEOUT"
+	// codeServerBusy is the server declining to admit a request (no concurrency
+	// slot within the admission timeout), as opposed to codeUnavailable, which
+	// reports that storage itself is unreachable.
+	codeServerBusy = "SERVER_BUSY"
+	codeBadPath    = "INVALID_PATH"
+	codeNotText    = "PREVIEW_UNSUPPORTED_TYPE"
+	codeTooLarge   = "FILE_TOO_LARGE"
+	codeArchive    = "ARCHIVE_TOO_LARGE"
+	codeBadCursor  = "INVALID_CURSOR"
+	codeBadLimit   = "INVALID_LIMIT"
+	codeInternal   = "INTERNAL_ERROR"
+	codeTimeout    = "REQUEST_TIMEOUT"
 )
 
 type errorBody struct {

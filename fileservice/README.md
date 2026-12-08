@@ -19,11 +19,11 @@
 | `FILE_SERVICE_CACHE_SIZE` | `1024` | 缓存条目上限（LRU） |
 | `FILE_SERVICE_PREVIEW_MAX_BYTES` | `1048576` | 文本预览上限 |
 | `FILE_SERVICE_MAX_DIR_ENTRIES` | `5000` | 单目录一页返回的条目上限 |
-| `FILE_SERVICE_MAX_DIR_SCAN` | `50000` | 单次列表（含目录打包）最多扫描的目录条目数（内存与工作的界） |
+| `FILE_SERVICE_MAX_DIR_SCAN` | `50000` | **单个目录**一次列表时最多扫描的条目数（内存与工作的界）。它是**按目录**计的：目录打包要跨多个目录，整趟扫描总量会超过这个值，整包的条目上限另由 `FILE_SERVICE_MAX_ZIP_ENTRIES` 界定 |
 | `FILE_SERVICE_MAX_DIR_DEPTH` | `8` | 目录打包深度上限 |
-| `FILE_SERVICE_MAX_ZIP_ENTRIES` | `50000` | 单次目录 ZIP 打包的条目上限，超限即中断 |
+| `FILE_SERVICE_MAX_ZIP_ENTRIES` | `50000` | 单次目录 ZIP 打包的**整包**条目上限，超限即中断 |
 | `FILE_SERVICE_MAX_CONCURRENT` | `8` | 每副本同时处理的请求数上限 |
-| `FILE_SERVICE_OP_TIMEOUT` | `30s` | 单请求处理上限 |
+| `FILE_SERVICE_OP_TIMEOUT` | `30s` | 单次**操作**（解析、列表、预览）的处理上限。它**不**覆盖整个请求：流式下载跑在连接上下文中、不受它约束；等待并发槽的时间由服务端独立的 admission 超时（默认 5s）界定，也不计入这里 |
 | `FILE_SERVICE_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 
 ## 本地跑

@@ -5,7 +5,7 @@
 `/volumes/csi` 前缀。
 
 **两条执行约定**：文中所有命令都在 `fileservice/`（本模块根目录）下执行；所有命令都在**同一个
-shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$DBG`、`$P`、`$UID`、`$REL` 等），
+shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$DBG`、`$P`、`$PVC_UID`、`$REL`、`$DIR` 等），
 另开一个 shell 会丢掉它们，§3/§6 的探针就会落到父目录、文档写的状态码也不再出现。
 
 运行镜像基于 distroless（只有二进制的静态镜像，没有 shell / curl / ls / stat），所以**不能
@@ -51,6 +51,8 @@ helm template cubestack-file-service helm/cubestack-file-service-chart \
 ```bash
 export KUBECONFIG=~/tmp/vms.config
 SVC=http://cubestack-file-service.cubestack-system.svc
+# 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；直连某个 Pod IP 时用这个端口
+PORT=8080
 ```
 
 镜像要能被 kubelet 拉到。先 `export` 三个变量成真实值：内置 registry 场景填集群 registry 的
@@ -170,19 +172,20 @@ kubectl -n cubestack-system exec $DBG -- sh -c 'touch /cephfs/.probe && ls -l /c
 
 ```bash
 NS=research-a; NAME=data-7c91f2
-UID=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.metadata.uid}')
+PVC_UID=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.metadata.uid}')
 P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
 ```
 
 **每次请求都必须带 `X-PVC-UID` header。** 四个端点都在 `$P` 这个前缀下。先列一次目录看清空间
-里真实有哪些文件，再从输出里挑一个存在的文本文件设给 `$FILE`（`preview` / `download` 都要用）：
+里真实有哪些文件，再从输出里挑一个存在的文本文件设给 `$FILE`（`preview` / `download` 都要用）。
+本节只读，不写空间；后面 §6/§7/§9 的探针都会写进 §6 新建的 `$DIR`，不在空间根落任何文件：
 
 ```bash
 # file-access：解析 + 打开空间根，返回 {"state":"Ready"}
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/file-access"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/file-access"; echo
 
 # files：列目录
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=50"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=50"; echo
 ```
 
 ```bash
@@ -190,10 +193,10 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files
 FILE=替换成空间里真实存在的文件名
 
 # preview：文本预览（Content-Type: text/plain; charset=utf-8）
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/preview?path=$FILE"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$FILE"; echo
 
 # download：流式下载（文件 octet-stream，目录 application/zip）
-kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UID: $UID" "$P/download?path=$FILE"
+kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UID: $PVC_UID" "$P/download?path=$FILE"
 ```
 
 期望：`file-access` 返回 `{"state":"Ready"}`；列表里**不出现** `.meta`、也不出现裸的 uuid
@@ -210,10 +213,10 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -D - -o /dev/null -H "X-PVC-UI
 
 ```bash
 # 第一页（limit=2 以便在小目录上也能翻页）
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2"; echo
 # 从上面的响应里复制 nextCursor，作为下一页的 after
 NEXT=替换成上一页响应里的nextCursor
-kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $UID" "$P/files?path=.&limit=2&after=$NEXT"; echo
+kubectl -n cubestack-system exec $DBG -- curl -sS -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=2&after=$NEXT"; echo
 ```
 
 响应里的 `status` 是列表的整套"词汇"：
@@ -252,8 +255,9 @@ kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 ```
 
 期望：两个 inode 相同。inode 是 CephFS 的属性，任何客户端挂载看到的都一致，所以用辅助 Pod
-的挂载代表服务解析出的根即可。这条验证的是"解析用的是 `subvolumePath` 指向的数据根，而不是
-猜出来的名字"。
+的挂载代表服务解析出的根即可。这一步证明的只是**两个挂载看到同一个目录**（`$REL` 指向的空间根
+就是业务 Pod 的挂载根）；至于**服务进程确实按 `subvolumePath` 解析、而不是按名字猜**，那是由
+§7 经 API 读文件的结果证明的另一件事。
 
 ## 6. 拒绝场景
 
@@ -277,32 +281,39 @@ kubectl -n $NS exec $BIZ_POD -- stat -c '%i' "$BIZ_MOUNT"
 # 缺 header → 400 INVALID_PATH
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' "$P/files?path=."
 # 穿越 → 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/files?path=../../etc/passwd"
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/files?path=../../etc/passwd"
 # UID 不符 → 409 PVC_UID_MISMATCH
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: 00000000-0000-0000-0000-000000000000" "$P/files?path=."
 # 非法游标 → 400 INVALID_CURSOR
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/files?path=.&after=***"
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/files?path=.&after=***"
 ```
 
 符号链接、超限文本、二进制文件需要先在空间里造出来（辅助 Pod 内）。任何一段是符号链接都会被
-拒，所以内指的链接也一样：
+拒，所以内指的链接也一样。**所有探针都写进本次运行专用的 `$DIR`，绝不在空间根写**：根目录里是
+租户自己的文件，按固定名字覆盖它们就是破坏数据。`$DIR` 用时间戳命名并由 `mkdir` 独占创建
+（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西）：
 
 ```bash
+# 本次运行专用的探针目录；其后 §6/§7/§9 的写入和读取路径都以 $DIR 为前缀
+# ${REL:?} 兜底：$REL 没设就让命令当场失败，绝不误建到父目录或空间根
+DIR=_verify-$(date +%s)
+kubectl -n cubestack-system exec $DBG -- mkdir "/cephfs${REL:?}/$DIR"
+
 kubectl -n cubestack-system exec $DBG -- sh -c "
-  ln -s /etc/passwd /cephfs$REL/link-out                     # 指向空间外
-  ln -s bin.dat     /cephfs$REL/link-in                      # 指向空间内，同样被拒
-  yes | head -c $((2*1024*1024)) > /cephfs$REL/big.txt        # > 1 MiB 文本
-  printf 'a\0b' > /cephfs$REL/bin.dat                        # 含 NUL，非 UTF-8
+  ln -s /etc/passwd /cephfs$REL/$DIR/link-out               # 指向空间外
+  ln -s bin.dat     /cephfs$REL/$DIR/link-in                # 指向空间内，同样被拒
+  yes | head -c $((2*1024*1024)) > /cephfs$REL/$DIR/big.txt  # > 1 MiB 文本
+  printf 'a\0b' > /cephfs$REL/$DIR/bin.dat                  # 含 NUL，非 UTF-8
 "
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=link-out"   # 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=link-in"    # 400 INVALID_PATH
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=big.txt"    # 413 FILE_TOO_LARGE
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-out"   # 400 INVALID_PATH
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/link-in"    # 400 INVALID_PATH
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/big.txt"    # 413 FILE_TOO_LARGE
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/bin.dat"    # 415 PREVIEW_UNSUPPORTED_TYPE
 ```
 
 "PVC 无标签"和"Terminating"用可丢弃的 PVC 验证。无标签那条要带**这个 PVC 自己的 UID**：
 `internal/resolve/resolve.go` 先按请求里的 `X-PVC-UID` 比对 PVC，再去查 `data-space` 标签，所以沿用
-上面那条受管 PVC 的 `$UID` 会先撞成 409 `PVC_UID_MISMATCH`，看不到 404——用该 PVC 的 UID 才会走到
+上面那条受管 PVC 的 `$PVC_UID` 会先撞成 409 `PVC_UID_MISMATCH`，看不到 404——用该 PVC 的 UID 才会走到
 标签检查。Terminating 一条天生有竞态——要在 PVC 对象消失前把请求发出去，对象一旦没了就变成 404。
 
 ## 7. 权限接地
@@ -316,20 +327,20 @@ virtiofs 身份）。这是只有真集群才能证明的设计假设：两种�
 换个身份两个 200 也照样出现，等于什么都没证明。
 
 ```bash
-# 在空间里造两个探针，chown 到两种属主，并 chmod 600 收紧到只属主可读
+# 在空间里造两个探针，chown 到两种属主，并 chmod 600 收紧到只属主可读（同样放进 $DIR）
 kubectl -n cubestack-system exec $DBG -- sh -c "
-  echo hello-1000 > /cephfs$REL/own-1000.txt && chown 1000:1000 /cephfs$REL/own-1000.txt && chmod 600 /cephfs$REL/own-1000.txt
-  echo hello-107  > /cephfs$REL/own-107.txt  && chown 107:107   /cephfs$REL/own-107.txt  && chmod 600 /cephfs$REL/own-107.txt
-  ls -ln /cephfs$REL/own-1000.txt /cephfs$REL/own-107.txt
+  echo hello-1000 > /cephfs$REL/$DIR/own-1000.txt && chown 1000:1000 /cephfs$REL/$DIR/own-1000.txt && chmod 600 /cephfs$REL/$DIR/own-1000.txt
+  echo hello-107  > /cephfs$REL/$DIR/own-107.txt  && chown 107:107   /cephfs$REL/$DIR/own-107.txt  && chmod 600 /cephfs$REL/$DIR/own-107.txt
+  ls -ln /cephfs$REL/$DIR/own-1000.txt /cephfs$REL/$DIR/own-107.txt
 "
 
 # 经服务进程（root 身份 + DAC_OVERRIDE 能力）读这两个文件
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=own-1000.txt"
-kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $UID" "$P/preview?path=own-107.txt"
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-1000.txt"
+kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PVC-UID: $PVC_UID" "$P/preview?path=$DIR/own-107.txt"
 ```
 
 期望：`ls -ln` 显示属主分别为 `1000:1000` 与 `107:107`、权限都是 `-rw-------`；两次 `preview`
-都返回 200 且 body 为 `hello-1000` / `hello-107`。读完删掉探针。
+都返回 200 且 body 为 `hello-1000` / `hello-107`。探针统一由 §10 删掉 `$DIR`。
 
 （读的是**服务进程**的身份与能力，所以走 API 而不是在辅助 Pod 里 `cat`——后者只证明凭据，
 证明不了进程的身份与所持有的 capability。）
@@ -360,23 +371,45 @@ kubectl -n cubestack-system get networkpolicy cubestack-file-service -o yaml
 由于镜像没有 shell，用删除 Pod 来触发 kubelet 发 SIGTERM：
 
 ```bash
-# 造一个大文件（256 MiB）
-kubectl -n cubestack-system exec $DBG -- sh -c 'dd if=/dev/zero of=/cephfs'"$REL"'/big.bin bs=1M count=256'
+# 造一个大文件（256 MiB），放在本次运行的 $DIR 里
+kubectl -n cubestack-system exec $DBG -- sh -c 'dd if=/dev/zero of=/cephfs'"$REL"'/'"$DIR"'/big.bin bs=1M count=256'
 
-# 终端 A：限速下载，观察是否被切断（--limit-rate 让传输持续足够久）
-kubectl -n cubestack-system exec $DBG -- curl -sS --limit-rate 1m -o /dev/null \
-  -w '%{http_code} %{size_download}\n' -H "X-PVC-UID: $UID" "$P/download?path=big.bin"
-
-# 终端 B：先跟随日志，再删 Pod 触发 SIGTERM
-kubectl -n cubestack-system logs -f -l app.kubernetes.io/name=cubestack-file-service
+# 明确选一个 Pod 并取它的 Pod IP。chart 跑两个副本，Service 会把下载负载到任意一个副本——
+# 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以下载直接打到这个 Pod：
+# 辅助 Pod 带 Portal 标签，NetworkPolicy 放行它到容器的 $PORT；随后删的也是同一个 Pod。
 POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-service \
   -o jsonpath='{.items[0].metadata.name}')
+POD_IP=$(kubectl -n cubestack-system get pod "$POD" -o jsonpath='{.status.podIP}')
+
+# 后台限速下载，打到该 Pod 的 Pod IP（--limit-rate 让传输持续到 SIGTERM 之后）
+kubectl -n cubestack-system exec $DBG -- curl -sS --limit-rate 1m -o /dev/null \
+  -w '%{http_code} %{size_download}\n' -H "X-PVC-UID: $PVC_UID" \
+  "http://$POD_IP:$PORT/internal/v1/namespaces/$NS/pvcs/$NAME/download?path=$DIR/big.bin" \
+  > /tmp/verify-download.out 2>&1 &
+CURL_PID=$!
+
+# 后台跟随这个 Pod 的日志（`logs -f` 放前台会挡住下一行的 delete）
+kubectl -n cubestack-system logs -f "$POD" > /tmp/verify-logs.out 2>&1 &
+LOGS_PID=$!
+sleep 2   # 等下载真正开始传输
+
+# 删同一个 Pod 触发 SIGTERM（delete 默认等对象消失，顺便量出所需时长）
+START=$(date +%s)
 kubectl -n cubestack-system delete pod "$POD"
+END=$(date +%s)
+
+# 收起两个后台任务：下载已被切断（curl 非 0 退出），日志跟随也一并停掉
+wait "$CURL_PID" || true
+kill "$LOGS_PID" 2>/dev/null
+wait "$LOGS_PID" 2>/dev/null || true
+echo "delete to pod gone: $((END - START))s"
+grep -F '"shutting down"' /tmp/verify-logs.out
+cat /tmp/verify-download.out
 ```
 
-期望：日志出现 `"shutting down"`；终端 A 的下载在 ≤ 30s（shutdown deadline）内被切断
-（`size_download` 明显小于整文件，curl 非 0 退出）。记录从 `delete` 到 Pod 消失的时长：应为
-正数且小于终止宽限期。
+期望：日志出现 `"shutting down"`；后台的下载在 ≤ 30s（shutdown deadline）内被切断
+（`size_download` 明显小于整文件，curl 非 0 退出）。`delete to pod gone` 的秒数应为正数且小于
+终止宽限期。
 
 **时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-service/main.go`），
 这就是 wait 的上界，不需要再加别的时间项。`ReadHeaderTimeout(10s)` 不算进这个上界，它只是给
@@ -387,6 +420,9 @@ deadline，本值要同步调大。
 ## 10. 清理
 
 ```bash
+# 先清掉本次运行在租户空间里留下的探针目录（整个 $DIR 一起删，绝不动空间根的其他文件）。
+# ${REL:?} 与 ${DIR:?} 兜底：任一为空则命令不执行，避免退化成 rm -rf /cephfs
+kubectl -n cubestack-system exec $DBG -- rm -rf "/cephfs${REL:?}/${DIR:?}"
 kubectl -n cubestack-system delete pod fs-verify --ignore-not-found
 helm uninstall cubestack-file-service -n cubestack-system
 ```
@@ -403,8 +439,8 @@ kubectl -n cubestack-system delete pvc cubestack-file-service-cephfs --ignore-no
 kubectl delete pv cubestack-file-service-cephfs --ignore-not-found
 ```
 
-探针文件（`.probe`、`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）请在删
-辅助 Pod 前顺手清掉。
+探针文件（`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）都在 `$DIR` 下，
+上面那条 `rm -rf` 一次清掉；§3 在父目录写的 `.probe` 当场就删了。
 
 注意：这批对象在 operator 接管后由 keepKinds 保护（cubestack-operator#385），手工删会被它重建；
 本地 `helm uninstall`（operator 未接管时）不受该保护，才需要上面的手动清理。
