@@ -51,10 +51,10 @@ export interface InferenceServiceSummary {
   vendor: string | null;
   gpuModel: string | null;
   gpuPerPod: number | null;
-  // Profile-derived GPU facts, one entry per GPU-carrying role: how many cards
-  // each pod requests, which accelerator model the role is pinned to, and how
-  // many pods the role runs. model is null when the role accepts any of the
-  // profile's declared models (a multi-model profile without a role-level pin).
+  // GPU facts, one entry per GPU-carrying role: how many cards each pod
+  // requests, the concrete GPU type the user selected for it (spec.gpuTypes,
+  // echoed in status.roles[].gpuType), and how many pods the role runs. model
+  // is null while neither the spec nor the status names one.
   // replicas is the renderer's replica count and groupSize the LeaderWorkerSet
   // pods per replica (0 for a Deployment, whose replica is one pod), so
   // cards × groupSize × replicas is that role's whole footprint; the list's GPU
@@ -129,12 +129,17 @@ interface RoleStatus {
   replicas?: number;
   readyReplicas?: number;
   groupSize?: number | null;
+  // The controller's resolved GPU type echo (empty for CPU-only roles).
+  gpuType?: string;
 }
 interface IsvcSpec {
   modelRef?: string;
   profileRef?: string;
   overrides?: Record<string, unknown>;
   env?: EnvVar[];
+  // The per-role GPU product types the user selected (terminal semantics:
+  // there is no derivation from the profile).
+  gpuTypes?: Record<string, string>;
   route?: {
     aigatewayRouter?: string;
     modelName?: string;
@@ -169,11 +174,7 @@ interface ProfileRole {
   // the role's replica count and its LeaderWorkerSet pods per replica, and
   // defaults an absent replicas field to 1.
   workload?: { kind?: string; replicas?: number | string; group?: { size?: number | string } };
-  // Effective accelerator (design §3.2): the role's own declaration replaces
-  // the profile-level one wholesale.
-  accelerator?: { vendor?: string; models?: string[] };
   podTemplate?: {
-    nodeSelector?: Record<string, string>;
     // int-or-string: a profile may template the count from an override (the
     // tensor-parallel size), which the renderer resolves to a concrete Int.
     resources?: { gpuPerPod?: number | string };
@@ -181,7 +182,6 @@ interface ProfileRole {
 }
 interface ProfileSpec {
   engine?: { name?: string; version?: string };
-  accelerator?: { vendor?: string; models?: string[] };
   modelRequirements?: { architectures?: string[]; quantization?: string[] };
   overrides?: ProfileOverride[];
   roles?: ProfileRole[];
@@ -192,43 +192,18 @@ interface Profile {
 }
 
 /**
- * Vendor product node labels, matching the renderer: the role's pod template
- * pins the accelerator model through this label, either literally or through
- * an override reference.
+ * Vendor product node labels, matching the renderer (design §3.2). The
+ * service's resolved GPU type is a model value; the vendor is an environment
+ * fact read from the node carrying it.
  */
-const VENDOR_PRODUCT_LABEL: Record<string, string> = {
+const GPU_MODEL_LABELS: Record<string, string> = {
   metax: "metax-tech.com/gpu.product",
   nvidia: "nvidia.com/gpu.product",
+  thead: "board-type",
 };
 
 /** A pod template node-selector value that is exactly one override reference. */
 const OVERRIDE_REF = /^\{\{\s*overrides\.([A-Za-z0-9_]+)\s*\}\}$/;
-
-/**
- * The accelerator model a GPU role is pinned to: the role's pod-template node
- * selector on the effective vendor's product label, with an override reference
- * resolved to the service's effective value. Falls back to the role's single
- * effective declared model; a multi-model accelerator without a role-level pin
- * leaves the role free to land on any declared model (null), matching the
- * renderer's nodeAffinity.
- */
-function roleGpuModel(
-  role: ProfileRole,
-  profile: Profile,
-  effective: Map<string, string | number | boolean | null>,
-): string | null {
-  const accel = role.accelerator ?? profile.spec?.accelerator;
-  const label = VENDOR_PRODUCT_LABEL[accel?.vendor ?? ""];
-  const value = label ? role.podTemplate?.nodeSelector?.[label]?.trim() : undefined;
-  if (value) {
-    const ref = OVERRIDE_REF.exec(value);
-    if (!ref) return value;
-    const resolved = effective.get(ref[1]);
-    if (typeof resolved === "string" && resolved !== "") return resolved;
-  }
-  const models = accel?.models ?? [];
-  return models.length === 1 ? models[0] : null;
-}
 
 /**
  * The number of cards a GPU role's pod requests. gpuPerPod is int-or-string:
@@ -358,12 +333,17 @@ function jsonPointerEscape(key: string): string {
   return key.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
-/** Project one InferenceService + its resolved profile into a page-ready record. */
+/**
+ * Project one InferenceService + its resolved profile into a page-ready
+ * record. modelVendors maps a GPU product type to the vendor whose node label
+ * advertises it, read from the cluster's nodes.
+ */
 function project(
   isvc: Isvc,
   profile: Profile | undefined,
   metrics: NonNullable<InferenceServiceSummary["metrics"]> | null,
   privateGatewayEndpoint: string | null,
+  modelVendors: Map<string, string>,
 ): InferenceServiceSummary {
   const spec = isvc.spec ?? {};
   const status = isvc.status ?? {};
@@ -412,28 +392,37 @@ function project(
 
   // GPU roles are profile-derived, not status-derived: the list shows the
   // service's GPU footprint before the controller has written any status.
+  // The GPU type comes from the user's spec.gpuTypes (terminal semantics),
+  // falling back to the controller's resolved echo in status.roles[].gpuType.
   // Only scalar knobs can name a GPU model, so stringList values are skipped.
   const effective = new Map<string, string | number | boolean | null>(
     overrides
       .filter((o) => !Array.isArray(o.current))
       .map((o) => [o.name, o.current as string | number | boolean | null]),
   );
+  const statusGpuTypes = new Map(
+    (status.roles ?? []).map((r) => [r.name ?? "", r.gpuType] as const),
+  );
   const gpuRoles: InferenceServiceSummary["gpuRoles"] = profile
     ? (profile.spec?.roles ?? [])
         .map((r) => ({ role: r, gpuPerPod: roleGpuPerPod(r, effective) }))
         .filter((entry): entry is { role: ProfileRole; gpuPerPod: number } => entry.gpuPerPod !== null)
-        .map(({ role, gpuPerPod }) => ({
-          name: role.name ?? "?",
-          gpuPerPod,
-          model: roleGpuModel(role, profile, effective),
-          replicas: roleReplicas(role, effective),
-          groupSize: roleGroupSize(role, effective),
-        }))
+        .map(({ role, gpuPerPod }) => {
+          const name = role.name ?? "?";
+          return {
+            name,
+            gpuPerPod,
+            model: spec.gpuTypes?.[name] ?? statusGpuTypes.get(name) ?? null,
+            replicas: roleReplicas(role, effective),
+            groupSize: roleGroupSize(role, effective),
+          };
+        })
     : [];
-  // The single-model fields stay as a compact summary: every concrete model a
-  // GPU role pins (joined when the roles were narrowed differently), else the
-  // first declared model when no role pins one.
+  // The single-model fields stay as a compact summary of the roles' models.
   const gpuModels = [...new Set(gpuRoles.map((r) => r.model).filter((m): m is string => m !== null))];
+  // A role's vendor is an environment fact: the node label that carries the
+  // model. A model the cluster no longer advertises has no vendor to name.
+  const vendors = [...new Set(gpuModels.map((m) => modelVendors.get(m)).filter((v): v is string => Boolean(v)))];
 
   return {
     name: isvc.metadata?.name ?? "?",
@@ -448,8 +437,8 @@ function project(
     createdAt: isvc.metadata?.creationTimestamp ?? null,
     engine: profile?.spec?.engine?.name ?? null,
     engineVersion: profile?.spec?.engine?.version ?? null,
-    vendor: profile?.spec?.accelerator?.vendor ?? null,
-    gpuModel: gpuModels.length > 0 ? gpuModels.join(" / ") : (profile?.spec?.accelerator?.models?.[0] ?? null),
+    vendor: vendors.length > 0 ? vendors.join(" / ") : null,
+    gpuModel: gpuModels.length > 0 ? gpuModels.join(" / ") : null,
     gpuPerPod: gpuRoles[0]?.gpuPerPod ?? null,
     gpuRoles,
     modelName: status.model?.name ?? null,
@@ -502,6 +491,23 @@ export const GET = withAuth(async () => {
     const profiles: Profile[] = profileRes.items ?? [];
     const byProfile = new Map(profiles.map((p) => [p.metadata?.name ?? "", p]));
 
+    // A GPU product type's vendor is an environment fact written on the nodes;
+    // the service's spec carries only the model. Best-effort: without node
+    // read permission the models still show and the vendor is left unnamed.
+    const modelVendors = new Map<string, string>();
+    try {
+      const nodes = (await getCoreClient().listNode()).items ?? [];
+      for (const node of nodes) {
+        const labels = node.metadata?.labels ?? {};
+        for (const [vendor, label] of Object.entries(GPU_MODEL_LABELS)) {
+          const model = labels[label];
+          if (model && !modelVendors.has(model)) modelVendors.set(model, vendor);
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to read the cluster's nodes for GPU vendors:", err);
+    }
+
     // Best-effort, per-service metrics in parallel; a failure (or a stalled
     // backend, which now times out) degrades that service to `metrics: null`
     // (the page then shows its empty state).
@@ -522,7 +528,7 @@ export const GET = withAuth(async () => {
     ]);
 
     const items = isvcs.map((isvc, i) =>
-      project(isvc, byProfile.get(isvc.spec?.profileRef ?? ""), metrics[i], privateGatewayEndpoint),
+      project(isvc, byProfile.get(isvc.spec?.profileRef ?? ""), metrics[i], privateGatewayEndpoint, modelVendors),
     );
     // Newest first, mirroring the prototype's ordering by freshness.
     items.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
@@ -676,6 +682,7 @@ interface CreateBody {
   modelRef?: string;
   overrides?: Record<string, number | string | boolean>;
   env?: EnvVar[];
+  gpuTypes?: Record<string, string>;
   route?: {
     aigatewayRouter?: string;
     modelName?: string;
@@ -752,6 +759,20 @@ export const POST = withAuth(async (req) => {
     const eerr = envError(body.env ?? [], profileRoleNames(profile));
     if (eerr) return ValidationError(eerr.code, eerr.params);
 
+    // gpuTypes maps GPU roles to concrete product types (the operator's VAP
+    // rejects empty values and wildcards; the controller checks the role set).
+    // Untrusted JSON: reject a non-string value here rather than persisting it.
+    if (body.gpuTypes !== undefined) {
+      if (typeof body.gpuTypes !== "object" || body.gpuTypes === null || Array.isArray(body.gpuTypes)) {
+        return ValidationError("gpuTypesInvalid");
+      }
+      for (const [role, value] of Object.entries(body.gpuTypes)) {
+        if (!role.trim() || typeof value !== "string" || !value.trim() || /[*?[]/.test(value)) {
+          return ValidationError("gpuTypesInvalid");
+        }
+      }
+    }
+
     // Route: a non-empty aigatewayRouter publishes the service into the model
     // catalog attached to that pre-installed AIGatewayRoute, which requires a
     // valid catalog model name and at least one exposed path. An absent router
@@ -790,6 +811,7 @@ export const POST = withAuth(async (req) => {
         profileRef: body.profileRef,
         overrides: body.overrides ?? {},
         ...(body.env?.length ? { env: body.env } : {}),
+        ...(body.gpuTypes && Object.keys(body.gpuTypes).length > 0 ? { gpuTypes: body.gpuTypes } : {}),
         ...(route ? { route } : {}),
       },
     };

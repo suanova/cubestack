@@ -105,7 +105,7 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 		}
 		seenPatterns[gpuType.Pattern] = i
 		switch gpuType.Vendor {
-		case aiv1alpha1.AcceleratorVendorMetax, aiv1alpha1.AcceleratorVendorNvidia:
+		case aiv1alpha1.AcceleratorVendorMetax, aiv1alpha1.AcceleratorVendorNvidia, aiv1alpha1.AcceleratorVendorTHead:
 		default:
 			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] (%q) has unknown vendor %q", i, gpuType.Pattern, gpuType.Vendor)
 		}

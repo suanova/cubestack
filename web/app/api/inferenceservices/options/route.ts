@@ -15,20 +15,22 @@ const VERSION = "v1alpha1";
 
 /**
  * The GPU product label each vendor's device plugin writes. The operator pins
- * the same label when it enforces a profile's accelerator models
- * (operator/internal/renderer/render.go), so a node matches a selected model
+ * the same label when it enforces a role's GPU type (design §3.2,
+ * operator/internal/renderer/render.go), so a node matches a selected model
  * exactly when this label carries it. A divergence would offer a node the
  * operator can never schedule onto.
  */
 const GPU_MODEL_LABELS: Record<string, string> = {
   metax: "metax-tech.com/gpu.product",
   nvidia: "nvidia.com/gpu.product",
+  thead: "board-type",
 };
 
 /** The GPU extended resource each vendor's device plugin advertises. */
 const GPU_RESOURCE_NAMES: Record<string, string> = {
   metax: "metax-tech.com/gpu",
   nvidia: "nvidia.com/gpu",
+  thead: "alibabacloud.com/ppu",
 };
 
 /**
@@ -94,22 +96,34 @@ export interface CreateOptionsResponse {
    * cluster offers no nodes.
    */
   nodes: NodeOption[];
+  /**
+   * The concrete GPU product types the schedulable nodes advertise, one entry
+   * per (vendor, model) product label, sorted by model. The wizard offers these
+   * as the per-role `spec.gpuTypes` values: the candidate list is an
+   * environment fact, never a profile declaration or a catalog pattern.
+   */
+  gpuTypes: Array<{ vendor: string; model: string }>;
+  /**
+   * Whether the best-effort node read failed. An empty `gpuTypes` alone cannot
+   * tell the wizard between "discovery was forbidden" and "the cluster has no
+   * schedulable GPU nodes": only the former lets the user enter a concrete
+   * model, because there is nothing for the wizard to discover from.
+   */
+  nodeDiscoveryFailed: boolean;
   profiles: Array<{
     name: string;
     engine: string | null;
     engineVersion: string | null;
-    vendor: string | null;
-    models: string[];
     architectures: string[];
     quantizations: string[];
     /** Profile label inference.ai.cubestack.io/serving-mode: "pd-separation" | "standard" (or null when unlabeled). */
     servingMode: string | null;
-    gpuPerPod: number | null;
     roles: Array<{
       name: string;
-      vendor: string | null;
-      models: string[];
-      gpuPerPod: number | null;
+      // A role requests GPUs when its pod template sets gpuPerPod (design
+      // §4.2); the value may be an override template, so it is int-or-string.
+      gpu: boolean;
+      gpuPerPod: number | string | null;
       // Profile pod-template env names, for the wizard's "will override a
       // profile variable" warning.
       envNames: string[];
@@ -144,12 +158,10 @@ interface ProfileOverride {
 }
 interface ProfileRole {
   name?: string;
-  accelerator?: { vendor?: string; models?: string[] };
-  podTemplate?: { resources?: { gpuPerPod?: number }; env?: Array<{ name?: string }> };
+  podTemplate?: { resources?: { gpuPerPod?: number | string }; env?: Array<{ name?: string }> };
 }
 interface ProfileSpec {
   engine?: { name?: string; version?: string };
-  accelerator?: { vendor?: string; models?: string[] };
   modelRequirements?: { architectures?: string[]; quantization?: string[] };
   overrides?: ProfileOverride[];
   roles?: ProfileRole[];
@@ -219,6 +231,25 @@ function offeredNodes(nodes: V1Node[]): NodeOption[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * The distinct concrete GPU product types carried by the offered nodes, one
+ * entry per (vendor, model). The wizard writes the model into
+ * `spec.gpuTypes`; the vendor only labels the choice for the user.
+ */
+function offeredGpuTypes(nodes: NodeOption[]): Array<{ vendor: string; model: string }> {
+  const seen = new Set<string>();
+  const types: Array<{ vendor: string; model: string }> = [];
+  for (const node of nodes) {
+    for (const [vendor, model] of Object.entries(node.gpuModels)) {
+      const key = `${vendor}\u0000${model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      types.push({ vendor, model });
+    }
+  }
+  return types.sort((a, b) => a.model.localeCompare(b.model) || a.vendor.localeCompare(b.vendor));
+}
+
 export const GET = withAuth(async () => {
   try {
     const core = getCoreClient();
@@ -234,9 +265,11 @@ export const GET = withAuth(async () => {
     // best-effort: a principal without `list nodes` can still create a service
     // that lets the scheduler choose.
     let nodes: V1Node[] = [];
+    let nodeDiscoveryFailed = false;
     try {
       nodes = (await core.listNode()).items ?? [];
     } catch (err) {
+      nodeDiscoveryFailed = true;
       // Logged rather than swallowed: an empty picker is otherwise
       // indistinguishable from a cluster with no schedulable nodes.
       console.warn("Failed to read the cluster's nodes:", err);
@@ -253,35 +286,33 @@ export const GET = withAuth(async () => {
         .filter((n): n is string => Boolean(n)),
     );
 
+    const nodeOptions = offeredNodes(nodes);
     const response: CreateOptionsResponse = {
       namespaces: names.map((name) => ({ name })),
       defaultNamespace: defaultNamespaceOf(names),
-      nodes: offeredNodes(nodes),
+      nodes: nodeOptions,
+      gpuTypes: offeredGpuTypes(nodeOptions),
+      nodeDiscoveryFailed,
       profiles: profiles.map((p) => {
         const spec = p.spec ?? {};
-        const gpuPerPod = spec.roles?.reduce(
-          (acc, r) => Math.max(acc, r.podTemplate?.resources?.gpuPerPod ?? 0),
-          0,
-        );
         return {
           name: p.metadata?.name ?? "?",
           engine: spec.engine?.name ?? null,
           engineVersion: spec.engine?.version ?? null,
-          vendor: spec.accelerator?.vendor ?? null,
-          models: spec.accelerator?.models ?? [],
           architectures: spec.modelRequirements?.architectures ?? [],
           quantizations: spec.modelRequirements?.quantization ?? [],
           servingMode: p.metadata?.labels?.[SERVING_MODE_LABEL] ?? null,
-          gpuPerPod: gpuPerPod || 0,
-          roles: (spec.roles ?? []).map((r) => ({
-            name: r.name ?? "",
-            // Effective accelerator (design §3.2 roles[].accelerator): the
-            // role's own declaration replaces the profile-level one wholesale.
-            vendor: r.accelerator?.vendor ?? spec.accelerator?.vendor ?? null,
-            models: r.accelerator?.models ?? spec.accelerator?.models ?? [],
-            gpuPerPod: r.podTemplate?.resources?.gpuPerPod ?? null,
-            envNames: (r.podTemplate?.env ?? []).map((e) => e.name).filter((n): n is string => Boolean(n)),
-          })),
+          roles: (spec.roles ?? []).map((r) => {
+            // Presence, not the rendered value, marks a GPU role (design
+            // §4.2): the count may be an override template.
+            const gpuPerPod = r.podTemplate?.resources?.gpuPerPod;
+            return {
+              name: r.name ?? "",
+              gpu: gpuPerPod !== undefined,
+              gpuPerPod: gpuPerPod ?? null,
+              envNames: (r.podTemplate?.env ?? []).map((e) => e.name).filter((n): n is string => Boolean(n)),
+            };
+          }),
           overrides: (spec.overrides ?? []).map((o) => ({
             name: o.name ?? "",
             type: o.type ?? "integer",

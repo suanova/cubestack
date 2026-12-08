@@ -11,20 +11,23 @@ const OPTIONS = {
   namespaces: [{ name: "project-a" }, { name: "default" }],
   // The API names the namespace the wizard opens on; project-a sorts first.
   defaultNamespace: "default",
+  // The concrete GPU types the cluster's nodes advertise: the wizard's
+  // per-role candidate list.
+  gpuTypes: [
+    { vendor: "metax", model: "MXC500" },
+    { vendor: "metax", model: "MXC550" },
+  ],
   profiles: [
     {
       name: "metax-sglang-dsv4-pd",
       engine: "sglang",
       engineVersion: "vendor-0.5.12-rc1",
-      vendor: "metax",
-      models: ["MXC500"],
       architectures: ["deepseek_v4"],
       quantizations: ["w8a8"],
       servingMode: "pd-separation",
-      gpuPerPod: 8,
       roles: [
-        { name: "prefill", vendor: "metax", models: ["MXC500"], gpuPerPod: 8 },
-        { name: "decode", vendor: "nvidia", models: ["H200"], gpuPerPod: 8 },
+        { name: "prefill", gpu: true, gpuPerPod: 8, envNames: [] },
+        { name: "decode", gpu: true, gpuPerPod: 8, envNames: [] },
       ],
       overrides: [
         { name: "decodeReplicas", type: "integer", min: 1, max: 16, enum: null, default: 2, description: null },
@@ -273,11 +276,15 @@ test.describe("inference services landing (mocked data)", () => {
     await page.getByRole("button", { name: "下一步" }).click();
     await expect(page.locator('[data-step="2"]')).toBeVisible();
 
-    // Step 2: the pd-separation profile shows one read-only GPU select per
-    // role, each fixed to that role's declared accelerator.
+    // Step 2: the pd-separation profile shows one GPU select per role,
+    // each offering the concrete types the cluster's nodes advertise.
     await expect(page.locator('[data-step="2"]')).toContainText("GPU 类型");
-    await expect(page.locator('[data-od-id="wizard-gpu-prefill"]')).toContainText("metax");
-    await expect(page.locator('[data-od-id="wizard-gpu-decode"]')).toContainText("nvidia");
+    const chooseGpu = async (role: string, model: string) => {
+      await page.locator(`[data-od-id="wizard-gpu-${role}"]`).click();
+      await page.locator('[role="option"]').filter({ hasText: `metax / ${model}` }).click();
+    };
+    await chooseGpu("prefill", "MXC500");
+    await chooseGpu("decode", "MXC550");
 
     // Step 2: select the compatible model version.
     await page.getByText("选择模型版本…").click();
@@ -285,8 +292,8 @@ test.describe("inference services landing (mocked data)", () => {
     await expect(page.locator('[data-step="2"]')).toContainText("deepseek-v4-flash-w8a8-v1");
     await page.getByRole("button", { name: "下一步" }).click();
     await expect(page.locator('[data-step="3"]')).toBeVisible();
-    // Step 3: the summary spells out both roles' declared accelerators.
-    await expect(page.locator('[data-step="3"]')).toContainText("Prefill: metax / Decode: nvidia");
+    // Step 3: the summary spells out both roles' chosen GPU types.
+    await expect(page.locator('[data-step="3"]')).toContainText("Prefill: metax / MXC500 / Decode: metax / MXC550");
 
     // Step 3: create and expect the new service to appear and be selected.
     await page.locator('[data-od-id="wizard-create"]').click();
