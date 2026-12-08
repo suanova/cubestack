@@ -25,6 +25,12 @@ import (
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
+const (
+	// Slots the selector specs below share.
+	catalogTP8Slot    = "tp8-entrypoint"
+	catalogSharedSlot = "shared"
+)
+
 // gpuCatalogExample is the runtime catalog from design §4.4: three engine
 // builds, one glob GPU type (MXC5*) and one exact GPU type (MXC550-PL).
 const gpuCatalogExample = `
@@ -146,7 +152,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "0.5.12-h3-patch")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "0.5.12-h3-patch", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.12-h3-maca-3.8.2.7"))
@@ -156,7 +162,7 @@ gpuTypes:
 		Expect(build.Image).To(ContainSubstring("h3-patch"))
 		Expect(build.Entrypoints).To(HaveKeyWithValue("entrypoint", "sglang-0.5.12-h3-tp-entrypoint"))
 
-		buildID, build, reason, msg = catalog.resolveBuild(entry, "sglang", "0.5.14")
+		buildID, build, reason, msg = catalog.resolveBuild(entry, "sglang", "0.5.14", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.14-maca-3.8.2.122"))
@@ -169,7 +175,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "9.9.9")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "9.9.9", nil)
 
 		Expect(reason).To(Equal("EngineVersionUnavailable"))
 		Expect(buildID).To(BeEmpty())
@@ -183,7 +189,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550-PL")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -196,7 +202,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -204,7 +210,7 @@ gpuTypes:
 		Expect(buildID).To(Equal("sglang-0.5.14-maca-3.8.2.122"))
 	})
 
-	It("requires a version without a default", func() {
+	It("requires a version when no build declares a profile slot", func() {
 		catalog := parse(`
 builds:
   sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0}
@@ -221,7 +227,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
 
 		Expect(reason).To(Equal("EngineVersionRequired"))
 		Expect(buildID).To(BeEmpty())
@@ -229,6 +235,91 @@ gpuTypes:
 		Expect(msg).To(ContainSubstring("1.0"))
 		Expect(msg).To(ContainSubstring("1.1"))
 		Expect(msg).To(ContainSubstring("default"))
+		Expect(msg).To(ContainSubstring(catalogTP8Slot))
+	})
+
+	It("picks the line whose build declares a profile slot when there is no default", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0:
+    engine: sglang
+    version: "1.0"
+    image: registry/sglang:1.0
+    entrypoints:
+      qwen38-entrypoint: sglang-qwen38-entrypoint
+  sglang-1.1:
+    engine: sglang
+    version: "1.1"
+    image: registry/sglang:1.1
+    entrypoints:
+      tp8-entrypoint: sglang-tp8-entrypoint
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
+
+		Expect(reason).To(BeEmpty())
+		Expect(msg).To(BeEmpty())
+		Expect(buildID).To(Equal("sglang-1.1"))
+		Expect(build.Version).To(Equal("1.1"))
+	})
+
+	It("refuses to pick between lines that both declare a profile slot", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0, entrypoints: {shared: cm-a}}
+  sglang-1.1: {engine: sglang, version: "1.1", image: registry/sglang:1.1, entrypoints: {shared: cm-b}}
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogSharedSlot})
+
+		Expect(reason).To(Equal("EngineVersionRequired"))
+		Expect(buildID).To(BeEmpty())
+		Expect(build).To(BeNil())
+		Expect(msg).To(ContainSubstring("1.0, 1.1"))
+	})
+
+	It("prefers the default over a slot match", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0}
+  sglang-1.1: {engine: sglang, version: "1.1", image: registry/sglang:1.1, entrypoints: {tp8-entrypoint: cm}}
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  engines:
+    sglang:
+      default: "1.0"
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, _, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
+		Expect(reason).To(BeEmpty())
+		Expect(msg).To(BeEmpty())
+		Expect(buildID).To(Equal("sglang-1.0"))
 	})
 
 	It("reports a missing engine", func() {
@@ -236,7 +327,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550-PL")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "vllm", "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "vllm", "", nil)
 
 		Expect(reason).To(Equal("EngineUnavailable"))
 		Expect(buildID).To(BeEmpty())
@@ -256,7 +347,7 @@ gpuTypes:
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], "sglang", "0.5.14")
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], "sglang", "0.5.14", nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
@@ -278,7 +369,7 @@ gpuTypes:
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion, nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
@@ -300,7 +391,7 @@ gpuTypes:
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion, nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())

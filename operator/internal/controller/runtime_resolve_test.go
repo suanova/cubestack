@@ -630,7 +630,7 @@ var _ = Describe("runtime resolution", func() {
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomImage))
 	})
 
-	It("reports EntrypointBuildMismatch for an injected image against an explicit slot", func() {
+	It("lets a build that declares a slot override the profile's explicit source", func() {
 		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
 		})
@@ -638,8 +638,9 @@ var _ = Describe("runtime resolution", func() {
 
 		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
 
-		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeEntrypointCM))
 	})
 
 	It("accepts an explicit slot source the injected build does not declare", func() {
@@ -655,7 +656,7 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 	})
 
-	It("reports EntrypointBuildMismatch when a CPU role inherits a build its explicit slots do not belong to", func() {
+	It("lets the inherited build override a CPU role's explicit slot source", func() {
 		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
 		}, testGPURole(runtimeWorkerRole, runtimeCustomImage), testCPURole(runtimeRouterRole, ""))
@@ -663,9 +664,8 @@ var _ = Describe("runtime resolution", func() {
 
 		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
 
-		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeEntrypointCM))
 	})
 
 	It("accepts an explicit slot source the inherited build does not declare", func() {
@@ -679,6 +679,40 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes[runtimeRouterRole].Image).To(Equal(runtimeMainImage))
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+	})
+
+	It("picks the build line whose entrypoints declare the profile's slots when there is no default", func() {
+		catalog := mustGPUCatalog(`
+builds:
+  sglang-qwen:
+    engine: sglang
+    version: "0.5.14"
+    image: registry.example/sglang:qwen
+    entrypoints:
+      qwen38-entrypoint: sglang-qwen38-entrypoint
+  sglang-tp8:
+    engine: sglang
+    version: "0.5.21"
+    image: registry.example/sglang:tp8
+    entrypoints:
+      tp8-entrypoint: sglang-tp8-entrypoint
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-qwen
+        "0.5.21": sglang-tp8
+`)
+		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{testSlotAsset("tp8-entrypoint")})
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal("registry.example/sglang:tp8"))
+		Expect(rr.assetSources).To(HaveKeyWithValue("tp8-entrypoint", "sglang-tp8-entrypoint"))
 	})
 
 	It("trusts a fully explicit non-PD GPU role", func() {
