@@ -23,7 +23,7 @@
 | `FILE_SERVICE_MAX_DIR_DEPTH` | `8` | 目录打包深度上限 |
 | `FILE_SERVICE_MAX_ZIP_ENTRIES` | `50000` | 单次目录 ZIP 打包的**整包**条目上限，超限即中断 |
 | `FILE_SERVICE_MAX_CONCURRENT` | `8` | 每副本同时处理的请求数上限 |
-| `FILE_SERVICE_OP_TIMEOUT` | `30s` | 单次**操作**（解析、列表、预览）的处理上限。它**不**覆盖整个请求：流式下载跑在连接上下文中、不受它约束；等待并发槽的时间由服务端独立的 admission 超时（默认 5s）界定，也不计入这里 |
+| `FILE_SERVICE_OP_TIMEOUT` | `30s` | 单次**操作**（解析、列表）的处理上限。它**不**覆盖整个请求：流式下载与目录打包跑在连接上下文中、不受它约束；预览也不读这个 deadline（`store.Preview` 不接 context），一次读数由 `FILE_SERVICE_PREVIEW_MAX_BYTES` 兜底；等待并发槽的时间由服务端独立的 admission 超时（默认 5s）界定，也不计入这里 |
 | `FILE_SERVICE_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 
 ## 本地跑

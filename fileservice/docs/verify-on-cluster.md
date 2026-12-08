@@ -291,13 +291,15 @@ kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' -H "X-PV
 符号链接、超限文本、二进制文件需要先在空间里造出来（辅助 Pod 内）。任何一段是符号链接都会被
 拒，所以内指的链接也一样。**所有探针都写进本次运行专用的 `$DIR`，绝不在空间根写**：根目录里是
 租户自己的文件，按固定名字覆盖它们就是破坏数据。`$DIR` 用时间戳命名并由 `mkdir` 独占创建
-（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西）：
+（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西；失败即停止本次验证）：
 
 ```bash
 # 本次运行专用的探针目录；其后 §6/§7/§9 的写入和读取路径都以 $DIR 为前缀
 # ${REL:?} 兜底：$REL 没设就让命令当场失败，绝不误建到父目录或空间根
 DIR=_verify-$(date +%s)
-kubectl -n cubestack-system exec $DBG -- mkdir "/cephfs${REL:?}/$DIR"
+kubectl -n cubestack-system exec $DBG -- mkdir "/cephfs${REL:?}/$DIR" \
+  || { echo "探针目录 $DIR 已存在或 mkdir 失败，停止：不要写入或清理不属于本次运行的目录"; exit 1; }
+DIR_CREATED=1
 
 kubectl -n cubestack-system exec $DBG -- sh -c "
   ln -s /etc/passwd /cephfs$REL/$DIR/link-out               # 指向空间外
@@ -381,8 +383,9 @@ POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-fi
   -o jsonpath='{.items[0].metadata.name}')
 POD_IP=$(kubectl -n cubestack-system get pod "$POD" -o jsonpath='{.status.podIP}')
 
-# 后台限速下载，打到该 Pod 的 Pod IP（--limit-rate 让传输持续到 SIGTERM 之后）
-kubectl -n cubestack-system exec $DBG -- curl -sS --limit-rate 1m -o /dev/null \
+# 后台限速下载，打到该 Pod 的 Pod IP（--limit-rate 让传输持续到 SIGTERM 之后）。
+# 落盘到辅助 Pod 的 /tmp 而不是 /dev/null，下面才能轮询到已收到的字节数。
+kubectl -n cubestack-system exec $DBG -- curl -sS --limit-rate 1m -o /tmp/verify-download.bin \
   -w '%{http_code} %{size_download}\n' -H "X-PVC-UID: $PVC_UID" \
   "http://$POD_IP:$PORT/internal/v1/namespaces/$NS/pvcs/$NAME/download?path=$DIR/big.bin" \
   > /tmp/verify-download.out 2>&1 &
@@ -391,7 +394,21 @@ CURL_PID=$!
 # 后台跟随这个 Pod 的日志（`logs -f` 放前台会挡住下一行的 delete）
 kubectl -n cubestack-system logs -f "$POD" > /tmp/verify-logs.out 2>&1 &
 LOGS_PID=$!
-sleep 2   # 等下载真正开始传输
+
+# 删 Pod 前必须确认下载真的在收数据：kubectl exec 建连耗时不定，只 sleep 几秒的话
+# 删 Pod 可能落在传输开始之前，这一步就什么也证明不了。轮询辅助 Pod 里已落盘的字节数。
+GOT=0
+for _ in $(seq 1 30); do
+  GOT=$(kubectl -n cubestack-system exec $DBG -- stat -c %s /tmp/verify-download.bin 2>/dev/null | tr -dc '0-9')
+  [ "${GOT:-0}" -gt 262144 ] && break
+  sleep 1
+done
+
+if [ "${GOT:-0}" -le 262144 ]; then
+  echo "30s 内下载没有收到 256 KiB，停止：此时删 Pod 证明不了中断了进行中的传输"
+  kill "$CURL_PID" "$LOGS_PID" 2>/dev/null || true
+  exit 1
+fi
 
 # 删同一个 Pod 触发 SIGTERM（delete 默认等对象消失，顺便量出所需时长）
 START=$(date +%s)
@@ -421,8 +438,13 @@ deadline，本值要同步调大。
 
 ```bash
 # 先清掉本次运行在租户空间里留下的探针目录（整个 $DIR 一起删，绝不动空间根的其他文件）。
+# 只有 §6 里 mkdir 成功过（DIR_CREATED=1）才删：同名目录可能是别人早已建好的，不能替它清掉。
 # ${REL:?} 与 ${DIR:?} 兜底：任一为空则命令不执行，避免退化成 rm -rf /cephfs
-kubectl -n cubestack-system exec $DBG -- rm -rf "/cephfs${REL:?}/${DIR:?}"
+if [ "${DIR_CREATED:-}" = 1 ]; then
+  kubectl -n cubestack-system exec $DBG -- rm -rf "/cephfs${REL:?}/${DIR:?}"
+else
+  echo "跳过清理：$DIR 不是本次运行创建的"
+fi
 kubectl -n cubestack-system delete pod fs-verify --ignore-not-found
 helm uninstall cubestack-file-service -n cubestack-system
 ```

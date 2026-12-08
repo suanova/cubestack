@@ -87,3 +87,15 @@ jobs:
         # target instead of repeating the invocation, so the target stays
         # exercised.
         run: make -C fileservice helm-template
+
+  result:
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate job results
+        run: |
+          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+            echo "One or more jobs failed"
+            exit 1
+          fi
