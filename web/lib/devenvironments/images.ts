@@ -47,7 +47,7 @@ export interface DevImage {
 }
 
 /** The accelerator axis the catalog is split on; `cpu` for the images with none. */
-export type DevImageVendor = "cpu" | "nvidia" | "metax";
+export type DevImageVendor = "cpu" | "nvidia" | "metax" | "thead";
 
 // The platform's own fallbacks, stated once for the wizard and the create
 // route: what a DevEnvironment runs as when its image says nothing. The
@@ -81,9 +81,10 @@ const DEV_IMAGE_TAGS = {
   cpu: envTag("CUBESTACK_DEV_IMAGE_CPU_TAG"),
   nvidia: envTag("CUBESTACK_DEV_IMAGE_CUDA_TAG"),
   metax: envTag("CUBESTACK_DEV_IMAGE_MACA_TAG"),
+  thead: envTag("CUBESTACK_DEV_IMAGE_PPU_TAG"),
 } as const;
 
-// The platform's published set (images/README.md), CPU first and then the two
+// The platform's published set (images/README.md), CPU first and then the three
 // vendor pairs, in the order the wizard's own accelerator select offers them.
 // The superseded base-cuda / base-maca are not here: they are bare vendor SDK
 // images with no ENTRYPOINT, no sshd and no launch chain, nothing a
@@ -133,6 +134,20 @@ export const DEV_IMAGES: DevImage[] = [
     user: "ubuntu",
     interface: "ssh",
     vendor: "metax",
+  },
+  {
+    tag: `${REGISTRY}/suanova/ppu-pytorch:${DEV_IMAGE_TAGS.thead}`,
+    label: "suanova/ppu-pytorch · T-Head PPU · JupyterLab (ubuntu)",
+    user: "ubuntu",
+    interface: "jupyter",
+    vendor: "thead",
+  },
+  {
+    tag: `${REGISTRY}/suanova/ppu-pytorch:${DEV_IMAGE_TAGS.thead}`,
+    label: "suanova/ppu-pytorch · T-Head PPU · SSH (ubuntu)",
+    user: "ubuntu",
+    interface: "ssh",
+    vendor: "thead",
   },
 ];
 

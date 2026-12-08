@@ -115,6 +115,10 @@ spec:
         - name: CUBESTACK_DEV_IMAGE_MACA_TAG
           value: {{ . | quote }}
         {{- end }}
+        {{- with .Values.devImages.ppu.tag }}
+        - name: CUBESTACK_DEV_IMAGE_PPU_TAG
+          value: {{ . | quote }}
+        {{- end }}
         {{- if .Values.agentApiUrl }}
         # CubePilot agent API (chat backend); unset = in-cluster Service DNS.
         - name: CUBESTACK_PILOT_URL

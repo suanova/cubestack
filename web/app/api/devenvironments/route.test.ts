@@ -141,6 +141,30 @@ describe("GET /api/devenvironments", () => {
     expect(ssh.resources.gpu).toEqual({ vendor: "metax", count: 1, model: null });
   });
 
+  it("projects a T-Head environment as thead, not as the default vendor", async () => {
+    listClusterCustomObject.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: "ppu-training", namespace: "project-a" },
+          spec: {
+            type: "ssh",
+            image: "harbor.isuanova.com/suanova/ppu-pytorch:latest",
+            resources: { gpu: { vendor: "thead", count: 2, model: "ZW-M890P" }, cpu: "32", memory: "128Gi" },
+          },
+        },
+      ],
+    });
+
+    const { GET } = await importRoute();
+    const res = await GET(await authedGet(), undefined);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    // The vendor is taken as written for every value the CRD accepts: reading
+    // every non-metax vendor as nvidia would show the T-Head environment as an
+    // NVIDIA one, which is the whole two-vendor assumption resurfacing.
+    expect(body.items[0].resources.gpu).toEqual({ vendor: "thead", count: 2, model: "ZW-M890P" });
+  });
+
   it("projects spec.volumes / ports / runtime without inventing a workspace path", async () => {
     listClusterCustomObject.mockResolvedValue({
       items: [
@@ -404,6 +428,12 @@ describe("POST /api/devenvironments", () => {
     const open = await postedSpec({ accelerator: "metax", gpuCount: 1 });
     expect(open.resources).toMatchObject({ gpu: { vendor: "metax", count: 1 } });
     expect((open.resources as { gpu: Record<string, unknown> }).gpu).not.toHaveProperty("model");
+
+    // T-Head is accepted end to end, and its model is likewise written in the
+    // spelling its plugin puts on the board-type label.
+    expect(await postedSpec({ accelerator: "thead", gpuCount: 2, gpuModel: "ZW-M890P" })).toMatchObject({
+      resources: { gpu: { vendor: "thead", count: 2, model: "ZW-M890P" } },
+    });
   });
 
   it("ignores a model sent with no accelerator", async () => {

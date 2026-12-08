@@ -22,7 +22,7 @@ image:
   tag: ""
   pullPolicy: Always
 
-# Tags of the three dev-environment family images the catalog offers. A release
+# Tags of the four dev-environment family images the catalog offers. A release
 # pins one tag per family (they roll independently), so the catalog reads these
 # rather than naming a tag of its own: an offline install ships exactly the tags
 # its release tree locked, and a hardcoded `latest` would point at an image
@@ -35,6 +35,8 @@ devImages:
   cuda:
     tag: ""
   maca:
+    tag: ""
+  ppu:
     tag: ""
 
 # Number of replicas

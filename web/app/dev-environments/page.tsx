@@ -678,10 +678,13 @@ function EnvTable({
               // The accelerator cell: "2 × nvidia · H200", or the no-accelerator
               // label when the environment carries no spec.resources.gpu block.
               // The model is appended only when one was pinned — an environment
-              // that left it open says so by saying nothing.
+              // that left it open says so by saying nothing. NVIDIA is the only
+              // vendor the cell calls by a generic name; every vendor added since
+              // is named, so it cannot silently read as just "GPU".
               const gpu = e.resources.gpu;
+              const gpuVendor = gpu && gpu.vendor !== "nvidia" ? gpu.vendor : "GPU";
               const gpuText = gpu
-                ? `${gpu.count} × ${gpu.vendor === "metax" ? "metax" : "GPU"}${gpu.model ? ` · ${gpu.model}` : ""}`
+                ? `${gpu.count} × ${gpuVendor}${gpu.model ? ` · ${gpu.model}` : ""}`
                 : t("dev.gpu.none");
               const row = (
                 <tr
@@ -2081,7 +2084,7 @@ interface Draft {
   namespace: string;
   type: "jupyter" | "ssh" | "vscode";
   image: string;
-  accelerator: "none" | "nvidia" | "metax";
+  accelerator: "none" | "nvidia" | "metax" | "thead";
   gpuCount: number;
   // spec.resources.gpu.model, in the vendor's own spelling — the value its
   // device plugin writes to the node label. "" is "any": the absence of the
@@ -2831,6 +2834,7 @@ function CreateWizard({
                       <MenuItem value="none">{t("dev.wizard.accelerator.none")}</MenuItem>
                       <MenuItem value="nvidia">nvidia</MenuItem>
                       <MenuItem value="metax">metax</MenuItem>
+                      <MenuItem value="thead">thead</MenuItem>
                     </Select>
                   </WizField>
                   {/* Both of the other accelerator fields exist only once one is
