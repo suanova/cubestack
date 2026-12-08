@@ -87,8 +87,9 @@ torch and triton installed by that interpreter from the vendor's own index (whic
 base's `PATH` already leads with `/usr/local/bin`; the overlay's pip step installs JupyterLab by
 calling bare `python3`, the interpreter this image serves. What pins the entry points to that one
 interpreter is the smoke, not the build: a `PATH` that strayed would install a second interpreter's
-JupyterLab quietly, so the smoke requires the notebook's resolved kernel command to be the container's
-own `python3` and the ssh session's environment to equal the image's. The PPU SDK and
+JupyterLab quietly, so the smoke asks jupyter_client which interpreter the `python3` kernelspec
+resolves to and compares it to the container's own `python3`, and compares the ssh session's
+environment to the image's for the variables the drop-in declares. The PPU SDK and
 PCCL live under `/usr/local` too, with their `lib` directories in the loader's own configuration, and
 the account is in the `video` group the `alixpu` device nodes require — stock `ubuntu:24.04` puts it
 there, and the vendor's own `usermod -a -G video` names the account it builds as (root). The image

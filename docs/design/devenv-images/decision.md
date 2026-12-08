@@ -779,8 +779,9 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
   the vendor's and Ubuntu's own is never reached. The JupyterLab pip step calls bare `python3`, so it
   installs into the interpreter this image serves; a `PATH` that strayed would install a *second*
   interpreter's JupyterLab quietly rather than fail the build, so the entry points are pinned where
-  they can be measured instead: the smoke requires the notebook's resolved kernel command to be that
-  interpreter and the ssh session's environment to equal the image's.
+  they can be measured instead: the smoke compares the interpreter jupyter_client resolves for the
+  `python3` kernelspec against the account's own `python3`, and compares the ssh session's environment
+  to the image's variable by variable, for the names the drop-in declares.
 - **Overlay**: `ca-certificates`, `openssh-server`, `sudo`, `tini`, the shared entrypoint, sshd
   drop-in and jupyter launcher, `jupyterlab` installed into the vendor's interpreter, the
   `ssh-copy-id` target `/home/ubuntu/.ssh`, `/run/sshd`, and the baked `CUBESTACK_IMAGE=jupyter`
@@ -801,12 +802,16 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
   JupyterLab is present in the image either way, so the smoke asserts the process tree and the
   absence of a listener on `8888` rather than the absence of a binary.
 - **Acceptance mapping**, and the one that is this story's point: `python3` is one interpreter — the
-  vendor's — at the two entry points the smoke can measure it from, a bare `sh -c` and an ssh
-  session, where it prints the version and asserts the wheel's metadata names the vendor's build
-  (`torch.__version__` prints `2.13.0` for any build of that release; the metadata keeps
-  `+v0.2.0.sail2.2.1`). The notebook is covered transitively rather than by a kernel run: the smoke
-  requires its resolved kernel command to be that same `/usr/local/bin/python3`, so a kernel cannot
-  reach a different torch than the one just measured. Also asserted: the account's `video` group
+  vendor's — at the two entry points the smoke can measure it from, the container's own environment
+  and an ssh session. Both print `torch.__version__`; that string (`2.13.0`) is the same for any build
+  of that release, so the vendor's build is named by the wheel's metadata instead
+  (`+v0.2.0.sail2.2.1`). That metadata assertion runs in the container through `docker exec`, not
+  over ssh. The notebook is covered transitively rather than by a kernel run: the smoke asks
+  jupyter_client — a pure-python resolution of the `python3` kernelspec, which starts no kernel —
+  which interpreter a kernel would use, and compares it to `command -v python3`, the interpreter the
+  version was just read from. It does not read the running server's own interpreter, so what it pins
+  is the kernelspec rewrite (a bare `python` becoming the server's `sys.executable`), which is what
+  puts a cell on that interpreter. Also asserted: the account's `video` group
   through the image's own default identity (see above), non-root 1000 in `id` output,
   `/home/ubuntu` from `$HOME` in both modes, jupyter `8888` behind token + `base_url`, ssh `2222`
   key-auth login with the mounted host key, the session carrying the PPU environment, and an
