@@ -43,7 +43,7 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
 			Engine: aiv1alpha1.Engine{
-				Name:    "sglang",
+				Name:    testLauncher,
 				Version: "0.5.12",
 			},
 			ModelRequirements: aiv1alpha1.ModelRequirements{
@@ -64,7 +64,7 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 			},
 			Roles: []aiv1alpha1.Role{
 				{
-					Name: "router",
+					Name: testApplyRouterRole,
 					Workload: aiv1alpha1.Workload{
 						Kind:     aiv1alpha1.WorkloadKindDeployment,
 						Replicas: ptrTo(intstr.FromInt(1)),
@@ -72,7 +72,7 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 					PodTemplate: aiv1alpha1.PodTemplate{Image: "registry.local/router:v1"},
 				},
 			},
-			Endpoint: aiv1alpha1.EndpointSpec{Role: "router"},
+			Endpoint: aiv1alpha1.EndpointSpec{Role: testApplyRouterRole},
 		},
 	}
 }

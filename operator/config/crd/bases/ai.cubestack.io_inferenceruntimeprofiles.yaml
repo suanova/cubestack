@@ -422,6 +422,16 @@ spec:
                             type: object
                             x-kubernetes-map-type: atomic
                           type: array
+                        kubernetesAPI:
+                          description: KubernetesAPI requests platform-managed RBAC
+                            for this role's Pods.
+                          properties:
+                            serviceDiscovery:
+                              description: |-
+                                ServiceDiscovery grants get/list/watch on endpointslices in the
+                                service namespace (worker discovery, e.g. sgl-router).
+                              type: boolean
+                          type: object
                         labels:
                           additionalProperties:
                             type: string
@@ -776,6 +786,15 @@ spec:
                               format: int64
                               type: integer
                           type: object
+                        serviceAccountName:
+                          description: |-
+                            ServiceAccountName is the ServiceAccount the role's Pods run as. Empty
+                            uses the namespace's default ServiceAccount. Roles that call the
+                            Kubernetes API (e.g. an sgl-router doing EndpointSlice discovery) point
+                            this at a ServiceAccount that carries the required RBAC.
+                          maxLength: 253
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+                          type: string
                         terminationGracePeriodSeconds:
                           default: 30
                           description: |-
@@ -855,6 +874,15 @@ spec:
                             Headless additionally creates a headless Service <isvc>-<role>-hl
                             (ClusterIP: None) for per-Pod discovery.
                           type: boolean
+                        labels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            Labels are added to the role's ClusterIP Service, and therefore to its
+                            EndpointSlices, so a router's discovery selector can include every pool
+                            of one stage (e.g. ai.cubestack.io/stage=prefill). The headless sibling
+                            does not carry them: its EndpointSlice includes every worker.
+                          type: object
                         ports:
                           description: Ports lists the Service ports.
                           items:
@@ -924,6 +952,29 @@ spec:
                             Replicas is the number of instance groups (LeaderWorkerSet) or Pods
                             (Deployment). May be a template referencing overrides.
                           x-kubernetes-int-or-string: true
+                        rollout:
+                          description: |-
+                            Rollout configures the update strategy of this role's workload.
+                            Defaults keep today's maxSurge=0 / maxUnavailable=1 for both kinds.
+                          properties:
+                            maxSurge:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              description: |-
+                                MaxSurge is the maximum number of extra Pods (Deployment) or instance
+                                groups (LeaderWorkerSet) scheduled above the desired count during an
+                                update. Defaults to 0. May reference overrides.
+                              x-kubernetes-int-or-string: true
+                            maxUnavailable:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              description: |-
+                                MaxUnavailable is the maximum number that can be unavailable during an
+                                update. Defaults to 1. May reference overrides.
+                              x-kubernetes-int-or-string: true
+                          type: object
                       required:
                       - kind
                       type: object

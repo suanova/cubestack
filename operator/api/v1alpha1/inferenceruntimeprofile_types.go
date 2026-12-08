@@ -197,6 +197,25 @@ type Workload struct {
 	// Group is the in-group topology, required when kind is LeaderWorkerSet.
 	// +optional
 	Group *WorkloadGroup `json:"group,omitempty"`
+
+	// Rollout configures the update strategy of this role's workload.
+	// Defaults keep today's maxSurge=0 / maxUnavailable=1 for both kinds.
+	// +optional
+	Rollout *Rollout `json:"rollout,omitempty"`
+}
+
+// Rollout configures a role workload's rolling update.
+type Rollout struct {
+	// MaxSurge is the maximum number of extra Pods (Deployment) or instance
+	// groups (LeaderWorkerSet) scheduled above the desired count during an
+	// update. Defaults to 0. May reference overrides.
+	// +optional
+	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
+
+	// MaxUnavailable is the maximum number that can be unavailable during an
+	// update. Defaults to 1. May reference overrides.
+	// +optional
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
 // StartupPolicy is the in-group startup order.
@@ -240,6 +259,19 @@ type PodTemplate struct {
 	// ImagePullSecrets references private registry pull secrets.
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// ServiceAccountName is the ServiceAccount the role's Pods run as. Empty
+	// uses the namespace's default ServiceAccount. Roles that call the
+	// Kubernetes API (e.g. an sgl-router doing EndpointSlice discovery) point
+	// this at a ServiceAccount that carries the required RBAC.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
+	// KubernetesAPI requests platform-managed RBAC for this role's Pods.
+	// +optional
+	KubernetesAPI *KubernetesAPIAccess `json:"kubernetesAPI,omitempty"`
 
 	// Command is the container command; supports {{ }} rendering.
 	// +optional
@@ -324,6 +356,14 @@ type PodTemplate struct {
 	// Annotations are passed through to the Pods, e.g. Prometheus annotations.
 	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+// KubernetesAPIAccess requests platform-managed RBAC for a role's Pods.
+type KubernetesAPIAccess struct {
+	// ServiceDiscovery grants get/list/watch on endpointslices in the
+	// service namespace (worker discovery, e.g. sgl-router).
+	// +optional
+	ServiceDiscovery bool `json:"serviceDiscovery,omitempty"`
 }
 
 // EnvVar is an environment variable with either a static value or a fieldRef.
@@ -638,6 +678,13 @@ type RoleService struct {
 	// (ClusterIP: None) for per-Pod discovery.
 	// +optional
 	Headless *bool `json:"headless,omitempty"`
+
+	// Labels are added to the role's ClusterIP Service, and therefore to its
+	// EndpointSlices, so a router's discovery selector can include every pool
+	// of one stage (e.g. ai.cubestack.io/stage=prefill). The headless sibling
+	// does not carry them: its EndpointSlice includes every worker.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // ServicePort is a Service port.

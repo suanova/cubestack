@@ -258,15 +258,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.model)
+		credStatus, err := r.provisionRuntimeExtras(ctx, &isvc, desired, resolved, writeStatus)
 		if err != nil {
-			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
 		desired.Status.Assets = assetStatuses
@@ -384,11 +377,15 @@ func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 // unresolvedRequeue is the requeue of a service that does not resolve. A
 // missing catalog slot source is polled: the pass cleared status.assets, which
 // drops the source-status index entry, so a recreated source ConfigMap is
-// attributable to no service and no watch can requeue it. Every other
-// unresolved failure is re-checked by its own object's watch and needs no
-// timer.
+// attributable to no service and no watch can requeue it. A missing declared
+// ServiceAccount is polled for the same reason — nothing this controller
+// watches changes when the account is created. Every other unresolved failure
+// is re-checked by its own object's watch and needs no timer.
 func unresolvedRequeue(rr *resolveResult) ctrl.Result {
 	if rr.slotSourceMissing {
+		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
+	}
+	if rr.serviceAccountMissing {
 		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
 	}
 	return ctrl.Result{}

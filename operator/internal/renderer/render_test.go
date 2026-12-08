@@ -21,6 +21,7 @@ const (
 	overrideReplicaPlacement  = "replicaPlacement"
 	overrideNodeSelector      = "nodeSelector"
 	overrideExtendedResources = "extendedResources"
+	overrideRolloutSurge      = "rolloutSurge"
 	bootstrapAsset            = "bootstrap"
 	// extendedResourcesTemplate is the shipped declaration that forwards the
 	// override to the role's extended resources.
@@ -214,6 +215,89 @@ var _ = Describe("Render", func() {
 		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
+	})
+
+	Describe("workload rollout", func() {
+		rolloutISVC := func() *aiv1alpha1.InferenceService {
+			isvc := renderISVC()
+			isvc.Spec.Overrides = map[string]apiextensionsv1.JSON{
+				overridePrefillReplicas: {Raw: []byte("3")},
+				overrideRolloutSurge:    {Raw: []byte("2")},
+			}
+			return isvc
+		}
+		rolloutProfile := func(r *aiv1alpha1.Rollout) *aiv1alpha1.InferenceRuntimeProfile {
+			p := renderProfile()
+			p.Spec.Overrides = append(p.Spec.Overrides, aiv1alpha1.Override{
+				Name: overrideRolloutSurge, Type: aiv1alpha1.OverrideTypeInteger,
+				Default: &apiextensionsv1.JSON{Raw: []byte("2")},
+			})
+			p.Spec.Roles[1].Workload.Rollout = r
+			return p
+		}
+
+		It("leaves the rollout nil when the role declares none", func() {
+			res := Render(rolloutISVC(), rolloutProfile(nil), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout).To(BeNil())
+		})
+
+		It("keeps literal integer values and percentages", func() {
+			surge, unavailable := intstr.FromInt(0), intstr.FromInt(1)
+			res := Render(rolloutISVC(), rolloutProfile(&aiv1alpha1.Rollout{MaxSurge: &surge, MaxUnavailable: &unavailable}), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.IntValue()).To(Equal(0))
+			Expect(res.Roles[1].Rollout.MaxUnavailable.IntValue()).To(Equal(1))
+
+			pct := intstr.FromString("25%")
+			res = Render(rolloutISVC(), rolloutProfile(&aiv1alpha1.Rollout{MaxSurge: &pct}), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.StrVal).To(Equal("25%"))
+		})
+
+		It("resolves a templated value through overrides", func() {
+			tpl := intstr.FromString("{{ overrides.rolloutSurge }}")
+			res := Render(rolloutISVC(), rolloutProfile(&aiv1alpha1.Rollout{MaxSurge: &tpl}), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.Type).To(Equal(intstr.Int))
+			Expect(res.Roles[1].Rollout.MaxSurge.IntValue()).To(Equal(2))
+		})
+
+		DescribeTable("rejects invalid values with InvalidRollout",
+			func(r *aiv1alpha1.Rollout) {
+				res := Render(rolloutISVC(), rolloutProfile(r), renderModel(), nil, nil, nil)
+				Expect(res.Errors).To(HaveLen(1))
+				Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidRollout))
+			},
+			Entry("a template resolving to a non-integer", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromString("{{ overrides.mode }}")),
+			}),
+			Entry("a negative integer", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromInt(-1)),
+			}),
+			Entry("both zero", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromInt(0)), MaxUnavailable: ptrTo(intstr.FromInt(0)),
+			}),
+			Entry("both resolving to zero percent", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromString("0%")), MaxUnavailable: ptrTo(intstr.FromString("0%")),
+			}),
+			Entry("a one-sided zero unavailable (the default surge is zero too)", &aiv1alpha1.Rollout{
+				MaxUnavailable: ptrTo(intstr.FromInt(0)),
+			}),
+			Entry("a one-sided zero-percent unavailable", &aiv1alpha1.Rollout{
+				MaxUnavailable: ptrTo(intstr.FromString("0%")),
+			}),
+			Entry("a percentage above 100", &aiv1alpha1.Rollout{
+				MaxSurge: ptrTo(intstr.FromString("150%")),
+			}),
+		)
+
+		It("accepts a one-sided zero surge (the default unavailable is one)", func() {
+			tpl := intstr.FromInt(0)
+			res := Render(rolloutISVC(), rolloutProfile(&aiv1alpha1.Rollout{MaxSurge: &tpl}), renderModel(), nil, nil, nil)
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.IntValue()).To(Equal(0))
+		})
 	})
 
 	It("parses a literal extendedResources list into a resource map", func() {

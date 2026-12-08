@@ -42,6 +42,9 @@ const (
 	// ReasonUnknownEnvRole marks a spec.env entry naming a role the profile does
 	// not declare.
 	ReasonUnknownEnvRole ErrorReason = "UnknownEnvRole"
+	// ReasonInvalidRollout marks a workload.rollout value that does not resolve
+	// to a non-negative integer/percentage or resolves to both zero.
+	ReasonInvalidRollout ErrorReason = "InvalidRollout"
 )
 
 // Error is a single render failure.

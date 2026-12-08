@@ -49,12 +49,44 @@ type resolveResult struct {
 	// the service, and the unresolved status clears status.assets (the
 	// source-status index), so only a poll can notice its recreation.
 	slotSourceMissing bool
-	failures          []string
-	reason            string
+	// serviceAccountMissing records that a role's declared serviceAccountName
+	// does not exist. No object this controller watches changes when the account
+	// is created later, so only a poll can notice it.
+	serviceAccountMissing bool
+	failures              []string
+	reason                string
 }
 
 // resolved reports whether all reference checks passed.
 func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
+
+// validateRoleServiceAccounts records a failure for every role whose declared
+// serviceAccountName does not exist in the service namespace. Roles the
+// operator manages (kubernetesAPI.serviceDiscovery) are skipped — the
+// controller creates that account itself. A missing account heals by polling
+// (serviceAccountMissing), since no watched object changes when it appears.
+func (r *InferenceServiceReconciler) validateRoleServiceAccounts(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rr *resolveResult) error {
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		sa := role.PodTemplate.ServiceAccountName
+		if sa == "" || serviceDiscoveryEnabled(role) {
+			continue
+		}
+		account := &corev1.ServiceAccount{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: sa}, account)
+		if apierrors.IsNotFound(err) {
+			rr.failures = append(rr.failures, fmt.Sprintf(
+				"ServiceAccount %q of role %q not found in namespace %q", sa, role.Name, isvc.Namespace))
+			if rr.reason == "" {
+				rr.reason = "ServiceAccountNotFound"
+			}
+			rr.serviceAccountMissing = true
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // resolve runs the Resolved checks in order: profile exists, model exists and
 // is compatible, the model storage is compatible with the profile's consumption
@@ -65,8 +97,9 @@ func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 //
 // The effective reason priority for combined failures follows that execution
 // order: ProfileNotFound → ModelNotFound → ModelIncompatible →
-// ModelStorageIncompatible → resolveRuntimes' own stage order → AssetNotFound
-// → ModelStorageUnresolved. The resolver's stages, short-circuiting between
+// ModelStorageIncompatible → resolveRuntimes' own stage order →
+// ServiceAccountNotFound → AssetNotFound → ModelStorageUnresolved. The
+// resolver's stages, short-circuiting between
 // them (runtime_resolve.go), record:
 //
 //	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid (catalog missing or
@@ -229,7 +262,10 @@ func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *a
 	if rr.reason == "" {
 		rr.reason = resolved.reason
 	}
-	return nil
+	// A role that declares its own ServiceAccount must find it in the service
+	// namespace before any Pod starts: a Pod admitted with a missing account
+	// stays Pending with an error only its events explain.
+	return r.validateRoleServiceAccounts(ctx, isvc, rr.profile, rr)
 }
 
 // loadGPUCatalog reads and parses the platform GPU catalog ConfigMap

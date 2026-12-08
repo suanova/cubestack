@@ -50,6 +50,9 @@ const (
 	gpuResolveQuantization = "w8a8"
 	// gpuResolveGlobType is a catalog pattern, never a concrete product type.
 	gpuResolveGlobType = "MXC5*"
+	// The multi-pool PD roles of the stage-label specs.
+	testPrefillShortRole = "prefill-short"
+	testPrefillLongRole  = "prefill-long"
 )
 
 // gpuCatalogConfigMap is the platform GPU catalog ConfigMap.
@@ -349,6 +352,117 @@ var _ = Describe("GPU resolve", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
 			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
 		}, "2m", "250ms").Should(Succeed())
+	})
+
+	It("fails with ServiceAccountNotFound when a declared service account is missing", func() {
+		profile := gpuCatalogProfile("gpu-resolve-sa")
+		profile.Spec.Roles[1].PodTemplate.ServiceAccountName = "missing-router-sa"
+		mv := validModelVersion("gpu-resolve-sa-mv")
+		isvc := gpuCatalogService("gpu-resolve-sa", profile.Name, mv.Name)
+		createGPUCatalog()
+		createEntrypointSource()
+		createGPUResolveFixture(mv, profile, isvc)
+
+		expectResolvedFalse(isvc.Name, "ServiceAccountNotFound", "missing-router-sa", testNamespace)
+
+		// Creating the account heals the service: the unresolved requeue polls
+		// for it without a watch on ServiceAccounts.
+		createGPUResolveResource(&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-router-sa", Namespace: testNamespace},
+		})
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+		}, "2m", "250ms").Should(Succeed())
+	})
+
+	It("treats a labeled multi-pool profile as PD and enforces one version line", func() {
+		createGPUResolveResource(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: gpuCatalogName, Namespace: systemNamespace},
+			Data: map[string]string{gpuCatalogKey: `builds:
+  build-a:
+    engine: sglang
+    version: "0.5.14"
+    image: registry.example/sglang:a
+    kvInteropGroup: metax-maca-3.8
+  build-b:
+    engine: sglang
+    version: "0.5.12-h3-patch"
+    image: registry.example/sglang:b
+    kvInteropGroup: metax-maca-3.8
+gpuTypes:
+- pattern: MXC550
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "0.5.14": build-a
+- pattern: MXC900
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "0.5.12-h3-patch": build-b
+`},
+		})
+		profile := multiPoolEnvProfile(runtimeDecodeRole, true)
+		mv := validModelVersion("gpu-resolve-multipool-mv")
+		isvc := validInferenceService("gpu-resolve-multipool", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		isvc.Spec.GpuTypes = map[string]string{
+			testPrefillShortRole: runtimeGPUTypeMetax,
+			testPrefillLongRole:  runtimeGPUTypeAlt,
+			runtimeDecodeRole:    runtimeGPUTypeMetax,
+		}
+		createGPUResolveFixture(mv, profile, isvc)
+
+		expectResolvedFalse(isvc.Name, reasonPDVersionMismatch, "0.5.12-h3-patch")
+	})
+
+	It("does not enforce a shared version line when no decode stage is declared", func() {
+		createGPUResolveResource(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: gpuCatalogName, Namespace: systemNamespace},
+			Data: map[string]string{gpuCatalogKey: `builds:
+  build-a:
+    engine: sglang
+    version: "0.5.14"
+    image: registry.example/sglang:a
+  build-b:
+    engine: sglang
+    version: "0.5.12-h3-patch"
+    image: registry.example/sglang:b
+gpuTypes:
+- pattern: MXC550
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "0.5.14": build-a
+- pattern: MXC900
+  vendor: metax
+  engines:
+    sglang:
+      versions:
+        "0.5.12-h3-patch": build-b
+`},
+		})
+		profile := multiPoolEnvProfile("decode-worker", false)
+		mv := validModelVersion("gpu-resolve-multipool-plain-mv")
+		isvc := validInferenceService("gpu-resolve-multipool-plain", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		isvc.Spec.GpuTypes = map[string]string{
+			testPrefillShortRole: runtimeGPUTypeMetax,
+			testPrefillLongRole:  runtimeGPUTypeAlt,
+			"decode-worker":      runtimeGPUTypeMetax,
+		}
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
 	})
 
 	It("echoes status.runtime engine/build/image", func() {

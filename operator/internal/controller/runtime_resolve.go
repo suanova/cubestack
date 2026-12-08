@@ -483,12 +483,33 @@ func resolvedBuilds(targets []gpuRole, roleBuilds map[string]roleBuild) []roleBu
 	return builds
 }
 
+// stageLabelKey is the Service label marking a role's PD stage. Profiles
+// written before the label existed fall back to the literal role name.
+const stageLabelKey = "ai.cubestack.io/stage"
+
+// roleStage reports the PD stage of a role: the service.labels stage value
+// when present, else the role name when it is literally prefill or decode
+// (profiles written before the stage label existed).
+func roleStage(role *aiv1alpha1.Role) string {
+	if role.Service != nil {
+		if stage := role.Service.Labels[stageLabelKey]; stage != "" {
+			return stage
+		}
+	}
+	switch role.Name {
+	case "prefill", "decode":
+		return role.Name
+	}
+	return ""
+}
+
 // profileHasPDRoles reports whether the profile declares both a prefill and a
-// decode role.
+// decode stage (§5.7: the stage label first, the literal role name as the
+// fallback for profiles written before the label existed).
 func profileHasPDRoles(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 	hasPrefill, hasDecode := false, false
-	for _, role := range profile.Spec.Roles {
-		switch role.Name {
+	for i := range profile.Spec.Roles {
+		switch roleStage(&profile.Spec.Roles[i]) {
 		case "prefill":
 			hasPrefill = true
 		case "decode":

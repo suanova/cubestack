@@ -94,6 +94,30 @@ var _ = Describe("desired resources", func() {
 		Expect(svc.Spec.Selector).NotTo(HaveKey(leaderworkersetv1.WorkerIndexLabelKey))
 	})
 
+	It("merges the role's service labels into the ClusterIP Service only", func() {
+		r := role()
+		r.Service.Headless = ptrTo(true)
+		r.Service.Labels = map[string]string{"ai.cubestack.io/stage": testApplyPrefillRole}
+		svc := desiredService(isvc(), r, testSchemeForResources())
+		Expect(svc.Labels).To(HaveKeyWithValue("ai.cubestack.io/stage", testRolePrefill))
+		hl := desiredHeadlessService(isvc(), r, testSchemeForResources())
+		Expect(hl.Labels).NotTo(HaveKey("ai.cubestack.io/stage"))
+	})
+
+	It("lets platform managed labels win over a reserved service label", func() {
+		// The VAP rejects reserved keys, but the merge itself must never let a
+		// profile override the labels the controller and the ServiceMonitor
+		// select services by.
+		r := role()
+		r.Service.Labels = map[string]string{
+			inferenceServiceLabelKey: "foreign",
+			testForeignLabelKey:      "x",
+		}
+		svc := desiredService(isvc(), r, testSchemeForResources())
+		Expect(svc.Labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
+		Expect(svc.Labels).To(HaveKeyWithValue(testForeignLabelKey, "x"))
+	})
+
 	It("builds a LeaderWorkerSet per the mapping table", func() {
 		lws := desiredLWS(isvc(), role(), rr(), corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, map[string]string{templateHashAnnotationKey: "h"}, testSchemeForResources())
 		Expect(lws.Name).To(Equal("svc-prefill"))
@@ -122,12 +146,34 @@ var _ = Describe("desired resources", func() {
 		Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(1))))
 	})
 
+	It("applies a configured rollout to the Deployment strategy", func() {
+		r := rr()
+		r.Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromString("25%")),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		d := desiredDeployment(isvc(), role(), r, corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, nil, testSchemeForResources())
+		Expect(d.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromString("25%"))))
+		Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(0))))
+	})
+
+	It("applies a configured rollout to the LeaderWorkerSet strategy", func() {
+		r := rr()
+		r.Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		lws := desiredLWS(isvc(), role(), r, corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: testRoleImage}}}, nil, map[string]string{templateHashAnnotationKey: "h"}, testSchemeForResources())
+		Expect(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge).To(Equal(intstr.FromInt(1)))
+		Expect(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable).To(Equal(intstr.FromInt(0)))
+	})
+
 	It("merges pod labels with the controller selector labels (controller wins)", func() {
 		labels, _ := podObjectMeta(testIsvcName, testRolePrefill, aiv1alpha1.PodTemplate{
-			Labels: map[string]string{inferenceServiceLabelKey: "foreign", "app": "x"},
+			Labels: map[string]string{inferenceServiceLabelKey: "foreign", testForeignLabelKey: "x"},
 		}, nil)
 		Expect(labels[inferenceServiceLabelKey]).To(Equal(testIsvcName))
 		Expect(labels[roleLabelKey]).To(Equal(testRolePrefill))
-		Expect(labels["app"]).To(Equal("x"))
+		Expect(labels[testForeignLabelKey]).To(Equal("x"))
 	})
 })

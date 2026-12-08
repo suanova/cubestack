@@ -159,6 +159,7 @@ func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.
 	spec := corev1.PodSpec{
 		Containers:                    []corev1.Container{container},
 		ImagePullSecrets:              pt.ImagePullSecrets,
+		ServiceAccountName:            pt.ServiceAccountName,
 		TerminationGracePeriodSeconds: pt.TerminationGracePeriodSeconds,
 		NodeSelector:                  pt.NodeSelector,
 		SchedulerName:                 pt.SchedulerName,

@@ -167,6 +167,18 @@ spec:
   - expression: "object.spec.roles.all(r, !has(r.podTemplate.labels) || !r.podTemplate.labels.exists(k, k.startsWith('ai.cubestack.io/')))"
     message: "podTemplate.labels must not use the ai.cubestack.io/ prefix"
     reason: Invalid
+  - expression: "object.spec.roles.all(r, !(has(r.podTemplate.serviceAccountName) && has(r.podTemplate.kubernetesAPI)))"
+    message: "podTemplate.serviceAccountName and podTemplate.kubernetesAPI are mutually exclusive"
+    reason: Invalid
+  - expression: "object.spec.roles.all(r, !has(r.service) || !has(r.service.labels) || r.service.labels.all(k, !(k in ['ai.cubestack.io/inference-service','ai.cubestack.io/role','ai.cubestack.io/profile','ai.cubestack.io/managed-by','ai.cubestack.io/engine-version','ai.cubestack.io/headless'])))"
+    message: "service.labels must not set platform-reserved keys"
+    reason: Invalid
+  - expression: "object.spec.roles.all(r, !has(r.service) || !has(r.service.labels) || !('ai.cubestack.io/stage' in r.service.labels) || r.service.labels['ai.cubestack.io/stage'] in ['prefill','decode'])"
+    message: "service.labels[ai.cubestack.io/stage] must be prefill or decode"
+    reason: Invalid
+  - expression: "object.spec.roles.all(r, !has(r.workload.rollout) || ((!has(r.workload.rollout.maxSurge) || (type(r.workload.rollout.maxSurge) == int ? r.workload.rollout.maxSurge >= 0 : r.workload.rollout.maxSurge.matches('^([0-9]+%|[{]{2}[^{}]*[}]{2})$'))) && (!has(r.workload.rollout.maxUnavailable) || (type(r.workload.rollout.maxUnavailable) == int ? r.workload.rollout.maxUnavailable >= 0 : r.workload.rollout.maxUnavailable.matches('^([0-9]+%|[{]{2}[^{}]*[}]{2})$'))) && !(has(r.workload.rollout.maxSurge) && has(r.workload.rollout.maxUnavailable) && type(r.workload.rollout.maxSurge) == int && type(r.workload.rollout.maxUnavailable) == int && r.workload.rollout.maxSurge == 0 && r.workload.rollout.maxUnavailable == 0)))"
+    message: "workload.rollout values must be non-negative integers or percentages, and not both zero"
+    reason: Invalid
   - expression: "object.spec.roles.all(r, !has(r.podTemplate.volumes) || r.podTemplate.volumes.all(a, r.podTemplate.volumes.exists_one(b, b.at == a.at)))"
     message: "podTemplate.volumes must not declare duplicate at mount paths within a role"
     reason: Invalid

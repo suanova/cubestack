@@ -180,8 +180,9 @@ func interopCatalog(kvInteropGroup string) *gpuCatalog {
 }
 
 // dualBuildCatalog maps two metax GPU types to two builds with identical
-// entrypoint slots, so only the build version line and image differ.
-func dualBuildCatalog(firstVersion, secondVersion string) *gpuCatalog {
+// entrypoint slots, so only the build version line and image differ. The first
+// build is always the main line (runtimeVersion).
+func dualBuildCatalog(secondVersion string) *gpuCatalog {
 	entrypoints := map[string]string{
 		runtimeEntrypointSlot: "shared-entrypoint",
 		runtimePrefillRole:    "shared-prefill",
@@ -192,7 +193,7 @@ func dualBuildCatalog(firstVersion, secondVersion string) *gpuCatalog {
 		Builds: map[string]gpuCatalogBuild{
 			"build-a": {
 				Engine:         runtimeEngine,
-				Version:        firstVersion,
+				Version:        runtimeVersion,
 				Image:          "registry.example/sglang:a",
 				KVInteropGroup: "metax-maca-3.8",
 				Entrypoints:    entrypoints,
@@ -210,7 +211,7 @@ func dualBuildCatalog(firstVersion, secondVersion string) *gpuCatalog {
 				Pattern: runtimeGPUTypeMetax,
 				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
-					Versions: map[string]string{firstVersion: "build-a"},
+					Versions: map[string]string{runtimeVersion: "build-a"},
 				}},
 			},
 			{
@@ -418,7 +419,7 @@ var _ = Describe("runtime resolution", func() {
 					runtimeDecodeRole:  runtimeGPUTypeAlt,
 				}),
 				profile: testPDProfile(testPDAssets(), runtimeRouterImage),
-				catalog: dualBuildCatalog(runtimeVersion, "0.5.12-h3-patch"),
+				catalog: dualBuildCatalog("0.5.12-h3-patch"),
 			},
 			reasonPDVersionMismatch, "0.5.12-h3-patch"),
 		Entry("PD GPU role fully explicit",
@@ -554,7 +555,7 @@ var _ = Describe("runtime resolution", func() {
 			runtimeDecodeRole:  runtimeGPUTypeAlt,
 		})
 
-		rr := resolveRuntimes(isvc, profile, dualBuildCatalog(runtimeVersion, runtimeVersion), nil)
+		rr := resolveRuntimes(isvc, profile, dualBuildCatalog(runtimeVersion), nil)
 
 		Expect(rr.reason).To(Equal(reasonImageAmbiguous))
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
@@ -689,7 +690,7 @@ var _ = Describe("runtime resolution", func() {
 		rr = resolveRuntimes(runtimeTestISVC(map[string]string{
 			runtimeWorkerA: runtimeGPUTypeMetax,
 			runtimeWorkerB: runtimeGPUTypeAlt,
-		}), profile, dualBuildCatalog(runtimeVersion, runtimeVersion), nil)
+		}), profile, dualBuildCatalog(runtimeVersion), nil)
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.buildID).To(BeEmpty())
@@ -771,3 +772,93 @@ func fullyExplicitPrefillPDProfile() *aiv1alpha1.InferenceRuntimeProfile {
 	profile.Spec.Roles[0].PodTemplate.Image = runtimeCustomImage
 	return profile
 }
+
+// multiPoolProfile is a multi-pool PD profile: two prefill pools and one
+// decode pool, identified by the service stage label (design §5.7). decodeName
+// lets a spec drop the label and give the decode role a name that is not the
+// literal "decode", which must stop the profile from being treated as PD.
+func multiPoolProfile(decodeName string, labelDecode bool) *aiv1alpha1.InferenceRuntimeProfile {
+	role := func(name, stage string) aiv1alpha1.Role {
+		perPod := intstr.FromInt(8)
+		r := aiv1alpha1.Role{
+			Name: name,
+			Workload: aiv1alpha1.Workload{
+				Kind:     aiv1alpha1.WorkloadKindDeployment,
+				Replicas: ptrTo(intstr.FromInt(1)),
+			},
+			PodTemplate: aiv1alpha1.PodTemplate{
+				Resources: &aiv1alpha1.PodResources{GPUPerPod: &perPod},
+			},
+		}
+		if stage != "" {
+			r.Service = &aiv1alpha1.RoleService{Labels: map[string]string{stageLabelKey: stage}}
+		}
+		return r
+	}
+	decodeStage := ""
+	if labelDecode {
+		decodeStage = runtimeDecodeRole
+	}
+	return runtimeTestProfile("sglang-pd-multi", runtimeEngine, "", nil,
+		role(testPrefillShortRole, runtimePrefillRole),
+		role(testPrefillLongRole, runtimePrefillRole),
+		role(decodeName, decodeStage))
+}
+
+// multiPoolEnvProfile is multiPoolProfile shaped for envtest: the API schema
+// requires modelRequirements and an endpoint role, which the pure resolver
+// tests never touch.
+func multiPoolEnvProfile(decodeName string, labelDecode bool) *aiv1alpha1.InferenceRuntimeProfile {
+	profile := multiPoolProfile(decodeName, labelDecode)
+	profile.Spec.ModelRequirements = aiv1alpha1.ModelRequirements{
+		Architectures: []string{gpuResolveArchitecture},
+		Quantization:  []string{gpuResolveQuantization},
+	}
+	profile.Spec.Endpoint = aiv1alpha1.EndpointSpec{Role: decodeName}
+	return profile
+}
+
+var _ = Describe("PD stage identification", func() {
+	It("prefers the service stage label over the role name", func() {
+		role := testGPURole(runtimePrefillRole, "")
+		role.Service = &aiv1alpha1.RoleService{Labels: map[string]string{stageLabelKey: runtimeDecodeRole}}
+		Expect(roleStage(&role)).To(Equal(runtimeDecodeRole))
+	})
+
+	It("falls back to the literal role name without a label", func() {
+		prefill := testGPURole(runtimePrefillRole, "")
+		Expect(roleStage(&prefill)).To(Equal(runtimePrefillRole))
+		decode := testGPURole(runtimeDecodeRole, "")
+		Expect(roleStage(&decode)).To(Equal(runtimeDecodeRole))
+		other := testGPURole("router", "")
+		Expect(roleStage(&other)).To(BeEmpty())
+	})
+
+	It("treats a labeled multi-pool profile as PD and enforces one version line", func() {
+		profile := multiPoolProfile(runtimeDecodeRole, true)
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{
+				testPrefillShortRole: runtimeGPUTypeMetax,
+				testPrefillLongRole:  runtimeGPUTypeAlt,
+				runtimeDecodeRole:    runtimeGPUTypeMetax,
+			}),
+			profile, dualBuildCatalog("0.5.12-h3-patch"), nil)
+		Expect(rr.reason).To(Equal(reasonPDVersionMismatch))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring("0.5.12-h3-patch"))
+	})
+
+	It("does not treat a profile without a decode stage as PD", func() {
+		// The decode role carries neither the stage label nor the literal name,
+		// so the two prefill pools' different lines are not cross-checked.
+		profile := multiPoolProfile("decode-worker", false)
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{
+				testPrefillShortRole: runtimeGPUTypeMetax,
+				testPrefillLongRole:  runtimeGPUTypeAlt,
+				"decode-worker":      runtimeGPUTypeMetax,
+			}),
+			profile, dualBuildCatalog("0.5.12-h3-patch"), nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.failures).To(BeEmpty())
+	})
+})

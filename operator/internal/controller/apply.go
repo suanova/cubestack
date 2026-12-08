@@ -394,6 +394,11 @@ func (r *InferenceServiceReconciler) applyWorkload(ctx context.Context, isvc *ai
 // for a CPU-only role, whose vendor is then the zero value.
 func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, model *aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) client.Object {
 	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, model, runtimes[role.Name].Vendor, rr.ExtendedResources)
+	// A role that opts into platform-managed RBAC runs as the account the
+	// controller creates for it, whatever the profile left in the template.
+	if serviceDiscoveryEnabled(role) {
+		podSpec.ServiceAccountName = managedRBACName(isvc.Name, role.Name)
+	}
 	// Roles that referenced {{ model.credentialsPath }} get the S3 credentials
 	// Secret volume injected (design §4.5).
 	if rr.UsesCredentials {
