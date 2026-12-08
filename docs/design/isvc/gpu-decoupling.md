@@ -136,7 +136,7 @@ type RoleStatus struct {
 | `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线但没有 `default` |
 | `EntrypointNotFound` | 引擎构建缺少 profile 声明的 asset 槽位 |
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
-| `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
+| `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source）；构建未声明该槽位时不算冲突 |
 | `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条 `engine.version` 线 |
 | `PDVersionUnverified` | PD 的 GPU role 完全显式、无法解析构建，因而无法验证版本线 |
@@ -178,8 +178,8 @@ assets:
 - 有显式值 → 使用显式值（兼容存量 profile / custom）。
 - 构建一致性（双向）：同一 role 的 image 与它挂载的 entrypoint 槽位必须来自同一个构建。
   - 显式 image + 槽位由目录解析：显式 image 必须等于该 role 解析出的构建镜像；
-  - 目录注入 image + 槽位显式 `configMapRef`：显式 source 必须等于该 role 构建的对应槽位；
-  - 不等 → `Resolved=False, reason=EntrypointBuildMismatch`；
+  - 目录注入 image + 槽位显式 `configMapRef`：构建声明了该槽位时，显式 source 必须等于构建映射的 source；构建未声明该槽位时，显式 source 视为受信任覆盖（目录对该槽位不表态，例如目录只提供镜像、entrypoint 另行下发）；
+  - 不等（仅当构建声明了该槽位）→ `Resolved=False, reason=EntrypointBuildMismatch`；
   - 完全显式（image 与所有相关槽位都显式）的 role 视为受信任覆盖，controller 不做构建一致性校验，作者负责；但 PD 的 GPU role 例外（见 §4.4 规则 5，必须可解析构建，否则 `PDVersionUnverified`）；
   - 不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。

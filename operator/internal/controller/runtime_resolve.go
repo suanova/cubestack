@@ -341,13 +341,14 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 			}
 		case hasBuild:
 			// An image injected from the build pairs with explicit slots only
-			// when the build maps those slots to the declared sources.
+			// when the build does not map those slots to another source. A
+			// build that declares no slot leaves the source to the profile.
 			for _, asset := range profile.Spec.Assets {
 				if asset.ConfigMapRef == nil {
 					continue
 				}
-				want := rb.build.Entrypoints[asset.Name]
-				if want != asset.ConfigMapRef.Name {
+				want, declared := rb.build.Entrypoints[asset.Name]
+				if declared && want != asset.ConfigMapRef.Name {
 					rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
 						"role %q takes its image from build %s, but asset %q declares source %q while the build maps the slot to %q",
 						role.Name, rb.id, asset.Name, asset.ConfigMapRef.Name, want))
@@ -373,13 +374,14 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 			case 1:
 				// The inherited image is a catalog injection, so the same
 				// build-consistency rule as for injected GPU roles applies: an
-				// explicit slot source must belong to that build (design §4.2).
+				// explicit slot source conflicts only with a slot the build
+				// actually maps (design §4.2).
 				for _, asset := range profile.Spec.Assets {
 					if asset.ConfigMapRef == nil {
 						continue
 					}
-					want := builds[0].build.Entrypoints[asset.Name]
-					if want != asset.ConfigMapRef.Name {
+					want, declared := builds[0].build.Entrypoints[asset.Name]
+					if declared && want != asset.ConfigMapRef.Name {
 						rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
 							"role %q takes its image from build %s, but asset %q declares source %q while the build maps the slot to %q",
 							role.Name, builds[0].id, asset.Name, asset.ConfigMapRef.Name, want))

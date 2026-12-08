@@ -138,6 +138,30 @@ func vendorOnlyCatalog() *gpuCatalog {
 	}}}
 }
 
+// noSlotCatalog has one build that declares no entrypoint slots: the profile
+// must supply an explicit source for every asset.
+func noSlotCatalog() *gpuCatalog {
+	typeEntry := func(pattern string) gpuCatalogType {
+		return gpuCatalogType{
+			Pattern: pattern,
+			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+			Engines: map[string]gpuCatalogEngine{runtimeEngine: {
+				Versions: map[string]string{runtimeVersion: "build-no-slots"},
+			}},
+		}
+	}
+	return &gpuCatalog{
+		Builds: map[string]gpuCatalogBuild{
+			"build-no-slots": {
+				Engine:  runtimeEngine,
+				Version: runtimeVersion,
+				Image:   runtimeMainImage,
+			},
+		},
+		GPUTypes: []gpuCatalogType{typeEntry(runtimeGPUTypeMetax), typeEntry(runtimeGPUTypeMetaxPL)},
+	}
+}
+
 // interopCatalog is a cross-vendor catalog whose two builds share the same
 // entrypoint slots and the given kvInteropGroup ("" for none).
 func interopCatalog(kvInteropGroup string) *gpuCatalog {
@@ -618,6 +642,19 @@ var _ = Describe("runtime resolution", func() {
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
 	})
 
+	It("accepts an explicit slot source the injected build does not declare", func() {
+		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		})
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, noSlotCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+	})
+
 	It("reports EntrypointBuildMismatch when a CPU role inherits a build its explicit slots do not belong to", func() {
 		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
@@ -629,6 +666,19 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+	})
+
+	It("accepts an explicit slot source the inherited build does not declare", func() {
+		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, testGPURole(runtimeWorkerRole, ""), testCPURole(runtimeRouterRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, noSlotCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeRouterRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 	})
 
 	It("trusts a fully explicit non-PD GPU role", func() {

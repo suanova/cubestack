@@ -397,7 +397,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
-| `image` | string | L0：可选 | 容器镜像。为空时由 GPU 目录注入该 role 解析出的构建镜像；有显式值时优先使用（`custom` 引擎必须显式声明）。镜像与 entrypoint source 必须来自同一构建（`EntrypointBuildMismatch`，§3.3、§4.4）。 |
+| `image` | string | L0：可选 | 容器镜像。为空时由 GPU 目录注入该 role 解析出的构建镜像；有显式值时优先使用（`custom` 引擎必须显式声明）。镜像与 entrypoint source 必须来自同一构建（构建未声明该槽位时除外；`EntrypointBuildMismatch`，§3.3、§4.4）。 |
 | `imagePullPolicy` / `workingDir` | - | — | 与 Kubernetes 含义相同。 |
 | `imagePullSecrets[]` | list | — | 与 Kubernetes 含义相同，用于引用私有镜像仓库的拉取凭证。 |
 | `command` / `args` | list | — | 支持 `{{ }}` 渲染，也支持运行期的 `$()` 和 `${}` 变量。 |
@@ -694,7 +694,7 @@ status:
 | 13 | `CatalogInvalid` | 目录条目引用的 build ID 未在 `builds` 中定义（构建解析阶段） |
 | 14 | `EntrypointNotFound` | 构建缺少 Profile 声明的 asset 槽位，或没有可用的构建来解析槽位；`custom` 引擎下为 asset 缺显式 `configMapRef` |
 | 15 | `GPUInteropUnsupported` | 同一服务解析出的多个构建把同一槽位映射到不同 ConfigMap |
-| 16 | `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
+| 16 | `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source）；构建未声明该槽位时不算冲突 |
 | 17 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务内没有唯一可继承的构建 |
 | 18 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条构建线（`engine.version`） |
 | 19 | `GPUInteropUnsupported` | 跨 vendor PD 的构建 `kvInteropGroup` 缺失或彼此不一致 |
@@ -805,7 +805,7 @@ Controller 监听 `InferenceService` 及其引用关系的变化、解析引用�
 | 构建 | 目录 `builds.<buildID>` | 构建线（`version`）、`image`、`entrypoints[<槽位>]`、可选 `kvInteropGroup` | 一次构建的镜像与 entrypoint ConfigMap 绑定在同一条构建线上 |
 | 服务（回显） | `status.runtime`、`status.roles[].gpuType`/`.image` | 解析结果 | 排障与审计：Profile 看不到最终镜像 |
 
-解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像；槽位有 `configMapRef` 时优先于目录 source，二者必须来自同一构建（`EntrypointBuildMismatch`，见 §3.3 reason 表）。
+解析顺序：`gpuTypes` 校验 → 型号匹配目录条目（vendor）→ `engine` + `engine.version`（构建线）解析构建 → 构建给出每个 role 的镜像与每个 asset 槽位的 source。`podTemplate.image` 显式时优先于构建镜像；槽位有 `configMapRef` 时优先于目录 source，构建声明了该槽位时二者必须一致（`EntrypointBuildMismatch`，见 §3.3 reason 表）；构建未声明该槽位时不校验。
 
 **路由生命周期**："端点可达后再配路由"仅约束首次创建。目录条目创建后，其生命周期跟随 Service：即使 `EndpointReady` 后续变为 False（如滚动更新期间 endpoints 抖动），也不删除已创建的目录对象，由 Agent Router 的健康检查完成摘流；否则滚动期间删除条目会让该模型在目录入口直接 `404`。
 
