@@ -18,8 +18,8 @@ image:
   # changes the injected tag and therefore does roll them.
   pullPolicy: Always
 
-# Two replicas spread across nodes: the parent mount is shared read-only-ish
-# state, and each replica keeps its own directory cache (design §4.2).
+# Two replicas spread across nodes: the parent mount is shared state, and each
+# replica keeps its own directory cache (design §4.2).
 replicaCount: 2
 
 # SIGTERM drain window: the binary waits up to 30s for in-flight transfers
@@ -80,7 +80,8 @@ port: 8080
 # must stay positive: the config layer rejects a zero instead of widening.
 storage:
   # Where the static management claim below is mounted in the container. The
-  # mount is read-only this phase; a future write path must flip it deliberately.
+  # mount is read-only until a write path is added; a future write path must
+  # flip it deliberately.
   mountPath: /cephfs
   # The approved CephFS parent directory. Space directories are resolved beneath
   # it; anything outside is refused (design §7.2).

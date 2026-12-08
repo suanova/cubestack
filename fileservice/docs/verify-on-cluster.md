@@ -1,7 +1,7 @@
-# 在真集群验证文件服务（只读链路）
+# 在真集群验证文件服务（当前实现的只读链路）
 
 在 operator 的 catalog 条目（cubestack-operator#385）落地之前，用本地 chart 直接装一次即可
-验证整条只读链路。在一套已经运行 Rook CephFS、且有 `/volumes/csi` 前缀的集群上做。
+验证当前实现的只读链路。在一套已经运行 Rook CephFS、且有 `/volumes/csi` 前缀的集群上做。
 
 **两条执行约定**：文中所有命令都在 `fileservice/`（本模块根目录）下执行；所有命令都在**同一个
 shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$P`、`$FSAPI_POD`、`$PVC_UID`、`$REL`、`$DIR` 等），
