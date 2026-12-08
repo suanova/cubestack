@@ -1,4 +1,4 @@
-// Command file-service serves the data-space file API. It holds no state beyond
+// Command file-api serves the data-space file API. It holds no state beyond
 // a per-replica directory cache and owns no Kubernetes writes: every request is
 // resolved from the PVC and PV it names (design §7.4).
 package main

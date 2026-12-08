@@ -19,7 +19,7 @@ metadata:
   # parent mount. Retained, so removing the release leaves the volume behind.
   name: {{ .Values.staticVolume.name }}
   labels:
-    {{- include "cubestack-file-service-chart.labels" . | nindent 4 }}
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
     cubestack.io/static-volume: "true"
 spec:
   capacity:
@@ -55,7 +55,7 @@ metadata:
   name: {{ .Values.staticVolume.name }}
   namespace: {{ .Values.namespace }}
   labels:
-    {{- include "cubestack-file-service-chart.labels" . | nindent 4 }}
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
     cubestack.io/static-volume: "true"
 spec:
   accessModes:

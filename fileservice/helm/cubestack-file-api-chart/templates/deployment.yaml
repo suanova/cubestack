@@ -1,10 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "cubestack-file-service-chart.fullname" . }}
+  name: {{ include "cubestack-file-api-chart.fullname" . }}
   namespace: {{ .Values.namespace }}
   labels:
-    {{- include "cubestack-file-service-chart.labels" . | nindent 4 }}
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   strategy:
@@ -16,7 +16,7 @@ spec:
       maxSurge: 1
   selector:
     matchLabels:
-      {{- include "cubestack-file-service-chart.selectorLabels" . | nindent 6 }}
+      {{- include "cubestack-file-api-chart.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- with .Values.podAnnotations }}
@@ -24,9 +24,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "cubestack-file-service-chart.labels" . | nindent 8 }}
+        {{- include "cubestack-file-api-chart.labels" . | nindent 8 }}
     spec:
-      serviceAccountName: {{ include "cubestack-file-service-chart.serviceAccountName" . }}
+      serviceAccountName: {{ include "cubestack-file-api-chart.serviceAccountName" . }}
       automountServiceAccountToken: true
       # Above the binary's 30s drain deadline, or SIGKILL races the drain (main.go).
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -45,7 +45,7 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: file-service
+        - name: file-api
           image: {{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
@@ -53,7 +53,7 @@ spec:
               name: http
               protocol: TCP
           env:
-            {{- with .Values.env }}{{ include "cubestack-file-service-chart.env" $ | trim | nindent 12 }}
+            {{- with .Values.env }}{{ include "cubestack-file-api-chart.env" $ | trim | nindent 12 }}
             {{- end }}
             # Every variable internal/config reads, one value each. The chart's
             # defaults mirror the binary's, and none of them may be zero: the

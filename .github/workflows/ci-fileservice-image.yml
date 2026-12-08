@@ -1,4 +1,4 @@
-name: CI File Service Image
+name: CI File API Image
 
 # Push-only so the image job never appears in pull request checks. The lint and
 # build checks run in ci-fileservice.yml on the same push; docker build here also
@@ -95,7 +95,7 @@ jobs:
           RELEASE_APP_VERSION: ${{ steps.release.outputs.app-version }}
         run: |
           set -euo pipefail
-          IMAGE=harbor.isuanova.com/suanova/cubestack-file-service
+          IMAGE=harbor.isuanova.com/suanova/cubestack-file-api
           if [ -n "${RELEASE_VERSION}" ]; then
             SHA_TAG="${GITHUB_SHA}"
           else
@@ -141,7 +141,7 @@ jobs:
           digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${SHA_TAG}" \
             | awk -F@ -v r="${IMAGE}" '$1==r {print $2; exit}')"
           [ -n "${digest}" ] || { echo "::error::cannot resolve digest for ${IMAGE}:${SHA_TAG}"; exit 1; }
-          jq -nc --arg n "cubestack-file-service" --arg r "${IMAGE}:${SHA_TAG}" --arg d "${digest}" \
+          jq -nc --arg n "cubestack-file-api" --arg r "${IMAGE}:${SHA_TAG}" --arg d "${digest}" \
             '{name:$n,ref:$r,digest:$d}' > "${RUNNER_TEMP}/images.json"
           echo "images_json=[$(cat "${RUNNER_TEMP}/images.json")]" >> "$GITHUB_OUTPUT"
 
@@ -172,7 +172,7 @@ jobs:
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg line "${{ needs.build-push-image.outputs.line }}" \
-            --arg component "cubestack-file-service" \
+            --arg component "cubestack-file-api" \
             --argjson images "${IMAGES_JSON}" \
             '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,line:$line,component:$component,images:$images}}')"
           for i in 1 2 3; do

@@ -1,4 +1,4 @@
-IMG ?= harbor.isuanova.com/suanova/cubestack-file-service:latest
+IMG ?= harbor.isuanova.com/suanova/cubestack-file-api:latest
 CONTAINER_TOOL ?= docker
 GOLANGCI_LINT_VERSION ?= v2.13.2
 # The chart fails when staticVolume.monitors is empty, so rendering needs a
@@ -15,7 +15,7 @@ help: ## Display this help.
 
 .PHONY: build
 build: ## Build the file service binary.
-	go build -o bin/file-service ./cmd/file-service
+	go build -o bin/file-api ./cmd/file-api
 
 .PHONY: test
 test: ## Run unit tests.
@@ -39,5 +39,5 @@ docker-build: ## Build the container image.
 
 .PHONY: helm-template
 helm-template: ## Render the chart (override MONITORS for real monitor addresses).
-	helm template cubestack-file-service helm/cubestack-file-service-chart \
+	helm template cubestack-file-api helm/cubestack-file-api-chart \
 		--set-json staticVolume.monitors='"$(MONITORS)"'

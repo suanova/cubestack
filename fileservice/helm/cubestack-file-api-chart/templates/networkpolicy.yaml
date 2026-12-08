@@ -2,14 +2,14 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "cubestack-file-service-chart.fullname" . }}
+  name: {{ include "cubestack-file-api-chart.fullname" . }}
   namespace: {{ .Values.namespace }}
   labels:
-    {{- include "cubestack-file-service-chart.labels" . | nindent 4 }}
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "cubestack-file-service-chart.selectorLabels" . | nindent 6 }}
+      {{- include "cubestack-file-api-chart.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:

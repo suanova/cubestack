@@ -1,4 +1,4 @@
-name: CI File Service
+name: CI File API
 
 on:
   push:

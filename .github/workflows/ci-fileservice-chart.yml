@@ -1,4 +1,4 @@
-name: CI File Service Chart
+name: CI File API Chart
 
 # Push-only so the chart publish job never appears in pull request checks —
 # same as the operator chart workflow. PR validation of the chart itself
@@ -113,7 +113,7 @@ jobs:
             -u "$HARBOR_USERNAME" --password-stdin
       - name: Package the chart
         id: package
-        working-directory: fileservice/helm/cubestack-file-service-chart
+        working-directory: fileservice/helm/cubestack-file-api-chart
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_APP_VERSION: ${{ steps.release.outputs.app-version }}
@@ -154,21 +154,21 @@ jobs:
           if [ -n "${EXTRA_VERSION:-}" ]; then
             helm package . --version "${EXTRA_VERSION}" --app-version "${APP_VERSION}"
             echo "extra-version=${EXTRA_VERSION}" >> "$GITHUB_OUTPUT"
-            echo "extra-tgz=cubestack-file-service-chart-${EXTRA_VERSION}.tgz" >> "$GITHUB_OUTPUT"
+            echo "extra-tgz=cubestack-file-api-chart-${EXTRA_VERSION}.tgz" >> "$GITHUB_OUTPUT"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tgz=cubestack-file-service-chart-${VERSION}.tgz" >> "$GITHUB_OUTPUT"
+          echo "tgz=cubestack-file-api-chart-${VERSION}.tgz" >> "$GITHUB_OUTPUT"
       - name: Push release chart (OCI)
         if: steps.package.outputs.dev != 'true'
-        working-directory: fileservice/helm/cubestack-file-service-chart
+        working-directory: fileservice/helm/cubestack-file-api-chart
         run: |
           set -euo pipefail
-          helm push "cubestack-file-service-chart-${{ steps.package.outputs.version }}.tgz" \
+          helm push "cubestack-file-api-chart-${{ steps.package.outputs.version }}.tgz" \
             oci://harbor.isuanova.com/suanova
       - name: Push dev charts with channel tags
         id: push
         if: steps.package.outputs.dev == 'true'
-        working-directory: fileservice/helm/cubestack-file-service-chart
+        working-directory: fileservice/helm/cubestack-file-api-chart
         env:
           CHART_VERSION: ${{ steps.package.outputs.version }}
           CHART_TGZ: ${{ steps.package.outputs.tgz }}
@@ -176,7 +176,7 @@ jobs:
           EXTRA_TGZ: ${{ steps.package.outputs.extra-tgz }}
         run: |
           set -euo pipefail
-          chart_repo="harbor.isuanova.com/suanova/cubestack-file-service-chart"
+          chart_repo="harbor.isuanova.com/suanova/cubestack-file-api-chart"
           # A Debian-packaged python refuses a system-wide install (PEP 668);
           # hosted runners pre-install PyYAML and never reach the install.
           python3 -c 'import yaml' 2>/dev/null \
@@ -240,7 +240,7 @@ jobs:
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg line "${{ needs.build-push-chart.outputs.line }}" \
-            --arg component "cubestack-file-service" \
+            --arg component "cubestack-file-api" \
             --argjson chart "${CHART_JSON}" \
             '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,line:$line,component:$component,chart:$chart}}')"
           for i in 1 2 3; do

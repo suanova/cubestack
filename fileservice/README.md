@@ -1,4 +1,4 @@
-# cubestack-file-service
+# cubestack-file-api
 
 数据空间（DataSpace）的文件服务：常驻多副本，挂载批准的 CephFS 父目录，按
 `PVC → PV → subvolumePath` 解析各空间目录，向 Portal 的 BFF 提供内部文件 API。

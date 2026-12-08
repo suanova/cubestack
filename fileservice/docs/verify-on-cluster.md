@@ -34,9 +34,9 @@ PVC、且带 Portal 的标签以便通过 NetworkPolicy。下面的 `$DBG` 即�
 先确认 chart 渲染无误，且接下来的修复（`terminationGracePeriodSeconds`）确实进了渲染结果：
 
 ```bash
-helm lint helm/cubestack-file-service-chart
+helm lint helm/cubestack-file-api-chart
 make helm-template >/dev/null && echo "render ok"
-helm template cubestack-file-service helm/cubestack-file-service-chart \
+helm template cubestack-file-api helm/cubestack-file-api-chart \
   --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
   | grep -B2 -A2 terminationGracePeriodSeconds
 ```
@@ -50,7 +50,7 @@ helm template cubestack-file-service helm/cubestack-file-service-chart \
 
 ```bash
 export KUBECONFIG=~/tmp/vms.config
-SVC=http://cubestack-file-service.cubestack-system.svc
+SVC=http://cubestack-file-api.cubestack-system.svc
 # 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；直连某个 Pod IP 时用这个端口
 PORT=8080
 ```
@@ -61,7 +61,7 @@ PORT=8080
 
 ```bash
 export IMAGE_REGISTRY=harbor.isuanova.com
-export IMAGE_REPOSITORY=suanova/cubestack-file-service
+export IMAGE_REPOSITORY=suanova/cubestack-file-api
 export IMAGE_TAG=sha-1a2b3c4
 ```
 
@@ -70,7 +70,7 @@ export IMAGE_TAG=sha-1a2b3c4
 只有管道里的 `image:` 那行是空的。
 
 ```bash
-helm template cubestack-file-service helm/cubestack-file-service-chart \
+helm template cubestack-file-api helm/cubestack-file-api-chart \
   --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
@@ -96,15 +96,15 @@ kubectl -n rook-ceph get cm rook-ceph-mon-endpoints -o jsonpath='{.data.data}' \
 值是一个 JSON 字符串，所以里面的逗号得以保留。镜像沿用第 1 节 `export` 的三个变量：
 
 ```bash
-helm install cubestack-file-service helm/cubestack-file-service-chart \
+helm install cubestack-file-api helm/cubestack-file-api-chart \
   -n cubestack-system --create-namespace \
   --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"' \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG"
 
-kubectl -n cubestack-system rollout status deploy/cubestack-file-service --timeout=180s
-kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-service
+kubectl -n cubestack-system rollout status deploy/cubestack-file-api --timeout=180s
+kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-api
 ```
 
 期望：
@@ -147,7 +147,7 @@ spec:
   volumes:
     - name: cephfs-parent
       persistentVolumeClaim:
-        claimName: cubestack-file-service-cephfs
+        claimName: cubestack-file-api-cephfs
 YAML
 
 DBG=fs-verify
@@ -364,7 +364,7 @@ kubectl -n default run probe --rm -it --image=curlimages/curl:8.11.1 --restart=N
 
 ```bash
 kubectl -n cubestack-system exec $DBG -- curl -sS -w '\n%{http_code}\n' "$SVC/healthz"
-kubectl -n cubestack-system get networkpolicy cubestack-file-service -o yaml
+kubectl -n cubestack-system get networkpolicy cubestack-file-api -o yaml
 ```
 
 ## 9. 优雅退出
@@ -379,7 +379,7 @@ kubectl -n cubestack-system exec $DBG -- sh -c 'dd if=/dev/zero of=/cephfs'"$REL
 # 明确选一个 Pod 并取它的 Pod IP。chart 跑两个副本，Service 会把下载负载到任意一个副本——
 # 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以下载直接打到这个 Pod：
 # 辅助 Pod 带 Portal 标签，NetworkPolicy 放行它到容器的 $PORT；随后删的也是同一个 Pod。
-POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-service \
+POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
   -o jsonpath='{.items[0].metadata.name}')
 POD_IP=$(kubectl -n cubestack-system get pod "$POD" -o jsonpath='{.status.podIP}')
 
@@ -428,7 +428,7 @@ cat /tmp/verify-download.out
 （`size_download` 明显小于整文件，curl 非 0 退出）。`delete to pod gone` 的秒数应为正数且小于
 终止宽限期。
 
-**时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-service/main.go`），
+**时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-api/main.go`），
 这就是 wait 的上界，不需要再加别的时间项。`ReadHeaderTimeout(10s)` 不算进这个上界，它只是给
 drain 留的余量。Kubernetes 默认的终止宽限期恰好也是 30s，SIGKILL 会在 drain 截止的同一刻到达，
 drain 来不及收尾——所以 chart 显式设成 `40s`（30s 上界 + 10s 余量）。若日后调大二进制里的
@@ -446,7 +446,7 @@ else
   echo "跳过清理：$DIR 不是本次运行创建的"
 fi
 kubectl -n cubestack-system delete pod fs-verify --ignore-not-found
-helm uninstall cubestack-file-service -n cubestack-system
+helm uninstall cubestack-file-api -n cubestack-system
 ```
 
 chart 没有给这两个对象加 `helm.sh/resource-policy: keep`，所以 `helm uninstall` 会连同它渲染出的
@@ -457,8 +457,8 @@ PV/PVC，空间照常可见，无需任何手工步骤。
 只有在上一次运行留下了对象、本次 `uninstall` 没带走时才需要手动清一次：
 
 ```bash
-kubectl -n cubestack-system delete pvc cubestack-file-service-cephfs --ignore-not-found
-kubectl delete pv cubestack-file-service-cephfs --ignore-not-found
+kubectl -n cubestack-system delete pvc cubestack-file-api-cephfs --ignore-not-found
+kubectl delete pv cubestack-file-api-cephfs --ignore-not-found
 ```
 
 探针文件（`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）都在 `$DIR` 下，

@@ -1,4 +1,4 @@
-# cubestack-file-service-chart
+# cubestack-file-api-chart
 
 数据空间文件服务的 chart。渲染 Deployment（常驻、默认 2 副本）、ClusterIP Service、
 ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，以及**静态管理
@@ -9,7 +9,7 @@ ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，
 拦住它——fail 只记在 INFO 日志里，退出码仍是 0，别把 lint 当成这道校验。
 
 ```bash
-helm install cubestack-file-service fileservice/helm/cubestack-file-service-chart \
+helm install cubestack-file-api fileservice/helm/cubestack-file-api-chart \
   -n cubestack-system --create-namespace \
   --set-json 'staticVolume.monitors="10.66.3.46:6789,10.66.3.47:6789"'
 ```
