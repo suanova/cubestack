@@ -180,6 +180,34 @@ func TestZipTruncatedArchiveIsNotValidZip(t *testing.T) {
 	}
 }
 
+// TestZipIncludesNonUTF8Names: a name JSON cannot carry is left out of the
+// listing, but an archive must never drop data — a ZIP entry name is bytes, so
+// the entry travels through the walk untouched.
+func TestZipIncludesNonUTF8Names(t *testing.T) {
+	const rawFile = "dir/bad\xff.txt"
+	const rawDir = "dir/sub\xfe"
+	space := openSpace(t, map[string][]byte{
+		"dir/ok.txt":          []byte("ok"),
+		rawFile:               []byte("bad"),
+		rawDir + "/child.txt": []byte("child"),
+	})
+
+	var buf bytes.Buffer
+	if err := Zip(context.Background(), space, "dir", &buf, Limits{MaxDepth: 8, MaxEntries: 100, ScanBudget: testScanBudget}); err != nil {
+		t.Fatalf("Zip: %v", err)
+	}
+
+	entries := readZip(t, buf.Bytes())
+	for _, want := range []string{"dir/", "dir/ok.txt", rawFile, rawDir + "/", rawDir + "/child.txt"} {
+		if _, ok := entries[want]; !ok {
+			t.Errorf("archive is missing %q (entries: %v)", want, entries)
+		}
+	}
+	if got := entries[rawFile]; got != "bad" {
+		t.Errorf("entry %q body = %q, want %q", rawFile, got, "bad")
+	}
+}
+
 // TestZipRefusesBackslashInEntryName: on Linux a backslash is an ordinary name
 // byte, so a tenant can create "dir/..\..\x". Extractors that treat it as a
 // separator would read that as a traversal, so the archive must fail rather than

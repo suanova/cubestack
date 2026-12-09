@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -230,6 +231,14 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeListing(w http.ResponseWriter, rel string, page vfs.Page) {
 	entries := make([]listEntry, 0, len(page.Entries))
 	for _, e := range page.Entries {
+		// JSON cannot carry a name that is not valid UTF-8: encoding it would
+		// replace the bytes with U+FFFD and name a file that does not exist, so
+		// such entries are left out of the listing only. They stay in archives
+		// (a ZIP entry name is bytes) and stay reachable by an explicit path.
+		if !utf8.ValidString(e.Name) {
+			s.log.Debug("listing omits a name JSON cannot carry", "path", rel)
+			continue
+		}
 		entries = append(entries, listEntry{
 			Name:    e.Name,
 			IsDir:   e.IsDir,

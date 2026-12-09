@@ -15,7 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 )
 
 var (
@@ -214,10 +213,7 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		}
 		for _, de := range batch {
 			scanned++
-			// A name that is not valid UTF-8 cannot survive JSON encoding, so it is
-			// left out of the listing rather than reported mangled; it stays
-			// reachable by an explicit path.
-			if name := de.Name(); name > after && utf8.ValidString(name) {
+			if name := de.Name(); name > after {
 				window = append(window, name)
 			}
 		}

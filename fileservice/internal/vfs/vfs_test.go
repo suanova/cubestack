@@ -113,10 +113,10 @@ func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 	}
 }
 
-// TestReadDirSkipsNonUTF8Names: such a name cannot survive JSON encoding, so
-// listing it would report a file whose name does not exist. It stays reachable
-// by an explicit path, which is bytes end to end.
-func TestReadDirSkipsNonUTF8Names(t *testing.T) {
+// TestReadDirKeepsNonUTF8Names: a name that JSON cannot carry is a presentation
+// problem, so the filter belongs to the HTTP listing, not here. Walk builds
+// archives from these pages, and an archive must never drop an entry.
+func TestReadDirKeepsNonUTF8Names(t *testing.T) {
 	f := openTree(t)
 	defer func() { _ = f.Close() }()
 
@@ -129,11 +129,8 @@ func TestReadDirSkipsNonUTF8Names(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if got, want := entryNames(pg.Entries), []string{"a.txt", "dir"}; !slices.Equal(got, want) {
-		t.Errorf("names = %v, want %v (no non-utf8 name listed)", got, want)
-	}
-	if _, err := f.Stat(raw); err != nil {
-		t.Errorf("explicit path to the non-utf8 name: %v", err)
+	if got, want := entryNames(pg.Entries), []string{"a.txt", raw, "dir"}; !slices.Equal(got, want) {
+		t.Errorf("names = %v, want %v (the raw name is servable)", got, want)
 	}
 }
 

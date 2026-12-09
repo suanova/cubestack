@@ -94,6 +94,27 @@ func decodeError(t *testing.T, rec *httptest.ResponseRecorder) errorBody {
 
 const base = "/internal/v1/namespaces/research-a/pvcs/data-7c91f2"
 
+// TestFilesOmitsNamesThatJSONCannotCarry: encoding/json would replace the bytes
+// with U+FFFD and so name a file that does not exist. The entry is absent from
+// the listing instead — the archive still carries it, and an explicit path
+// reaches it.
+func TestFilesOmitsNamesThatJSONCannotCarry(t *testing.T) {
+	const raw = "bad\xff.txt"
+	root := newSpace(t, map[string][]byte{"ok.txt": []byte("ok"), raw: []byte("bad")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	rec := do(t, srv, base+"/files", "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := entryNames(decodeList(t, rec).Entries); !slices.Equal(got, []string{"ok.txt"}) {
+		t.Errorf("names = %v, want [ok.txt]", got)
+	}
+	if strings.Contains(rec.Body.String(), "�") {
+		t.Errorf("listing carries a replacement character: %q", rec.Body.String())
+	}
+}
+
 func TestHealthAndReadiness(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := newServer(t, &stubResolver{}, root)
