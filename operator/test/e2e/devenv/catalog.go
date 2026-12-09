@@ -116,7 +116,17 @@ const torchProbe = `python3 -c 'import torch; print(torch.__version__)'`
 // The check rides in the command rather than in an expectation beside it, because
 // a Stack command's whole outcome is its exit status: printing a version nobody
 // compares would pass on any torch at all.
-const sailProbe = `python3 -c 'import torch; from importlib.metadata import version; v = version("torch"); assert "sail" in v, v; print(v)'`
+//
+// A heredoc rather than `-c`, so that the assertion reads as one line per step —
+// the same shape the GPU family's device probe uses.
+const sailProbe = `python3 - <<'PY'
+import torch
+from importlib.metadata import version
+
+v = version("torch")
+assert "sail" in v, v
+print(v)
+PY`
 
 // Ref is the image reference to pull: <registry>/<repo>:<tag>, with the registry
 // and tag overridable through the environment.
