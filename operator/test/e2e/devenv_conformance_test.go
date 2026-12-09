@@ -70,9 +70,9 @@ var (
 //
 // The preconditions are checked here rather than as specs because several of them
 // make a run silently vacuous rather than failing it — an installed Agent Router
-// leaves every ssh listener unprogrammed while all twelve environments read
+// leaves every ssh listener unprogrammed while all sixteen environments read
 // healthy — and the point is to refuse before an environment exists, not to
-// produce twelve identical transport failures that name the wrong component.
+// produce sixteen identical transport failures that name the wrong component.
 func setupDevEnvConformance() {
 	By("building the conformance client")
 	var err error
@@ -148,7 +148,7 @@ func teardownDevEnvConformance() {
 // the weaker one that is still checkable: that one image reference meant one
 // artifact for the whole run. Without it a `:latest` republished midway leaves the
 // first and last environments of a reference running different software under one
-// name, and the run reports twelve green environments when it was two different
+// name, and the run reports sixteen green environments when it was two different
 // things.
 //
 // The report is by key and not by environment because that is the axis the
@@ -219,15 +219,15 @@ func reportDevEnvImageDigests() {
 }
 
 // environments is the selection this run brings up: one row per (image,
-// identity), twelve in all.
+// identity), sixteen in all.
 //
 // The keys are written once and looked up. A row that named its image by
 // position in the catalogue would go on passing after the catalogue was
 // reordered, quietly running a different environment than it says it does.
 //
-// This is §3's matrix. Its two halves are not the same thing: §3.1 is the six
-// Jupyter rows, §3.2 the twelve SSH ones, and the pair for one image and
-// identity is a single environment asserted on both its endpoints. Twelve
+// This is §3's matrix. Its two halves are not the same thing: §3.1 is the eight
+// Jupyter rows, §3.2 the sixteen SSH ones, and the pair for one image and
+// identity is a single environment asserted on both its endpoints. Sixteen
 // environments carry all eighteen assertions, which is what a run brings up.
 //
 // Order is cheapest-first so a broken cluster is diagnosed before the first
@@ -248,6 +248,10 @@ var environments = []struct {
 	{devenv.MustImage("cuda-pytorch-ssh"), devenv.Root},
 	{devenv.MustImage("cuda-pytorch-jupyter"), devenv.NonRoot},
 	{devenv.MustImage("cuda-pytorch-jupyter"), devenv.Root},
+	{devenv.MustImage("ppu-pytorch-ssh"), devenv.NonRoot},
+	{devenv.MustImage("ppu-pytorch-ssh"), devenv.Root},
+	{devenv.MustImage("ppu-pytorch-jupyter"), devenv.NonRoot},
+	{devenv.MustImage("ppu-pytorch-jupyter"), devenv.Root},
 }
 
 var _ = Describe("DevEnvironment conformance", Label(devenv.LabelConformance), Ordered, func() {

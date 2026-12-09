@@ -58,20 +58,30 @@ import (
 // and not what the API server filled in.
 var gpuCount = int32(1)
 
-// The extended resources the two vendors map to, and the node labels their device
-// plugins write the model to, named once so that the cases which ask what a
-// vendor's request renders to, which over-ask, and which pin a model cannot come
+// The extended resources the three vendors map to, and the node labels their
+// device plugins write the model to, named once so that the cases which ask what
+// a vendor's request renders to, which over-ask, and which pin a model cannot come
 // to disagree about them.
 //
 // Written out here rather than read from the controller's own table: this mapping
 // is part of what the family checks, and a test that read the mapping out of the
 // implementation would agree with it by construction.
+//
+// T-Head names neither of the two the way the other vendors do: its extended
+// resource carries the parent company's prefix rather than the device's own
+// domain, and its model rides a label of its own rather than a product label
+// under that resource's domain. The model's value is taken from the cluster
+// (devenv.Suite.DeviceModels) rather than written down; its key is the vendor's
+// device plugin's to decide, so a node that writes a different one leaves N6 with
+// nothing to pin.
 const (
 	nvidiaGPU = corev1.ResourceName("nvidia.com/gpu")
 	metaxGPU  = corev1.ResourceName("metax-tech.com/gpu")
+	theadGPU  = corev1.ResourceName("alibabacloud.com/ppu")
 
 	nvidiaProduct = "nvidia.com/gpu.product"
 	metaxProduct  = "metax-tech.com/gpu.product"
+	theadProduct  = "board-type"
 )
 
 // gpuVendor is one vendor: what the cluster must advertise for the cases to run,
@@ -119,6 +129,14 @@ var gpuVendors = []gpuVendor{
 		productLabel: metaxProduct,
 		image:        "maca-pytorch-ssh",
 		tool:         "mx-smi",
+	},
+	{
+		device:       "thead",
+		vendor:       aiv1alpha1.AcceleratorVendorTHead,
+		resource:     theadGPU,
+		productLabel: theadProduct,
+		image:        "ppu-pytorch-ssh",
+		tool:         "ppu-smi",
 	},
 }
 
