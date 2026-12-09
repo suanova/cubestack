@@ -13,6 +13,9 @@ const (
 	codeDeleting    = "DATA_SPACE_DELETING"
 	codeNotBound    = "DATA_SPACE_NOT_READY"
 	codeUnsupported = "UNSUPPORTED_STORAGE"
+	// codeFileType is a path that names a FIFO, socket or device: the storage
+	// backend is fine, the entry is simply not servable.
+	codeFileType    = "UNSUPPORTED_FILE_TYPE"
 	codeConfig      = "STORAGE_CONFIG_ERROR"
 	codeUnavailable = "STORAGE_UNAVAILABLE"
 	// codeServerBusy is the server declining to admit a request (no concurrency

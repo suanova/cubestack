@@ -113,6 +113,30 @@ func TestReadDirSkipsSymlinksAndSpecialFiles(t *testing.T) {
 	}
 }
 
+// TestReadDirSkipsNonUTF8Names: such a name cannot survive JSON encoding, so
+// listing it would report a file whose name does not exist. It stays reachable
+// by an explicit path, which is bytes end to end.
+func TestReadDirSkipsNonUTF8Names(t *testing.T) {
+	f := openTree(t)
+	defer func() { _ = f.Close() }()
+
+	const raw = "bad\xffname"
+	if err := os.WriteFile(filepath.Join(f.Name(), raw), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write non-utf8 name: %v", err)
+	}
+
+	pg, err := f.ReadDir(context.Background(), ".", "", 100, 1000)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if got, want := entryNames(pg.Entries), []string{"a.txt", "dir"}; !slices.Equal(got, want) {
+		t.Errorf("names = %v, want %v (no non-utf8 name listed)", got, want)
+	}
+	if _, err := f.Stat(raw); err != nil {
+		t.Errorf("explicit path to the non-utf8 name: %v", err)
+	}
+}
+
 // TestReadDirReportsWindowLimitedPaging re-aims the old window-exhaustion test:
 // a clipped window that still holds entries past the page is a paging status,
 // not a terminal one — the service has scanned, sorted and can serve them.

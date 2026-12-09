@@ -31,7 +31,11 @@ Tasks（标"上线前"）。
 
 ```bash
 make build
-FILE_SERVICE_MOUNT_ROOT=/tmp/cephfs make test
+make test
+
+# 手动跑二进制时才需要挂载点
+FILE_SERVICE_MOUNT_ROOT=/tmp/cephfs ./bin/file-api
 ```
 
-单元测试用临时目录假装挂载点，不需要集群；真机验证见 `docs/verify-on-cluster.md`。
+单元测试用临时目录假装挂载点，不读 `FILE_SERVICE_MOUNT_ROOT`；真机验证见
+`docs/verify-on-cluster.md`。

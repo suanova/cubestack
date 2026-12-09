@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -222,6 +223,22 @@ func TestDownloadServesDirectoryArchive(t *testing.T) {
 	}
 }
 
+// TestDownloadRootArchiveIsNamedAfterTheSpace: for the space root rel is ".", so
+// path.Base would render the archive as "..zip". The space name is the sensible
+// name, and it is server-side either way.
+func TestDownloadRootArchiveIsNamedAfterTheSpace(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"dir/b.txt": []byte("B")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{PVCName: "data-7c91f2", SpaceRoot: root}}, root)
+
+	rec := do(t, srv, base+"/download", "uid-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("root download status = %d", rec.Code)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename="data-7c91f2.zip"` {
+		t.Errorf("root content-disposition = %q", cd)
+	}
+}
+
 // TestDownloadPassesCleanedPath: store.Zip names entries from rel and mis-names
 // them if it carries a trailing slash or a redundant separator, so the handler
 // must hand it exactly the vfs.Rel-cleaned path, never the raw query value.
@@ -419,6 +436,40 @@ func TestPathEscapeIsRejected(t *testing.T) {
 		if code := decodeError(t, rec).Code; code != codeBadPath {
 			t.Errorf("path %q: code = %q, want %q", p, code, codeBadPath)
 		}
+	}
+}
+
+// TestPathThroughAFileIsRejected: a path that descends through a regular file
+// makes the open fail with ENOTDIR. That is a client mistake, so it must answer
+// with an invalid-path error rather than the 500 the default branch would give.
+func TestPathThroughAFileIsRejected(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"notes.txt": []byte("N")})
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	rec := do(t, srv, base+"/download?path=notes.txt%2Fchild", "uid-1")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if code := decodeError(t, rec).Code; code != codeBadPath {
+		t.Errorf("code = %q, want %q", code, codeBadPath)
+	}
+}
+
+// TestSpecialFileReportsFileTypeNotStorage: a FIFO is an unservable entry, not an
+// unsupported storage backend, and the BFF tells the two apart by the code.
+func TestSpecialFileReportsFileTypeNotStorage(t *testing.T) {
+	root := newSpace(t, nil)
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
+
+	rec := do(t, srv, base+"/preview?path=pipe", "uid-1")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", rec.Code)
+	}
+	if code := decodeError(t, rec).Code; code != codeFileType {
+		t.Errorf("code = %q, want %q", code, codeFileType)
 	}
 }
 

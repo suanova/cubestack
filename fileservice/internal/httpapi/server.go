@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"syscall"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -115,9 +116,9 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 // checks cannot be forgotten on one route.
 func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx context.Context, fsys *vfs.FS, vol *resolve.Volume)) {
 	// Bound the wait for a concurrency slot: a download holds its slot for the
-	// whole (write-timeout-free) stream, so without a deadline a small number of
-	// long downloads would make every later request queue forever. r.Context()
-	// stays in the select so a client disconnect still aborts the wait.
+	// whole stream, so without a deadline a few long downloads would make every
+	// later request queue forever. r.Context() stays in the select so a client
+	// disconnect still aborts the wait.
 	admission, cancelAdmission := context.WithTimeout(r.Context(), s.cfg.AdmissionTimeout)
 	defer cancelAdmission()
 	select {
@@ -298,7 +299,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
-	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, _ *resolve.Volume) {
+	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, vol *resolve.Volume) {
 		rel, ok := s.relativePath(w, r)
 		if !ok {
 			return
@@ -312,13 +313,17 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if info.IsDir() {
+			// path.Base(".") is ".", so the space root is named after the space.
+			name := path.Base(rel) + ".zip"
+			if rel == "." {
+				name = vol.PVCName + ".zip"
+			}
 			w.Header().Set("Content-Type", "application/zip")
-			w.Header().Set("Content-Disposition", contentDisposition(path.Base(rel)+".zip"))
+			w.Header().Set("Content-Disposition", contentDisposition(name))
 			w.WriteHeader(http.StatusOK)
 			// The archive streams straight to the wire, so its own entry cap and
-			// the per-directory scan window bound it rather than a pre-count pass
-			// (Task 7 decision). The context is the connection's: a multi-minute
-			// download is legitimate, a gone client is not.
+			// the per-directory scan window bound it rather than a pre-count pass.
+			// Its context is the connection's: a long download is legitimate.
 			limits := store.Limits{
 				MaxDepth:   s.cfg.MaxDirDepth,
 				MaxEntries: s.cfg.MaxZipEntries,
@@ -402,17 +407,18 @@ func (s *Server) writePathError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, codeTooLarge, err.Error())
 	case errors.Is(err, store.ErrArchiveTooLarge):
-		// Mapped for completeness, but unreachable in practice: with the current
-		// headers-then-stream order the archive cap can only be exceeded after
-		// WriteHeader, so the client sees the aborted transfer, not this 413. Do
-		// not add a pre-scan to make it reachable (Task 7 decision).
+		// Mapped for completeness, but unreachable: the archive cap can only be
+		// exceeded after WriteHeader, so the client sees the aborted transfer.
 		writeError(w, http.StatusRequestEntityTooLarge, codeArchive, err.Error())
 	case errors.Is(err, store.ErrNotText):
 		writeError(w, http.StatusUnsupportedMediaType, codeNotText, "file is not utf-8 text")
-	case errors.Is(err, vfs.ErrBadPath), errors.Is(err, vfs.ErrSymlink):
+	case errors.Is(err, vfs.ErrBadPath), errors.Is(err, vfs.ErrSymlink),
+		errors.Is(err, syscall.ENOTDIR):
+		// ENOTDIR is a client mistake too: a path that descends through a regular
+		// file (notes.txt/x) is invalid, not a server fault.
 		writeError(w, http.StatusBadRequest, codeBadPath, err.Error())
 	case errors.Is(err, vfs.ErrUnsupportedType):
-		writeError(w, http.StatusUnprocessableEntity, codeUnsupported, err.Error())
+		writeError(w, http.StatusUnprocessableEntity, codeFileType, err.Error())
 	case os.IsNotExist(err):
 		writeError(w, http.StatusNotFound, codeNotFound, "path not found")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
@@ -445,27 +451,46 @@ func contentDisposition(name string) string {
 	return fmt.Sprintf("attachment; filename=%q", name)
 }
 
+// clientClosedStatus marks a request the handler answered with nothing because
+// the client went away (nginx's 499), which is not a 200.
+const clientClosedStatus = 499
+
+// statusRecorder remembers what was written, so an unanswered request is not
+// logged as a success.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
 func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
+	r.wrote = true
 	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wrote {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(b)
 }
 
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
+		status := rec.status
+		if !rec.wrote {
+			status = clientClosedStatus
+		}
 		s.log.Info("request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"namespace", r.PathValue("namespace"),
 			"pvc", r.PathValue("pvcName"),
-			"status", rec.status,
+			"status", status,
 			"duration", time.Since(start).String(),
 		)
 	})

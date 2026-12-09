@@ -90,7 +90,13 @@ func run() error {
 	// not waited for (design §7.4).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return server.Shutdown(shutdownCtx)
+	// A transfer still running when the deadline passes is a bounded drain, not a
+	// fault: exiting 1 here would make every pod that drains mid-download look
+	// crashed.
+	if err := server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
 }
 
 func newLogger(level string) *slog.Logger {

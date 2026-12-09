@@ -1,11 +1,6 @@
-// Package vfs serves one data space directory.
-//
-// os.Root is the base: it holds the directory open, so a path cannot be swapped
-// for something outside it between the check and the open. Two things the
-// standard library still allows must be refused here — symlinks that stay
-// inside the root (they are followed) and device/FIFO/socket files (they are
-// not "unsupported", they are served happily) — because the file API's contract
-// is regular files and directories only (design §7.1).
+// Package vfs serves one data space directory. os.Root holds the directory open,
+// so a path cannot be swapped for something outside it between the check and the
+// open; symlinks and device/FIFO/socket files are refused here (design §7.1).
 package vfs
 
 import (
@@ -20,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -122,9 +118,8 @@ func (f *FS) Stat(rel string) (os.FileInfo, error) {
 	return info, checkKind(info)
 }
 
-// Status says how far a bounded directory listing got. It separates two
-// independent facts a caller needs: whether another page is available, and
-// whether the scan window was clipped before the directory's end (so the
+// Status says how far a bounded listing got: whether another page is available,
+// and whether the scan window was clipped before the directory's end (so the
 // listing cannot prove it saw everything).
 type Status int
 
@@ -159,17 +154,11 @@ type Page struct {
 // so a single batch is the largest slice alive during a listing.
 const readdirBatch = 1024
 
-// ReadDir returns at most `page` servable entries whose names sort strictly
-// after `after`, in name order. A name cursor keeps successive pages from
-// repeating; a name that no longer exists simply starts at the next one.
-//
-// It scans bounded work and memory: at most `scanBudget` entries are read (in
-// batches, comparing names only — no lstat per scanned entry), and only the
-// entries about to be returned are lstated. The status separates paging from
-// truncation: StatusMore means the directory was read to its end, while
-// StatusMoreWindowLimited and StatusWindowExhausted mean the window was clipped
-// (so the listing cannot prove it saw everything). An empty page with
-// StatusWindowExhausted is the terminal "nothing more is reachable" signal.
+// ReadDir returns at most `page` servable entries whose names sort strictly after
+// `after`, in name order: a name cursor, so successive pages never repeat. It reads
+// at most `scanBudget` names (names only, no lstat) and lstats just what it returns.
+// Status separates paging from a clipped window; an empty page reports the terminal
+// StatusWindowExhausted.
 func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget int) (Page, error) {
 	if page < 1 || scanBudget < 1 {
 		return Page{}, fmt.Errorf("vfs: page and scanBudget must be positive (page=%d, scanBudget=%d)", page, scanBudget)
@@ -225,7 +214,10 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		}
 		for _, de := range batch {
 			scanned++
-			if name := de.Name(); name > after {
+			// A name that is not valid UTF-8 cannot survive JSON encoding, so it is
+			// left out of the listing rather than reported mangled; it stays
+			// reachable by an explicit path.
+			if name := de.Name(); name > after && utf8.ValidString(name) {
 				window = append(window, name)
 			}
 		}
