@@ -1,0 +1,15 @@
+apiVersion: v2
+name: cubestack-file-api-chart
+description: A Helm chart for the CubeStack data-space file service
+
+type: application
+
+# `version` is a prefix, not a tag: main publishes `<version>-sha<7>` and
+# `<version>-latest`, and a `vX.Y.Z` release publishes `X.Y.Z`. CI overrides both
+# fields at package time, so this only matters for a local `helm install`.
+version: 2.1.0
+appVersion: "latest"
+
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/keywords: cubestack, data-space, file-api
