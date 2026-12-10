@@ -163,15 +163,11 @@ PVC_UID=$(kubectl -n $NS get pvc $NAME -o jsonpath='{.metadata.uid}')
 P="$SVC/internal/v1/namespaces/$NS/pvcs/$NAME"
 ```
 
-**每次请求都必须带 `X-PVC-UID` header。** 四个端点都在 `$P` 这个前缀下。先列一次目录看清空间
+**每次请求都必须带 `X-PVC-UID` header。** 三个端点都在 `$P` 这个前缀下。先列一次目录看清空间
 里真实有哪些文件，再从输出里挑一个存在的文本文件设给 `$FILE`（`preview` / `download` 都要用）。
 本节只读，不写空间；后面 §6/§7/§9 的探针都会写进 §6 新建的 `$DIR`，不在空间根落任何文件：
 
 ```bash
-# file-access：解析 + 打开空间根，返回 {"state":"Ready"}
-kubectl -n cubestack-system exec deploy/cubestack-portal -- \
-  wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/file-access"; echo
-
 # files：列目录
 kubectl -n cubestack-system exec deploy/cubestack-portal -- \
   wget -qO- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&limit=50"; echo
@@ -207,8 +203,7 @@ kill "$PF_PID" 2>/dev/null
 wait "$PF_PID" 2>/dev/null || true
 ```
 
-期望：`file-access` 返回 `{"state":"Ready"}`；列表里**不出现** `.meta`、也不出现裸的 uuid
-目录（解析必须落到 `subvolumePath` 指向的数据根）。
+期望：列表里**不出现** `.meta`、也不出现裸的 uuid 目录（解析必须落到 `subvolumePath` 指向的数据根）。
 
 ### 分页
 

@@ -131,25 +131,6 @@ func TestHealthAndReadiness(t *testing.T) {
 	}
 }
 
-func TestFileAccessReportsReady(t *testing.T) {
-	root := newSpace(t, nil)
-	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
-
-	rec := do(t, srv, base+"/file-access", "uid-1")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
-	}
-	var body struct {
-		State string `json:"state"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if body.State != "Ready" {
-		t.Errorf("state = %q, want Ready", body.State)
-	}
-}
-
 func TestPreviewServesTextAndRefusesBinary(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"note.md": []byte("hi"), "bin.dat": {0x00, 0x01}})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
@@ -409,7 +390,7 @@ func TestMissingUIDIsRejected(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"a.txt": []byte("A")})
 	srv := newServer(t, &stubResolver{vol: &resolve.Volume{SpaceRoot: root}}, root)
 
-	for _, target := range []string{base + "/file-access", base + "/preview?path=a.txt", base + "/download?path=a.txt"} {
+	for _, target := range []string{base + "/preview?path=a.txt", base + "/download?path=a.txt"} {
 		rec := do(t, srv, target, "")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", target, rec.Code)
@@ -435,7 +416,7 @@ func TestResolverErrorsMapToStatusAndCode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		srv := newServer(t, &stubResolver{err: tc.err}, root)
-		rec := do(t, srv, base+"/file-access", "uid-1")
+		rec := do(t, srv, base+"/files?path=.", "uid-1")
 		if rec.Code != tc.status {
 			t.Errorf("%v: status = %d, want %d", tc.err, rec.Code, tc.status)
 		}
@@ -551,7 +532,7 @@ func TestMaxConcurrentBoundsInFlightRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		do(t, srv, base+"/file-access", "uid-1")
+		do(t, srv, base+"/files?path=.", "uid-1")
 		close(first)
 	}()
 
@@ -561,7 +542,7 @@ func TestMaxConcurrentBoundsInFlightRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		do(t, srv, base+"/file-access", "uid-1")
+		do(t, srv, base+"/files?path=.", "uid-1")
 		close(second)
 	}()
 
@@ -608,12 +589,12 @@ func TestAdmissionTimeoutReturnsServerBusy(t *testing.T) {
 	first := make(chan struct{})
 	go func() {
 		defer close(first)
-		do(t, srv, base+"/file-access", "uid-1")
+		do(t, srv, base+"/files?path=.", "uid-1")
 	}()
 	<-resolver.entered
 
 	start := time.Now()
-	rec := do(t, srv, base+"/file-access", "uid-1")
+	rec := do(t, srv, base+"/files?path=.", "uid-1")
 	elapsed := time.Since(start)
 
 	close(resolver.release)
@@ -660,7 +641,7 @@ func TestOpTimeoutCancelsResolution(t *testing.T) {
 	}, discardLogger())
 
 	start := time.Now()
-	rec := do(t, srv, base+"/file-access", "uid-1")
+	rec := do(t, srv, base+"/files?path=.", "uid-1")
 	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
 		t.Errorf("returned after %s, want the op timeout to have fired", elapsed)
 	}

@@ -93,7 +93,6 @@ func (s *Server) Handler() http.Handler {
 		_, _ = io.WriteString(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", s.readyz)
-	mux.HandleFunc("GET "+pvcBase+"/file-access", s.fileAccess)
 	mux.HandleFunc("GET "+pvcBase+"/files", s.files)
 	mux.HandleFunc("GET "+pvcBase+"/preview", s.preview)
 	mux.HandleFunc("GET "+pvcBase+"/download", s.download)
@@ -157,21 +156,6 @@ func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx c
 	defer func() { _ = fsys.Close() }()
 
 	fn(ctx, fsys, vol)
-}
-
-func (s *Server) fileAccess(w http.ResponseWriter, r *http.Request) {
-	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, _ *resolve.Volume) {
-		info, err := fsys.Stat(".")
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, codeUnavailable, "space root is not readable")
-			return
-		}
-		if !info.IsDir() {
-			writeError(w, http.StatusInternalServerError, codeInternal, "space root is not a directory")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"state": "Ready"})
-	})
 }
 
 // listEntry and listResponse are the wire shape of a listing. A directory's size
