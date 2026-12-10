@@ -148,9 +148,9 @@ spec:
   runtime:
     # The account the container runs as — the one the image's sshd serves, and the
     # account the ssh endpoint advertises. Omit it for the platform default "user";
-    # set it to the image's own account: all three family images (cpu-pytorch,
-    # cuda-pytorch, maca-pytorch) create "ubuntu" at uid/gid 1000, which is also what
-    # the platform default states.
+    # set it to the image's own account: every family image (cpu-pytorch,
+    # cuda-pytorch, maca-pytorch, ppu-pytorch) creates "ubuntu" at uid/gid 1000,
+    # which is also what the platform default states.
     user: ubuntu
     # Passwordless sudo for that account, so it can install system packages.
     # Off by default: the images include sudo but grant it only when asked.
