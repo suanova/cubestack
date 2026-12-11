@@ -370,7 +370,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		// The interface is matched by the MAC the VirtualMachine asks for, not by
 		// driver: an underlay environment has two virtio NICs a driver match cannot
 		// tell apart (::vmInterfaceMAC).
-		Expect(networkData).To(ContainSubstring("macaddress: " + vmInterfaceMAC(env.Name, vmPodInterfaceName)))
+		Expect(networkData).To(ContainSubstring("macaddress: " + vmInterfaceMAC(env, vmPodInterfaceName)))
 		Expect(networkData).To(ContainSubstring("dhcp4: true"))
 		Expect(networkData).To(ContainSubstring(testVMDNSServer))
 	})
@@ -2257,6 +2257,54 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			}, vm))
 		}, 2*time.Second, 100*time.Millisecond).Should(BeTrue())
 
+		// The platform condition carries one composed verdict, and a pass stores it
+		// only when something about it changed: an address that stays unready renews
+		// nothing and writes nothing. A transition time that moved on every pass
+		// would be a status write on every pass — and on this controller's watch a
+		// status write is another pass.
+		var settled time.Time
+		Eventually(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			settled = condition.LastTransitionTime.Time
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Consistently(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.LastTransitionTime.Time.Equal(settled)).To(BeTrue(),
+				"the platform condition's transition time was renewed: %s", condition.LastTransitionTime)
+		}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// An annotation on the spec wakes the controller without touching the
+		// condition: the pass finds no difference and stores none. A condition
+		// composed from two verdicts within the pass would flip the status twice,
+		// meta.SetStatusCondition renews the transition time on each flip, and the
+		// pass would end by storing a status whose only difference is a timestamp.
+		probe := &aiv1alpha1.VMEnvironment{}
+		var updateErr error
+		for range 3 {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), probe)).To(Succeed())
+			probe.SetAnnotations(map[string]string{"e2e.cubestack.io/probe": "one-pass"})
+			updateErr = k8sClient.Update(ctx, probe)
+			if updateErr == nil || !apierrors.IsConflict(updateErr) {
+				break
+			}
+		}
+		Expect(updateErr).NotTo(HaveOccurred())
+		Consistently(func(g Gomega) {
+			after := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), after)).To(Succeed())
+			condition := meta.FindStatusCondition(after.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.LastTransitionTime.Time.Equal(settled)).To(BeTrue(),
+				"a pass over an unchanged verdict renewed the transition time: %s", condition.LastTransitionTime)
+		}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+
 		// IPAM's half, stood in for: the address, and the verdict that the NAD
 		// carrying it exists — Ready=True is the claim's own promise that it does.
 		Eventually(func(g Gomega) {
@@ -2285,6 +2333,55 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(platformState).NotTo(BeNil())
 			g.Expect(platformState.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(platformState.Message).To(ContainSubstring(vmTestUnderlayGateway))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// The address gate blocks a start, not a stop: taking a guest down needs no
+	// network, and waiting for one would leave an environment the user is done
+	// with running.
+	It("stops an environment whose address is not available", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-underlay-stop"
+		env := createVMLoopEnvironment(name, true)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+		waitForVMState(name, true)
+
+		// The user attaches an underlay whose address is not there: no IPAM
+		// controller runs in this suite, so the claim the environment makes is never
+		// bound.
+		Eventually(func(g Gomega) {
+			latest := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
+			latest.Spec.Network = &aiv1alpha1.VMNetworkSpec{Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool}}
+			g.Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		claim := &ipamv1alpha1.IPClaim{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmIPClaimSuffix,
+			}, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// Running with the address unavailable is what the gate is for: nothing is
+		// rendered, and the guest keeps the address it already holds (§10.4).
+		waitForVMState(name, true)
+
+		requestStop(env)
+
+		// The stop reaches the guest, and the environment is Stopped while
+		// PlatformReady still reports the address as what stands in the way.
+		waitForVMState(name, false)
+		Eventually(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			g.Expect(stored.Status.Phase).NotTo(BeNil())
+			g.Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 

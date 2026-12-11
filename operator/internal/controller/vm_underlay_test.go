@@ -147,6 +147,10 @@ var _ = Describe("VMEnvironment underlay", func() {
 		Expect(state.ready).To(BeFalse())
 		// Holding an address is progress, not a failure: no user action shortens it.
 		Expect(state.reason).To(Equal(reasonPlatformNotReady))
+		// The address is reported all the same: IPAM keeps it across a NAD it has
+		// to mint again, and status.ip mirrors what the claim holds. Only ready
+		// gates the render.
+		Expect(state.address).To(Equal(vmTestUnderlayAddress))
 		Expect(state.message).To(ContainSubstring(ipamv1alpha1.ReasonReserved))
 		Expect(state.message).To(ContainSubstring(vmTestUnderlayAddress))
 		// The blocker is named, because the reader's next step is to look at it.
@@ -257,6 +261,24 @@ var _ = Describe("VMEnvironment underlay", func() {
 		Expect(state.message).To(ContainSubstring(vmTestUnderlayPool))
 		Expect(state.message).To(ContainSubstring("new environment"))
 	})
+
+	It("refuses a claim that would mint a network other than the one named", func() {
+		env := underlayEnvironment()
+		claim := underlayClaim(env, vmTestUnderlayPool)
+		// spec.nad is immutable only once an address is bound, so an editor can
+		// still clear it before then — and a claim without one binds an address and
+		// mints no network. Ready=True would then promise a NAD that does not exist.
+		claim.Spec.NAD = ""
+		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		r, _, _ := underlayReconciler(env, claim)
+
+		state, err := r.reconcileUnderlay(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state.ready).To(BeFalse())
+		Expect(state.reason).To(Equal(vmReasonUnderlayUnavailable))
+		Expect(state.message).To(ContainSubstring(vmUnderlayNADName(env)))
+		Expect(state.message).To(ContainSubstring("delete the claim"))
+	})
 })
 
 var _ = Describe("VMEnvironment underlay rendering", func() {
@@ -270,10 +292,10 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// application ports are published over it (§9.1).
 		Expect(interfaces[0]).To(HaveKeyWithValue(nameField, vmPodInterfaceName))
 		Expect(interfaces[0]).To(HaveKey("masquerade"))
-		Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env.Name, vmPodInterfaceName)))
+		Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env, vmPodInterfaceName)))
 		Expect(interfaces[1]).To(HaveKeyWithValue(nameField, vmUnderlayInterfaceName))
 		Expect(interfaces[1]).To(HaveKey("bridge"))
-		Expect(interfaces[1]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env.Name, vmUnderlayInterfaceName)))
+		Expect(interfaces[1]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env, vmUnderlayInterfaceName)))
 
 		networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
 		Expect(networks).To(HaveLen(2))
@@ -304,8 +326,8 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 
 		pod := parsed.Ethernets[vmPodInterfaceName]
 		underlay := parsed.Ethernets[vmUnderlayInterfaceName]
-		Expect(pod.Match.MACAddress).To(Equal(vmInterfaceMAC(env.Name, vmPodInterfaceName)))
-		Expect(underlay.Match.MACAddress).To(Equal(vmInterfaceMAC(env.Name, vmUnderlayInterfaceName)))
+		Expect(pod.Match.MACAddress).To(Equal(vmInterfaceMAC(env, vmPodInterfaceName)))
+		Expect(underlay.Match.MACAddress).To(Equal(vmInterfaceMAC(env, vmUnderlayInterfaceName)))
 		// Two definitions that both matched a virtio NIC would leave one of them
 		// unconfigured; the MAC is what makes each select exactly one.
 		Expect(pod.Match.MACAddress).NotTo(Equal(underlay.Match.MACAddress))
@@ -322,11 +344,11 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// The pod interface's MAC is derived from the environment's name and its
 		// role, so adding the underlay does not change the identity of the interface
 		// the platform already publishes services over.
-		Expect(vmInterfaceMAC(attached.Name, vmPodInterfaceName)).To(Equal(vmInterfaceMAC(plain.Name, vmPodInterfaceName)))
+		Expect(vmInterfaceMAC(attached, vmPodInterfaceName)).To(Equal(vmInterfaceMAC(plain, vmPodInterfaceName)))
 		for _, env := range []*aiv1alpha1.VMEnvironment{plain, attached} {
 			vm := newVirtualMachine(env, true, nil)
 			interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
-			Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env.Name, vmPodInterfaceName)))
+			Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env, vmPodInterfaceName)))
 		}
 
 		// One interface's address is never the other's, and neither is shared with
@@ -334,12 +356,21 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		other := vmTestEnvironment()
 		other.Name = vmTestEnvName + "-other"
 		derived := []string{
-			vmInterfaceMAC(plain.Name, vmPodInterfaceName),
-			vmInterfaceMAC(plain.Name, vmUnderlayInterfaceName),
-			vmInterfaceMAC(other.Name, vmPodInterfaceName),
+			vmInterfaceMAC(plain, vmPodInterfaceName),
+			vmInterfaceMAC(plain, vmUnderlayInterfaceName),
+			vmInterfaceMAC(other, vmPodInterfaceName),
 		}
 		Expect(derived[0]).NotTo(Equal(derived[1]))
 		Expect(derived[0]).NotTo(Equal(derived[2]))
+
+		// Nor with an environment of the same name in another namespace: their
+		// addresses can come from one pool, whose NADs put both guests on one
+		// bridge and VLAN, where a shared MAC is two guests answering for one
+		// address.
+		foreign := underlayEnvironment()
+		foreign.Namespace = "another-team"
+		Expect(vmInterfaceMAC(foreign, vmUnderlayInterfaceName)).NotTo(Equal(derived[1]))
+
 		for _, mac := range derived {
 			parsed, err := net.ParseMAC(mac)
 			Expect(err).NotTo(HaveOccurred())
@@ -347,5 +378,20 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 			// vendor-assigned address.
 			Expect(parsed[0] & 0x03).To(Equal(byte(0x02)))
 		}
+	})
+
+	It("gives a guest that has already booted a new instance-id when the underlay is added", func() {
+		plain := vmTestEnvironment()
+		attached := underlayEnvironment()
+
+		// Cloud-init applies networkdata once per instance, so an environment
+		// whose netplan gains an interface needs a new instance-id or its next
+		// start comes up without the configuration (::vmFirmwareUUID). The two
+		// fixtures share an identity, so the interfaces are the whole difference.
+		Expect(vmFirmwareUUID(attached, nil)).NotTo(Equal(vmFirmwareUUID(plain, nil)))
+		// Stable for an unchanged spec, so an ordinary stop and start does not
+		// re-run per-instance configuration.
+		Expect(vmFirmwareUUID(attached, nil)).To(Equal(vmFirmwareUUID(attached.DeepCopy(), nil)))
+		Expect(vmFirmwareUUID(plain, nil)).To(Equal(vmFirmwareUUID(plain.DeepCopy(), nil)))
 	})
 })

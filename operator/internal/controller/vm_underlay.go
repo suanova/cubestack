@@ -103,7 +103,7 @@ func vmUnderlayNetworkName(env *aiv1alpha1.VMEnvironment) string {
 }
 
 // vmInterfaceMAC derives one of the guest's interface MAC addresses from the
-// environment's name and the interface's role.
+// environment's identity and the interface's role.
 //
 // The addresses are derived rather than left to KubeVirt because cloud-init's
 // networkdata replaces whatever netplan the image shipped: every interface the
@@ -113,8 +113,14 @@ func vmUnderlayNetworkName(env *aiv1alpha1.VMEnvironment) string {
 // not ours — so the MAC is the handle, and it has to be one we choose. It is a
 // locally administered unicast address, so it can never collide with a
 // vendor-assigned one.
-func vmInterfaceMAC(envName, role string) string {
-	sum := sha256.Sum256([]byte(envName + ":" + role))
+//
+// The identity is the namespace-qualified name: two namespaces can hold an
+// environment of the same name, and their addresses can come from one pool,
+// whose NADs put both guests on the same bridge and VLAN — an identical MAC
+// there is two guests answering for one address on one layer-2 segment. Both
+// halves are immutable, so the address holds across a stop and start.
+func vmInterfaceMAC(env *aiv1alpha1.VMEnvironment, role string) string {
+	sum := sha256.Sum256([]byte(env.Namespace + "/" + env.Name + ":" + role))
 	mac := net.HardwareAddr{0x02, sum[0], sum[1], sum[2], sum[3], sum[4]}
 	return mac.String()
 }
@@ -181,6 +187,15 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 			message: fmt.Sprintf("The environment's address was claimed from pool %q, and a claim cannot be moved to pool %q; a pool change needs a new environment",
 				claim.Spec.PoolRef, underlay.Pool)}, nil
 	}
+	if claim.Spec.NAD != vmUnderlayNADName(env) {
+		// spec.nad is immutable only once an address is bound, so it can still be
+		// changed or cleared before then — and a claim without one binds an address
+		// and mints no network. Ready=True would then be the claim's promise that a
+		// NAD exists, while the VirtualMachine names one that was never created.
+		return vmUnderlayState{requested: true, reason: vmReasonUnderlayUnavailable,
+			message: fmt.Sprintf("IPClaim %s/%s names NAD %q rather than %q, so the network the environment's interface names is not the one the claim mints; set spec.nad back, or delete the claim and let the environment make a new one",
+				env.Namespace, name, claim.Spec.NAD, vmUnderlayNADName(env))}, nil
+	}
 
 	ready := meta.FindStatusCondition(claim.Status.Conditions, ipamv1alpha1.ConditionReady)
 	if ready == nil || ready.Status != metav1.ConditionTrue {
@@ -194,7 +209,11 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 				reason = mapped
 			}
 		}
-		return vmUnderlayState{requested: true, reason: reason, message: vmUnderlayMessage(&claim, ready)}, nil
+		// The address is reported even here: IPAM holds one across a NAD it has to
+		// mint again, and status.ip mirrors what the claim holds. ready stays false,
+		// which is what keeps the render gate closed.
+		return vmUnderlayState{requested: true, address: claim.Status.AssignedIP,
+			reason: reason, message: vmUnderlayMessage(&claim, ready)}, nil
 	}
 
 	// Bound: the address is assigned and the NAD carrying it exists. The pool is
@@ -284,7 +303,7 @@ func (r *VMEnvironmentReconciler) vmUnderlayGateway(ctx context.Context, poolRef
 	var pool ipamv1alpha1.IPPool
 	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: poolRef}, &pool); err != nil {
 		if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-			ctrl.LoggerFrom(ctx).V(1).Info("reading the underlay pool's gateway", "pool", poolRef, "error", err.Error())
+			ctrl.LoggerFrom(ctx).V(1).Info("Could not read IPPool gateway", "pool", poolRef, "error", err.Error())
 		}
 		return ""
 	}

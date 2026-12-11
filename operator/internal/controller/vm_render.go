@@ -536,13 +536,25 @@ func vmDiskDevicePath(serial string) string {
 }
 
 // vmFirmwareUUID is the guest's SMBIOS UUID, which KubeVirt hands to cloud-init
-// as the instance-id. It must change when the disk boot script does: cloud-init
-// applies user-data once per instance, so without this a disk added, removed or
-// re-mounted while the environment is stopped would never reach the guest.
-// Hashing the environment and the script keeps the identity stable for an
-// unchanged spec, including across a stop and start.
+// as the instance-id. It must change whenever what cloud-init applies per
+// instance does: user-data and networkdata are each applied once per instance,
+// so without this a disk added, removed or re-mounted while the environment is
+// stopped would never reach the guest — and nor would an underlay attached to a
+// guest that has already booted, whose interface would stay unconfigured for
+// want of its netplan entry. Hashing the environment, the boot script and the
+// interfaces keeps the identity stable for an unchanged spec, including across a
+// stop and start.
 func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) string {
-	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n")))
+	// The interface set is part of the seed for the same reason the boot script
+	// is: the netplan is rendered from it, and cloud-init will not re-apply
+	// networkdata to an instance it has already configured. The MAC addresses
+	// cannot change under it — they are derived from the environment's own
+	// identity (::vmInterfaceMAC) — so the set is the whole difference.
+	interfaces := vmPodInterfaceName
+	if vmUnderlaySpec(env) != nil {
+		interfaces += "\n" + vmUnderlayInterfaceName
+	}
+	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n") + "\n" + interfaces))
 	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
 	sum[6] = (sum[6] & 0x0f) | 0x50
 	sum[8] = (sum[8] & 0x3f) | 0x80
@@ -708,12 +720,12 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
-	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env.Name, vmPodInterfaceName), dnsServers)
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers)
 	if vmUnderlaySpec(env) != nil {
 		// The underlay interface keeps DHCP: KubeVirt answers it locally with the
 		// address the pool assigned, and hands back the pool's gateway, which is
 		// the default route the guest's second interface gets (§9.1).
-		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env.Name, vmUnderlayInterfaceName), nil)
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil)
 	}
 	return b.String()
 }
@@ -799,7 +811,7 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 	// take away the path to the guest (design §9.1). The MAC addresses are what
 	// the guest's netplan matches on (::vmInterfaceMAC).
 	interfaces := []any{
-		map[string]any{nameField: vmPodInterfaceName, "macAddress": vmInterfaceMAC(env.Name, vmPodInterfaceName),
+		map[string]any{nameField: vmPodInterfaceName, "macAddress": vmInterfaceMAC(env, vmPodInterfaceName),
 			"masquerade": map[string]any{}},
 	}
 	networks := []any{
@@ -808,7 +820,7 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 	if vmUnderlaySpec(env) != nil {
 		interfaces = append(interfaces, map[string]any{
 			nameField:    vmUnderlayInterfaceName,
-			"macAddress": vmInterfaceMAC(env.Name, vmUnderlayInterfaceName),
+			"macAddress": vmInterfaceMAC(env, vmUnderlayInterfaceName),
 			"bridge":     map[string]any{},
 		})
 		networks = append(networks, map[string]any{

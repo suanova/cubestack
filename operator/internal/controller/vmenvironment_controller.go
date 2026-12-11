@@ -596,19 +596,16 @@ func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1
 }
 
 // reconcilePlatformAndStorage checks the platform the environment needs and
-// converges its disks, reporting both on their conditions. handled is set when
-// the pass must stop with result before any workload is rendered: an unusable
-// platform, or a disk that failed.
+// converges its disks, reporting the disks on their condition and returning both
+// verdicts. PlatformReady is the caller's to write: the address step reports on
+// it too, and it takes one verdict for the pass.
+// handled is set when the pass must stop with result before any workload is
+// rendered: an unusable platform, or a disk that failed.
 func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
 	guestRunning bool,
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool) {
 	platform := r.vmPlatformCheck(ctx, cfg)
-	if platform.ready {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, reasonReady, "The virtualization platform is ready")
-	} else {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, platform.reason, platform.message)
-	}
 
 	// The disks are converged before any workload is rendered: their claims are
 	// the VM's volumes, and the clone's progress is what the user watches while
@@ -717,6 +714,9 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
 	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, guestRunning)
 	if handled {
+		// Nothing below is converged, so the platform's own verdict is the one
+		// this pass reports.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
 		return platform, storage, disks, result, true, nil
 	}
 
@@ -728,26 +728,48 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	underlay, err := r.reconcileUnderlay(ctx, env)
 	if err != nil {
 		// The cause is recorded on the status here; the error itself reaches the
-		// manager from the caller, as a later step's does.
+		// manager from the caller, as a later step's does. The platform's verdict
+		// stands, since the address's was never reached.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
 		stepResult, stepErr := r.recordVMStepFailure(desired, err)
 		return platform, storage, disks, stepResult, true, stepErr
 	}
 	desired.Status.IP = underlay.address
+
+	// PlatformReady carries one composed verdict, and is written once: the
+	// platform the environment needs is the platform the cluster serves, or the
+	// address it asks for. Writing the platform's verdict and then replacing it
+	// with the address's renews LastTransitionTime twice within the pass whenever
+	// the two disagree — meta.SetStatusCondition renews it on every status change
+	// — and the pass then stores a status whose only difference from the stored
+	// one is a timestamp: a status write, which through this controller's own
+	// watch is another pass.
+	ready, reason, message := platform.ready, platform.reason, platform.message
 	if underlay.requested {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, underlay.ready, underlay.reason, underlay.message)
+		ready, reason, message = underlay.ready, underlay.reason, underlay.message
 	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
+
 	if underlay.requested && !underlay.ready {
-		// The platform's resources for this environment are not in place, so
-		// nothing below is rendered — an existing VM is left as it is, and a VM
-		// that is running keeps the address it already holds: a claim that broke
-		// after binding keeps its address (§10.4). The phase stays Pending, never
-		// Failed: a pool the environment cannot get an address from is the
-		// administrator's to fix, and editing the spec cannot change it (§12.2).
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
-		desired.Status.Endpoints = nil
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
-		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+		if env.Spec.Running {
+			// The platform's resources for this environment are not in place, so
+			// nothing below is rendered — an existing VM is left as it is, and a VM
+			// that is running keeps the address it already holds: a claim that broke
+			// after binding keeps its address (§10.4). The phase stays Pending, never
+			// Failed: a pool the environment cannot get an address from is the
+			// administrator's to fix, and editing the spec cannot change it (§12.2).
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
+			desired.Status.Endpoints = nil
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+		}
+		// A stop is not gated on the address: taking a guest down needs no
+		// network, and waiting for one would leave an environment the user is done
+		// with running, and an in-flight stop short of its deadline. The storage
+		// and credential gates hold to the same rule. Nothing is started here
+		// either — the render below writes a stopped guest, and the route keeps the
+		// verdict the route itself has.
 	}
 	return platform, storage, disks, ctrl.Result{}, false, nil
 }
