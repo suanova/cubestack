@@ -721,7 +721,13 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
-	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric)
+	// The platform states the guest's resolver, so when it states one no interface
+	// accepts the servers the network's answer offers; the servers themselves go on
+	// the pod interface, the one the platform states its resolver for. With none
+	// stated — the operator left the guest's resolver configuration alone — every
+	// interface keeps its answer's, which is the only resolver the guest then has.
+	refuseDHCPDNS := len(dnsServers) > 0
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric, refuseDHCPDNS)
 	if vmUnderlaySpec(env) != nil {
 		// The underlay interface keeps DHCP, which is what this binding expects of
 		// the guest: the NAD's static IPAM assigns the claimed address to the
@@ -730,7 +736,7 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 		// guest is configured for what the binding serves (§9.1, verified there).
 		// The answer carries the pool's gateway, which is the guest's second
 		// default route and the effective one that PlatformReady reports (§9.3).
-		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric)
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric, refuseDHCPDNS)
 	}
 	return b.String()
 }
@@ -748,25 +754,24 @@ const (
 
 // vmNetworkEntry renders one netplan interface definition: matched by MAC, with
 // DHCP as the only address source, its default route ordered by routeMetric
-// against the other interface's, and the platform's nameservers when the caller
-// has any to state.
-func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int) {
+// against the other interface's, dnsServers written on it when the caller has
+// any to state for that interface, and the answer's own servers refused when
+// refuseDHCPDNS says so (::vmNetworkData decides both, once, for every
+// interface).
+func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int, refuseDHCPDNS bool) {
 	fmt.Fprintf(b, "  %s:\n", name)
 	b.WriteString("    match:\n")
 	fmt.Fprintf(b, "      macaddress: %s\n", mac)
 	b.WriteString("    dhcp4: true\n")
 	b.WriteString("    dhcp4-overrides:\n")
 	fmt.Fprintf(b, "      route-metric: %d\n", routeMetric)
-	if len(dnsServers) > 0 {
-		// The platform names the guest's resolver, so the DHCP answer must not add
-		// to it: left at its default, netplan merges the two and the guest ends up
-		// resolving through whichever one the network happened to hand back
-		// (design §9.3).
-		//
-		// An empty list is the operator's own setting — leave the guest's resolver
-		// configuration alone — and this key is absent with it, which is why the
-		// two are written together.
+	if refuseDHCPDNS {
+		// Left at its default, netplan merges the two resolver configurations and
+		// the guest ends up resolving through whichever one the network happened
+		// to hand back (design §9.3).
 		b.WriteString("      use-dns: false\n")
+	}
+	if len(dnsServers) > 0 {
 		b.WriteString("    nameservers:\n")
 		b.WriteString("      addresses:\n")
 		for _, server := range dnsServers {

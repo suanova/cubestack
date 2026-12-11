@@ -329,7 +329,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(networks[1]).NotTo(HaveKey("pod"))
 	})
 
-	It("matches each netplan entry by MAC, orders the routes and keeps DNS off the underlay link", func() {
+	It("matches each netplan entry by MAC, orders the routes and states DNS on the pod link alone", func() {
 		env := underlayEnvironment()
 		var parsed struct {
 			Ethernets map[string]struct {
@@ -371,11 +371,13 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(*underlay.DHCP4Overrides.RouteMetric).To(BeNumerically("<", *pod.DHCP4Overrides.RouteMetric))
 
 		// The guest's resolver is the platform's, not the sum of it and whatever
-		// the pod network's DHCP answer offered; the underlay states none, so it
-		// keeps its own answer's (which §9.3 records as carrying no DNS).
+		// each network's DHCP answer offered: the pod interface states it, and the
+		// underlay — which is given no servers of its own, the platform's resolver
+		// being the pod network's — refuses its answer's (§9.3).
 		Expect(pod.DHCP4Overrides.UseDNS).NotTo(BeNil())
 		Expect(*pod.DHCP4Overrides.UseDNS).To(BeFalse())
-		Expect(underlay.DHCP4Overrides.UseDNS).To(BeNil())
+		Expect(underlay.DHCP4Overrides.UseDNS).NotTo(BeNil())
+		Expect(*underlay.DHCP4Overrides.UseDNS).To(BeFalse())
 	})
 
 	It("leaves the guest's resolver alone when the platform states no nameserver", func() {
