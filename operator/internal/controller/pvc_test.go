@@ -22,6 +22,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,6 +36,19 @@ import (
 // behind must be cleaned explicitly.
 func deleteOrphan(ctx context.Context, obj client.Object) {
 	_ = k8sClient.Delete(ctx, obj)
+}
+
+// modelClaimOf returns the claim name of the role's model-main volume, or ""
+// when the workload or the volume is not there yet.
+func modelClaimOf(g Gomega, name, role string) string {
+	dep := &appsv1.Deployment{}
+	g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + role, Namespace: testNamespace}, dep)).To(Succeed())
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		if v.Name == "model-main" && v.PersistentVolumeClaim != nil {
+			return v.PersistentVolumeClaim.ClaimName
+		}
+	}
+	return ""
 }
 
 var _ = Describe("model storage provisioning", func() {
@@ -69,6 +83,12 @@ var _ = Describe("model storage provisioning", func() {
 		perModel := &corev1.PersistentVolumeClaim{}
 		err := k8sClient.Get(ctx, client.ObjectKey{Name: name + "-model-main-" + mv.Name, Namespace: testNamespace}, perModel)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// Both roles' pods bind the shared claim.
+		Eventually(func(g Gomega) {
+			g.Expect(modelClaimOf(g, name, "prefill")).To(Equal(name + "-model-main"))
+			g.Expect(modelClaimOf(g, name, "decode")).To(Equal(name + "-model-main"))
+		}, "15s", "200ms").Should(Succeed())
 	})
 
 	It("provisions one PVC per distinct model", func() {
@@ -99,6 +119,12 @@ var _ = Describe("model storage provisioning", func() {
 				g.Expect(pvc.Spec.StorageClassName).NotTo(BeNil())
 				g.Expect(*pvc.Spec.StorageClassName).To(Equal(wantSC))
 			}
+		}, "15s", "200ms").Should(Succeed())
+
+		// Each role's pod binds the claim of its own entry.
+		Eventually(func(g Gomega) {
+			g.Expect(modelClaimOf(g, name, "prefill")).To(Equal(name + "-model-main-" + mvA.Name))
+			g.Expect(modelClaimOf(g, name, "decode")).To(Equal(name + "-model-main-" + mvB.Name))
 		}, "15s", "200ms").Should(Succeed())
 	})
 

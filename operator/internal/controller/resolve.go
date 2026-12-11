@@ -224,7 +224,15 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	for _, ref := range missingRefs {
-		rr.failures = append(rr.failures, fmt.Sprintf("ModelRefs entry %q does not exist", ref))
+		var roles []string
+		for roleName, roleRef := range isvc.Spec.ModelRefs {
+			if roleRef == ref {
+				roles = append(roles, roleName)
+			}
+		}
+		slices.Sort(roles)
+		rr.failures = append(rr.failures, fmt.Sprintf(
+			"ModelRefs entry %q (roles: %s) does not exist", ref, strings.Join(roles, ", ")))
 		if rr.reason == "" {
 			rr.reason = "ModelNotFound"
 		}
@@ -232,6 +240,16 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 
 	rr.models = make(map[string]*aiv1alpha1.ModelVersion, len(refs))
 	if rr.profile != nil {
+		// Resolve every listed role's model first, then run the compatibility
+		// checks across all roles and only then the storage checks: the
+		// documented reason priority (ModelIncompatible before
+		// ModelStorageIncompatible) must not depend on which role happens to
+		// declare a failure first (design §3.3).
+		type roleModel struct {
+			role  *aiv1alpha1.Role
+			model *aiv1alpha1.ModelVersion
+		}
+		listed := make([]roleModel, 0, len(rr.profile.Spec.Roles))
 		for i := range rr.profile.Spec.Roles {
 			role := &rr.profile.Spec.Roles[i]
 			mv, ok := modelsByRef[isvc.Spec.ModelRefs[role.Name]]
@@ -239,26 +257,31 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 				continue
 			}
 			rr.models[role.Name] = mv
+			listed = append(listed, roleModel{role: role, model: mv})
+		}
 
-			if !slices.Contains(rr.profile.Spec.ModelRequirements.Architectures, mv.Spec.Architecture) ||
-				!slices.Contains(rr.profile.Spec.ModelRequirements.Quantization, mv.Spec.Quantization) {
+		for _, entry := range listed {
+			if !slices.Contains(rr.profile.Spec.ModelRequirements.Architectures, entry.model.Spec.Architecture) ||
+				!slices.Contains(rr.profile.Spec.ModelRequirements.Quantization, entry.model.Spec.Quantization) {
 				rr.failures = append(rr.failures, fmt.Sprintf(
 					"ModelVersion %s of role %q is not supported by profile %s: architecture %q and quantization %q must be in %v / %v",
-					mv.Name, role.Name, rr.profile.Name, mv.Spec.Architecture, mv.Spec.Quantization,
+					entry.model.Name, entry.role.Name, rr.profile.Name, entry.model.Spec.Architecture, entry.model.Spec.Quantization,
 					rr.profile.Spec.ModelRequirements.Architectures, rr.profile.Spec.ModelRequirements.Quantization))
 				if rr.reason == "" {
 					rr.reason = "ModelIncompatible"
 				}
 			}
+		}
 
+		for _, entry := range listed {
 			// S3 storage is consumed by URI, never by a mounted volume: a role
 			// that mounts the model cannot use an S3 ModelVersion. Checked
 			// before the asset sources so the reason priority follows the
 			// documented order (design §3.3 Resolved).
-			if mv.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && len(role.PodTemplate.Mounts) > 0 {
+			if entry.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && len(entry.role.PodTemplate.Mounts) > 0 {
 				rr.failures = append(rr.failures, fmt.Sprintf(
 					"ModelVersion %s of role %q uses S3 storage but the role declares podTemplate mounts[] (an S3 engine consumes the model by URI, design §4.5)",
-					mv.Name, role.Name))
+					entry.model.Name, entry.role.Name))
 				if rr.reason == "" {
 					rr.reason = "ModelStorageIncompatible"
 				}

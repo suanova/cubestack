@@ -275,6 +275,47 @@ var _ = Describe("InferenceService controller", func() {
 				g.Expect(cond).ToNot(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal("ModelNotFound"))
+				// The message names the role(s) whose entry is missing.
+				g.Expect(cond.Message).To(ContainSubstring("router"))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
+		It("prefers ModelIncompatible over a storage failure in an earlier role", func() {
+			// Role order must not let an earlier role's storage failure mask a
+			// later role's model incompatibility: the documented reason priority
+			// puts ModelIncompatible first.
+			irp := perRoleModelProfile("isvc-priority", "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			// prefill: S3 model while the role mounts it (storage failure).
+			s3 := validModelVersion("isvc-priority-s3")
+			s3.Spec.Storage = aiv1alpha1.ModelStorage{
+				Strategy: aiv1alpha1.StorageStrategyS3,
+				S3:       &aiv1alpha1.S3Storage{URI: "s3://bucket/model"},
+			}
+			// decode: a quantization the profile does not accept.
+			w4 := modelVersionVariant("isvc-priority-w4", "deepseek-v4-flash", "w4a8")
+			for _, mv := range []*aiv1alpha1.ModelVersion{s3, w4} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("isvc-priority", s3.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": s3.Name, "decode": w4.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionResolved)
+				g.Expect(cond).ToNot(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("ModelIncompatible"))
+				g.Expect(cond.Message).To(ContainSubstring("decode"))
+				g.Expect(cond.Message).To(ContainSubstring(s3.Name))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
