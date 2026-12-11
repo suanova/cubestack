@@ -62,11 +62,10 @@ func vendorResource(vendor aiv1alpha1.AcceleratorVendor) string {
 // The two vendors that publish a model label spell it "<domain>/gpu.product";
 // T-Head names the board on a label of its own, board-type.
 //
-// The renderer keeps its own copies of these two names, unexported, for the
-// resolved GPU type's product-label pin; this package cannot reach them and
-// does not import them, exactly as it keeps its own copies of the resource
-// names above. The two pairs answer to the same device plugins, so they have
-// to be kept in step by hand rather than by the compiler.
+// Both helpers serve only the DevEnvironment path, whose spec names the vendor
+// as an API enum. The InferenceService path no longer uses them: its catalog
+// entry declares resource and productLabel directly, so a new accelerator
+// vendor needs no operator code change.
 func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 	switch vendor {
 	case aiv1alpha1.AcceleratorVendorNvidia:
@@ -84,9 +83,10 @@ func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 // the extended resources in requests AND limits), model volume composition
 // (design §4.5), additional volumes mounted at their declared at path,
 // envFromAssets → envFrom ConfigMap refs (<isvc>-<asset>), hostPort backfill
-// when hostNetwork is enabled. The container is named main. extendedResources
-// is the renderer's parsed form of podTemplate.resources.extendedResources.
-func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.ModelVersion, vendor aiv1alpha1.AcceleratorVendor, extendedResources map[string]int64) corev1.PodSpec {
+// when hostNetwork is enabled. The container is named main. gpuResource is the
+// resolved catalog entry's extended resource name; extendedResources is the
+// renderer's parsed form of podTemplate.resources.extendedResources.
+func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.ModelVersion, gpuResource string, extendedResources map[string]int64) corev1.PodSpec {
 	container := corev1.Container{
 		Name:            mainContainerName,
 		Image:           pt.Image,
@@ -119,7 +119,7 @@ func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.
 			container.Resources.Requests[corev1.ResourceMemory] = *pt.Resources.Memory
 		}
 		if pt.Resources.GPUPerPod != nil {
-			resourceName := corev1.ResourceName(vendorResource(vendor))
+			resourceName := corev1.ResourceName(gpuResource)
 			// The renderer resolves a templated gpuPerPod to a concrete Int, so
 			// IntValue() here is the final GPU count for every role.
 			gpu := *resource.NewQuantity(int64(pt.Resources.GPUPerPod.IntValue()), resource.DecimalSI)

@@ -99,6 +99,8 @@ builds:
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.14"
@@ -107,12 +109,16 @@ gpuTypes:
         "0.5.12-h3-patch": sglang-0.5.12-maca
 - pattern: "MXC550-PL"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
         "0.5.14": sglang-0.5.14-maca
 - pattern: "H200"
   vendor: nvidia
+  resource: nvidia.com/gpu
+  productLabel: nvidia.com/gpu.product
   engines:
     sglang:
       versions:
@@ -133,8 +139,10 @@ var runtimeCatalog = mustGPUCatalog(runtimeCatalogYAML)
 // role or a custom engine must resolve against it without an engine lookup.
 func vendorOnlyCatalog() *gpuCatalog {
 	return &gpuCatalog{GPUTypes: []gpuCatalogType{{
-		Pattern: runtimeGPUTypeMetaxPL,
-		Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+		Pattern:      runtimeGPUTypeMetaxPL,
+		Vendor:       "metax",
+		Resource:     "metax-tech.com/gpu",
+		ProductLabel: "metax-tech.com/gpu.product",
 	}}}
 }
 
@@ -143,8 +151,10 @@ func vendorOnlyCatalog() *gpuCatalog {
 func noSlotCatalog() *gpuCatalog {
 	typeEntry := func(pattern string) gpuCatalogType {
 		return gpuCatalogType{
-			Pattern: pattern,
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+			Pattern:      pattern,
+			Vendor:       "metax",
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
 			Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 				Versions: map[string]string{runtimeVersion: "build-no-slots"},
 			}},
@@ -186,15 +196,19 @@ func interopCatalog(kvInteropGroup string) *gpuCatalog {
 		},
 		GPUTypes: []gpuCatalogType{
 			{
-				Pattern: runtimeGPUTypeMetax,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeMetax,
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{runtimeVersion: "sglang-metax"},
 				}},
 			},
 			{
-				Pattern: runtimeGPUTypeNvidia,
-				Vendor:  aiv1alpha1.AcceleratorVendorNvidia,
+				Pattern:      runtimeGPUTypeNvidia,
+				Vendor:       "nvidia",
+				Resource:     "nvidia.com/gpu",
+				ProductLabel: "nvidia.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{runtimeVersion: "sglang-nvidia"},
 				}},
@@ -231,15 +245,19 @@ func dualBuildCatalog(firstVersion, secondVersion string) *gpuCatalog {
 		},
 		GPUTypes: []gpuCatalogType{
 			{
-				Pattern: runtimeGPUTypeMetax,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeMetax,
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{firstVersion: "build-a"},
 				}},
 			},
 			{
-				Pattern: runtimeGPUTypeAlt,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeAlt,
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{secondVersion: "build-b"},
 				}},
@@ -252,8 +270,10 @@ func danglingBuildCatalog() *gpuCatalog {
 	return &gpuCatalog{
 		Builds: map[string]gpuCatalogBuild{},
 		GPUTypes: []gpuCatalogType{{
-			Pattern: runtimeGPUTypeMetaxPL,
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+			Pattern:      runtimeGPUTypeMetaxPL,
+			Vendor:       "metax",
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
 			Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 				Versions: map[string]string{runtimeVersion: "sglang-missing"},
 			}},
@@ -548,14 +568,16 @@ var _ = Describe("runtime resolution", func() {
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimePrefillRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetax,
-			Image:   runtimeMainImage,
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
+			GPUType:      runtimeGPUTypeMetax,
+			Image:        runtimeMainImage,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeDecodeRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetax,
-			Image:   runtimeMainImage,
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
+			GPUType:      runtimeGPUTypeMetax,
+			Image:        runtimeMainImage,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
 			Image: runtimeMainImage,
@@ -727,6 +749,8 @@ builds:
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -743,6 +767,28 @@ gpuTypes:
 		Expect(rr.assetSources).To(HaveKeyWithValue("tp8-entrypoint", "sglang-tp8-entrypoint"))
 	})
 
+	It("carries an arbitrary vendor's device contract into the role runtime", func() {
+		catalog := mustGPUCatalog(runtimeCatalogYAML + `
+- pattern: "M890P*"
+  vendor: acme
+  resource: acme.example/gpu
+  productLabel: acme-board
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-0.5.14-maca
+`)
+		profile := testSingleGPUProfile("", nil)
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: "M890P"})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Resource).To(Equal("acme.example/gpu"))
+		Expect(rr.runtimes[runtimeWorkerRole].ProductLabel).To(Equal("acme-board"))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal("M890P"))
+	})
+
 	It("trusts a fully explicit non-PD GPU role", func() {
 		profile := testSingleGPUProfile(runtimeCustomImage, []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
@@ -753,9 +799,10 @@ gpuTypes:
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetaxPL,
-			Image:   runtimeCustomImage,
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
 		}))
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 		Expect(rr.buildID).To(BeEmpty())
@@ -772,9 +819,11 @@ gpuTypes:
 		rr := resolveRuntimes(isvc, profile, interopCatalog("interop-v1"), nil)
 
 		Expect(rr.failures).To(BeEmpty())
-		Expect(rr.runtimes[runtimePrefillRole].Vendor).To(Equal(aiv1alpha1.AcceleratorVendorMetax))
+		Expect(rr.runtimes[runtimePrefillRole].Resource).To(Equal("metax-tech.com/gpu"))
+		Expect(rr.runtimes[runtimePrefillRole].ProductLabel).To(Equal("metax-tech.com/gpu.product"))
 		Expect(rr.runtimes[runtimePrefillRole].Image).To(Equal("registry.example/sglang:metax"))
-		Expect(rr.runtimes[runtimeDecodeRole].Vendor).To(Equal(aiv1alpha1.AcceleratorVendorNvidia))
+		Expect(rr.runtimes[runtimeDecodeRole].Resource).To(Equal("nvidia.com/gpu"))
+		Expect(rr.runtimes[runtimeDecodeRole].ProductLabel).To(Equal("nvidia.com/gpu.product"))
 		Expect(rr.runtimes[runtimeDecodeRole].Image).To(Equal(runtimeNvidiaImage))
 		Expect(rr.runtimes[runtimeRouterRole].Image).To(Equal(runtimeRouterImage))
 		Expect(rr.buildID).To(BeEmpty())
@@ -836,9 +885,10 @@ gpuTypes:
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetaxPL,
-			Image:   runtimeCustomImage,
+			Resource:     "metax-tech.com/gpu",
+			ProductLabel: "metax-tech.com/gpu.product",
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
 		}))
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 		Expect(rr.buildID).To(BeEmpty())

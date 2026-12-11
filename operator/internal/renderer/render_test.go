@@ -52,6 +52,12 @@ const (
 	// metaxModelC900 is a model outside the declared model lists of the specs.
 	metaxModelC900 = "MXC900"
 	hostnameLabel  = "kubernetes.io/hostname"
+
+	// Product labels of the fixture vendors: the node label key each device
+	// plugin writes the GPU model to (the catalog declares the same key).
+	metaxProductLabel  = "metax-tech.com/gpu.product"
+	nvidiaProductLabel = "nvidia.com/gpu.product"
+	tHeadProductLabel  = "board-type"
 )
 
 func envValue(name, value string) aiv1alpha1.EnvVar {
@@ -367,14 +373,14 @@ var _ = Describe("Render", func() {
 
 	// gpuRuntimes is the resolved runtime map of the fixture when only the GPU
 	// role resolved a GPU type.
-	gpuRuntimes := func(vendor aiv1alpha1.AcceleratorVendor, gpuType string) map[string]RoleRuntime {
-		return map[string]RoleRuntime{prefillRole: {Vendor: vendor, GPUType: gpuType}}
+	gpuRuntimes := func(productLabel, gpuType string) map[string]RoleRuntime {
+		return map[string]RoleRuntime{prefillRole: {ProductLabel: productLabel, GPUType: gpuType}}
 	}
 
 	It("injects the role's gpuType as the product-label nodeSelector on the GPU role only", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty(), "the CPU-only router role is not constrained to GPU nodes")
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -383,7 +389,7 @@ var _ = Describe("Render", func() {
 	It("injects the gpuType under the runtime vendor's product label", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorNvidia, nvidiaModelH200), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200}))
 	})
@@ -391,7 +397,7 @@ var _ = Describe("Render", func() {
 	It("injects the gpuType under T-Head's own board-type label", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorTHead, tHeadModelM890P), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(tHeadProductLabel, tHeadModelM890P), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{tHeadProductLabel: tHeadModelM890P}))
 	})
@@ -400,7 +406,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		gpuPrefill(p)
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{metaxProductLabel: metaxModelC900}
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("contradicts"))
@@ -412,7 +418,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		gpuPrefill(p)
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{nvidiaProductLabel: nvidiaModelH200, "pool": "gpu"}
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorNvidia, nvidiaModelH200), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200, "pool": "gpu"}))
 	})
@@ -423,8 +429,8 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].PodTemplate.NodeSelector = map[string]string{metaxProductLabel: metaxModelC900}
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Vendor: aiv1alpha1.AcceleratorVendorMetax, GPUType: metaxModelC500},
-			routerRole:  {Vendor: aiv1alpha1.AcceleratorVendorNvidia, GPUType: nvidiaModelH200},
+			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+			routerRole:  {ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
 		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
 		Expect(res.Errors).To(BeEmpty())
@@ -438,8 +444,8 @@ var _ = Describe("Render", func() {
 		decode.Name = decodeRole
 		p.Spec.Roles = append(p.Spec.Roles, *decode)
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Vendor: aiv1alpha1.AcceleratorVendorMetax, GPUType: metaxModelC500},
-			decodeRole:  {Vendor: aiv1alpha1.AcceleratorVendorNvidia, GPUType: nvidiaModelH200},
+			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+			decodeRole:  {ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
 		// A pin equal to the role's own gpuType is consistent…
 		p.Spec.Roles[2].PodTemplate.NodeSelector = map[string]string{nvidiaProductLabel: nvidiaModelH200}
@@ -459,8 +465,8 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		gpuPrefill(p)
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Vendor: aiv1alpha1.AcceleratorVendorMetax, GPUType: metaxModelC500},
-			routerRole:  {Vendor: aiv1alpha1.AcceleratorVendorNvidia, GPUType: nvidiaModelH200},
+			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+			routerRole:  {ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
 		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
 		Expect(res.Errors).To(BeEmpty())
@@ -473,7 +479,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		p.Spec.Roles[1].PodTemplate.Image = ""
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Vendor: aiv1alpha1.AcceleratorVendorMetax, GPUType: metaxModelC500, Image: "registry.local/catalog:v2"},
+			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500, Image: "registry.local/catalog:v2"},
 		}
 		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
 		Expect(res.Errors).To(BeEmpty())
@@ -484,7 +490,7 @@ var _ = Describe("Render", func() {
 
 	It("keeps the explicit image", func() {
 		p := renderProfile()
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.Image).To(Equal("registry.local/engine:v1"))
 	})
@@ -578,7 +584,7 @@ var _ = Describe("Render", func() {
 			isvc := renderISVC()
 			gpuPrefill(p)
 			mutate(p, isvc)
-			res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+			res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 			if wantReason != noError {
 				Expect(res.Errors).To(HaveLen(1))
 				Expect(res.Errors[0].Reason).To(Equal(wantReason))
@@ -630,7 +636,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["kubernetes.io/hostname=worker-a","kubernetes.io/hostname=worker-b"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		want := []NodeAffinityRequirement{{Label: hostnameLabel, Values: []string{"worker-a", "worker-b"}}}
 		Expect(res.Roles[0].NodeAffinityRequirements).To(Equal(want))
@@ -646,7 +652,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].NodeSelector = "{{ overrides.nodeSelector }}"
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["kubernetes.io/hostname=worker-c"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].NodeAffinityRequirements).To(Equal([]NodeAffinityRequirement{{Label: hostnameLabel, Values: []string{"worker-a", "worker-b"}}}))
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty())
@@ -660,7 +666,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{nodePoolLabel: "cpu"}
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["node-pool=gpu-a","node-pool=gpu-b"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		// The fixed equality would AND with the In term and match no node.
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -672,7 +678,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["`+metaxProductLabel+`=`+metaxModelC500+`","`+metaxProductLabel+`=`+metaxModelC550+`"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		// Dropping the pin would let the role land on the other selected model.
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -684,7 +690,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["`+metaxProductLabel+`=`+metaxModelC550+`","`+metaxProductLabel+`=`+metaxModelC900+`"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 	})
@@ -695,7 +701,7 @@ var _ = Describe("Render", func() {
 		p.Spec.NodeSelector = ""
 		isvc := renderISVC()
 		isvc.Spec.Overrides[overrideNodeSelector] = apiextensionsv1.JSON{Raw: []byte(`"node-pool=inference"`)}
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty(), "a profile that declares no nodeSelector merges nothing, whatever the user sets")
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -710,7 +716,7 @@ var _ = Describe("Render", func() {
 			gpuPrefill(p)
 			p.Spec.NodeSelector = "node-pool=inference"
 			p.Spec.Roles[1].NodeSelector = rolePair
-			res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(aiv1alpha1.AcceleratorVendorMetax, metaxModelC500), nil)
+			res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
 			if wantReason != noError {
 				Expect(res.Errors).To(HaveLen(1))
 				Expect(res.Errors[0].Reason).To(Equal(wantReason))
