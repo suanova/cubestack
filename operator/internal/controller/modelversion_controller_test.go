@@ -49,7 +49,7 @@ func validInferenceService(name, modelRef string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: aiv1alpha1.InferenceServiceSpec{
-			ModelRefs:  map[string]string{"worker": modelRef},
+			ModelRefs:  map[string]string{"router": modelRef},
 			ProfileRef: "sglang-dsv4-pd",
 		},
 	}
@@ -164,7 +164,7 @@ var _ = Describe("ModelVersion controller", func() {
 			// status, so the object created above may be stale.
 			fresh := &aiv1alpha1.InferenceService{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, fresh)).To(Succeed())
-			fresh.Spec.ModelRefs = map[string]string{"worker": mvNew.Name}
+			fresh.Spec.ModelRefs = map[string]string{"router": mvNew.Name}
 			Expect(k8sClient.Update(ctx, fresh)).To(Succeed())
 
 			Eventually(func(g Gomega) {

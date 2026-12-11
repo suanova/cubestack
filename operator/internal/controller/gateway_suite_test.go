@@ -64,7 +64,7 @@ var _ = Describe("enqueueForOwnedCatalogObject", func() {
 	It("maps an owned catalog object to its InferenceService and ignores foreign ones", func() {
 		owner := &aiv1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: testRouteWatchName, Namespace: testNamespace},
-			Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"worker": testModelRef}, ProfileRef: testWatchProfile},
+			Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"router": testModelRef}, ProfileRef: testWatchProfile},
 		}
 		Expect(k8sClient.Create(ctx, owner)).To(Succeed())
 		route := &aigwv1beta1.AIGatewayRoute{
@@ -98,20 +98,20 @@ var _ = Describe("enqueueForSharedCatalogRoute", func() {
 		published := &aiv1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "shared-pub", Namespace: testNamespace},
 			Spec: aiv1alpha1.InferenceServiceSpec{
-				ModelRefs: map[string]string{"worker": testModelRef}, ProfileRef: testWatchProfile,
+				ModelRefs: map[string]string{"router": testModelRef}, ProfileRef: testWatchProfile,
 				Route: &aiv1alpha1.RouteSpec{AIGatewayRouter: aiv1alpha1.AIGatewayRouterPublic, ModelName: "shared-pub-model"},
 			},
 		}
 		private := &aiv1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "shared-priv", Namespace: testNamespace},
 			Spec: aiv1alpha1.InferenceServiceSpec{
-				ModelRefs: map[string]string{"worker": testModelRef}, ProfileRef: testWatchProfile,
+				ModelRefs: map[string]string{"router": testModelRef}, ProfileRef: testWatchProfile,
 				Route: &aiv1alpha1.RouteSpec{AIGatewayRouter: aiv1alpha1.AIGatewayRouterPrivate, ModelName: "shared-priv-model"},
 			},
 		}
 		unpublished := &aiv1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "shared-unpub", Namespace: testNamespace},
-			Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"worker": testModelRef}, ProfileRef: testWatchProfile},
+			Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"router": testModelRef}, ProfileRef: testWatchProfile},
 		}
 		Expect(k8sClient.Create(ctx, published)).To(Succeed())
 		Expect(k8sClient.Create(ctx, private)).To(Succeed())

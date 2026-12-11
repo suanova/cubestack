@@ -36,8 +36,13 @@ import (
 // checks. failures is non-empty when the service does not resolve; reason is
 // the first failing check's reason (see design §3.3).
 type resolveResult struct {
-	profile      *aiv1alpha1.InferenceRuntimeProfile
-	model        *aiv1alpha1.ModelVersion
+	profile *aiv1alpha1.InferenceRuntimeProfile
+	model   *aiv1alpha1.ModelVersion
+	// models maps every profile role that names a model in spec.modelRefs to
+	// its resolved ModelVersion. Roles without an entry are absent (they
+	// cannot consume the model); model is the single distinct model when the
+	// service has exactly one, nil otherwise.
+	models       map[string]*aiv1alpha1.ModelVersion
 	assets       map[string]map[string]string // asset name → source ConfigMap data
 	assetSources map[string]string            // asset name → source ConfigMap name
 	runtimes     map[string]renderer.RoleRuntime
@@ -55,6 +60,76 @@ type resolveResult struct {
 
 // resolved reports whether all reference checks passed.
 func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
+
+// modelRefsShapeFailures returns the ModelRefMismatch failures of the
+// spec.modelRefs role-set rules: every key must name a profile role, and every
+// role that mounts the model must have an entry.
+func modelRefsShapeFailures(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile) []string {
+	var failures []string
+	roles := make(map[string]bool, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		roles[profile.Spec.Roles[i].Name] = true
+	}
+	var unknown []string
+	for key := range isvc.Spec.ModelRefs {
+		if !roles[key] {
+			unknown = append(unknown, key)
+		}
+	}
+	slices.Sort(unknown)
+	if len(unknown) > 0 {
+		failures = append(failures, fmt.Sprintf(
+			"modelRefs names roles not in profile %s: %s", profile.Name, strings.Join(unknown, ", ")))
+	}
+	var missing []string
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if len(role.PodTemplate.Mounts) == 0 {
+			continue
+		}
+		if _, ok := isvc.Spec.ModelRefs[role.Name]; !ok {
+			missing = append(missing, role.Name)
+		}
+	}
+	slices.Sort(missing)
+	if len(missing) > 0 {
+		failures = append(failures, fmt.Sprintf(
+			"roles of profile %s that mount the model have no modelRefs entry: %s", profile.Name, strings.Join(missing, ", ")))
+	}
+	return failures
+}
+
+// sortedModelRefs returns the distinct ModelVersion names of spec.modelRefs,
+// sorted so messages and selections are deterministic.
+func sortedModelRefs(modelRefs map[string]string) []string {
+	seen := make(map[string]bool, len(modelRefs))
+	refs := make([]string, 0, len(modelRefs))
+	for _, ref := range modelRefs {
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+	}
+	slices.Sort(refs)
+	return refs
+}
+
+// distinctModels returns the distinct ModelVersions of a role map, sorted by
+// name; nil entries are ignored.
+func distinctModels(models map[string]*aiv1alpha1.ModelVersion) []*aiv1alpha1.ModelVersion {
+	seen := make(map[string]bool, len(models))
+	out := make([]*aiv1alpha1.ModelVersion, 0, len(models))
+	for _, mv := range models {
+		if mv == nil || seen[mv.Name] {
+			continue
+		}
+		seen[mv.Name] = true
+		out = append(out, mv)
+	}
+	slices.SortFunc(out, func(a, b *aiv1alpha1.ModelVersion) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
 
 // firstModelRef returns the lexicographically first ModelVersion name of
 // spec.modelRefs. It is the interim single-model selection until per-role
@@ -79,9 +154,9 @@ func firstModelRef(isvc *aiv1alpha1.InferenceService) string {
 // reason is the first one (design §3.3).
 //
 // The effective reason priority for combined failures follows that execution
-// order: ProfileNotFound → ModelNotFound → ModelIncompatible →
-// ModelStorageIncompatible → resolveRuntimes' own stage order → AssetNotFound
-// → ModelStorageUnresolved. The resolver's stages, short-circuiting between
+// order: ProfileNotFound → ModelRefMismatch → ModelNotFound →
+// ModelIncompatible → ModelStorageIncompatible → resolveRuntimes' own stage
+// order → AssetNotFound → ModelStorageUnresolved. The resolver's stages, short-circuiting between
 // them (runtime_resolve.go), record:
 //
 //	GPUTypeMismatch → GPUTypeInvalid → CatalogInvalid (catalog missing or
@@ -109,49 +184,110 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		rr.profile = profile
 	}
 
-	model := &aiv1alpha1.ModelVersion{}
-	if err := r.Get(ctx, types.NamespacedName{Name: firstModelRef(isvc)}, model); err != nil {
-		if apierrors.IsNotFound(err) {
-			rr.failures = append(rr.failures, fmt.Sprintf("ModelRefs entry %q does not exist", firstModelRef(isvc)))
-			if rr.reason == "" {
-				rr.reason = "ModelNotFound"
-			}
-		} else {
-			return nil, err
+	// spec.modelRefs: one ModelVersion per role, no default. Validate the
+	// role-set rules before fetching so an invalid spec reports
+	// ModelRefMismatch ahead of ModelNotFound (design §3.3 reason priority).
+	if rr.profile != nil {
+		rr.failures = append(rr.failures, modelRefsShapeFailures(isvc, rr.profile)...)
+		if rr.reason == "" && len(rr.failures) > 0 {
+			rr.reason = "ModelRefMismatch"
 		}
-	} else {
-		rr.model = model
 	}
 
-	if rr.profile != nil && rr.model != nil {
-		if !slices.Contains(rr.profile.Spec.ModelRequirements.Architectures, rr.model.Spec.Architecture) ||
-			!slices.Contains(rr.profile.Spec.ModelRequirements.Quantization, rr.model.Spec.Quantization) {
-			rr.failures = append(rr.failures, fmt.Sprintf(
-				"Model %s/%s is not supported by profile %s (requires architecture in %v and quantization in %v)",
-				rr.model.Spec.Architecture, rr.model.Spec.Quantization, rr.profile.Name,
-				rr.profile.Spec.ModelRequirements.Architectures, rr.profile.Spec.ModelRequirements.Quantization))
-			if rr.reason == "" {
-				rr.reason = "ModelIncompatible"
+	// Fetch every distinct entry. Sorted order keeps the messages and the
+	// single-model echo deterministic.
+	refs := sortedModelRefs(isvc.Spec.ModelRefs)
+	modelsByRef := make(map[string]*aiv1alpha1.ModelVersion, len(refs))
+	var missingRefs []string
+	for _, ref := range refs {
+		mv := &aiv1alpha1.ModelVersion{}
+		if err := r.Get(ctx, types.NamespacedName{Name: ref}, mv); err != nil {
+			if apierrors.IsNotFound(err) {
+				missingRefs = append(missingRefs, ref)
+				continue
 			}
+			return nil, err
 		}
+		modelsByRef[ref] = mv
+	}
 
-		// S3 storage is consumed by URI, never by a mounted volume: a profile
-		// declaring podTemplate mounts[] is incompatible with an S3 ModelVersion.
-		// Checked before the asset sources so the reason priority follows the
-		// documented order (design §3.3 Resolved).
-		if rr.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 {
-			for _, role := range rr.profile.Spec.Roles {
-				if len(role.PodTemplate.Mounts) > 0 {
-					rr.failures = append(rr.failures, fmt.Sprintf(
-						"ModelVersion %s uses S3 storage but profile %s declares podTemplate mounts[] (an S3 engine consumes the model by URI, design §4.5)",
-						rr.model.Name, rr.profile.Name))
-					if rr.reason == "" {
-						rr.reason = "ModelStorageIncompatible"
-					}
-					break
+	// All entries must belong to one model family: heterogeneous services
+	// vary quantization or storage, never the model itself.
+	var family string
+	var familyConflicts []string
+	for _, ref := range refs {
+		mv, ok := modelsByRef[ref]
+		if !ok {
+			continue
+		}
+		if family == "" {
+			family = mv.Spec.Model
+			continue
+		}
+		if mv.Spec.Model != family {
+			familyConflicts = append(familyConflicts, fmt.Sprintf("%s=%s", ref, mv.Spec.Model))
+		}
+	}
+	if len(familyConflicts) > 0 {
+		rr.failures = append(rr.failures, fmt.Sprintf(
+			"modelRefs entries span different models; all entries must share one spec.model (%s; conflicting: %s)",
+			family, strings.Join(familyConflicts, ", ")))
+		if rr.reason == "" {
+			rr.reason = "ModelRefMismatch"
+		}
+	}
+
+	for _, ref := range missingRefs {
+		rr.failures = append(rr.failures, fmt.Sprintf("ModelRefs entry %q does not exist", ref))
+		if rr.reason == "" {
+			rr.reason = "ModelNotFound"
+		}
+	}
+
+	rr.models = make(map[string]*aiv1alpha1.ModelVersion, len(refs))
+	if rr.profile != nil {
+		for i := range rr.profile.Spec.Roles {
+			role := &rr.profile.Spec.Roles[i]
+			mv, ok := modelsByRef[isvc.Spec.ModelRefs[role.Name]]
+			if !ok {
+				continue
+			}
+			rr.models[role.Name] = mv
+
+			if !slices.Contains(rr.profile.Spec.ModelRequirements.Architectures, mv.Spec.Architecture) ||
+				!slices.Contains(rr.profile.Spec.ModelRequirements.Quantization, mv.Spec.Quantization) {
+				rr.failures = append(rr.failures, fmt.Sprintf(
+					"ModelVersion %s of role %q is not supported by profile %s: architecture %q and quantization %q must be in %v / %v",
+					mv.Name, role.Name, rr.profile.Name, mv.Spec.Architecture, mv.Spec.Quantization,
+					rr.profile.Spec.ModelRequirements.Architectures, rr.profile.Spec.ModelRequirements.Quantization))
+				if rr.reason == "" {
+					rr.reason = "ModelIncompatible"
+				}
+			}
+
+			// S3 storage is consumed by URI, never by a mounted volume: a role
+			// that mounts the model cannot use an S3 ModelVersion. Checked
+			// before the asset sources so the reason priority follows the
+			// documented order (design §3.3 Resolved).
+			if mv.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && len(role.PodTemplate.Mounts) > 0 {
+				rr.failures = append(rr.failures, fmt.Sprintf(
+					"ModelVersion %s of role %q uses S3 storage but the role declares podTemplate mounts[] (an S3 engine consumes the model by URI, design §4.5)",
+					mv.Name, role.Name))
+				if rr.reason == "" {
+					rr.reason = "ModelStorageIncompatible"
 				}
 			}
 		}
+	}
+
+	// The single-model echo (status.model, and the whole-service model until
+	// the renderer consumes per-role models): only a service whose entries
+	// agree on one ModelVersion has a service-level model.
+	distinct := distinctModels(rr.models)
+	if len(distinct) == 1 {
+		rr.model = distinct[0]
+	} else if len(distinct) > 1 {
+		rr.model = distinct[0]
 	}
 
 	if rr.profile != nil {
@@ -194,18 +330,21 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		}
 	}
 
-	// Static/S3 strategy: require StorageResolved=True on the ModelVersion
-	// (the storage unit resolved by the storage-side integration or patched
-	// manually; design §3.3 Resolved). This check runs last so the reason
-	// priority follows the documented order: ProfileNotFound → ModelNotFound
-	// → ModelIncompatible → ModelStorageIncompatible → the GPU runtime
-	// reasons → AssetNotFound → ModelStorageUnresolved.
-	if rr.model != nil && (rr.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyStatic ||
-		rr.model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3) {
-		if !meta.IsStatusConditionTrue(rr.model.Status.Conditions, aiv1alpha1.ConditionStorageResolved) {
+	// Static/S3 strategy: require StorageResolved=True on every distinct
+	// ModelVersion the service consumes (the storage unit resolved by the
+	// storage-side integration or patched manually; design §3.3 Resolved).
+	// This check runs last so the reason priority follows the documented
+	// order: ProfileNotFound → ModelRefMismatch → ModelNotFound →
+	// ModelIncompatible → ModelStorageIncompatible → the GPU runtime reasons
+	// → AssetNotFound → ModelStorageUnresolved.
+	for _, mv := range distinctModels(rr.models) {
+		if mv.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyStatic &&
+			mv.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 {
+			continue
+		}
+		if !meta.IsStatusConditionTrue(mv.Status.Conditions, aiv1alpha1.ConditionStorageResolved) {
 			rr.failures = append(rr.failures, fmt.Sprintf(
-				"ModelVersion %s storage is not resolved (StorageResolved is not True)",
-				rr.model.Name))
+				"ModelVersion %s storage is not resolved (StorageResolved is not True)", mv.Name))
 			if rr.reason == "" {
 				rr.reason = "ModelStorageUnresolved"
 			}

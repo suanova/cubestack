@@ -73,7 +73,7 @@ func reconcileWith(ctx context.Context, r *InferenceServiceReconciler, name, ns 
 func isvcRefs(name string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"worker": name + "-mv"}, ProfileRef: name + "-prof"},
+		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"router": name + "-mv"}, ProfileRef: name + "-prof"},
 	}
 }
 
@@ -262,7 +262,9 @@ var _ = Describe("WorkloadsApplied", func() {
 			Data:       map[string]string{testConfigMapDataKey: testConfigMapDataValue},
 		}
 		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
-		Expect(k8sClient.Create(ctx, isvcRefs(name))).To(Succeed()) // groupSize defaults to 1
+		groupISVC := isvcRefs(name)
+		groupISVC.Spec.ModelRefs = map[string]string{testApplyPrefillRole: name + "-mv"} // the profile serves the prefill role
+		Expect(k8sClient.Create(ctx, groupISVC)).To(Succeed())                           // groupSize defaults to 1
 
 		_, err := reconcileISVC(ctx, name)
 		Expect(err).NotTo(HaveOccurred())
