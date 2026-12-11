@@ -54,7 +54,7 @@ type vmRouteState struct {
 // "-vm-listeners", so the two forms can share a namespace and a name without
 // fighting over one object.
 func vmListenerSetName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmListenerSetSuffix
+	return derivedName(env.Name, vmListenerSetSuffix)
 }
 
 // vmTCPRouteName embeds the allocated port, as the container form's routes do:

@@ -86,13 +86,13 @@ func vmUnderlaySpec(env *aiv1alpha1.VMEnvironment) *aiv1alpha1.VMUnderlaySpec {
 // environment: a claim is not reusable, and a second one would ask a second
 // time for an address the environment has only one interface for.
 func vmIPClaimName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmIPClaimSuffix
+	return derivedName(env.Name, vmIPClaimSuffix)
 }
 
 // vmUnderlayNADName is the network the claim mints from its pool's template. It
 // is the name the VirtualMachine's multus network resolves to.
 func vmUnderlayNADName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmUnderlayNADSuffix
+	return derivedName(env.Name, vmUnderlayNADSuffix)
 }
 
 // vmUnderlayNetworkName is that NAD as the VMI names it: a multus network is
@@ -138,10 +138,8 @@ func vmInterfaceMAC(env *aiv1alpha1.VMEnvironment, role string) string {
 func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *aiv1alpha1.VMEnvironment) (vmUnderlayState, error) {
 	underlay := vmUnderlaySpec(env)
 	if underlay == nil {
-		// The environment no longer asks for a layer-2 address. A claim it made
-		// earlier keeps holding one until the environment is deleted: a bound
-		// claim is immutable, and returning its address is the deletion path's
-		// job (::deleteVMOwnedIPClaims).
+		// The environment never asked for a layer-2 address — the attachment is
+		// fixed at creation, so there is no earlier claim to consider.
 		return vmUnderlayState{}, nil
 	}
 	if !ipClaimKindServed(r.RESTMapper) {

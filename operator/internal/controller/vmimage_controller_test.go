@@ -354,9 +354,10 @@ var _ = Describe("VMImage catalogue helpers", func() {
 		Expect(goldenDataVolumeName("ubuntu-22.04")).To(Equal("ubuntu-22.04-golden"))
 	})
 
-	// A 247-character image name is the first whose "-golden" form overflows the
-	// DNS-1123 limit. The two names below share their whole kept prefix, so only
-	// the digest can keep the DataVolumes apart.
+	// The pair stops being a legal name once the image name is long enough for the
+	// suffix to push a label — or the whole of it — past its limit. The two names
+	// below share the whole of the prefix that survives, so only the digest keeps
+	// the DataVolumes apart.
 	It("shortens a long golden disk name without colliding", func() {
 		head := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
 			strings.Repeat("c", 63) + "." + strings.Repeat("d", 54)
@@ -369,7 +370,7 @@ var _ = Describe("VMImage catalogue helpers", func() {
 
 		Expect(first).NotTo(Equal(second))
 		for _, name := range []string{first, second} {
-			Expect(len(name)).To(BeNumerically("<=", maxDataVolumeNameLength))
+			Expect(len(name)).To(BeNumerically("<=", derivedNameLimit))
 			Expect(validation.IsDNS1123Subdomain(name)).To(BeEmpty())
 			Expect(name).To(HaveSuffix(goldenDataVolumeSuffix))
 		}

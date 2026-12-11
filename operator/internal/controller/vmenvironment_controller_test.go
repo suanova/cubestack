@@ -2022,6 +2022,59 @@ var _ = Describe("VMEnvironment password authentication is fixed at creation", f
 	})
 })
 
+var _ = Describe("VMEnvironment underlay is fixed at creation", func() {
+	attachedEnv := func(name string, underlay *aiv1alpha1.VMUnderlaySpec) *aiv1alpha1.VMEnvironment {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				Network:    &aiv1alpha1.VMNetworkSpec{Underlay: underlay},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		return env
+	}
+
+	It("refuses to attach it once the environment exists", func() {
+		env := createVMLoopEnvironment(vmLoopEnvName+"-underlay-added", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-underlay-added")
+		})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"network":{"underlay":{"pool":"`+vmTestUnderlayPool+`"}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to detach it once the environment exists", func() {
+		env := attachedEnv(vmLoopEnvName+"-underlay-removed",
+			&aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"network":{"underlay":null}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to point it at another pool", func() {
+		env := attachedEnv(vmLoopEnvName+"-underlay-repointed",
+			&aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"network":{"underlay":{"pool":"another-pool"}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+})
+
 var _ = Describe("KubeVirt version floor", func() {
 	It("accepts the floor and anything newer", func() {
 		Expect(kubeVirtVersionAtLeast("v1.10.0")).To(BeTrue())

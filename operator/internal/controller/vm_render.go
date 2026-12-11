@@ -295,19 +295,19 @@ func vmLabels(name string) map[string]string {
 }
 
 func vmRootDiskName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmRootDiskSuffix
+	return derivedName(env.Name, vmRootDiskSuffix)
 }
 
 func vmCloudInitSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmCloudInitSuffix
+	return derivedName(env.Name, vmCloudInitSuffix)
 }
 
 func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmSSHClientKeySuffix
+	return derivedName(env.Name, vmSSHClientKeySuffix)
 }
 
 func vmSSHPasswordSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmSSHPasswordSuffix
+	return derivedName(env.Name, vmSSHPasswordSuffix)
 }
 
 // vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's
@@ -714,31 +714,59 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 // NICs that a driver match cannot tell apart. The MAC addresses are the ones the
 // VirtualMachine asks for (::vmInterfaceMAC), so each definition selects exactly
 // one interface. DNS is set on the pod interface alone — the pod network's DHCP
-// answer is not guaranteed to carry it (design §9.3), and with an underlay the
-// guest has a default route per interface.
+// answer is not guaranteed to carry it (design §9.3) — and the two default
+// routes DHCP hands out are ordered by the metrics below rather than left to
+// whichever answer arrived last.
 func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
-	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers)
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric)
 	if vmUnderlaySpec(env) != nil {
-		// The underlay interface keeps DHCP: KubeVirt answers it locally with the
-		// address the pool assigned, and hands back the pool's gateway, which is
-		// the default route the guest's second interface gets (§9.1).
-		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil)
+		// The underlay interface keeps DHCP, which is what this binding expects of
+		// the guest: the NAD's static IPAM assigns the claimed address to the
+		// pod-side interface the bridge plugin creates, and the bridge binding —
+		// not the IPAM plugin — answers DHCP for it out of that address, so the
+		// guest is configured for what the binding serves (§9.1, verified there).
+		// The answer carries the pool's gateway, which is the guest's second
+		// default route and the effective one that PlatformReady reports (§9.3).
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric)
 	}
 	return b.String()
 }
 
+// The metrics that order the guest's two default routes against each other.
+// Both interfaces are configured by DHCP and each answer carries a default
+// route, so the metric is what chooses between them; without one the guest's
+// default gateway is whichever interface DHCP configured last. The underlay's
+// gateway is the pool's, which is the effective default gateway the platform
+// reports on PlatformReady (design §9.3), so it takes the lower metric.
+const (
+	vmUnderlayRouteMetric = 100
+	vmPodRouteMetric      = 200
+)
+
 // vmNetworkEntry renders one netplan interface definition: matched by MAC, with
-// DHCP as the only address source, and the nameservers when the caller has any
-// to give it.
-func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string) {
+// DHCP as the only address source, its default route ordered by routeMetric
+// against the other interface's, and the platform's nameservers when the caller
+// has any to state.
+func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int) {
 	fmt.Fprintf(b, "  %s:\n", name)
 	b.WriteString("    match:\n")
 	fmt.Fprintf(b, "      macaddress: %s\n", mac)
 	b.WriteString("    dhcp4: true\n")
+	b.WriteString("    dhcp4-overrides:\n")
+	fmt.Fprintf(b, "      route-metric: %d\n", routeMetric)
 	if len(dnsServers) > 0 {
+		// The platform names the guest's resolver, so the DHCP answer must not add
+		// to it: left at its default, netplan merges the two and the guest ends up
+		// resolving through whichever one the network happened to hand back
+		// (design §9.3).
+		//
+		// An empty list is the operator's own setting — leave the guest's resolver
+		// configuration alone — and this key is absent with it, which is why the
+		// two are written together.
+		b.WriteString("      use-dns: false\n")
 		b.WriteString("    nameservers:\n")
 		b.WriteString("      addresses:\n")
 		for _, server := range dnsServers {

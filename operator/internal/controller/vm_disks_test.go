@@ -452,18 +452,19 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 	var ctx = context.Background()
 
 	It("bounds a long environment name's claim name and keeps two apart", func() {
-		// An environment name may use the full 253 characters and a disk name 32
-		// more, so the derived claim name has to be shortened — but not in a way
-		// that collapses two environments sharing a prefix onto one claim.
-		long := strings.Repeat("a", vmObjectNameMaxLength)
+		// An environment name may use the full 63 characters its CRD allows and a
+		// disk name 32 more, so the derived claim name has to be shortened — but
+		// not in a way that collapses two environments sharing a prefix onto one
+		// claim.
+		long := strings.Repeat("a", derivedNameLimit)
 		first := vmTestEnvironment()
 		first.Name = long
 		second := vmTestEnvironment()
-		second.Name = long[:vmObjectNameMaxLength-1] + "b"
+		second.Name = long[:derivedNameLimit-1] + "b"
 		disk := strings.Repeat("d", 32)
 
 		name := vmDataDiskPVCName(first, disk)
-		Expect(len(name)).To(BeNumerically("<=", vmObjectNameMaxLength))
+		Expect(len(name)).To(BeNumerically("<=", derivedNameLimit))
 		Expect(name).To(HaveSuffix(vmDataDiskInfix + disk))
 		Expect(vmDataDiskPVCName(second, disk)).NotTo(Equal(name))
 

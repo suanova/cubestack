@@ -2277,7 +2277,7 @@ func egressUnrestricted(env *aiv1alpha1.DevEnvironment) bool {
 // an environment that carries no sidecar must name no account, or it would
 // reference one that is never created and never schedule.
 func activityAgentServiceAccountName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + activityAgentNameSuffix
+	return derivedName(env.Name, activityAgentNameSuffix)
 }
 
 // containerTypeEnv is the CUBSTACK_TYPE value the controller states on the
@@ -3871,7 +3871,7 @@ func sshHostKeyDigest(hostKeyPriv []byte) string {
 // sshHostKeySecretName is the managed Secret <env>-ssh-host-key, which holds the
 // environment's ed25519 host identity and nothing else.
 func sshHostKeySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-ssh-host-key"
+	return derivedName(env.Name, "-ssh-host-key")
 }
 
 // sshClientKeySecretName is the managed Secret <env>-ssh-client-key, created only
@@ -3880,7 +3880,7 @@ func sshHostKeySecretName(env *aiv1alpha1.DevEnvironment) string {
 // for the key it holds rather than for the mount, which is the job
 // spec.ssh.authorizedKeysSecret names when the environment brings its own keys.
 func sshClientKeySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-ssh-client-key"
+	return derivedName(env.Name, "-ssh-client-key")
 }
 
 // sshLegacySecretName is the pre-split Secret <env>-ssh-keys, which bundled the
@@ -3888,12 +3888,12 @@ func sshClientKeySecretName(env *aiv1alpha1.DevEnvironment) string {
 // more: it survives only as the host-key migration source and as a cleanup
 // target for environments created before the split.
 func sshLegacySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-ssh-keys"
+	return derivedName(env.Name, "-ssh-keys")
 }
 
 // jupyterTokenSecretName is the name of the managed Jupyter token Secret <env>-jupyter-token.
 func jupyterTokenSecretName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-jupyter-token"
+	return derivedName(env.Name, "-jupyter-token")
 }
 
 // reconcileJupyterTokenSecret creates or updates the managed Jupyter token Secret
@@ -4589,7 +4589,7 @@ func (r *DevEnvironmentReconciler) desiredHTTPRoute(env *aiv1alpha1.DevEnvironme
 }
 
 func webRouteName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-web"
+	return derivedName(env.Name, "-web")
 }
 
 // webPath is the path prefix an environment's web endpoint is published under
@@ -4706,7 +4706,7 @@ func udpRouteName(env *aiv1alpha1.DevEnvironment, port int32) string {
 // environment's L4 listeners. One per environment, so the listeners come and go
 // with it (design §7.2).
 func listenerSetName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + l4ListenerSetSuffix
+	return derivedName(env.Name, l4ListenerSetSuffix)
 }
 
 // l4ListenerName names one listener within the ListenerSet: the endpoint it was
@@ -5002,7 +5002,7 @@ func (r *DevEnvironmentReconciler) environmentPod(ctx context.Context, env *aiv1
 }
 
 func podName(env *aiv1alpha1.DevEnvironment) string {
-	return env.Name + "-0"
+	return derivedName(env.Name, "-0")
 }
 
 // envLabels are the labels every managed resource carries: the owning

@@ -308,7 +308,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(networks[1]).NotTo(HaveKey("pod"))
 	})
 
-	It("matches each netplan entry by MAC and keeps DNS off the underlay link", func() {
+	It("matches each netplan entry by MAC, orders the routes and keeps DNS off the underlay link", func() {
 		env := underlayEnvironment()
 		var parsed struct {
 			Ethernets map[string]struct {
@@ -319,6 +319,12 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 				Nameservers struct {
 					Addresses []string `yaml:"addresses"`
 				} `yaml:"nameservers"`
+				DHCP4Overrides struct {
+					// sigs.k8s.io/yaml reads the json tag, and these are the only
+					// two keys a Go field name cannot be matched to.
+					RouteMetric *int  `json:"route-metric"`
+					UseDNS      *bool `json:"use-dns"`
+				} `json:"dhcp4-overrides"`
 			} `yaml:"ethernets"`
 		}
 		Expect(yaml.Unmarshal([]byte(vmNetworkData(env, []string{testVMDNSServer})), &parsed)).To(Succeed())
@@ -335,6 +341,31 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(underlay.DHCP4).To(BeTrue())
 		Expect(pod.Nameservers.Addresses).To(ConsistOf(testVMDNSServer))
 		Expect(underlay.Nameservers.Addresses).To(BeEmpty())
+
+		// Both answers carry a default route, and the metric is what decides which
+		// one the guest's traffic leaves by: the pool's gateway is the effective
+		// one (§9.3), so the underlay's route has to be the lower of the two.
+		Expect(pod.DHCP4Overrides.RouteMetric).NotTo(BeNil())
+		Expect(underlay.DHCP4Overrides.RouteMetric).NotTo(BeNil())
+		Expect(*underlay.DHCP4Overrides.RouteMetric).To(BeNumerically("<", *pod.DHCP4Overrides.RouteMetric))
+
+		// The guest's resolver is the platform's, not the sum of it and whatever
+		// the pod network's DHCP answer offered; the underlay states none, so it
+		// keeps its own answer's (which §9.3 records as carrying no DNS).
+		Expect(pod.DHCP4Overrides.UseDNS).NotTo(BeNil())
+		Expect(*pod.DHCP4Overrides.UseDNS).To(BeFalse())
+		Expect(underlay.DHCP4Overrides.UseDNS).To(BeNil())
+	})
+
+	It("leaves the guest's resolver alone when the platform states no nameserver", func() {
+		// An explicitly empty list is the operator saying to leave the guest's
+		// resolver configuration alone, so neither the nameservers nor the key
+		// that suppresses the DHCP answer may be written.
+		network := vmNetworkData(vmTestEnvironment(), nil)
+		Expect(network).NotTo(ContainSubstring("use-dns"))
+		Expect(network).NotTo(ContainSubstring("nameservers"))
+		// The default route is still ordered, with no underlay to order it against.
+		Expect(network).To(ContainSubstring("route-metric"))
 	})
 
 	It("leaves the pod interface's identity alone when the underlay is added", func() {
