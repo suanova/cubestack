@@ -96,11 +96,22 @@ const (
 	// defaultVMNTP is the time source default; an operator overrides it to
 	// match the environment the cluster runs in.
 	defaultVMNTP = "ntp.aliyun.com"
+
+	// defaultVMClusterServiceCIDR and defaultVMClusterPodCIDR are the cluster's
+	// own ranges: where every client that dials the guest's console, sshd or
+	// published ports lives, and where the DNS service the platform names as the
+	// guest's resolver sits (::defaultVMDNS). They are the default of
+	// ::VMEnvironmentControllerConfig.ClusterCIDRs, which an install whose
+	// cluster was built with other ranges overrides.
+	defaultVMClusterServiceCIDR = "10.233.0.0/18"
+	defaultVMClusterPodCIDR     = "10.233.64.0/18"
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
 // the SSH endpoint is published on, the pool it draws from, the storage class
-// the system disk is cloned onto, and the guest's DNS and time sources.
+// the system disk is cloned onto, and the guest's DNS and time sources together
+// with the cluster ranges its pod interface routes when an underlay takes the
+// default route.
 type VMEnvironmentControllerConfig struct {
 	GatewayName               string
 	GatewayNamespace          string
@@ -113,14 +124,18 @@ type VMEnvironmentControllerConfig struct {
 	BootTimeout               time.Duration
 	DNSServers                []string
 	NTPServers                []string
-	// DNSServersConfigured and NTPServersConfigured distinguish an operator's
-	// explicit list from an unset one. An explicitly empty list is a setting —
-	// it leaves the guest's own resolver or time configuration alone — while an
-	// unset one takes the platform default.
-	DNSServersConfigured bool
-	NTPServersConfigured bool
-	KubeVirtNamespace    string
-	KubeVirtName         string
+	ClusterCIDRs              []string
+	// DNSServersConfigured, NTPServersConfigured and ClusterCIDRsConfigured
+	// distinguish an operator's explicit list from an unset one. An explicitly
+	// empty list is a setting — an empty DNS or NTP list leaves the guest's own
+	// resolver or time configuration alone, and an empty CIDR list states that the
+	// guest needs no routes beyond the answers its interfaces are configured from
+	// — while an unset one takes the platform default.
+	DNSServersConfigured   bool
+	NTPServersConfigured   bool
+	ClusterCIDRsConfigured bool
+	KubeVirtNamespace      string
+	KubeVirtName           string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -149,6 +164,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if !c.NTPServersConfigured {
 		c.NTPServers = []string{defaultVMNTP}
+	}
+	if !c.ClusterCIDRsConfigured {
+		c.ClusterCIDRs = []string{defaultVMClusterServiceCIDR, defaultVMClusterPodCIDR}
 	}
 	if c.KubeVirtNamespace == "" {
 		c.KubeVirtNamespace = defaultKubeVirtNamespace
@@ -2371,7 +2389,7 @@ func generateVMSSHPassword() (string, error) {
 func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string,
 	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment,
 ) error {
-	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, disks)
+	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, cfg.ClusterCIDRs, disks)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}

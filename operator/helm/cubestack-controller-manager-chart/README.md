@@ -649,7 +649,7 @@ The kustomize deployment (`make deploy`) carries the same two args in
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Five flags carry that, fed by `vm.*` values — these always render:
+Six flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
@@ -658,6 +658,7 @@ Five flags carry that, fed by `vm.*` values — these always render:
 | `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
 | `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
 | `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
+| `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
 
 `diskStorageClass` must name the storage class the platform's KubeVirt and CDI
 install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
@@ -673,9 +674,19 @@ longest a guest you run should plausibly take. `bootTimeout` is how long an
 environment may wait for the guest agent before it reports `GuestBootTimeout`
 instead of staying `Starting` forever.
 
-`dnsServers` and `ntpServers` are lists; each renders as one comma-separated
-argument and reaches the guest through cloud-init's network data. The DNS
-default is the cluster's own service address, which a masquerade guest reaches.
+`dnsServers`, `ntpServers` and `clusterCIDRs` are lists; each renders as one
+comma-separated argument. The first two reach the guest through cloud-init; the
+DNS default is the cluster's own service address, which a masquerade guest
+reaches.
+
+`clusterCIDRs` are the cluster's own ranges — service and pod — written into the
+guest's netplan as routes on the pod interface, and they matter only to an
+environment with an `underlay`. There the pool's gateway is the guest's default
+route and the fabric behind it forwards node addresses rather than the cluster's,
+so a reply the guest sent a cluster client through the underlay would reach
+nothing; the guest's own resolver sits in one of those ranges too, so without
+these routes it has an address it cannot resolve names on. Set them to your
+cluster's CIDRs; the default is the reference install's.
 
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
@@ -686,7 +697,7 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set vm.diskStorageClass=my-rbd-class
 ```
 
-The kustomize deployment (`make deploy`) carries the same five args in
+The kustomize deployment (`make deploy`) carries the same six args in
 `operator/config/manager/manager.yaml`.
 
 ## Uninstall

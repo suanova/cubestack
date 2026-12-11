@@ -121,7 +121,10 @@ rdma:
 # stop grace is how long a guest is given to shut down before the controller
 # destroys it; the boot timeout is how long it may take to reach the guest
 # agent before the environment reports it. dnsServers and ntpServers reach the
-# guest through cloud-init and are rendered as one comma-separated flag each.
+# guest through cloud-init and are rendered as one comma-separated flag each;
+# clusterCIDRs are the cluster's own ranges, which the pod interface of an
+# environment with an underlay routes so that a client on the cluster — the
+# console, sshd, the published ports, and the DNS service above — is answered.
 vm:
   diskStorageClass: ceph-rbd-kubevirt   # --vm-disk-storage-class
   stopGrace: 120s                       # --vm-stop-grace
@@ -130,6 +133,9 @@ vm:
     - 10.233.0.3
   ntpServers:                           # --vm-ntp-servers
     - ntp.aliyun.com
+  clusterCIDRs:                         # --vm-cluster-cidrs
+    - 10.233.0.0/18
+    - 10.233.64.0/18
 
 # Replicas of the manager Deployment. The manager is leader-elected, so a
 # second replica is a hot standby: it serves nothing until the leader's lease

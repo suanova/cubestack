@@ -291,7 +291,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 	// bootcmd; the host-key step is the one runcmd entry, which scripts-user
 	// runs after cloud-init's ssh module.
 	vmDiskScripts := func(disks []vmDataDiskAttachment) []string {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, disks)
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, nil, disks)
 		var parsed struct {
 			Bootcmd []string `json:"bootcmd"`
 			Runcmd  []string `json:"runcmd"`
@@ -361,7 +361,7 @@ var _ = Describe("VMEnvironment data disk cloud-init", func() {
 	})
 
 	It("restores the guest's own host keys after cloud-init's ssh module has run", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, nil)
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, nil, nil, nil)
 		var parsed struct {
 			Bootcmd []string `json:"bootcmd"`
 			Runcmd  []string `json:"runcmd"`

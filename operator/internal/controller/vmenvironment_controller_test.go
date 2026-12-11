@@ -100,6 +100,12 @@ const (
 	testVMDNSServer = "10.0.0.53"
 	testVMNTPServer = "ntp.test"
 
+	// testVMServiceCIDR and testVMPodCIDR are the cluster ranges the suite's
+	// controller is configured with: the pod interface of an environment with an
+	// underlay routes them, and every in-cluster client of the guest lives in one.
+	testVMServiceCIDR = "10.1.0.0/18"
+	testVMPodCIDR     = "10.1.64.0/18"
+
 	// vmTestGatewayName is the Gateway the VM specs publish their SSH route on.
 	// It is deliberately not the DevEnvironment specs' own test gateway: those
 	// create theirs per spec and fail if one already exists, and Ginkgo runs the
@@ -335,7 +341,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		secret := newCloudInitSecret(env, []string{
 			"ssh-ed25519 AAAA team: laptop",
 			"ssh-ed25519 BBBB",
-		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
+		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		// A key's comment that reads as a mapping has to stay a string, or
@@ -352,7 +358,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
 
@@ -376,7 +382,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("writes the sshd drop-in with password authentication off by default", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: false\n"))
@@ -393,7 +399,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		hash, err := vmPasswordHash(env, []byte(plaintext))
 		Expect(err).NotTo(HaveOccurred())
 
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil)
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))

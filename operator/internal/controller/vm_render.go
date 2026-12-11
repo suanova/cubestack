@@ -389,7 +389,7 @@ func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageCl
 // keys and, when passwordHash is set, its password; netplan configuration goes
 // in networkdata, because userdata's network section only ever yields DHCP
 // without DNS (design §7.6).
-func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers []string,
+func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers, clusterCIDRs []string,
 	disks []vmDataDiskAttachment,
 ) *corev1.Secret {
 	return &corev1.Secret{
@@ -401,7 +401,7 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers, disks)),
-			vmCloudInitNetworkDataKey: []byte(vmNetworkData(env, dnsServers)),
+			vmCloudInitNetworkDataKey: []byte(vmNetworkData(env, dnsServers, clusterCIDRs)),
 		},
 	}
 }
@@ -716,8 +716,9 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 // one interface. DNS is set on the pod interface alone — the pod network's DHCP
 // answer is not guaranteed to carry it (design §9.3) — and the two default
 // routes DHCP hands out are ordered by the metrics below rather than left to
-// whichever answer arrived last.
-func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
+// whichever answer arrived last. clusterCIDRs are the cluster's own ranges
+// (::vmPodClusterRoutes).
+func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers, clusterCIDRs []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
@@ -727,7 +728,8 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 	// stated — the operator left the guest's resolver configuration alone — every
 	// interface keeps its answer's, which is the only resolver the guest then has.
 	refuseDHCPDNS := len(dnsServers) > 0
-	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric, refuseDHCPDNS)
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric, refuseDHCPDNS,
+		vmPodClusterRoutes(env, clusterCIDRs))
 	if vmUnderlaySpec(env) != nil {
 		// The underlay interface keeps DHCP, which is what this binding expects of
 		// the guest: the NAD's static IPAM assigns the claimed address to the
@@ -736,9 +738,39 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 		// guest is configured for what the binding serves (§9.1, verified there).
 		// The answer carries the pool's gateway, which is the guest's second
 		// default route and the effective one that PlatformReady reports (§9.3).
-		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric, refuseDHCPDNS)
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric, refuseDHCPDNS, nil)
 	}
 	return b.String()
+}
+
+// vmPodClusterRoutes are the routes the pod interface carries beyond the answer
+// it is configured from, and they exist only because an underlay takes the
+// default route away from it. A destination the guest has no on-link route for is
+// then reached through the pool's gateway (§9.3), and the reply to a pod-network
+// client — a console session, an ssh connection, an application port, all of them
+// dialled from the cluster — is addressed off-link and leaves the guest by the
+// underlay, whose fabric forwards node addresses and does not route the pod or
+// service CIDRs, so nothing carries it back. The cluster's own ranges are what
+// those clients and the DNS service the platform names as the guest's resolver
+// live in, so routing them by the pod interface's gateway — which is on-link, and
+// which reaches the cluster through the binding's own NAT — keeps the pod path
+// the one the platform needs (design §9.1) without moving the default.
+func vmPodClusterRoutes(env *aiv1alpha1.VMEnvironment, clusterCIDRs []string) []vmRoute {
+	if vmUnderlaySpec(env) == nil {
+		return nil
+	}
+	routes := make([]vmRoute, 0, len(clusterCIDRs))
+	for _, cidr := range clusterCIDRs {
+		routes = append(routes, vmRoute{To: cidr, Via: vmPodGatewayIP})
+	}
+	return routes
+}
+
+// vmRoute is one netplan route: the destination it applies to and the gateway it
+// is laid via.
+type vmRoute struct {
+	To  string
+	Via string
 }
 
 // The metrics that order the guest's two default routes against each other.
@@ -752,13 +784,28 @@ const (
 	vmPodRouteMetric      = 200
 )
 
+// The pod network's virtual CIDR and the gateway KubeVirt derives from it: the
+// masquerade binding generates the guest's pod-side interface — its address, its
+// gateway and the answer that interface is configured with — from that range.
+// The platform states the range in the VirtualMachine rather than leaving it to
+// the binding's default, because the routes the guest carries name the gateway,
+// which makes it a value this platform has to know rather than one it may
+// assume. KubeVirt splits the range by taking its second address as the gateway
+// and its third as the guest's, and the two constants here are that pair.
+const (
+	vmPodNetworkCIDR = "10.0.2.0/24"
+	vmPodGatewayIP   = "10.0.2.1"
+)
+
 // vmNetworkEntry renders one netplan interface definition: matched by MAC, with
 // DHCP as the only address source, its default route ordered by routeMetric
 // against the other interface's, dnsServers written on it when the caller has
-// any to state for that interface, and the answer's own servers refused when
+// any to state for that interface, the answer's own servers refused when
 // refuseDHCPDNS says so (::vmNetworkData decides both, once, for every
-// interface).
-func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int, refuseDHCPDNS bool) {
+// interface), and routes added on top of what the answer brings.
+func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int, refuseDHCPDNS bool,
+	routes []vmRoute,
+) {
 	fmt.Fprintf(b, "  %s:\n", name)
 	b.WriteString("    match:\n")
 	fmt.Fprintf(b, "      macaddress: %s\n", mac)
@@ -776,6 +823,13 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 		b.WriteString("      addresses:\n")
 		for _, server := range dnsServers {
 			fmt.Fprintf(b, "        - %s\n", server)
+		}
+	}
+	if len(routes) > 0 {
+		b.WriteString("    routes:\n")
+		for _, route := range routes {
+			fmt.Fprintf(b, "      - to: %s\n", route.To)
+			fmt.Fprintf(b, "        via: %s\n", route.Via)
 		}
 	}
 }
@@ -843,12 +897,20 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 	// and the application ports are published over it, so no underlay problem can
 	// take away the path to the guest (design §9.1). The MAC addresses are what
 	// the guest's netplan matches on (::vmInterfaceMAC).
+	//
+	// Its virtual CIDR is stated rather than left to the binding's default when
+	// there is an underlay, because the guest's netplan names the gateway derived
+	// from it (::vmPodNetworkCIDR).
+	podNetwork := map[string]any{}
+	if vmUnderlaySpec(env) != nil {
+		podNetwork["vmNetworkCIDR"] = vmPodNetworkCIDR
+	}
 	interfaces := []any{
 		map[string]any{nameField: vmPodInterfaceName, "macAddress": vmInterfaceMAC(env, vmPodInterfaceName),
 			"masquerade": map[string]any{}},
 	}
 	networks := []any{
-		map[string]any{nameField: vmPodInterfaceName, "pod": map[string]any{}},
+		map[string]any{nameField: vmPodInterfaceName, "pod": podNetwork},
 	}
 	if vmUnderlaySpec(env) != nil {
 		interfaces = append(interfaces, map[string]any{

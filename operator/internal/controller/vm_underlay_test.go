@@ -42,6 +42,13 @@ const (
 	vmTestUnderlayGateway = "10.66.3.1"
 )
 
+// vmNetplanRoute is one route of a netplan entry, as the specs read it back:
+// the destination and the gateway it is laid via.
+type vmNetplanRoute struct {
+	To  string `yaml:"to"`
+	Via string `yaml:"via"`
+}
+
 // underlayEnvironment is the minimal environment asking for an underlay address.
 func underlayEnvironment() *aiv1alpha1.VMEnvironment {
 	env := vmTestEnvironment()
@@ -329,6 +336,27 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(networks[1]).NotTo(HaveKey("pod"))
 	})
 
+	It("pins the pod network's gateway to the one the guest's routes name, and only when there is an underlay", func() {
+		// The masquerade binding generates the guest's pod-side interface — its
+		// address, its gateway, the answer it is configured with — from the pod
+		// network's virtual CIDR, defaulting to a range of KubeVirt's own. The
+		// routes the guest carries name the gateway derived from that range
+		// (::vmPodClusterRoutes), so the platform states the range instead of
+		// assuming the binding's default: a value the netplan names is one this
+		// operator has to know, not one it may leave to whoever changes a default.
+		podNetworkOf := func(env *aiv1alpha1.VMEnvironment) map[string]any {
+			vm := newVirtualMachine(env, true, nil)
+			networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
+			pod, _, _ := unstructured.NestedMap(networks[0].(map[string]any), "pod")
+			return pod
+		}
+
+		Expect(podNetworkOf(underlayEnvironment())).To(HaveKeyWithValue("vmNetworkCIDR", vmPodNetworkCIDR))
+		// Without an underlay the guest has one default route and no route of its
+		// own names the gateway, so the binding's own default stands.
+		Expect(podNetworkOf(vmTestEnvironment())).NotTo(HaveKey("vmNetworkCIDR"))
+	})
+
 	It("matches each netplan entry by MAC, orders the routes and states DNS on the pod link alone", func() {
 		env := underlayEnvironment()
 		var parsed struct {
@@ -340,6 +368,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 				Nameservers struct {
 					Addresses []string `yaml:"addresses"`
 				} `yaml:"nameservers"`
+				Routes         []vmNetplanRoute `yaml:"routes"`
 				DHCP4Overrides struct {
 					// sigs.k8s.io/yaml reads the json tag, and these are the only
 					// two keys a Go field name cannot be matched to.
@@ -348,7 +377,8 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 				} `json:"dhcp4-overrides"`
 			} `yaml:"ethernets"`
 		}
-		Expect(yaml.Unmarshal([]byte(vmNetworkData(env, []string{testVMDNSServer})), &parsed)).To(Succeed())
+		Expect(yaml.Unmarshal([]byte(vmNetworkData(env, []string{testVMDNSServer},
+			[]string{testVMServiceCIDR, testVMPodCIDR})), &parsed)).To(Succeed())
 		Expect(parsed.Ethernets).To(HaveLen(2))
 
 		pod := parsed.Ethernets[vmPodInterfaceName]
@@ -370,6 +400,24 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(underlay.DHCP4Overrides.RouteMetric).NotTo(BeNil())
 		Expect(*underlay.DHCP4Overrides.RouteMetric).To(BeNumerically("<", *pod.DHCP4Overrides.RouteMetric))
 
+		// The metric cannot fix the reply path, though: the guest's pod-side address
+		// is KubeVirt's own private one (::vmPodNetworkCIDR), so every in-cluster
+		// client — the console, the SSH endpoint, the published ports — is off-link
+		// on that interface, and a reply addressed to it leaves by whatever route
+		// wins the default, which is the underlay's, whose fabric forwards node
+		// addresses and does not route the cluster's own ranges. The pod interface
+		// therefore carries those ranges as routes of its own, laid via the pod
+		// gateway, which is what keeps a reply on the path it arrived by (§9.1)
+		// while the pool's gateway stays the default (§9.3).
+		Expect(pod.Routes).To(ConsistOf(
+			vmNetplanRoute{To: testVMServiceCIDR, Via: vmPodGatewayIP},
+			vmNetplanRoute{To: testVMPodCIDR, Via: vmPodGatewayIP},
+		))
+		// The underlay is given none: routing the cluster's ranges is the pod
+		// interface's job, and a route there would be a second path to the same
+		// destination at the metric that loses.
+		Expect(underlay.Routes).To(BeEmpty())
+
 		// The guest's resolver is the platform's, not the sum of it and whatever
 		// each network's DHCP answer offered: the pod interface states it, and the
 		// underlay — which is given no servers of its own, the platform's resolver
@@ -380,15 +428,28 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		Expect(*underlay.DHCP4Overrides.UseDNS).To(BeFalse())
 	})
 
+	It("routes no cluster range when the platform states none", func() {
+		// An environment with an underlay but no cluster ranges is the operator
+		// saying it has none to route: the guest then answers nothing it is asked
+		// through the underlay, which is the state stood up before the ranges were
+		// a value the platform states.
+		network := vmNetworkData(underlayEnvironment(), []string{testVMDNSServer}, nil)
+		Expect(network).NotTo(ContainSubstring("routes:"))
+	})
+
 	It("leaves the guest's resolver alone when the platform states no nameserver", func() {
 		// An explicitly empty list is the operator saying to leave the guest's
 		// resolver configuration alone, so neither the nameservers nor the key
 		// that suppresses the DHCP answer may be written.
-		network := vmNetworkData(vmTestEnvironment(), nil)
+		network := vmNetworkData(vmTestEnvironment(), nil, []string{testVMServiceCIDR})
 		Expect(network).NotTo(ContainSubstring("use-dns"))
 		Expect(network).NotTo(ContainSubstring("nameservers"))
 		// The default route is still ordered, with no underlay to order it against.
 		Expect(network).To(ContainSubstring("route-metric"))
+		// And with no underlay there is nothing to route the cluster's ranges
+		// against: the guest has one default route and every client reaches it
+		// through the pod network's own path, so the ranges are not written.
+		Expect(network).NotTo(ContainSubstring("routes:"))
 	})
 
 	It("leaves the pod interface's identity alone when the underlay is added", func() {
