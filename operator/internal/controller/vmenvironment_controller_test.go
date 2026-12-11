@@ -51,6 +51,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
@@ -366,7 +367,10 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(userData).NotTo(ContainSubstring(testVMDNSServer))
 
 		Expect(networkData).To(ContainSubstring("version: 2"))
-		Expect(networkData).To(ContainSubstring("driver: virtio_net"))
+		// The interface is matched by the MAC the VirtualMachine asks for, not by
+		// driver: an underlay environment has two virtio NICs a driver match cannot
+		// tell apart (::vmInterfaceMAC).
+		Expect(networkData).To(ContainSubstring("macaddress: " + vmInterfaceMAC(env.Name, vmPodInterfaceName)))
 		Expect(networkData).To(ContainSubstring("dhcp4: true"))
 		Expect(networkData).To(ContainSubstring(testVMDNSServer))
 	})
@@ -1931,10 +1935,12 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	It("refuses the fields later stories own instead of silently dropping them", func() {
 		env := vmTestEnvironment()
 		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
+		// The underlay is implemented now and is no longer refused; RDMA and ports
+		// still belong to later stories.
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
 		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
-		Expect(findings).To(HaveLen(4))
+		Expect(findings).To(HaveLen(3))
 		for _, finding := range findings {
 			Expect(finding.reason).To(Equal("NotSupported"))
 		}
@@ -2178,6 +2184,107 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			}
 			g.Expect(reasons).To(ContainElements(
 				eventReasonCreated, eventReasonStarted, reasonImported, reasonGuestReady))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("attaches the underlay only once the claim holds an address", func() {
+		// The pool the address comes from. It is also what names the guest's
+		// effective default route once an underlay exists (§9.3), so the status
+		// message is asserted against its gateway.
+		pool := &ipamv1alpha1.IPPool{
+			ObjectMeta: metav1.ObjectMeta{Name: vmTestUnderlayPool},
+			Spec: ipamv1alpha1.IPPoolSpec{
+				Range:      ipamv1alpha1.IPRange{Start: vmTestUnderlayAddress, End: vmTestUnderlayAddress},
+				Namespaces: []string{testNamespace},
+				NADTemplate: &ipamv1alpha1.NADTemplate{
+					Subnet: "10.66.3.0/24", Gateway: vmTestUnderlayGateway, Bridge: "br0",
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pool))).To(Succeed())
+		})
+
+		ensureLoopImage()
+		name := vmLoopEnvName + "-underlay"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				Network:    &aiv1alpha1.VMNetworkSpec{Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		// The clone CDI would run: envtest has no importer, so the spec writes the
+		// status the importer would.
+		ensureVMRootDiskClaim(name)
+		dv := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+			}, dv)).To(Succeed())
+			dv.Object[statusField] = map[string]any{phaseField: dvPhaseSucceeded}
+			g.Expect(k8sClient.Status().Update(ctx, dv)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The claim is the environment's own, named for it, and asks for the NAD
+		// the VirtualMachine's second interface will name.
+		claim := &ipamv1alpha1.IPClaim{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmIPClaimSuffix,
+			}, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(claim.Spec.PoolRef).To(Equal(vmTestUnderlayPool))
+		Expect(claim.Spec.NAD).To(Equal(name + vmUnderlayNADSuffix))
+		Expect(vmOwnedBy(claim, env)).To(BeTrue())
+
+		// Storage is ready and the address is not, which is the window the
+		// ordering exists for: a VM rendered here would come up without the
+		// interface, because its NAD is minted by the claim that has not bound.
+		vm := newVirtualMachineObject()
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name,
+			}, vm))
+		}, 2*time.Second, 100*time.Millisecond).Should(BeTrue())
+
+		// IPAM's half, stood in for: the address, and the verdict that the NAD
+		// carrying it exists — Ready=True is the claim's own promise that it does.
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+			claim.Status.AssignedIP = vmTestUnderlayAddress
+			meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+				Type: ipamv1alpha1.ConditionReady, Status: metav1.ConditionTrue,
+				Reason: ipamv1alpha1.ReasonBound, Message: "address bound",
+			})
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, vm)).To(Succeed())
+			networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
+			g.Expect(networks).To(HaveLen(2))
+			multus, _, _ := unstructured.NestedStringMap(networks[1].(map[string]any), "multus")
+			g.Expect(multus).To(HaveKeyWithValue("networkName", testNamespace+"/"+name+vmUnderlayNADSuffix))
+
+			// status.ip is the product's own statement of the address, and the
+			// gateway the pool decides is where the design puts it.
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.IP).To(Equal(vmTestUnderlayAddress))
+			platformState := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(platformState).NotTo(BeNil())
+			g.Expect(platformState.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(platformState.Message).To(ContainSubstring(vmTestUnderlayGateway))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 

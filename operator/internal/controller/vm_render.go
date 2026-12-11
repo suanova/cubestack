@@ -401,7 +401,7 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers, disks)),
-			vmCloudInitNetworkDataKey: []byte(vmNetworkData(dnsServers)),
+			vmCloudInitNetworkDataKey: []byte(vmNetworkData(env, dnsServers)),
 		},
 	}
 }
@@ -695,35 +695,53 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 	return "auto"
 }
 
-// vmNetworkData renders netplan for the guest's pod-network interface. The
-// interface is matched by driver rather than name: the guest's kernel names a
-// virtio NIC differently across images, and a name that does not exist leaves
-// the guest with no configuration at all. DNS is set here explicitly — the
-// pod network's DHCP answer is not guaranteed to carry it (design §9.3).
-func vmNetworkData(dnsServers []string) string {
+// vmNetworkData renders netplan for the guest's interfaces. The interfaces are
+// matched by MAC address rather than by driver or name: the guest's kernel names
+// a virtio NIC differently across images, a name that does not exist leaves the
+// guest with no configuration at all, and an underlay environment has two virtio
+// NICs that a driver match cannot tell apart. The MAC addresses are the ones the
+// VirtualMachine asks for (::vmInterfaceMAC), so each definition selects exactly
+// one interface. DNS is set on the pod interface alone — the pod network's DHCP
+// answer is not guaranteed to carry it (design §9.3), and with an underlay the
+// guest has a default route per interface.
+func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
-	b.WriteString("  default:\n")
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env.Name, vmPodInterfaceName), dnsServers)
+	if vmUnderlaySpec(env) != nil {
+		// The underlay interface keeps DHCP: KubeVirt answers it locally with the
+		// address the pool assigned, and hands back the pool's gateway, which is
+		// the default route the guest's second interface gets (§9.1).
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env.Name, vmUnderlayInterfaceName), nil)
+	}
+	return b.String()
+}
+
+// vmNetworkEntry renders one netplan interface definition: matched by MAC, with
+// DHCP as the only address source, and the nameservers when the caller has any
+// to give it.
+func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string) {
+	fmt.Fprintf(b, "  %s:\n", name)
 	b.WriteString("    match:\n")
-	b.WriteString("      driver: virtio_net\n")
+	fmt.Fprintf(b, "      macaddress: %s\n", mac)
 	b.WriteString("    dhcp4: true\n")
 	if len(dnsServers) > 0 {
 		b.WriteString("    nameservers:\n")
 		b.WriteString("      addresses:\n")
 		for _, server := range dnsServers {
-			fmt.Fprintf(&b, "        - %s\n", server)
+			fmt.Fprintf(b, "        - %s\n", server)
 		}
 	}
-	return b.String()
 }
 
 // newVirtualMachine renders the VirtualMachine that runs the guest. Its system
 // disk is the DataVolume's claim; each data disk is attached from its claim and
 // presented the way that claim's volume mode allows — a Block claim as a raw
-// virtio-blk disk, a Filesystem claim as a virtiofs filesystem. Underlay, RDMA
-// and passthrough devices belong to later stories and are refused by the spec
-// gate until then.
+// virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
+// is always there; an underlay environment gets a second interface on the NAD
+// its IPClaim minted, and RDMA and passthrough devices belong to later stories
+// and are refused by the spec gate until then.
 func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
@@ -776,11 +794,32 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 		deviceDisks = append(deviceDisks, entry)
 	}
 
+	// The pod network is first and always present: the console, the SSH endpoint
+	// and the application ports are published over it, so no underlay problem can
+	// take away the path to the guest (design §9.1). The MAC addresses are what
+	// the guest's netplan matches on (::vmInterfaceMAC).
+	interfaces := []any{
+		map[string]any{nameField: vmPodInterfaceName, "macAddress": vmInterfaceMAC(env.Name, vmPodInterfaceName),
+			"masquerade": map[string]any{}},
+	}
+	networks := []any{
+		map[string]any{nameField: vmPodInterfaceName, "pod": map[string]any{}},
+	}
+	if vmUnderlaySpec(env) != nil {
+		interfaces = append(interfaces, map[string]any{
+			nameField:    vmUnderlayInterfaceName,
+			"macAddress": vmInterfaceMAC(env.Name, vmUnderlayInterfaceName),
+			"bridge":     map[string]any{},
+		})
+		networks = append(networks, map[string]any{
+			nameField: vmUnderlayInterfaceName,
+			"multus":  map[string]any{"networkName": vmUnderlayNetworkName(env)},
+		})
+	}
+
 	devices := map[string]any{
-		"disks": deviceDisks,
-		"interfaces": []any{
-			map[string]any{nameField: "default", "masquerade": map[string]any{}},
-		},
+		"disks":      deviceDisks,
+		"interfaces": interfaces,
 	}
 	if len(filesystems) > 0 {
 		devices["filesystems"] = filesystems
@@ -803,9 +842,7 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 			resourcesField: map[string]any{requestsField: requests},
 			"devices":      devices,
 		},
-		"networks": []any{
-			map[string]any{nameField: "default", "pod": map[string]any{}},
-		},
+		"networks":         networks,
 		"volumes":          volumes,
 		"evictionStrategy": eviction,
 	}

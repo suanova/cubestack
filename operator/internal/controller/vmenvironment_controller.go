@@ -16,7 +16,8 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get
 
 package controller
 
@@ -54,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
@@ -290,9 +292,9 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
+	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
-		return result, nil
+		return result, err
 	}
 
 	// Cloud-init's credentials. A missing Secret the spec references waits for
@@ -700,6 +702,54 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
 	return platform, storage, disks, ctrl.Result{}, false
+}
+
+// reconcilePlatformStorageAndNetwork converges what the environment needs
+// before anything is rendered, in the order the design gives them: the platform
+// and its disks (§4.2 steps 3 and 4), then the layer-2 address (step 5), which
+// has to be there before the VirtualMachine naming its network is created.
+// handled reports that the pass stops here with result, and err is non-nil only
+// then, when a step could not be run at all. Converging the three in one
+// function keeps the pass with a single decision point before the render.
+func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	guestRunning bool,
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, guestRunning)
+	if handled {
+		return platform, storage, disks, result, true, nil
+	}
+
+	// The address converges next, still before anything is rendered: the IPClaim
+	// holds the address and mints the NAD that the VirtualMachine's second
+	// interface names, and a VM rendered before that NAD exists comes up without
+	// it (design §9.2, §9.3). A claim this pass creates is waited for rather than
+	// read: IPAM's own write wakes this environment through the claim watch.
+	underlay, err := r.reconcileUnderlay(ctx, env)
+	if err != nil {
+		// The cause is recorded on the status here; the error itself reaches the
+		// manager from the caller, as a later step's does.
+		stepResult, stepErr := r.recordVMStepFailure(desired, err)
+		return platform, storage, disks, stepResult, true, stepErr
+	}
+	desired.Status.IP = underlay.address
+	if underlay.requested {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, underlay.ready, underlay.reason, underlay.message)
+	}
+	if underlay.requested && !underlay.ready {
+		// The platform's resources for this environment are not in place, so
+		// nothing below is rendered — an existing VM is left as it is, and a VM
+		// that is running keeps the address it already holds: a claim that broke
+		// after binding keeps its address (§10.4). The phase stays Pending, never
+		// Failed: a pool the environment cannot get an address from is the
+		// administrator's to fix, and editing the spec cannot change it (§12.2).
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
+		desired.Status.Endpoints = nil
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+	}
+	return platform, storage, disks, ctrl.Result{}, false, nil
 }
 
 // reconcileStop drives a stop to completion. A guest still up past the
@@ -1732,10 +1782,6 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
 			message: "spec.network.rdmaEnabled is not supported yet"})
-	}
-	if env.Spec.Network != nil && env.Spec.Network.Underlay != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.network.underlay is not supported yet"})
 	}
 	if env.Spec.Resources.GPU != nil {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -2787,6 +2833,13 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// controller reports). The VMI owns it, not the environment, so a pod
 		// change is mapped back through that reference.
 		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
+	}
+	if ipClaimKindServed(mgr.GetRESTMapper()) {
+		// Owns: the claim is this environment's own child, and what it reports is
+		// this environment's input — the address, and the NAD the address lives
+		// in. Without the watch the address would only ever be noticed at the
+		// next poll, and the environment would render its interfaces late.
+		builder = builder.Owns(&ipamv1alpha1.IPClaim{})
 	}
 	watches := []struct {
 		kind string
