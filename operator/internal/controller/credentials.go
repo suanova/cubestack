@@ -39,15 +39,33 @@ const (
 	credentialsVersionAnnotationKey = "ai.cubestack.io/credentials-source-version"
 )
 
-// provisionModelCredentials creates or syncs the S3 credentials Secret copy
-// <isvc>-model-<key>-credentials in the service namespace (design §3.1 S3
-// strategy): content copied verbatim from the source Secret in
+// provisionModelCredentials creates or syncs the S3 credentials Secret copy of
+// every distinct S3 model the service resolves (design §3.1 S3 strategy): content copied verbatim from the source Secret in
 // cubestack-system, ownerRef to the service, annotations recording the source
 // name and resourceVersion. Rotation of the source Secret re-syncs the copy;
 // the copy is create/update-only — never deleted here, the ownerRef GC removes
 // it with the service. It returns the synced source echo, or nil when not
 // applicable (non-S3 storage or no credentialsRef).
-func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Context, isvc *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelVersion) (*aiv1alpha1.ModelCredentialsStatus, error) {
+func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Context, isvc *aiv1alpha1.InferenceService, models map[string]*aiv1alpha1.ModelVersion) (*aiv1alpha1.ModelCredentialsStatus, error) {
+	distinct := distinctModels(models)
+	multi := len(distinct) > 1
+	var echo *aiv1alpha1.ModelCredentialsStatus
+	for _, model := range distinct {
+		status, err := r.provisionModelCredential(ctx, isvc, model, modelCredentialsSecretName(isvc.Name, model.Name, multi))
+		if err != nil {
+			return nil, err
+		}
+		// The status echo describes the service-level model: only a single
+		// distinct model has one (design §3.3).
+		if !multi {
+			echo = status
+		}
+	}
+	return echo, nil
+}
+
+// provisionModelCredential syncs one model's credentials copy.
+func (r *InferenceServiceReconciler) provisionModelCredential(ctx context.Context, isvc *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelVersion, secretName string) (*aiv1alpha1.ModelCredentialsStatus, error) {
 	if model.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 ||
 		model.Spec.Storage.S3 == nil || model.Spec.Storage.S3.CredentialsRef == nil {
 		return nil, nil
@@ -69,7 +87,7 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Conte
 	if secretType == "" {
 		secretType = corev1.SecretTypeOpaque
 	}
-	name := fmt.Sprintf("%s-model-%s-credentials", isvc.Name, modelKeyMain)
+	name := secretName
 	copy := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -127,12 +145,12 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Conte
 // <isvc>-model-<key>-credentials into the pod spec of a role that referenced
 // {{ model.credentialsPath }} (design §4.5): the single credentials key is
 // mounted read-only as the fixed file ModelCredentialsFilePath.
-func addCredentialsVolume(spec *corev1.PodSpec, isvcName string) {
+func addCredentialsVolume(spec *corev1.PodSpec, secretName string) {
 	volume := corev1.Volume{
 		Name: aiv1alpha1.ModelCredentialsVolumeName,
 		VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{
-				SecretName: fmt.Sprintf("%s-model-%s-credentials", isvcName, modelKeyMain),
+				SecretName: secretName,
 				// 0444: the engine container may run as a non-root user.
 				DefaultMode: ptr(int32(0444)),
 				Items: []corev1.KeyToPath{

@@ -73,6 +73,16 @@ const (
 // renderer only copies it into the container, it never runs here.
 var testExecProbeCommand = []string{"/bin/bash", "-c", "curl -sf http://127.0.0.1:8000/health"}
 
+// roleModelsFor maps every role of the profile to mv: the single-model test
+// fixture.
+func roleModelsFor(p *aiv1alpha1.InferenceRuntimeProfile, mv *aiv1alpha1.ModelVersion) map[string]*aiv1alpha1.ModelVersion {
+	models := make(map[string]*aiv1alpha1.ModelVersion, len(p.Spec.Roles))
+	for _, role := range p.Spec.Roles {
+		models[role.Name] = mv
+	}
+	return models
+}
+
 var _ = Describe("buildPodSpec", func() {
 	modelHostPath := func() *aiv1alpha1.ModelVersion {
 		return &aiv1alpha1.ModelVersion{Spec: aiv1alpha1.ModelVersionSpec{
@@ -93,7 +103,7 @@ var _ = Describe("buildPodSpec", func() {
 				GPUPerPod: ptrTo(intstr.FromInt32(2)),
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Cpu().String()).To(Equal("8"))
 		Expect(c.Resources.Requests.Memory().String()).To(Equal("64Gi"))
@@ -106,7 +116,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:     testEngineImage,
 			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorNvidia, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorNvidia, nil)
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
 		Expect(c.Resources.Limits.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
@@ -117,7 +127,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:     testEngineImage,
 			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorTHead, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorTHead, nil)
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
 		Expect(c.Resources.Limits.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
@@ -125,13 +135,13 @@ var _ = Describe("buildPodSpec", func() {
 
 	It("passes the declared scheduler name through to the pod spec", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage, SchedulerName: testSchedulerName}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.SchedulerName).To(Equal(testSchedulerName))
 	})
 
 	It("leaves the scheduler name empty when the profile declares none", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.SchedulerName).To(BeEmpty())
 	})
 
@@ -144,7 +154,7 @@ var _ = Describe("buildPodSpec", func() {
 				FailureThreshold: ptrTo(int32(30)),
 			}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		c := spec.Containers[0]
 		Expect(c.ReadinessProbe.Exec).To(Equal(&corev1.ExecAction{Command: testExecProbeCommand}))
 		Expect(c.ReadinessProbe.PeriodSeconds).To(Equal(int32(10)))
@@ -235,7 +245,7 @@ var _ = Describe("buildPodSpec", func() {
 		deps := make([]*appsv1.Deployment, 0, len(profile.Spec.Roles))
 		for _, role := range profile.Spec.Roles {
 			rr := &renderer.RenderedRole{Name: role.Name, Replicas: 1, PodTemplate: aiv1alpha1.PodTemplate{Image: testEngineImage}}
-			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, modelHostPath(), nil)
+			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, roleModelsFor(profile, modelHostPath()), false, nil)
 			deps = append(deps, obj.(*appsv1.Deployment))
 		}
 		return deps
@@ -306,11 +316,11 @@ var _ = Describe("buildPodSpec", func() {
 			"decode":  {Vendor: aiv1alpha1.AcceleratorVendorMetax},
 		}
 
-		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, modelHostPath(), runtimes)
+		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, roleModelsFor(profile, modelHostPath()), false, runtimes)
 		requests := prefill.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("nvidia.com/gpu")))
 
-		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor("decode"), &renderer.Result{}, modelHostPath(), runtimes)
+		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor("decode"), &renderer.Result{}, roleModelsFor(profile, modelHostPath()), false, runtimes)
 		requests = decode.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("metax-tech.com/gpu")))
 	})
@@ -326,7 +336,7 @@ var _ = Describe("buildPodSpec", func() {
 				{Name: testShmVolName, At: testShmMountPath, EmptyDir: &aiv1alpha1.EmptyDirVolume{Medium: testMemoryMedium}},
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Volumes).To(HaveLen(2))
 		Expect(spec.Containers[0].VolumeMounts).To(Equal([]corev1.VolumeMount{
 			{Name: testShmVolName, MountPath: testShmMountPath},
@@ -340,7 +350,7 @@ var _ = Describe("buildPodSpec", func() {
 				GPUPerPod: ptrTo(intstr.FromInt32(2)),
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax,
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax,
 			map[string]int64{"rdma/ib_shared_devices": 2})
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("rdma/ib_shared_devices", resource.DecimalSI).String()).To(Equal("2"))
@@ -353,7 +363,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Volumes).To(HaveLen(1))
 		Expect(spec.Volumes[0].Name).To(Equal("model-main"))
 		Expect(spec.Volumes[0].HostPath.Path).To(Equal("/models/m"))
@@ -378,7 +388,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "other", mv, aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", mv, "other-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ClaimName).To(Equal("other-model-main"))
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ReadOnly).To(BeTrue())
 		Expect(spec.Containers[0].VolumeMounts[0].SubPath).To(Equal("m/v1"))
@@ -399,7 +409,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "other", mv, aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", mv, "other-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ClaimName).To(Equal("other-model-main"))
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ReadOnly).To(BeTrue())
 		Expect(spec.Containers[0].VolumeMounts[0].SubPath).To(BeEmpty())
@@ -407,7 +417,7 @@ var _ = Describe("buildPodSpec", func() {
 
 	It("injects the S3 credentials volume as a single read-only file", func() {
 		spec := &corev1.PodSpec{Containers: []corev1.Container{{Name: mainContainerName}}}
-		addCredentialsVolume(spec, "svc-a")
+		addCredentialsVolume(spec, "svc-a-model-main-credentials")
 
 		Expect(spec.Volumes).To(HaveLen(1))
 		vol := spec.Volumes[0]
@@ -453,7 +463,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:         testEngineImage,
 			EnvFromAssets: []string{testRuntimeConfig, "bootstrap"},
 		}
-		spec := buildPodSpec(pt, "other", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", modelHostPath(), "other-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Containers[0].EnvFrom).To(Equal([]corev1.EnvFromSource{
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "other-runtime-config"}}},
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "other-bootstrap"}}},
@@ -468,7 +478,7 @@ var _ = Describe("buildPodSpec", func() {
 				{Name: "HOST_IP", FieldRef: &aiv1alpha1.ObjectFieldSelector{FieldPath: "status.hostIP"}},
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Containers[0].Env).To(Equal([]corev1.EnvVar{
 			{Name: "STATIC", Value: "v"},
 			{Name: "HOST_IP", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"}}},
@@ -481,7 +491,7 @@ var _ = Describe("buildPodSpec", func() {
 			HostNetwork: ptrTo(true),
 			Ports:       []aiv1alpha1.ContainerPort{{Name: DefaultEndpointPortName, ContainerPort: 8001}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.HostNetwork).To(BeTrue())
 		Expect(spec.Containers[0].Ports[0].HostPort).To(Equal(int32(8001)))
 	})
@@ -504,7 +514,7 @@ var _ = Describe("buildPodSpec", func() {
 			NodeSelector: map[string]string{"pool": "gpu"},
 			DNSPolicy:    corev1.DNSClusterFirstWithHostNet,
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", aiv1alpha1.AcceleratorVendorMetax, nil)
 		Expect(spec.Volumes).To(HaveLen(2))
 		Expect(spec.Volumes[0].EmptyDir).To(Equal(&corev1.EmptyDirVolumeSource{
 			Medium:    corev1.StorageMediumMemory,

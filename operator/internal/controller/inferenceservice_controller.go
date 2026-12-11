@@ -243,7 +243,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		if err := r.provisionModelPVC(ctx, &isvc, resolved.model); err != nil {
+		if err := r.provisionModelPVCs(ctx, &isvc, resolved.models); err != nil {
 			reason := "PVCCreateFailed"
 			var idErr *storageIdentityErr
 			if errors.As(err, &idErr) {
@@ -258,7 +258,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.model)
+		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.models)
 		if err != nil {
 			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
 			statusErr := writeStatus()
@@ -277,7 +277,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
