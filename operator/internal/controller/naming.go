@@ -51,6 +51,15 @@ const derivedNameLimit = 63
 // package's rule for another name space, and vmSSHServiceName folds the dots a
 // Service label may not carry before hashing, which changes what the digest
 // covers.
+//
+// A pair that shortens is a rename, and nothing is migrated from the old name:
+// every lookup asks for the derived name, so an object the previous naming made
+// under the long one is not found again. For a key or token Secret that is an
+// identity the user already holds — a pinned host key, a downloaded private
+// key, a saved token — and for a disk it is the claim the guest's data is in.
+// The band is a resource name of about 49 characters or more, depending on the
+// suffix: below it every pair fits and is unchanged, and inside it only the
+// pairs that were never a DNS name are the ones this rule alters.
 func derivedName(name, suffix string) string {
 	candidate := name + suffix
 	if isResolvableName(candidate) {
