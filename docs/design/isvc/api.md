@@ -24,7 +24,7 @@
    用户 namespace 内生成的资源（全部带 ownerReference → InferenceService）:
      <isvc>-<role>            工作负载（LWS / Deployment / Service）
      <isvc>-<assets>          ConfigMap
-     <isvc>-model-<key>       模型的 PVC
+     <isvc>-model-main[-<mv>] 模型的 PVC（单模型保持 <isvc>-model-main）
 
 - assets 指模型服务需要的脚本，以 ConfigMap 保存于 cubestack-system namespace
 - isvc 为 InferenceService 的缩写，<isvc> 表示 InferenceService 的名称
@@ -132,13 +132,13 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 | `storage.static.storageClassName` | string | L0：仅 `strategy: Static` 时必填 | no-provisioner StorageClass，作为静态 PV/PVC 的绑定匹配键。 |
 | `storage.static.capacity` | Quantity (k8s) | L0：仅 `strategy: Static` 时必填 | 管理员声明的模型容量：渲染为静态 PV capacity 与 PVC request，并在解析时校验 `capacity ≤ subvolume quota`（见 Static 策略小节）。 |
 | `storage.s3.uri` | string | L0：仅 `strategy: S3` 时必填、`s3://` scheme | 模型数据所在的 S3 前缀，约定 `<bucket>/<prefix>/<model>/<version>`（与存储单元命名不变量一致）。平台不供给数据通路：无节点预分发要求、任意节点可调度。引擎以 URI 为模型源直接拉取（vLLM/SGLang 系引擎对 `s3://` 源的原生支持），下载落点与缓存策略属引擎内部实现、平台不感知——Pod 每次重建均需重新拉取，下载与加载耗时计入服务启动时间，探针阈值与中断预算见 §4.3 与 §5.2。 |
-| `storage.s3.credentialsRef.name` | string | L0：仅 `strategy: S3` 时可选 | 读取凭据 Secret 的名称，Secret 位于 `cubestack-system`（平台持有，应按 `uri` 前缀授予只读 scope）。缺省表示匿名读或依赖节点级身份。设置时 controller 将其复制为用户 namespace 的 `<isvc>-model-<key>-credentials` 并注入引用 `{{ model.credentialsPath }}` 的 role（见 S3 策略小节）；轮换 = 原地更新 Secret 内容（引用不变、不触发滚动），更换引用 = 新建 `ModelVersion`。 |
+| `storage.s3.credentialsRef.name` | string | L0：仅 `strategy: S3` 时可选 | 读取凭据 Secret 的名称，Secret 位于 `cubestack-system`（平台持有，应按 `uri` 前缀授予只读 scope）。缺省表示匿名读或依赖节点级身份。设置时 controller 将其复制为用户 namespace 的 `<isvc>-model-main-<mv>-credentials`（单一 distinct 模型时为 `<isvc>-model-main-credentials`） 并注入引用 `{{ model.credentialsPath }}` 的 role（见 S3 策略小节）；轮换 = 原地更新 Secret 内容（引用不变、不触发滚动），更换引用 = 新建 `ModelVersion`。 |
 
 #### 存储与 PVC 创建规则
 
 当 `storage.strategy` 为 `Dynamic` 或 `Static` 时，controller 在 `InferenceService` 所在的 namespace 中创建模型 PVC，并遵循以下规则。
 
-- PVC 名称为 `<isvc>-model-<key>`;
+- PVC 命名按 distinct 模型数：服务只有一个 distinct 模型时为 `<isvc>-model-main`；多于一个时每个模型一份 `<isvc>-model-main-<mv>`（同名模型恰好一份，按 MV 名去重）;
 - PVC 设置 `ownerReference` 指向对应的 `InferenceService`;
 - PVC 固定使用 `accessModes: [ReadOnlyMany]`；
 - `InferenceRuntimeProfile` 中的 `mounts[]` 已规定模型卷必须以 `readOnly: true` 挂载，因此模型 PVC 不支持写入数据；
@@ -166,7 +166,7 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 - **粒度不变量与完整性**：一个 `ModelVersion` 对应一个 `uri` 前缀。对象存储前缀可被覆盖，而 `spec` 不可变只是 API 对象属性——覆盖前缀数据对 API 层不可见，完整性兜底（revision 入前缀约定、manifest/etag 校验）归入模型导入管线（§7 TODO）。
 - **`credentialsRef` 与轮换**：凭据 Secret 由平台在 `cubestack-system` 持有并按 `uri` 前缀授予只读 scope。轮换 = 原地更新 Secret 内容，引用名不变，不触发任何滚动；更换引用（换 bucket/凭据集）= 存储变更 = 新建 `ModelVersion`。因此该引用虽位于不可变的 `spec` 中，不与不可变约束冲突。
 - **`StorageResolved`（S3）**：每次 reconcile 校验——`uri` 前缀可列举且**非空**（数据已就位；前缀不存在或为空对象均为 `DataNotFound`）；`credentialsRef` 设置时其 Secret 存在（否则 `CredentialNotFound`）；S3 不可达为 `S3Unavailable`（退避重试）。
-- **渲染契约**：不生成模型 volume/volumeMount，`{{ model.path }}` 解析为 `spec.storage.s3.uri`（见 §4.5）。`credentialsRef` 设置时，controller 在服务 namespace 创建凭据 Secret 副本 `<isvc>-model-<key>-credentials`（ownerRef → isvc，命名对齐模型 PVC；内容原样复制，平台不解释内容格式，约定单键 `credentials` 以便挂载为单文件），并注入引用 `{{ model.credentialsPath }}` 的 role（readOnly 挂载到平台固定路径）。声明 `mounts[]` 的 Profile 与 `S3` 策略的 ModelVersion 不兼容，在 `Resolved` 阶段拒绝（`ModelStorageIncompatible`）。
+- **渲染契约**：不生成模型 volume/volumeMount，`{{ model.path }}` 解析为 `spec.storage.s3.uri`（见 §4.5）。`credentialsRef` 设置时，controller 在服务 namespace 创建凭据 Secret 副本 `<isvc>-model-main[-<mv>]-credentials`（ownerRef → isvc，命名对齐模型 PVC；内容原样复制，平台不解释内容格式，约定单键 `credentials` 以便挂载为单文件），并注入引用 `{{ model.credentialsPath }}` 的 role（readOnly 挂载到平台固定路径）。声明 `mounts[]` 的 Profile 与 `S3` 策略的 ModelVersion 不兼容，在 `Resolved` 阶段拒绝（`ModelStorageIncompatible`）。
 - **副本生命周期与同步**：controller 监听 `credentialsRef` 指向的源 Secret，内容变化时重新同步副本（副本 annotation 记录源名称与源 resourceVersion，并回显到 InferenceService 的 `status.model.credentials`，见 §3.3）；同步失败置 `Provisioned=False, reason=SecretCopyFailed`。凭据副本内容不参与 template-hash（轮换不触发滚动，见 §5.1）；与模型 PVC 一样不参与残留资源清理，保留至 isvc 删除时由 GC 回收。轮换对运行中 Pod 不即时生效：副本随源更新，但引擎通常在启动时读取凭据，运行中 Pod 保持旧凭据直至下次重启/重建；凭据被撤销时运行中 Pod 不感知，重启后才生效。删除 `ModelVersion` 不影响源 Secret 与桶内数据。
 
 #### Status
@@ -203,7 +203,7 @@ status:
 
 #### 删除正在使用的 ModelVersion
 
-在 `v1alpha1` 中不使用 `finalizer` 阻止删除正在被 InferenceService 引用的 ModelVersion。删除 ModelVersion 不会立即修改已经创建的 `LWS`/`Deployment`、`Service`、`ConfigMap` 等资源，因此现有 Pod 可以继续运行。Controller 只会在后续 reconcile 时重新解析 `modelRef`。如果此时引用的 `ModelVersion` 已被删除，`InferenceService` 将显示：`Resolved=False, reason=ModelNotFound` 同时 Controller 不再创建或更新后续资源。
+在 `v1alpha1` 中不使用 `finalizer` 阻止删除正在被 InferenceService 引用的 ModelVersion。删除 ModelVersion 不会立即修改已经创建的 `LWS`/`Deployment`、`Service`、`ConfigMap` 等资源，因此现有 Pod 可以继续运行。Controller 只会在后续 reconcile 时重新解析 `modelRefs`。如果此时引用的 `ModelVersion` 已被删除，`InferenceService` 将显示：`Resolved=False, reason=ModelNotFound` 同时 Controller 不再创建或更新后续资源。
 
 删除 `ModelVersion` 同样不触发任何存储侧清理：`Static` 策略的 subvolume 与静态 PV、`Dynamic` 策略的共享存储数据、`S3` 策略的桶内数据与源 Secret 均保持不变，由管理员按存储流程清理（自动化见 §7 TODO）。
 
@@ -520,7 +520,9 @@ metadata:
   name: dsv4-flash-pd
   namespace: project-a
 spec:
-  modelRef: deepseek-v4-flash-w8a8-v1
+  modelRefs:                 # 每个 role 服务的模型；key 必须是 Profile 的 role
+    prefill: deepseek-v4-flash-w8a8-v1
+    decode: deepseek-v4-flash-w8a8-v1
   profileRef: sglang-dsv4-pd
   gpuTypes:                  # 每个 GPU role 的卡型；key 集合必须等于 Profile 的 GPU role 集合
     prefill: MXC550
@@ -539,11 +541,20 @@ spec:
     idleTimeoutSeconds: 300   # 无进展上限（默认；控制台不再设置）
 ```
 
+异构权重（如 prefill 用 W4A8、decode 用 W8A8-int8）只体现在 `modelRefs` 的条目上：每个条目引用一个独立的 ModelVersion，Profile 的 `modelRequirements` 必须同时接受两者。
+
+```yaml
+spec:
+  modelRefs:
+    prefill: deepseek-v4-flash-w4a8-v1
+    decode: deepseek-v4-flash-w8a8-int8-v1
+```
+
 #### 字段
 
 | 字段 | 类型 | 校验规则 | 说明 |
 |---|---|---|---|
-| `spec.modelRef` | string | L0：必填、对象名格式；L2：引用存在性与兼容性（`Resolved`） | 引用 ModelVersion。ModelVersion 的 spec 不可变，因此修改此字段就是切换模型版本，用于升级或回滚。 |
+| `spec.modelRefs` | map[string]string | L0：必填、`MinProperties=1`、`MaxProperties=16`；L1：key/value 非空，value 为对象名格式；L2：① key 必须是 Profile 中存在的 role，② 所有条目必须同属一个 `spec.model`，③ 声明了 `podTemplate.mounts[]` 的 role 必须有条目（以上 `ModelRefMismatch`），④ 每个条目引用的 ModelVersion 都存在（`ModelNotFound`） | 每个 role 服务的 ModelVersion：`{<role>: <ModelVersion 名>}`。没有默认值——异构场景漏列 role 必须显式失败，而不是静默回落到别的权重。ModelVersion 的 spec 不可变，修改某个条目就是该 role 的模型版本切换。role 上下文中的 `{{ model.* }}` 按该 role 的条目解析；服务级上下文（asset data、`status.model`）只在全服务只有一个 distinct 模型时有定义（见 §4.5）。 |
 | `spec.profileRef` | string | L0：必填、对象名格式；L2：引用存在性（`Resolved`） | 引用 InferenceRuntimeProfile。Profile 的 spec 不可变，因此修改此字段就是切换运行配置版本，用于升级或回滚。 |
 | `spec.gpuTypes` | map[string]string | L0：可选、`MaxProperties=16`；L1：key/value 非空，value 不含 `*`/`?` 通配符；L2：key 集合必须**恰好等于** Profile 中请求 GPU（声明了 `podTemplate.resources.gpuPerPod`）的 role 集合，value 必须命中 GPU 目录（`Resolved`） | 每个 GPU role 的卡型：`{<role>: <具体型号>}`，例如 `{prefill: MXC550, decode: MXC900}`。value 必须是具体产品型号而不是目录 pattern；解析链为 `gpuTypes` → GPU 目录条目（vendor）→ 引擎构建（`engine.version` 构建线）→ per-role 镜像与 entrypoint 槽位（§4.1）。缺 key 或多 key（含 CPU-only role）→ `GPUTypeMismatch`；空值或通配 → `GPUTypeInvalid`；未命中目录或匹配歧义 → `GPUTypeNotFound`。全 CPU 的 profile 必须为空（省略），且所有 role 必须显式声明 `image`、所有 asset 必须显式声明 source（此时没有构建可供继承或解析）。 |
 | `spec.overrides` | map | L2：key 和 value 对照 Profile 的 `overrides[]` 声明校验（`Rendered`），未知 key 或不合法的值在 reconcile 时被拒绝 | 用户填写的可调参数。 |
@@ -657,14 +668,14 @@ status:
     hash: sha256:9f2c...
 ```
 
-**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion；源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值）。
+**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion；源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值），`roles[].model` 是该 role 解析出的 ModelVersion 名。`status.model` 只在服务所有条目指向同一个 distinct 模型时回显，异构时留空，以 `roles[].model` 为准。
 
 下表中 `Resolved`、`Rendered`、`EndpointReady`、`RouteReady` 即 §2.1 中的 L2 校验点；`Provisioned` 和 `WorkloadsApplied` 标记生成步骤（§4.1 步骤 4–5）的应用结果：
 
 | Condition | 检查 | 失败 reason 示例 |
 |---|---|---|
-| `Resolved` | 引用解析与运行时解析：`profileRef` 指向的 Profile 存在；`modelRef` 指向的 ModelVersion 存在，且模型的 `architecture` 和 `quantization` 都满足 Profile 的要求；模型的存储策略与 Profile 的模型消费方式兼容（`S3` 策略不能搭配声明 `mounts[]` 的 Profile）；`spec.gpuTypes` 的 key 集合恰好等于 Profile 的 GPU role 集合，value 命中 GPU 目录，`engine` + `engine.version`（构建线）解析出的构建给出每个 role 的镜像与每个 asset 槽位的 source；解析出的源 ConfigMap 都存在于 `cubestack-system`。`Static` 与 `S3` 存储策略额外要求 ModelVersion 的 `StorageResolved=True`（Static 下即 `status.rootPath` 已解析并回显），否则 `Resolved=False, reason=ModelStorageUnresolved`，不创建模型 PVC、凭据 Secret 副本与工作负载。各项校验全部执行，任一失败即为 `False`：reason 按下文 reason 表的顺序取第一个失败项，`message` 汇总全部失败。Profile 对象上的 `AssetsResolved` 预检（§3.2）不依赖服务存在，用于提前发现问题；服务解析时仍会再次校验，避免源对象在两次操作之间被删除。 | `ProfileNotFound`、`ModelNotFound`、`ModelIncompatible`、`ModelStorageIncompatible`、`GPUTypeMismatch`、`GPUTypeInvalid`、`GPUTypeNotFound`、`CatalogInvalid`、`EngineUnavailable`、`EngineVersionRequired`、`EngineVersionUnavailable`、`EntrypointNotFound`、`EntrypointBuildMismatch`、`ImageAmbiguous`、`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported`、`AssetNotFound`、`ModelStorageUnresolved` |
-| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.path }}` 的 role 已挂载对应模型；引用 `{{ model.credentialsPath }}` 的 role 要求对应 ModelVersion 已设置 `storage.s3.credentialsRef`。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelCredentialsUnresolved`、`UnknownEnvRole`、`ModelSchedulingConflict` |
+| `Resolved` | 引用解析与运行时解析：`profileRef` 指向的 Profile 存在；`modelRefs` 的每个条目指向的 ModelVersion 都存在，且逐个满足 Profile 的 `modelRequirements`；每个模型的存储策略与该 role 的消费方式兼容（`S3` 模型不能搭配声明 `mounts[]` 的 role）；条目必须同属一个 `spec.model`、key 必须是 Profile 的 role、有 `mounts[]` 的 role 必须有条目；`spec.gpuTypes` 的 key 集合恰好等于 Profile 的 GPU role 集合，value 命中 GPU 目录，`engine` + `engine.version`（构建线）解析出的构建给出每个 role 的镜像与每个 asset 槽位的 source；解析出的源 ConfigMap 都存在于 `cubestack-system`。`Static` 与 `S3` 存储策略额外要求 ModelVersion 的 `StorageResolved=True`（Static 下即 `status.rootPath` 已解析并回显），否则 `Resolved=False, reason=ModelStorageUnresolved`，不创建模型 PVC、凭据 Secret 副本与工作负载。各项校验全部执行，任一失败即为 `False`：reason 按下文 reason 表的顺序取第一个失败项，`message` 汇总全部失败。Profile 对象上的 `AssetsResolved` 预检（§3.2）不依赖服务存在，用于提前发现问题；服务解析时仍会再次校验，避免源对象在两次操作之间被删除。 | `ProfileNotFound`、`ModelRefMismatch`、`ModelNotFound`、`ModelIncompatible`、`ModelStorageIncompatible`、`GPUTypeMismatch`、`GPUTypeInvalid`、`GPUTypeNotFound`、`CatalogInvalid`、`EngineUnavailable`、`EngineVersionRequired`、`EngineVersionUnavailable`、`EntrypointNotFound`、`EntrypointBuildMismatch`、`ImageAmbiguous`、`PDVersionMismatch`、`PDVersionUnverified`、`GPUInteropUnsupported`、`AssetNotFound`、`ModelStorageUnresolved` |
+| `Rendered` | override 值合法；`spec.env` 的每个 role 都存在于 Profile；Phase 1 只使用允许的变量；所有占位符都在允许的变量范围内；引用 `{{ model.* }}` 的 role 在 `modelRefs` 中必须有条目（否则 `ModelNotAssigned`）；`{{ model.path }}` 要求该 role 的模型为挂载消费、`{{ model.credentialsPath }}` 要求该 role 的模型设置 `storage.s3.credentialsRef`；asset data 的服务级上下文引用 `{{ model.* }}` 时全服务必须只有一个 distinct 模型（否则 `ModelAmbiguous`）。 | `UnknownOverride`、`InvalidOverride`、`PhaseViolation`、`UnknownPlaceholder`、`ModelNotMounted`、`ModelNotAssigned`、`ModelAmbiguous`、`ModelCredentialsUnresolved`、`UnknownEnvRole`、`ModelSchedulingConflict` |
 | `Provisioned` | 渲染后的 asset ConfigMap、模型 PVC 与 S3 凭据 Secret 副本（§3.1 S3 策略）已在服务 namespace 中创建成功；源 Secret 轮换后副本的重新同步同样由该 condition 反映。仅指对象创建/同步成功；PVC 的绑定与存储供给由存储系统完成，其异常通过 Pod 事件体现。 | `AssetConfigMapFailed`、`PVCCreateFailed`、`SecretCopyFailed` |
 | `WorkloadsApplied` | 期望配置已完整写入 Service 与工作负载（LWS/Deployment），即渲染结果已下发到期望版本。只表示配置已应用，不表示就绪：滚动更新期间保持 `True`，Pod 未就绪由 `Ready` 与 `roles[]` 反映。 | `ServiceApplyFailed`、`WorkloadApplyFailed` |
 | `EndpointReady` | 无论是否发布，内部端点都必须实际可访问：`endpoint.role` 渲染后指向存在的 role，该 role 的 Service 中存在名为 `endpoint.portName`（默认 `http`）的端口，且该 Service 至少有一个就绪的后端端点（对应 Pod 已通过就绪探针）。该 condition 决定 `status.endpoint.internal` 是否有效；`RouteReady` 仅在它为 True 后才在网关上创建路由。 | `EndpointRoleNotFound`、`EndpointPortNotFound`、`EndpointNotReady` |
@@ -680,26 +691,27 @@ status:
 | 顺序 | reason | 触发 |
 |---|---|---|
 | 1 | `ProfileNotFound` | `profileRef` 指向的 Profile 不存在 |
-| 2 | `ModelNotFound` | `modelRef` 指向的 ModelVersion 不存在 |
-| 3 | `ModelIncompatible` | 模型的 `architecture`/`quantization` 不满足 Profile 的 `modelRequirements` |
-| 4 | `ModelStorageIncompatible` | `S3` 存储搭配声明了 `mounts[]` 的 Profile |
-| 5 | `GPUTypeMismatch` | `gpuTypes` 的 key 集合与 Profile 的 GPU role 集合不相等（缺失或多出，message 列出 role） |
-| 6 | `GPUTypeInvalid` | value 为空或含 `*`/`?`/`[` 通配字符 |
-| 7 | `CatalogInvalid` | GPU 目录 ConfigMap 缺失或 `catalog.yaml` 不可解析（仅在 Profile 含 GPU role 时查询目录） |
-| 8 | `GPUTypeNotFound` | value 未命中任何目录 pattern，或命中多个同等具体的 pattern |
-| 9 | `PDVersionUnverified` | PD 的 GPU role 完全显式（image 与全部 asset source 都显式），构建线无法验证；`custom` 引擎的 PD 同样无法验证 |
-| 10 | `EngineUnavailable` | 目录中该卡型没有 Profile 的引擎；`custom` 引擎下为某个 role 缺显式 image |
-| 11 | `EngineVersionRequired` | `engine.version` 省略，该卡型上该引擎的构建线不是恰好一条、目录条目没有 `default`，且没有恰好一条构建的 `entrypoints` 声明了 Profile 的槽位（含零条线） |
-| 12 | `EngineVersionUnavailable` | 显式 `engine.version` 不在该卡型该引擎的 `versions` 中 |
-| 13 | `CatalogInvalid` | 目录条目引用的 build ID 未在 `builds` 中定义（构建解析阶段） |
-| 14 | `EntrypointNotFound` | 构建缺少 Profile 声明的 asset 槽位，或没有可用的构建来解析槽位；`custom` 引擎下为 asset 缺显式 `configMapRef` |
-| 15 | `GPUInteropUnsupported` | 同一服务解析出的多个构建把同一槽位映射到不同 ConfigMap |
-| 16 | `EntrypointBuildMismatch` | 同一 role 的显式 image 与它解析出的构建镜像不同（槽位 source 由构建声明时始终取构建的，不再与 profile 冲突） |
-| 17 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务内没有唯一可继承的构建 |
-| 18 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条构建线（`engine.version`） |
-| 19 | `GPUInteropUnsupported` | 跨 vendor PD 的构建 `kvInteropGroup` 缺失或彼此不一致 |
-| 20 | `AssetNotFound` | 解析出的源 ConfigMap（显式引用或目录槽位）不在 `cubestack-system` |
-| 21 | `ModelStorageUnresolved` | `Static`/`S3` 存储策略的 ModelVersion `StorageResolved` 不为 `True` |
+| 2 | `ModelRefMismatch` | `modelRefs` 的 key 不是 Profile 的 role、条目跨不同 `spec.model`、或有 `mounts[]` 的 role 漏列（message 区分三种情形并列出违规 key/role） |
+| 3 | `ModelNotFound` | `modelRefs` 某个条目指向的 ModelVersion 不存在（message 带 role） |
+| 4 | `ModelIncompatible` | 某个 role 的模型 `architecture`/`quantization` 不满足 Profile 的 `modelRequirements`（message 带 role 与模型） |
+| 5 | `ModelStorageIncompatible` | `S3` 模型搭配了声明 `mounts[]` 的 role |
+| 6 | `GPUTypeMismatch` | `gpuTypes` 的 key 集合与 Profile 的 GPU role 集合不相等（缺失或多出，message 列出 role） |
+| 7 | `GPUTypeInvalid` | value 为空或含 `*`/`?`/`[` 通配字符 |
+| 8 | `CatalogInvalid` | GPU 目录 ConfigMap 缺失或 `catalog.yaml` 不可解析（仅在 Profile 含 GPU role 时查询目录） |
+| 9 | `GPUTypeNotFound` | value 未命中任何目录 pattern，或命中多个同等具体的 pattern |
+| 10 | `PDVersionUnverified` | PD 的 GPU role 完全显式（image 与全部 asset source 都显式），构建线无法验证；`custom` 引擎的 PD 同样无法验证 |
+| 11 | `EngineUnavailable` | 目录中该卡型没有 Profile 的引擎；`custom` 引擎下为某个 role 缺显式 image |
+| 12 | `EngineVersionRequired` | `engine.version` 省略，该卡型上该引擎的构建线不是恰好一条、目录条目没有 `default`，且没有恰好一条构建的 `entrypoints` 声明了 Profile 的槽位（含零条线） |
+| 13 | `EngineVersionUnavailable` | 显式 `engine.version` 不在该卡型该引擎的 `versions` 中 |
+| 14 | `CatalogInvalid` | 目录条目引用的 build ID 未在 `builds` 中定义（构建解析阶段） |
+| 15 | `EntrypointNotFound` | 构建缺少 Profile 声明的 asset 槽位，或没有可用的构建来解析槽位；`custom` 引擎下为 asset 缺显式 `configMapRef` |
+| 16 | `GPUInteropUnsupported` | 同一服务解析出的多个构建把同一槽位映射到不同 ConfigMap |
+| 17 | `EntrypointBuildMismatch` | 同一 role 的显式 image 与它解析出的构建镜像不同（槽位 source 由构建声明时始终取构建的，不再与 profile 冲突） |
+| 18 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务内没有唯一可继承的构建 |
+| 19 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条构建线（`engine.version`） |
+| 20 | `GPUInteropUnsupported` | 跨 vendor PD 的构建 `kvInteropGroup` 缺失或彼此不一致 |
+| 21 | `AssetNotFound` | 解析出的源 ConfigMap（显式引用或目录槽位）不在 `cubestack-system` |
+| 22 | `ModelStorageUnresolved` | `Static`/`S3` 存储策略的 ModelVersion `StorageResolved` 不为 `True` |
 
 构建解析阶段按 Profile 的 role 顺序逐个访问：同一 role 先记录 `PDVersionUnverified`（若命中），再调用构建解析并依次记录 `EngineUnavailable` → `EngineVersionRequired` → `EngineVersionUnavailable` → `CatalogInvalid`；`custom` 引擎的检查顺序为缺 image（`EngineUnavailable`）→ PD（`PDVersionUnverified`）→ 缺槽位（`EntrypointNotFound`）。跨 role 时以先访问到的失败为准。`GPUTypeRequired` 不属于本 API：实现是终态语义，没有从旧 `accelerator` 推导 `gpuTypes` 的迁移路径——GPU role 存在而 `gpuTypes` 缺失或多出时直接报 `GPUTypeMismatch`。`ModelSchedulingConflict` 不在此表：它属于 `Rendered`（见 §3.3「gpuTypes 与调度」）。
 
@@ -744,7 +756,7 @@ Controller 监听 `InferenceService` 及其引用关系的变化、解析引用�
 - Controller 需要在用户 namespace 下创建 LWS/Deployment/Service/ConfigMap/PVC 的权限。
 - `Static` 策略下，controller 需要读取 operator 配置引用的 Ceph 凭据（rook-ceph namespace 中的 Secret/ConfigMap）并访问 Ceph mon，用于 subvolume 的 `getpath` 与 quota 只读解析。
 - 静态 PV 的 controller 自动化（§7 TODO）落地后，controller 还需要 `persistentvolumes` 的 create/delete 权限。
-- `S3` 策略下，controller 需要读取 `ModelVersion.storage.s3.credentialsRef` 指向的 `cubestack-system` Secret（get/list/watch），并在用户 namespace 创建凭据 Secret 副本 `<isvc>-model-<key>-credentials`。
+- `S3` 策略下，controller 需要读取 `ModelVersion.storage.s3.credentialsRef` 指向的 `cubestack-system` Secret（get/list/watch），并在用户 namespace 创建凭据 Secret 副本 `<isvc>-model-main[-<mv>]-credentials`。
 - 平台安全前提：用户 namespace 的 RBAC 不直接授予 Pod/PVC 创建权限，模型存储只能通过 InferenceService 渲染出的只读挂载访问。`Dynamic` 引用的模型 StorageClass 是集群级资源，其访问边界依赖该前提；`Static` 的写入入口（模型下载）只存在于平台侧存储流程，不出现在用户 namespace。`S3` 策略的凭据会进入消费模型的 Pod——以只读 Secret 卷挂载（不经环境变量、不出现在 Pod spec 明文中），凭据本身应按 `uri` 前缀授予只读 scope，使泄露影响限定在单个模型的数据读取。
 
 ## 4. 渲染与资源创建
@@ -755,7 +767,7 @@ Controller 监听 `InferenceService` 及其引用关系的变化、解析引用�
 输入: InferenceService + InferenceRuntimeProfile + ModelVersion + GPU 目录 / asset 源 ConfigMap
         │
         ▼
- 1) 解析引用        profileRef / modelRef
+ 1) 解析引用        profileRef / modelRefs
         │
         ▼
  2) 解析运行时      gpuTypes[role] → GPU 目录条目（vendor）
@@ -838,8 +850,8 @@ env:
 | Deployment（`kind: Deployment` 的 role） | `<isvc>-<role>` | 同上 |
 | Service（声明 `service` 的 role） | `<isvc>-<role>`（headless：`<isvc>-<role>-hl`） | 同上；无 `service` 声明的 role 不生成 Service（§3.2） |
 | 创建 ConfigMap | `<isvc>-<asset>` | + `ai.cubestack.io/asset` |
-| 模型 PVC | `<isvc>-model-<key>` | + `ai.cubestack.io/model` |
-| S3 凭据 Secret 副本 | `<isvc>-model-<key>-credentials`（仅 `storage.strategy: S3` 且 `credentialsRef` 设置时） | 同模型 PVC |
+| 模型 PVC | `<isvc>-model-main[-<mv>]` | + `ai.cubestack.io/model` |
+| S3 凭据 Secret 副本 | `<isvc>-model-main[-<mv>]-credentials`（仅 `storage.strategy: S3` 且 `credentialsRef` 设置时） | 同模型 PVC |
 | ServiceMonitor（仅集群提供 `monitoring.coreos.com` CRD 时） | `<isvc>` | `ai.cubestack.io/{inference-service, managed-by: inference-Controller}` + `app.kubernetes.io/part-of: cubestack-observability` |
 
 全部带 ownerReference → InferenceService（GC 与 reconcile 归属）。
@@ -901,17 +913,19 @@ v1alpha1 每个服务只有一个主模型：`mounts[].model` 固定为 `main`�
 | strategy | 生成的 volume | 生成的 volumeMount |
 |---|---|---|
 | HostPath | `hostPath{path: storage.hostPath.path, type: Directory}`，卷名 `model-<key>` | `{name: model-<key>, mountPath: at, readOnly: true}` |
-| Dynamic | `persistentVolumeClaim{claimName: <isvc>-model-<key>}`；PVC 由 Controller 在用户 ns 创建（accessModes 固定 `ReadOnlyMany`；`storageClassName`/`capacity` 来自 ModelVersion；ownerRef → isvc） | 同左，另加 `subPath: storage.dynamic.subPath`（共享存储内的模型目录 `<model>/<version>`） |
-| Static | `persistentVolumeClaim{claimName: <isvc>-model-<key>}`；PVC 由 Controller 在用户 ns 创建（ownerRef → isvc），通过 `selector` 匹配 PV 标签 `ai.cubestack.io/model-version` 绑定到指向 `status.rootPath` 的静态 PV（`Retain`；PV 创建主体见 §7 TODO） | 同 HostPath：不带 `subPath`——subvolume 即模型根目录 |
-| S3 | 无模型卷。`credentialsRef` 设置时，为引用 `{{ model.credentialsPath }}` 的 role 注入 secret 卷 `secret{secretName: <isvc>-model-<key>-credentials}`（平台凭据副本，§3.1 S3 策略） | 模型无 volumeMount；凭据卷以 readOnly 挂载到平台固定路径；`{{ model.path }}` 解析为 `storage.s3.uri` |
+| Dynamic | `persistentVolumeClaim{claimName: <isvc>-model-main[-<mv>]}`；PVC 由 Controller 在用户 ns 创建（accessModes 固定 `ReadOnlyMany`；`storageClassName`/`capacity` 来自 ModelVersion；ownerRef → isvc） | 同左，另加 `subPath: storage.dynamic.subPath`（共享存储内的模型目录 `<model>/<version>`） |
+| Static | `persistentVolumeClaim{claimName: <isvc>-model-main[-<mv>]}`；PVC 由 Controller 在用户 ns 创建（ownerRef → isvc），通过 `selector` 匹配 PV 标签 `ai.cubestack.io/model-version` 绑定到指向 `status.rootPath` 的静态 PV（`Retain`；PV 创建主体见 §7 TODO） | 同 HostPath：不带 `subPath`——subvolume 即模型根目录 |
+| S3 | 无模型卷。`credentialsRef` 设置时，为引用 `{{ model.credentialsPath }}` 的 role 注入 secret 卷 `secret{secretName: <isvc>-model-main[-<mv>]-credentials}`（平台凭据副本，§3.1 S3 策略） | 模型无 volumeMount；凭据卷以 readOnly 挂载到平台固定路径；`{{ model.path }}` 解析为 `storage.s3.uri` |
 
 - `readOnly` 在 v1 固定为 `true`：模型卷只读，不支持通过该 API 写入模型数据（§3.1）。
 - 生成的 volume/volumeMount 作用于该 role 的所有 Pod（LWS 的 leader 与 worker 共享同一模板，见 §3.2）。
 - 不需要模型的 role（如 PD 分离的 router）不声明 `mounts[]`，也就不会有模型卷。
 
-**`{{ model.path }}`**：按 role 解析的"引擎视角模型位置"。卷类策略（`HostPath`/`Dynamic`/`Static`）下等于该 role 的 `mounts[]` 中 `model: main` 一项的 `at`，供模板引用模型路径而不硬编码；`S3` 策略下等于 `storage.s3.uri`。卷类策略下引用 `{{ model.path }}` 但未声明 `model: main` 挂载的 role，Controller 设置 `Rendered=False, reason=ModelNotMounted`；`S3` 策略的 ModelVersion 与声明 `mounts[]` 的 Profile 在 `Resolved` 阶段拒绝（`ModelStorageIncompatible`）——挂载与 URI 是两种引擎契约，不允许渲染期静默切换。
+**`{{ model.* }}` 的上下文**：role 上下文（podTemplate）按该 role 在 `modelRefs` 中的条目解析；未列条目且引用了任何 `{{ model.* }}` 的 role 报 `Rendered=False, reason=ModelNotAssigned`。服务级上下文（asset data）只有一个 distinct 模型时有定义，异构时引用即 `Rendered=False, reason=ModelAmbiguous`。`status.model` 同样只在单一 distinct 模型时回显。
 
-**`{{ model.credentialsPath }}`**：S3 凭据文件的平台固定路径（约定 `/var/run/cubestack/model-credentials`，**单文件**：源 Secret 约定单键 `credentials`，Controller 以 volumeMount `items` 映射为单文件；内容格式平台不解释——AWS 系、自建 S3（MinIO 等）或其他对象存储的凭据表示均由源 Secret 的内容决定），仅 `S3` 策略可用。Controller 只对引用该变量的 role 注入凭据 Secret 卷（readOnly；副本与同步见 §3.1 S3 策略）；引擎侧如何消费该文件由 Profile 的 `args`/`env` 接线（按其 SDK/CLI 的凭据文件机制指向此路径），endpoint、region 等坐标同样由 Profile env 静态传入。需要凭据的 role 通常同时引用两个变量：`{{ model.path }}` 传 URI、`{{ model.credentialsPath }}` 接线凭据。`storage.s3.credentialsRef` 未设置时引用该变量，Controller 设置 `Rendered=False, reason=ModelCredentialsUnresolved`。
+**`{{ model.path }}`**：按 role 解析（取该 role 的模型）："引擎视角模型位置"。卷类策略（`HostPath`/`Dynamic`/`Static`）下等于该 role 的 `mounts[]` 中 `model: main` 一项的 `at`，供模板引用模型路径而不硬编码；`S3` 策略下等于 `storage.s3.uri`。卷类策略下引用 `{{ model.path }}` 但未声明 `model: main` 挂载的 role，Controller 设置 `Rendered=False, reason=ModelNotMounted`；`S3` 策略的 ModelVersion 与声明 `mounts[]` 的 Profile 在 `Resolved` 阶段拒绝（`ModelStorageIncompatible`）——挂载与 URI 是两种引擎契约，不允许渲染期静默切换。
+
+**`{{ model.credentialsPath }}`**：按 role 解析（取该 role 的模型；该模型不是 `S3` 策略时不可用）。S3 凭据文件的平台固定路径（约定 `/var/run/cubestack/model-credentials`，**单文件**：源 Secret 约定单键 `credentials`，Controller 以 volumeMount `items` 映射为单文件；内容格式平台不解释——AWS 系、自建 S3（MinIO 等）或其他对象存储的凭据表示均由源 Secret 的内容决定）；Controller 只对该 role 注入凭据 Secret 卷（readOnly；副本与同步见 §3.1 S3 策略）；引擎侧如何消费该文件由 Profile 的 `args`/`env` 接线（按其 SDK/CLI 的凭据文件机制指向此路径），endpoint、region 等坐标同样由 Profile env 静态传入。需要凭据的 role 通常同时引用两个变量：`{{ model.path }}` 传 URI、`{{ model.credentialsPath }}` 接线凭据。`storage.s3.credentialsRef` 未设置时引用该变量，Controller 设置 `Rendered=False, reason=ModelCredentialsUnresolved`。
 
 **多机 HostPath**：`workload.group.size>1` 时，组内所有节点都必须已预分发该模型；`nodeSelector` 和 GPU 型号节点池用于限制可调度节点（与 §3.1 `storage.hostPath.path` 说明一致）。
 
@@ -923,7 +937,7 @@ ModelVersion 与 InferenceRuntimeProfile 的 spec 均不可变（§3.1、§3.2�
 
 | 升级动作 | 操作 |
 |---|---|
-| 模型升级 / 回滚 | 管理员创建新的 ModelVersion（存储策略属于 spec，变更存储也必须新建对象）；用户修改 `spec.modelRef` 指向新版本。 |
+| 模型升级 / 回滚 | 管理员创建新的 ModelVersion（存储策略属于 spec，变更存储也必须新建对象）；用户修改 `spec.modelRefs` 中对应 role 的条目指向新版本。 |
 | 运行配置升级 / 回滚 | 管理员创建新的 InferenceRuntimeProfile（名称带版本标识，见 §3.2 命名规则）；用户修改 `spec.profileRef` 指向新版本。 |
 | 参数调整 | 用户在 Profile 授权的 `overrides[]` 范围内修改 `spec.overrides`；是否触发工作负载更新由 template-hash 判断，见下文。 |
 | 服务级 env 调整 | 用户修改 `spec.env`；env 属于渲染后的 Pod 模板，按 template-hash 判断并滚动受影响的 role。 |
@@ -932,7 +946,7 @@ ModelVersion 与 InferenceRuntimeProfile 的 spec 均不可变（§3.1、§3.2�
 
 - 渲染后的 Pod 模板（LWS 为 `leaderWorkerTemplate.workerTemplate`，Deployment 为 `spec.template.spec`，含模板的 labels 与 annotations）；
 - 创建的 asset 内容 hash——必须参与计算，否则 ConfigMap 更新后不会有任何滚动，故障重建的 Pod 可能使用新脚本但保留旧模板配置；
-- 模型存储配置 hash——存储配置变化会使渲染后的工作负载配置随之变化，因此按模板变更处理并触发滚动更新（§3.1）。该项仅对消费模型的 role 参与计算：卷类策略下为声明 `mounts[]` 的 role，`S3` 策略下为引用 `{{ model.path }}` 的 role；不消费模型的 role（如 router）不因模型存储变化而重启。`S3` 的凭据 Secret 副本内容不参与 hash（轮换不触发滚动）。
+- 模型存储配置 hash——存储配置变化会使渲染后的工作负载配置随之变化，因此按模板变更处理并触发滚动更新（§3.1）。该项按 role 计算，取该 role 在 `modelRefs` 中条目的模型存储配置，仅对消费模型的 role 参与计算：卷类策略下为声明 `mounts[]` 的 role，`S3` 策略下为引用 `{{ model.path }}` 的 role；不消费模型的 role（如 router）不因模型存储变化而重启。`S3` 的凭据 Secret 副本内容不参与 hash（轮换不触发滚动）。
 
 已解析 override 不单独参与综合 hash：渲染后的 Pod 模板已内嵌被引用的 override 值（模板变化由 Pod 模板 hash 覆盖），只影响 asset 数据的 override 由 asset 内容 hash 覆盖。因此"仅副本数变化"（如 `workload.replicas` 绑定 `{{ overrides.* }}` 时只改该 override）不会改变综合 hash，按扩缩容处理而非滚动。`spec.env` 同理：它已合并进渲染后的 Pod 模板，由第一条输入覆盖，不单独参与综合 hash；`status.profile.revision` 只覆盖 Profile 与 asset 内容，env 不改变它。
 
@@ -943,7 +957,7 @@ ModelVersion 与 InferenceRuntimeProfile 的 spec 均不可变（§3.1、§3.2�
 | isvc 变更 | template-hash | 处理方式 |
 |---|---|---|
 | 仅副本数变化 | 不变 | 只更新各工作负载的 `spec.replicas`，不触发滚动（`Progressing=Scaling`）。 |
-| 模板变化（切换 `modelRef` / `profileRef`，或修改影响模板的 override、`route.modelName` 等） | 变化 | 按下文的更新顺序按 role 逐个更新（`Progressing=Rollout`）；涉及 PVC 重建的存储变更除外，见下文。 |
+| 模板变化（切换 `modelRefs` 条目 / `profileRef`，或修改影响模板的 override、`route.modelName` 等） | 变化 | 按下文的更新顺序按 role 逐个更新（`Progressing=Rollout`）；涉及 PVC 重建的存储变更除外，见下文。 |
 | role / asset 集合变化（切换到拓扑不同的 Profile） | —— | 新增资源按拓扑序创建并做就绪门控（§4.3）；不再期望的旧资源按下文规则清理。 |
 
 **模型存储配置变更与 PVC**：模型存储配置参与 template-hash（§3.1），变更按模板更新处理。但 PVC 的部分字段创建后不可原地修改，滚动更新无法覆盖所有情形，需按下表处理（**目标行为**——当前实现仅按模板变更滚动更新工作负载，PVC 对象本身创建后不更新，见 §7 TODO）。下表适用于 `Dynamic`；`Static` 的静态 PV/PVC 变更处理见 §7 TODO：
