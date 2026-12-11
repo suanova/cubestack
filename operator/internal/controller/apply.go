@@ -87,7 +87,8 @@ func (e serviceApplyErr) Unwrap() error { return e.err }
 // workloads consume (vendor for the GPU resource and image, GPU type for the
 // status echo). It returns the per-role status (static topology plus observed
 // readiness).
-func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, model *aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
+func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
+	multiModel := len(distinctModels(models)) > 1
 	order, err := topoOrder(profile.Spec.Roles, profile.Spec.Endpoint.Role)
 	if err != nil {
 		return nil, nil, err
@@ -116,6 +117,10 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			return statuses, nil, fmt.Errorf("rendered result is missing role %q", name)
 		}
 		rt := runtimes[name]
+		modelName := ""
+		if m := models[role.Name]; m != nil {
+			modelName = m.Name
+		}
 		prefix := fmt.Sprintf("%s-%s", isvc.Name, role.Name)
 		desiredPrefixes[prefix] = true
 		desiredKinds[prefix] = role.Workload.Kind
@@ -130,17 +135,17 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		existing, err := r.getWorkload(ctx, isvc, role)
 		switch {
 		case apierrors.IsNotFound(err):
-			ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, model)
+			ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel)
 			if err != nil {
 				return statuses, nil, err
 			}
 			if !ready {
 				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
 				setProgressing(res, ProgressingReconciling)
-				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt))
+				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt, modelName))
 				continue
 			}
-			if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, model, runtimes); err != nil {
+			if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
 				return statuses, nil, err
 			}
 			setProgressing(res, ProgressingReconciling)
@@ -150,7 +155,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			if err := ensureOwned(existing, isvc.UID); err != nil {
 				return statuses, nil, err
 			}
-			desired := r.desiredWorkload(isvc, profile, role, rr, rendered, model, runtimes)
+			desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
 			switch {
 			case existingHash(existing) != existingHash(desired):
 				// Template change: apply the new template (rollout) — but only
@@ -160,7 +165,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 				// dependency that is mid-rollout. The gate is re-evaluated on
 				// the next reconcile — the dependency's readiness events drive
 				// it — so no progress state needs to be persisted.
-				converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, model, runtimes)
+				converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
 				if err != nil {
 					return statuses, nil, err
 				}
@@ -196,11 +201,11 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			}
 		}
 
-		ready, err := r.roleReady(ctx, isvc, role, rr.Replicas, model)
+		ready, err := r.roleReady(ctx, isvc, role, rr.Replicas, models[role.Name], multiModel)
 		if err != nil {
 			return statuses, nil, err
 		}
-		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt))
+		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt, modelName))
 	}
 
 	deferred, err := r.applyServiceMonitor(ctx, isvc, profile)
@@ -384,20 +389,26 @@ func servicePortEqual(e, d corev1.ServicePort) bool {
 // applyWorkload creates one role's workload. It is only called when the
 // workload does not exist yet: the caller gates creation on dependency
 // readiness and makes the rollout/scale/skip decisions for existing workloads.
-func (r *InferenceServiceReconciler) applyWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, model *aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) error {
-	return r.Create(ctx, r.desiredWorkload(isvc, profile, role, rr, rendered, model, runtimes))
+func (r *InferenceServiceReconciler) applyWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) error {
+	return r.Create(ctx, r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes))
 }
 
 // desiredWorkload builds the role's Deployment or LeaderWorkerSet with the
 // template-hash annotations (design §5.1). The pod spec's GPU resource name
 // comes from the role's resolved runtime vendor; runtimes carries no GPU facts
-// for a CPU-only role, whose vendor is then the zero value.
-func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, model *aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) client.Object {
-	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, model, runtimes[role.Name].Vendor, rr.ExtendedResources)
+// for a CPU-only role, whose vendor is then the zero value. The role's model
+// volume binds the claim of the role's own spec.modelRefs entry.
+func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) client.Object {
+	roleModel := models[role.Name]
+	claimName := ""
+	if roleModel != nil {
+		claimName = modelClaimName(isvc.Name, roleModel.Name, multiModel)
+	}
+	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, roleModel, claimName, runtimes[role.Name].Vendor, rr.ExtendedResources)
 	// Roles that referenced {{ model.credentialsPath }} get the S3 credentials
 	// Secret volume injected (design §4.5).
 	if rr.UsesCredentials {
-		addCredentialsVolume(&podSpec, isvc.Name)
+		addCredentialsVolume(&podSpec, modelCredentialsSecretName(isvc.Name, roleModel.Name, multiModel))
 	}
 	// A multi-value node selection restricts each role to one of the chosen
 	// nodes (design §3.2, resolved by the renderer) and is a required
@@ -421,7 +432,7 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 	// pod template). The labels do not depend on the hash annotations, so they
 	// are computed first.
 	labels, _ := podObjectMeta(isvc.Name, role.Name, rr.PodTemplate, nil)
-	hashAnnotations := templateHashAnnotations(podSpec, labels, rr.PodTemplate.Annotations, rendered.Overrides, rendered.Assets, rendered.AssetSources, model, mountsModel)
+	hashAnnotations := templateHashAnnotations(podSpec, labels, rr.PodTemplate.Annotations, rendered.Overrides, rendered.Assets, rendered.AssetSources, roleModel, mountsModel)
 	_, annotations := podObjectMeta(isvc.Name, role.Name, rr.PodTemplate, hashAnnotations)
 	switch role.Workload.Kind {
 	case aiv1alpha1.WorkloadKindLeaderWorkerSet:
@@ -435,11 +446,11 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 // workload created and ready. Every DependsOn name is a declared role
 // (topoOrder fails the apply on unknown dependencies), so it appears in the
 // ordered loop whose rendered-lookup guard already validated the RenderedRole.
-func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, model *aiv1alpha1.ModelVersion) (bool, error) {
+func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, models map[string]*aiv1alpha1.ModelVersion, multiModel bool) (bool, error) {
 	for _, dep := range role.DependsOn {
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
-		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, model)
+		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, models[dep], multiModel)
 		if err != nil {
 			return false, err
 		}
@@ -455,7 +466,7 @@ func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc
 // — and is ready (design §5.1 update order: a role's rollout starts only after
 // its dependencies updated and converged). A dependency still on the old
 // template, or mid-rollout (not enough ready replicas), blocks the dependant.
-func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, rendered *renderer.Result, model *aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) (bool, error) {
+func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) (bool, error) {
 	for _, dep := range role.DependsOn {
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
@@ -471,12 +482,12 @@ func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, 
 		if err != nil {
 			return false, err
 		}
-		desired := r.desiredWorkload(isvc, profile, depRole, depRR, rendered, model, runtimes)
+		desired := r.desiredWorkload(isvc, profile, depRole, depRR, rendered, models, multiModel, runtimes)
 		if existingHash(existing) != existingHash(desired) {
 			// The dependency has not adopted the new template yet.
 			return false, nil
 		}
-		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, model)
+		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, models[dep], multiModel)
 		if err != nil || !ready {
 			return false, err
 		}
@@ -589,7 +600,7 @@ func (r *InferenceServiceReconciler) scaleWorkload(ctx context.Context, existing
 // roleReady reports whether the role's workload exists with enough ready
 // replicas, and — for roles mounting the model from PVC storage — that the
 // model PVC is bound (ready gating on PVC, design §4.3).
-func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, desiredReplicas int64, model *aiv1alpha1.ModelVersion) (bool, error) {
+func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, desiredReplicas int64, roleModel *aiv1alpha1.ModelVersion, multiModel bool) (bool, error) {
 	existing, err := r.getWorkload(ctx, isvc, role)
 	if apierrors.IsNotFound(err) {
 		return false, nil
@@ -600,9 +611,9 @@ func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1al
 	if int64(workloadReadyReplicas(existing)) < desiredReplicas {
 		return false, nil
 	}
-	if len(role.PodTemplate.Mounts) > 0 && model != nil && (model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyDynamic || model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyStatic) {
+	if len(role.PodTemplate.Mounts) > 0 && roleModel != nil && (roleModel.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyDynamic || roleModel.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyStatic) {
 		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, client.ObjectKey{Name: fmt.Sprintf("%s-model-%s", isvc.Name, modelKeyMain), Namespace: isvc.Namespace}, pvc)
+		err := r.Get(ctx, client.ObjectKey{Name: modelClaimName(isvc.Name, roleModel.Name, multiModel), Namespace: isvc.Namespace}, pvc)
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
@@ -622,7 +633,7 @@ func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1al
 // is read from the existing workload's status (0 when it does not exist).
 // ServiceName is reported only when the role declares a service — a role
 // without one has no Service to point at.
-func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime) aiv1alpha1.RoleStatus {
+func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime, modelName string) aiv1alpha1.RoleStatus {
 	st := aiv1alpha1.RoleStatus{
 		Name:          role.Name,
 		Kind:          role.Workload.Kind,
@@ -632,6 +643,7 @@ func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alph
 		Ready:         ready,
 		GPUType:       rt.GPUType,
 		Image:         rr.PodTemplate.Image,
+		Model:         modelName,
 	}
 	if role.Service != nil {
 		st.ServiceName = fmt.Sprintf("%s-%s", isvc.Name, role.Name)

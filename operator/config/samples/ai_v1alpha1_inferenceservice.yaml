@@ -7,7 +7,9 @@ metadata:
   name: dsv4-flash-pd
   namespace: project-a
 spec:
-  modelRef: deepseek-v4-flash-w8a8-v1
+  modelRefs:
+    prefill: deepseek-v4-flash-w8a8-v1
+    decode: deepseek-v4-flash-w8a8-v1
   profileRef: sglang-dsv4-pd
   # Each GPU role's card type; values must match the platform GPU catalog.
   gpuTypes:

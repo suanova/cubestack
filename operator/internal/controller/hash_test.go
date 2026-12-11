@@ -52,6 +52,22 @@ var _ = Describe("templateHashAnnotations", func() {
 		Expect(a1[templateHashOverridesAnnotationKey]).NotTo(Equal(a2[templateHashOverridesAnnotationKey]))
 	})
 
+	It("hashes the storage of the role's own model", func() {
+		// The per-role hash carries the storage of that role's model: two
+		// models with different storage configurations hash differently, and
+		// the same model hashes identically (determinism).
+		other := model()
+		other.Spec.Storage.Dynamic.SubPath = "m/other"
+		other.Spec.Storage.Dynamic.Capacity = resource.MustParse("2Ti")
+		a1 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, model(), true)
+		a2 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, other, true)
+		Expect(a1[templateHashStorageAnnotationKey]).NotTo(Equal(a2[templateHashStorageAnnotationKey]))
+		Expect(a1[templateHashAnnotationKey]).NotTo(Equal(a2[templateHashAnnotationKey]))
+
+		a3 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, model(), true)
+		Expect(a3).To(Equal(a1))
+	})
+
 	It("changes when asset content changes", func() {
 		a1 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, map[string]map[string]string{"c": {"k": "v1"}}, nil, model(), true)
 		a2 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, map[string]map[string]string{"c": {"k": "v2"}}, nil, model(), true)

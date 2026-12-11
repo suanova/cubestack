@@ -4,7 +4,8 @@ metadata:
   name: e2e-service
   namespace: demo
 spec:
-  modelRef: e2e-model-v1
+  modelRefs:
+    router: e2e-model-v1
   profileRef: echo-e2e
   overrides:
     verbosity: 9

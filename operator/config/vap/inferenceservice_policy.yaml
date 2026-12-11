@@ -4,6 +4,7 @@
 # - spec.env must not repeat a variable name for the same role
 # - spec.gpuTypes must map role names to non-empty concrete product types
 #   (no wildcards)
+# - spec.modelRefs maps role names to ModelVersion names
 #
 # Reference existence (modelRef/profileRef), override values and modelName
 # uniqueness are validated by the controller at L2 (Resolved/Rendered/RouteReady).
@@ -38,6 +39,11 @@ spec:
   # admit a value like "   " that can never match a catalog entry.
   - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.matches('.*[^[:space:]].*') && object.spec.gpuTypes[k].matches('.*[^[:space:]].*') && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
     message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
+    reason: Invalid
+  # modelRefs values are ModelVersion names (object names). The role-set and
+  # model-family checks are L2: the VAP cannot resolve profileRef.
+  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, k.matches('.*[^[:space:]].*') && object.spec.modelRefs[k].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))"
+    message: "modelRefs must map role names to ModelVersion names"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

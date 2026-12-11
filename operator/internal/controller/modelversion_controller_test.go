@@ -49,7 +49,7 @@ func validInferenceService(name, modelRef string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: aiv1alpha1.InferenceServiceSpec{
-			ModelRef:   modelRef,
+			ModelRefs:  map[string]string{"router": modelRef},
 			ProfileRef: "sglang-dsv4-pd",
 		},
 	}
@@ -101,6 +101,95 @@ func validS3ModelVersion(name, credsSecret string) *aiv1alpha1.ModelVersion {
 
 var _ = Describe("ModelVersion controller", func() {
 	Context("usedBy reverse index", func() {
+		It("includes a service in usedBy through modelRefs", func() {
+			irp := perRoleModelProfile("mv-usedby-per-role", "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mvA := validModelVersion("mv-usedby-a")
+			mvB := validModelVersion("mv-usedby-b")
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("mv-usedby-svc", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+					got := &aiv1alpha1.ModelVersion{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mv.Name}, got)).To(Succeed())
+					g.Expect(got.Status.UsedBy).To(ContainElement(aiv1alpha1.ObjectRef{Namespace: testNamespace, Name: isvc.Name}))
+					g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionInUse)).To(BeTrue())
+				}
+			}, "15s", "200ms").Should(Succeed())
+		})
+
+		It("re-resolves a service when a referenced ModelVersion is deleted", func() {
+			irp := perRoleModelProfile("mv-usedby-delete", "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mvA := validModelVersion("mv-usedby-delete-a")
+			mvB := validModelVersion("mv-usedby-delete-b")
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("mv-usedby-delete-svc", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.ModelVersion{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mvB.Name}, got)).To(Succeed())
+				g.Expect(got.Status.UsedBy).To(ContainElement(aiv1alpha1.ObjectRef{Namespace: testNamespace, Name: isvc.Name}))
+			}, "15s", "200ms").Should(Succeed())
+
+			Expect(k8sClient.Delete(ctx, mvB)).To(Succeed())
+
+			// The deletion re-enqueues the service through the reverse index;
+			// the next resolve reports the missing entry.
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionResolved)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("ModelNotFound"))
+				g.Expect(cond.Message).To(ContainSubstring(mvB.Name))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
+		It("deduplicates a ModelVersion referenced by two roles", func() {
+			irp := perRoleModelProfile("mv-usedby-shared", "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mv := validModelVersion("mv-usedby-shared-mv")
+			Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, mv) }()
+
+			isvc := validInferenceService("mv-usedby-shared-svc", mv.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mv.Name, "decode": mv.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.ModelVersion{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mv.Name}, got)).To(Succeed())
+				g.Expect(got.Status.UsedBy).To(Equal([]aiv1alpha1.ObjectRef{{Namespace: testNamespace, Name: isvc.Name}}))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("builds usedBy from referencing services and marks InUse", func() {
 			mv := validModelVersion("mv-in-use")
 			Expect(k8sClient.Create(ctx, mv)).To(Succeed())
@@ -164,7 +253,7 @@ var _ = Describe("ModelVersion controller", func() {
 			// status, so the object created above may be stale.
 			fresh := &aiv1alpha1.InferenceService{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, fresh)).To(Succeed())
-			fresh.Spec.ModelRef = mvNew.Name
+			fresh.Spec.ModelRefs = map[string]string{"router": mvNew.Name}
 			Expect(k8sClient.Update(ctx, fresh)).To(Succeed())
 
 			Eventually(func(g Gomega) {

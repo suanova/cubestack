@@ -86,7 +86,7 @@ func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 // envFromAssets → envFrom ConfigMap refs (<isvc>-<asset>), hostPort backfill
 // when hostNetwork is enabled. The container is named main. extendedResources
 // is the renderer's parsed form of podTemplate.resources.extendedResources.
-func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.ModelVersion, vendor aiv1alpha1.AcceleratorVendor, extendedResources map[string]int64) corev1.PodSpec {
+func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.ModelVersion, claimName string, vendor aiv1alpha1.AcceleratorVendor, extendedResources map[string]int64) corev1.PodSpec {
 	container := corev1.Container{
 		Name:            mainContainerName,
 		Image:           pt.Image,
@@ -165,7 +165,7 @@ func buildPodSpec(pt aiv1alpha1.PodTemplate, isvcName string, model *aiv1alpha1.
 		HostNetwork:                   pt.HostNetwork != nil && *pt.HostNetwork,
 		DNSPolicy:                     pt.DNSPolicy,
 	}
-	spec.Volumes = append(spec.Volumes, modelVolumes(pt.Mounts, isvcName, model)...)
+	spec.Volumes = append(spec.Volumes, modelVolumes(pt.Mounts, claimName, model)...)
 	for _, v := range pt.Volumes {
 		vol := corev1.Volume{Name: v.Name}
 		switch {
@@ -309,15 +309,16 @@ func addMountAssetVolumes(spec *corev1.PodSpec, isvcName string, assets []aiv1al
 }
 
 // modelVolumes builds the model volume of each mount (design §4.5): one
-// volume per model key, named model-<key>; v1alpha1 only has main.
-func modelVolumes(mounts []aiv1alpha1.ModelMount, isvcName string, model *aiv1alpha1.ModelVersion) []corev1.Volume {
+// volume per model key, named model-<key>; v1alpha1 only has main. claimName
+// is the model PVC of the role's own model instance (modelClaimName).
+func modelVolumes(mounts []aiv1alpha1.ModelMount, claimName string, model *aiv1alpha1.ModelVersion) []corev1.Volume {
 	vols := make([]corev1.Volume, 0, len(mounts))
 	for _, m := range mounts {
 		vol := corev1.Volume{Name: fmt.Sprintf("model-%s", m.Model)}
 		switch model.Spec.Storage.Strategy {
 		case aiv1alpha1.StorageStrategyDynamic, aiv1alpha1.StorageStrategyStatic:
 			vol.PersistentVolumeClaim = &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: fmt.Sprintf("%s-model-%s", isvcName, m.Model),
+				ClaimName: claimName,
 				ReadOnly:  true,
 			}
 		default:

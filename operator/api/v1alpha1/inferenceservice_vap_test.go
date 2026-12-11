@@ -240,4 +240,45 @@ var _ = Describe("InferenceService L1 admission", func() {
 			Expect(err.Error()).To(ContainSubstring("gpuTypes must map role names to non-empty concrete product types"))
 		})
 	})
+
+	Context("modelRefs", func() {
+		It("accepts per-role ModelVersion names", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			isvc := validInferenceService("model-refs-valid")
+			isvc.Spec.ModelRefs = map[string]string{
+				testPrefillRole: "deepseek-v4-flash-w4a8-v1",
+				testDecodeRole:  testModelRef,
+			}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+		})
+
+		It("rejects a ModelVersion name that is not an object name", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			for i, value := range []string{"DeepSeek-V4", "deepseek_v4", "deepseek v4"} {
+				isvc := validInferenceService(fmt.Sprintf("model-refs-bad-value-%d", i))
+				isvc.Spec.ModelRefs = map[string]string{testPrefillRole: value}
+				err := k8sClient.Create(ctx, isvc)
+				Expect(err).To(HaveOccurred(), value)
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("modelRefs must map role names to ModelVersion names"))
+			}
+		})
+
+		It("rejects whitespace-only role names", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			isvc := validInferenceService("model-refs-blank-key")
+			isvc.Spec.ModelRefs = map[string]string{"  ": testModelRef}
+			err := k8sClient.Create(ctx, isvc)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("modelRefs must map role names to ModelVersion names"))
+		})
+	})
 })

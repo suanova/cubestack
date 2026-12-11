@@ -30,13 +30,45 @@ import (
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
-// provisionModelPVC creates the model PVC <isvc>-model-main when the storage
-// strategy is Dynamic or Static (design §3.1: ReadOnlyMany, storageClassName and
-// capacity from the ModelVersion, ownerRef to the service). HostPath storage needs
-// no PVC. For Static, the PVC includes a selector matching the pre-created PV's
-// ai.cubestack.io/model-version label. The PVC is create-only in this phase: it is
-// never updated and never cleaned up (design §5.1).
-func (r *InferenceServiceReconciler) provisionModelPVC(ctx context.Context, isvc *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelVersion) error {
+// modelClaimName names the model PVC of a distinct ModelVersion. A service
+// that resolves one distinct model keeps the historical <isvc>-model-main;
+// a heterogeneous service names each distinct model <isvc>-model-main-<mv>, so
+// switching a role's model provisions a new claim instead of reusing one bound
+// to the old model data.
+func modelClaimName(isvcName, mvName string, multiModel bool) string {
+	if !multiModel {
+		return fmt.Sprintf("%s-model-main", isvcName)
+	}
+	return fmt.Sprintf("%s-model-main-%s", isvcName, mvName)
+}
+
+// modelCredentialsSecretName names the S3 credentials copy of a distinct
+// ModelVersion, mirroring modelClaimName.
+func modelCredentialsSecretName(isvcName, mvName string, multiModel bool) string {
+	return modelClaimName(isvcName, mvName, multiModel) + "-credentials"
+}
+
+// provisionModelPVCs provisions the model PVC of every distinct model the
+// service resolves. Dynamic and Static storage create a claim; HostPath and S3
+// need none.
+func (r *InferenceServiceReconciler) provisionModelPVCs(ctx context.Context, isvc *aiv1alpha1.InferenceService, models map[string]*aiv1alpha1.ModelVersion) error {
+	distinct := distinctModels(models)
+	multi := len(distinct) > 1
+	for _, model := range distinct {
+		if err := r.provisionModelPVC(ctx, isvc, model, modelClaimName(isvc.Name, model.Name, multi)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// provisionModelPVC creates the model PVC claimName when the storage strategy
+// is Dynamic or Static (design §3.1: ReadOnlyMany, storageClassName and
+// capacity from the ModelVersion, ownerRef to the service). HostPath storage
+// needs no PVC. For Static, the PVC includes a selector matching the
+// pre-created PV's ai.cubestack.io/model-version label. The PVC is create-only
+// in this phase: it is never updated and never cleaned up (design §5.1).
+func (r *InferenceServiceReconciler) provisionModelPVC(ctx context.Context, isvc *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelVersion, claimName string) error {
 	strategy := model.Spec.Storage.Strategy
 	if strategy != aiv1alpha1.StorageStrategyDynamic && strategy != aiv1alpha1.StorageStrategyStatic {
 		return nil
@@ -55,7 +87,7 @@ func (r *InferenceServiceReconciler) provisionModelPVC(ctx context.Context, isvc
 
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-model-main", isvc.Name),
+			Name:      claimName,
 			Namespace: isvc.Namespace,
 			Labels: map[string]string{
 				inferenceServiceLabelKey: isvc.Name,

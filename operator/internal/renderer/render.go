@@ -104,11 +104,14 @@ type NodeAffinityRequirement struct {
 // Render renders the full profile for one InferenceService: validates and
 // resolves the overrides, resolves the workload structure (replicas, group
 // size), renders the pod template templated fields, and renders the asset
-// data in the service-level context. runtimes is the controller's resolved
-// per-role runtime (vendor, GPU type and effective image); assetSources is the
-// resolved source ConfigMap of every asset, echoed into Result for the
-// controller's hashing.
-func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
+// data in the service-level context. models maps each role to its resolved
+// ModelVersion (absent for a role without a spec.modelRefs entry); a role's
+// {{ model.* }} resolves from its own entry, while the service-level asset
+// context resolves only when the service has one distinct model. runtimes is
+// the controller's resolved per-role runtime (vendor, GPU type and effective
+// image); assetSources is the resolved source ConfigMap of every asset,
+// echoed into Result for the controller's hashing.
+func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, models map[string]*aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
 	res := Result{
 		Overrides:    map[string]string{},
 		Assets:       make(map[string]map[string]string),
@@ -138,14 +141,9 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		overrides:    overrides,
 		declared:     declared,
 		service:      serviceVars,
-		model:        modelVars(model),
 		route:        routeVars,
 		profileVars:  profile.Spec.Vars,
 		serviceNames: serviceNames,
-		// model.path resolves to the S3 uri and model.credentialsPath is only
-		// available when credentialsRef is set (design §4.5).
-		storageStrategy:  model.Spec.Storage.Strategy,
-		s3CredentialsSet: model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && model.Spec.Storage.S3 != nil && model.Spec.Storage.S3.CredentialsRef != nil,
 	}
 
 	// The placement policy and the node selector are each a single profile-level
@@ -179,12 +177,18 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 				break
 			}
 		}
+		// The role's {{ model.* }} and model.path/credentialsPath resolve from
+		// its own spec.modelRefs entry. A role without an entry has no model:
+		// referencing any model variable is ModelNotAssigned.
+		roleModel := models[role.Name]
+		setModelContext(ctx, roleModel)
 		// S3 strategy: the engine consumes the model by URI — the role never
-		// mounts it, and {{ model.path }} resolves to the uri for every role.
-		// (A profile declaring mounts[] with an S3 ModelVersion is rejected at
-		// Resolved, so the two never combine here.)
-		if roleV.modelPath == "" && model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && model.Spec.Storage.S3 != nil {
-			roleV.modelPath = model.Spec.Storage.S3.URI
+		// mounts it, and {{ model.path }} resolves to the uri for the role's
+		// model. (A profile declaring mounts[] with a role's S3 ModelVersion
+		// is rejected at Resolved, so the two never combine here.)
+		if roleV.modelPath == "" && roleModel != nil &&
+			roleModel.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && roleModel.Spec.Storage.S3 != nil {
+			roleV.modelPath = roleModel.Spec.Storage.S3.URI
 		}
 		ctx.role = roleV
 		rr.PodTemplate, res.Errors = renderPodTemplate(ctx, rr.PodTemplate, res.Errors)
@@ -247,6 +251,11 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		res.Roles = append(res.Roles, rr)
 	}
 	ctx.role = nil
+	// Assets: service-level context only, so {{ model.* }} in asset data
+	// resolves only when the whole service agrees on one ModelVersion.
+	serviceModel, single := singleDistinctModel(models)
+	setModelContext(ctx, serviceModel)
+	ctx.modelPresent = single
 
 	// Assets: service-level context only. Errors from the overrides and role
 	// phases accumulate into res.Errors; each asset string only appends. The
@@ -285,6 +294,34 @@ func modelVars(model *aiv1alpha1.ModelVersion) map[string]string {
 	}
 }
 
+// modelVarsOf returns the model.<name> values of mv, empty when mv is nil.
+func modelVarsOf(mv *aiv1alpha1.ModelVersion) map[string]string {
+	if mv == nil {
+		return map[string]string{}
+	}
+	return modelVars(mv)
+}
+
+// singleDistinctModel returns the service's only distinct ModelVersion. ok is
+// false when the role map carries several distinct models (or none): the
+// service-level contexts then have no single model to resolve model.* from.
+func singleDistinctModel(models map[string]*aiv1alpha1.ModelVersion) (*aiv1alpha1.ModelVersion, bool) {
+	var one *aiv1alpha1.ModelVersion
+	for _, mv := range models {
+		if mv == nil {
+			continue
+		}
+		if one == nil {
+			one = mv
+			continue
+		}
+		if mv.Name != one.Name {
+			return nil, false
+		}
+	}
+	return one, one != nil
+}
+
 // routeVars renders the route.<name> variables of the templates. The defaults
 // mirror the RouteSpec CRD defaults: an unset timeoutSeconds caps nothing and
 // an unset idleTimeoutSeconds bounds the stream at 300s.
@@ -317,13 +354,35 @@ type renderContext struct {
 	route        map[string]string
 	profileVars  map[string]string
 	serviceNames map[string]string
-	// storageStrategy and s3CredentialsSet describe the referenced
-	// ModelVersion's storage for model.path/model.credentialsPath.
+	// modelPresent reports whether the current context has a model: the role's
+	// own spec.modelRefs entry in a role context, or the service's single
+	// distinct model in the service-level (asset data) context. A context
+	// without one resolves no model.* variable (ModelNotAssigned in a role,
+	// ModelAmbiguous in asset data).
+	modelPresent bool
+	// storageStrategy and s3CredentialsSet describe the current model's
+	// storage for model.path/model.credentialsPath.
 	storageStrategy  aiv1alpha1.StorageStrategy
 	s3CredentialsSet bool
 	// role is the role currently being rendered; nil in service-level
 	// contexts (asset data).
 	role *roleVars
+}
+
+// setModelContext points the render context at mv: the model.<name> values and
+// the storage facts behind model.path/model.credentialsPath. A nil mv leaves
+// the context without a model.
+func setModelContext(ctx *renderContext, mv *aiv1alpha1.ModelVersion) {
+	ctx.model = modelVarsOf(mv)
+	ctx.modelPresent = mv != nil
+	ctx.storageStrategy = ""
+	ctx.s3CredentialsSet = false
+	if mv == nil {
+		return
+	}
+	ctx.storageStrategy = mv.Spec.Storage.Strategy
+	ctx.s3CredentialsSet = mv.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 &&
+		mv.Spec.Storage.S3 != nil && mv.Spec.Storage.S3.CredentialsRef != nil
 }
 
 // mergeNodeSelections combines the service-level and role-level selections:
@@ -576,6 +635,9 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 		if ctx.role == nil {
 			return "", &Error{Reason: ReasonPhaseViolation, Msg: fmt.Sprintf("variable %q is not available in this context", path)}
 		}
+		if !ctx.modelPresent {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references {{ model.path }} but has no spec.modelRefs entry", ctx.role.name)}
+		}
 		if ctx.role.modelPath == "" {
 			return "", &Error{Reason: ReasonModelNotMounted, Msg: fmt.Sprintf("role %q references {{ model.path }} but declares no model:main mount", ctx.role.name)}
 		}
@@ -584,6 +646,9 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 	if parts[1] == "credentialsPath" {
 		if ctx.role == nil {
 			return "", &Error{Reason: ReasonPhaseViolation, Msg: fmt.Sprintf("variable %q is not available in this context", path)}
+		}
+		if !ctx.modelPresent {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references {{ model.credentialsPath }} but has no spec.modelRefs entry", ctx.role.name)}
 		}
 		if ctx.storageStrategy != aiv1alpha1.StorageStrategyS3 {
 			return "", &Error{Reason: ReasonUnknownPlaceholder, Msg: fmt.Sprintf("role %q references {{ model.credentialsPath }} but the model storage strategy is not S3", ctx.role.name)}
@@ -596,6 +661,13 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 	}
 	if v, ok := ctx.model[parts[1]]; ok {
 		return v, nil
+	}
+	if !ctx.modelPresent {
+		if ctx.role != nil {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references %q but has no spec.modelRefs entry", ctx.role.name, path)}
+		}
+		return "", &Error{Reason: ReasonModelAmbiguous, Msg: fmt.Sprintf(
+			"variable %q is not available in asset data: the service does not resolve exactly one distinct model", path)}
 	}
 	return "", &Error{Reason: ReasonUnknownPlaceholder, Msg: fmt.Sprintf("unknown variable %q", path)}
 }

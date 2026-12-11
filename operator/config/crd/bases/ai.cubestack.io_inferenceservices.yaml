@@ -21,7 +21,7 @@ spec:
     - jsonPath: .status.phase.reason
       name: Reason
       type: string
-    - jsonPath: .spec.modelRef
+    - jsonPath: .status.model.name
       name: Model
       type: string
     - jsonPath: .spec.profileRef
@@ -103,13 +103,19 @@ spec:
                   patterns, and must resolve through the platform GPU catalog.
                 maxProperties: 16
                 type: object
-              modelRef:
+              modelRefs:
+                additionalProperties:
+                  type: string
                 description: |-
-                  ModelRef references the ModelVersion to serve. The ModelVersion spec is
-                  immutable, so changing this field switches the model version for
-                  upgrade or rollback.
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
+                  ModelRefs maps a role name to the ModelVersion that role serves. Keys
+                  must name roles of the resolved profile, every entry must reference an
+                  existing ModelVersion of one model family (same spec.model), and every
+                  role that mounts the model must have an entry; there is no default and
+                  no fallback, so a heterogeneous service cannot silently serve another
+                  role's weights. At least one entry is required.
+                maxProperties: 16
+                minProperties: 1
+                type: object
               overrides:
                 additionalProperties:
                   x-kubernetes-preserve-unknown-fields: true
@@ -188,7 +194,7 @@ spec:
                     type: integer
                 type: object
             required:
-            - modelRef
+            - modelRefs
             - profileRef
             type: object
           status:
@@ -412,6 +418,10 @@ spec:
                       enum:
                       - LeaderWorkerSet
                       - Deployment
+                      type: string
+                    model:
+                      description: Model is the name of the ModelVersion the role
+                        resolves to.
                       type: string
                     name:
                       description: Name is the role name.

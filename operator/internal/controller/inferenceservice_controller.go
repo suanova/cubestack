@@ -220,7 +220,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return unresolvedRequeue(resolved), writeStatus()
 	}
 
-	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.assetSources)
+	rendered := renderer.Render(&isvc, resolved.profile, resolved.models, resolved.assets, resolved.runtimes, resolved.assetSources)
 	setRenderedCondition(&desired.Status.Conditions, &rendered)
 
 	rev := revisionHash(resolved.profile, resolved.assets)
@@ -243,7 +243,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		if err := r.provisionModelPVC(ctx, &isvc, resolved.model); err != nil {
+		if err := r.provisionModelPVCs(ctx, &isvc, resolved.models); err != nil {
 			reason := "PVCCreateFailed"
 			var idErr *storageIdentityErr
 			if errors.As(err, &idErr) {
@@ -258,7 +258,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.model)
+		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.models)
 		if err != nil {
 			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
 			statusErr := writeStatus()
@@ -277,7 +277,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
@@ -331,7 +331,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setEndpointReadyCondition(&desired.Status.Conditions, endpoint, problems[endpoint.Role])
 		desired.Status.Endpoint = &aiv1alpha1.EndpointStatus{Internal: endpoint.Internal}
 
-		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, resolved.model.Spec.Model)
+		// The catalog rule rewrites the client-facing name to the engine's
+		// served model name. A heterogeneous service has no single model echo,
+		// but its entries share one spec.model (the family rule), so any
+		// distinct model names the served family.
+		servedModel := ""
+		if distinct := distinctModels(resolved.models); len(distinct) > 0 {
+			servedModel = distinct[0].Spec.Model
+		}
+		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, servedModel)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -595,7 +603,7 @@ func (r *InferenceServiceReconciler) enqueueReferencingServices(ctx context.Cont
 	var ref, indexKey string
 	switch o := obj.(type) {
 	case *aiv1alpha1.ModelVersion:
-		ref, indexKey = o.Name, modelRefIndexKey
+		ref, indexKey = o.Name, modelRefsIndexKey
 	case *aiv1alpha1.InferenceRuntimeProfile:
 		ref, indexKey = o.Name, profileRefIndexKey
 	default:
@@ -734,7 +742,7 @@ func (r *InferenceServiceReconciler) enqueueForSourceCredentialsSecret(ctx conte
 	}
 	var reqs []reconcile.Request
 	for _, mv := range mvList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, modelRefIndexKey, mv.Name)...)
+		reqs = append(reqs, r.referencingServices(ctx, modelRefsIndexKey, mv.Name)...)
 	}
 	return reqs
 }
