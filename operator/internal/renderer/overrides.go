@@ -29,6 +29,12 @@ const (
 	ReasonUnknownPlaceholder ErrorReason = "UnknownPlaceholder"
 	// ReasonModelNotMounted marks {{ model.path }} in a role without a model mount.
 	ReasonModelNotMounted ErrorReason = "ModelNotMounted"
+	// ReasonModelNotAssigned marks a role referencing {{ model.* }} without a
+	// spec.modelRefs entry: the role has no model to resolve the variable from.
+	ReasonModelNotAssigned ErrorReason = "ModelNotAssigned"
+	// ReasonModelAmbiguous marks service-level contexts (asset data) referencing
+	// {{ model.* }} when the service resolves more than one distinct model.
+	ReasonModelAmbiguous ErrorReason = "ModelAmbiguous"
 	// ReasonModelCredentialsUnresolved marks {{ model.credentialsPath }} with an
 	// S3 ModelVersion that sets no storage.s3.credentialsRef.
 	ReasonModelCredentialsUnresolved ErrorReason = "ModelCredentialsUnresolved"

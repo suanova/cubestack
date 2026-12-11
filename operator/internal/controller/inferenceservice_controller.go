@@ -220,7 +220,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return unresolvedRequeue(resolved), writeStatus()
 	}
 
-	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.assetSources)
+	rendered := renderer.Render(&isvc, resolved.profile, resolved.models, resolved.assets, resolved.runtimes, resolved.assetSources)
 	setRenderedCondition(&desired.Status.Conditions, &rendered)
 
 	rev := revisionHash(resolved.profile, resolved.assets)
