@@ -56,6 +56,21 @@ type resolveResult struct {
 // resolved reports whether all reference checks passed.
 func (rr *resolveResult) resolved() bool { return len(rr.failures) == 0 }
 
+// firstModelRef returns the lexicographically first ModelVersion name of
+// spec.modelRefs. It is the interim single-model selection until per-role
+// resolution lands; sorting keeps the choice deterministic.
+func firstModelRef(isvc *aiv1alpha1.InferenceService) string {
+	names := make([]string, 0, len(isvc.Spec.ModelRefs))
+	for _, name := range isvc.Spec.ModelRefs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	if len(names) == 0 {
+		return ""
+	}
+	return names[0]
+}
+
 // resolve runs the Resolved checks in order: profile exists, model exists and
 // is compatible, the model storage is compatible with the profile's consumption
 // mode, the runtime resolves through the GPU catalog, every resolved asset
@@ -95,9 +110,9 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 	}
 
 	model := &aiv1alpha1.ModelVersion{}
-	if err := r.Get(ctx, types.NamespacedName{Name: isvc.Spec.ModelRef}, model); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: firstModelRef(isvc)}, model); err != nil {
 		if apierrors.IsNotFound(err) {
-			rr.failures = append(rr.failures, fmt.Sprintf("ModelRef %q does not exist", isvc.Spec.ModelRef))
+			rr.failures = append(rr.failures, fmt.Sprintf("ModelRefs entry %q does not exist", firstModelRef(isvc)))
 			if rr.reason == "" {
 				rr.reason = "ModelNotFound"
 			}

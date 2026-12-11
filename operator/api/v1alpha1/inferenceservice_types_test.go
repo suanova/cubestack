@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -40,7 +42,10 @@ func validInferenceService(name string) *InferenceService {
 	return &InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: InferenceServiceSpec{
-			ModelRef:   testModelRef,
+			ModelRefs: map[string]string{
+				testPrefillRole: testModelRef,
+				testDecodeRole:  testModelRef,
+			},
 			ProfileRef: testProfileRef,
 			Overrides: map[string]apiextensionsv1.JSON{
 				"prefillReplicas": {Raw: []byte("1")},
@@ -223,22 +228,27 @@ var _ = Describe("InferenceService", func() {
 					Expect(err.Error()).To(ContainSubstring(wantMessage))
 				}
 			},
-			Entry("missing modelRef",
-				"isvc-invalid-missing-model-ref",
-				func(s *InferenceServiceSpec) { s.ModelRef = "" },
-				"spec.modelRef"),
+			Entry("missing modelRefs",
+				"isvc-invalid-missing-model-refs",
+				func(s *InferenceServiceSpec) { s.ModelRefs = nil },
+				"spec.modelRefs"),
+			Entry("empty modelRefs",
+				"isvc-invalid-empty-model-refs",
+				func(s *InferenceServiceSpec) { s.ModelRefs = map[string]string{} },
+				"spec.modelRefs"),
+			Entry("more than 16 modelRefs entries",
+				"isvc-invalid-model-refs-max",
+				func(s *InferenceServiceSpec) {
+					s.ModelRefs = map[string]string{}
+					for i := 0; i < 17; i++ {
+						s.ModelRefs[fmt.Sprintf("role-%d", i)] = testModelRef
+					}
+				},
+				"spec.modelRefs"),
 			Entry("missing profileRef",
 				"isvc-invalid-missing-profile-ref",
 				func(s *InferenceServiceSpec) { s.ProfileRef = "" },
 				"spec.profileRef"),
-			Entry("modelRef with uppercase",
-				"isvc-invalid-model-ref-case",
-				func(s *InferenceServiceSpec) { s.ModelRef = "DeepSeek-V4" },
-				"spec.modelRef"),
-			Entry("modelRef with underscore",
-				"isvc-invalid-model-ref-underscore",
-				func(s *InferenceServiceSpec) { s.ModelRef = testModelArchitecture },
-				"spec.modelRef"),
 			Entry("profileRef with trailing dash",
 				"isvc-invalid-profile-ref-dash",
 				func(s *InferenceServiceSpec) { s.ProfileRef = "metax-sglang-" },

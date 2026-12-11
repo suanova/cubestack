@@ -133,11 +133,15 @@ func (r *RouteSpec) Exposes(path CatalogPath) bool {
 
 // InferenceServiceSpec defines the desired state of InferenceService.
 type InferenceServiceSpec struct {
-	// ModelRef references the ModelVersion to serve. The ModelVersion spec is
-	// immutable, so changing this field switches the model version for
-	// upgrade or rollback.
-	// +kubebuilder:validation:Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-	ModelRef string `json:"modelRef"`
+	// ModelRefs maps a role name to the ModelVersion that role serves. Keys
+	// must name roles of the resolved profile, every entry must reference an
+	// existing ModelVersion of one model family (same spec.model), and every
+	// role that mounts the model must have an entry; there is no default and
+	// no fallback, so a heterogeneous service cannot silently serve another
+	// role's weights. At least one entry is required.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=16
+	ModelRefs map[string]string `json:"modelRefs"`
 
 	// ProfileRef references the InferenceRuntimeProfile to use. The Profile
 	// spec is immutable, so changing this field switches the runtime
@@ -284,6 +288,10 @@ type RoleStatus struct {
 	// Image is the role's effective container image.
 	// +optional
 	Image string `json:"image,omitempty"`
+
+	// Model is the name of the ModelVersion the role resolves to.
+	// +optional
+	Model string `json:"model,omitempty"`
 }
 
 // EndpointStatus reports the service endpoints.
@@ -419,7 +427,7 @@ type InferenceServiceStatus struct {
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase.name"
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.phase.reason"
-// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".spec.modelRef"
+// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".status.model.name"
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=".spec.profileRef"
 
 // InferenceService is the Schema for the inferenceservices API

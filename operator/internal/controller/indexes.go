@@ -63,7 +63,7 @@ func registerAllIndexes(mgr ctrl.Manager) error {
 	ctx := context.Background()
 	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, modelRefIndexKey,
 		func(o client.Object) []string {
-			return []string{o.(*aiv1alpha1.InferenceService).Spec.ModelRef}
+			return []string{firstModelRef(o.(*aiv1alpha1.InferenceService))}
 		}); err != nil {
 		return err
 	}

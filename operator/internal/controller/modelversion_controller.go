@@ -172,5 +172,5 @@ func (r *ModelVersionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // it references (cluster-scoped, so the key has no namespace).
 func (r *ModelVersionReconciler) enqueueReferencingModelVersion(_ context.Context, obj client.Object) []reconcile.Request {
 	isvc := obj.(*aiv1alpha1.InferenceService)
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: isvc.Spec.ModelRef}}}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: firstModelRef(isvc)}}}
 }

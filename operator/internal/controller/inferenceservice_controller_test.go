@@ -161,7 +161,9 @@ func switchModelRef(isvcName, modelRef string) {
 		if err := k8sClient.Get(ctx, client.ObjectKey{Name: isvcName, Namespace: testNamespace}, got); err != nil {
 			return err
 		}
-		got.Spec.ModelRef = modelRef
+		for role := range got.Spec.ModelRefs {
+			got.Spec.ModelRefs[role] = modelRef
+		}
 		return k8sClient.Update(ctx, got)
 	}, "15s", "200ms").Should(Succeed())
 }
