@@ -331,7 +331,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setEndpointReadyCondition(&desired.Status.Conditions, endpoint, problems[endpoint.Role])
 		desired.Status.Endpoint = &aiv1alpha1.EndpointStatus{Internal: endpoint.Internal}
 
-		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, resolved.model.Spec.Model)
+		// The catalog rule rewrites the client-facing name to the engine's
+		// served model name. A heterogeneous service has no single model echo,
+		// but its entries share one spec.model (the family rule), so any
+		// distinct model names the served family.
+		servedModel := ""
+		if distinct := distinctModels(resolved.models); len(distinct) > 0 {
+			servedModel = distinct[0].Spec.Model
+		}
+		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, servedModel)
 		if err != nil {
 			return ctrl.Result{}, err
 		}

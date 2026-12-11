@@ -438,6 +438,98 @@ var _ = Describe("InferenceService controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 		})
 
+		It("echoes the role model and clears the service-level model for heterogeneous services", func() {
+			irp := perRoleModelProfile("status-role-model", "w4a8", "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mvA := modelVersionVariant("status-role-model-a", "deepseek-v4-flash", "w4a8")
+			mvB := modelVersionVariant("status-role-model-b", "deepseek-v4-flash", "w8a8")
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("status-role-model", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			_, reconcileErr := reconcileISVC(ctx, isvc.Name)
+			Expect(reconcileErr).NotTo(HaveOccurred(), "direct reconcile")
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+				// A heterogeneous service has no service-level model: the
+				// per-role echo is the authority.
+				g.Expect(got.Status.Model).To(BeNil())
+				roles := map[string]string{}
+				for _, role := range got.Status.Roles {
+					roles[role.Name] = role.Model
+				}
+				g.Expect(roles["prefill"]).To(Equal(mvA.Name))
+				g.Expect(roles["decode"]).To(Equal(mvB.Name))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
+		It("rolls out only the role whose model changed", func() {
+			irp := perRoleModelProfile("rollout-role-model", "w4a8", "w8a8", "int4")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mvA := modelVersionVariant("rollout-role-model-a", "deepseek-v4-flash", "w4a8")
+			mvA.Spec.Storage.HostPath.Path = "/workspace/models/a"
+			mvB := modelVersionVariant("rollout-role-model-b", "deepseek-v4-flash", "w8a8")
+			mvB.Spec.Storage.HostPath.Path = "/workspace/models/b"
+			mvC := modelVersionVariant("rollout-role-model-c", "deepseek-v4-flash", "int4")
+			mvC.Spec.Storage.HostPath.Path = "/workspace/models/c"
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB, mvC} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("rollout-role-model", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			hashOf := func(g Gomega, role string) string {
+				dep := &appsv1.Deployment{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name + "-" + role, Namespace: testNamespace}, dep)).To(Succeed())
+				return dep.Spec.Template.Annotations[templateHashAnnotationKey]
+			}
+
+			var prefillHash, decodeHash string
+			Eventually(func(g Gomega) {
+				prefillHash = hashOf(g, "prefill")
+				decodeHash = hashOf(g, "decode")
+				g.Expect(prefillHash).NotTo(BeEmpty())
+				g.Expect(decodeHash).NotTo(BeEmpty())
+			}, "15s", "200ms").Should(Succeed())
+
+			// Switch the prefill role to another model: only its pod template
+			// carries that model's storage hash, so only prefill rolls.
+			Eventually(func() error {
+				got := &aiv1alpha1.InferenceService{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got); err != nil {
+					return err
+				}
+				got.Spec.ModelRefs = map[string]string{"prefill": mvC.Name, "decode": mvB.Name}
+				return k8sClient.Update(ctx, got)
+			}, "15s", "200ms").Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				g.Expect(hashOf(g, "prefill")).NotTo(Equal(prefillHash))
+			}, "15s", "200ms").Should(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(hashOf(g, "decode")).To(Equal(decodeHash))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("marks Resolved false with ModelStorageUnresolved when the Static model storage is not resolved", func() {
 			irp := validResolveProfile("isvc-resolve-unresolved")
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())

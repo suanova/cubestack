@@ -41,7 +41,8 @@ type resolveResult struct {
 	// models maps every profile role that names a model in spec.modelRefs to
 	// its resolved ModelVersion. Roles without an entry are absent (they
 	// cannot consume the model); model is the single distinct model when the
-	// service has exactly one, nil otherwise.
+	// service has exactly one, nil otherwise (a heterogeneous service has no
+	// service-level model).
 	models       map[string]*aiv1alpha1.ModelVersion
 	assets       map[string]map[string]string // asset name → source ConfigMap data
 	assetSources map[string]string            // asset name → source ConfigMap name
@@ -280,13 +281,10 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		}
 	}
 
-	// The single-model echo (status.model, and the whole-service model until
-	// the renderer consumes per-role models): only a service whose entries
-	// agree on one ModelVersion has a service-level model.
+	// The service-level model echo: only a service whose entries agree on one
+	// ModelVersion has one. Per-role consumption reads rr.models.
 	distinct := distinctModels(rr.models)
 	if len(distinct) == 1 {
-		rr.model = distinct[0]
-	} else if len(distinct) > 1 {
 		rr.model = distinct[0]
 	}
 

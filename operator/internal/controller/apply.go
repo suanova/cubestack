@@ -117,6 +117,10 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			return statuses, nil, fmt.Errorf("rendered result is missing role %q", name)
 		}
 		rt := runtimes[name]
+		modelName := ""
+		if m := models[role.Name]; m != nil {
+			modelName = m.Name
+		}
 		prefix := fmt.Sprintf("%s-%s", isvc.Name, role.Name)
 		desiredPrefixes[prefix] = true
 		desiredKinds[prefix] = role.Workload.Kind
@@ -138,7 +142,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			if !ready {
 				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
 				setProgressing(res, ProgressingReconciling)
-				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt))
+				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt, modelName))
 				continue
 			}
 			if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
@@ -201,7 +205,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		if err != nil {
 			return statuses, nil, err
 		}
-		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt))
+		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt, modelName))
 	}
 
 	deferred, err := r.applyServiceMonitor(ctx, isvc, profile)
@@ -629,7 +633,7 @@ func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1al
 // is read from the existing workload's status (0 when it does not exist).
 // ServiceName is reported only when the role declares a service — a role
 // without one has no Service to point at.
-func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime) aiv1alpha1.RoleStatus {
+func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime, modelName string) aiv1alpha1.RoleStatus {
 	st := aiv1alpha1.RoleStatus{
 		Name:          role.Name,
 		Kind:          role.Workload.Kind,
@@ -639,6 +643,7 @@ func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alph
 		Ready:         ready,
 		GPUType:       rt.GPUType,
 		Image:         rr.PodTemplate.Image,
+		Model:         modelName,
 	}
 	if role.Service != nil {
 		st.ServiceName = fmt.Sprintf("%s-%s", isvc.Name, role.Name)
