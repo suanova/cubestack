@@ -267,15 +267,16 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 	for _, asset := range profile.Spec.Assets {
 		rr.assetSources[asset.Name] = asset.ConfigMapRef.Name
 	}
-	vendors := make(map[string]aiv1alpha1.AcceleratorVendor, len(targets))
+	entries := make(map[string]*gpuCatalogType, len(targets))
 	for _, target := range targets {
-		vendors[target.role.Name] = target.entry.Vendor
+		entries[target.role.Name] = target.entry
 	}
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
 		roleRuntime := renderer.RoleRuntime{Image: role.PodTemplate.Image}
-		if vendor, ok := vendors[role.Name]; ok {
-			roleRuntime.Vendor = vendor
+		if entry, ok := entries[role.Name]; ok {
+			roleRuntime.Resource = entry.Resource
+			roleRuntime.ProductLabel = entry.ProductLabel
 			roleRuntime.GPUType = isvc.Spec.GpuTypes[role.Name]
 		}
 		rr.runtimes[role.Name] = roleRuntime
@@ -362,7 +363,7 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		if image == "" && hasBuild {
 			image = rb.build.Image
 		}
-		rr.runtimes[role.Name] = renderer.RoleRuntime{Vendor: target.entry.Vendor, GPUType: target.gpuType, Image: image}
+		rr.runtimes[role.Name] = renderer.RoleRuntime{Resource: target.entry.Resource, ProductLabel: target.entry.ProductLabel, GPUType: target.gpuType, Image: image}
 	}
 
 	for i := range profile.Spec.Roles {
@@ -414,7 +415,7 @@ func validatePDRuntimes(targets []gpuRole, roleBuilds map[string]roleBuild, buil
 			"PD roles resolved different engine version lines: %s", strings.Join(versionPairs, ", ")))
 	}
 
-	vendors := map[aiv1alpha1.AcceleratorVendor]bool{}
+	vendors := map[string]bool{}
 	groups := map[string]bool{}
 	groupPairs := make([]string, 0, len(targets))
 	for _, target := range targets {

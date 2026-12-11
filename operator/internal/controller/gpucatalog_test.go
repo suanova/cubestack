@@ -21,8 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
 const (
@@ -63,6 +61,8 @@ builds:
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.14"
@@ -74,6 +74,8 @@ gpuTypes:
         "0.27.0": vllm-0.27.0-maca-3.8.2.302
 - pattern: "MXC550-PL"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -96,7 +98,7 @@ var _ = Describe("GPU catalog", func() {
 		Expect(msg).To(BeEmpty())
 		Expect(entry).NotTo(BeNil())
 		Expect(entry.Pattern).To(Equal("MXC550-PL"))
-		Expect(entry.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorMetax))
+		Expect(entry.Vendor).To(Equal("metax"))
 	})
 
 	It("matches a glob and reports the longest match", func() {
@@ -111,8 +113,12 @@ var _ = Describe("GPU catalog", func() {
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC55*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `)
 
 		entry, msg = catalog.matchGPUType("MXC550")
@@ -126,8 +132,12 @@ gpuTypes:
 gpuTypes:
 - pattern: "MXC5?0"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC55*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `)
 
 		entry, msg := catalog.matchGPUType("MXC550")
@@ -137,18 +147,22 @@ gpuTypes:
 		Expect(msg).To(ContainSubstring("MXC55*"))
 	})
 
-	It("accepts the T-Head vendor", func() {
+	It("accepts an arbitrary vendor with an explicit device contract", func() {
 		catalog := parse(`
 gpuTypes:
 - pattern: "M890P*"
   vendor: thead
+  resource: alibabacloud.com/ppu
+  productLabel: board-type
 `)
 
 		entry, msg := catalog.matchGPUType("M890P")
 
 		Expect(msg).To(BeEmpty())
 		Expect(entry).NotTo(BeNil())
-		Expect(entry.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorTHead))
+		Expect(entry.Vendor).To(Equal("thead"))
+		Expect(entry.Resource).To(Equal("alibabacloud.com/ppu"))
+		Expect(entry.ProductLabel).To(Equal("board-type"))
 	})
 
 	It("rejects a wildcard input", func() {
@@ -232,6 +246,8 @@ builds:
 gpuTypes:
 - pattern: "MXC900"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -270,6 +286,8 @@ builds:
 gpuTypes:
 - pattern: "MXC900"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -295,6 +313,8 @@ builds:
 gpuTypes:
 - pattern: "MXC900"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -320,6 +340,8 @@ builds:
 gpuTypes:
 - pattern: "MXC900"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "1.0"
@@ -353,8 +375,10 @@ gpuTypes:
 		catalog := &gpuCatalog{
 			Builds: map[string]gpuCatalogBuild{},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: "MXC550",
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      "MXC550",
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{
 					"sglang": {Versions: map[string]string{"0.5.14": "sglang-missing"}},
 				},
@@ -375,8 +399,10 @@ gpuTypes:
 				"vllm-0.27.0": {Engine: runtimeEngineVLLM, Version: "0.27.0", Image: "registry/vllm:0.27.0"},
 			},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: testGPUModelMXC550,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      testGPUModelMXC550,
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "vllm-0.27.0"}},
 				},
@@ -397,8 +423,10 @@ gpuTypes:
 				"sglang-old": {Engine: runtimeEngine, Version: "0.5.12-h3-patch", Image: "registry/sglang:0.5.12"},
 			},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: testGPUModelMXC550,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      testGPUModelMXC550,
+				Vendor:       "metax",
+				Resource:     "metax-tech.com/gpu",
+				ProductLabel: "metax-tech.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "sglang-old"}},
 				},
@@ -433,16 +461,47 @@ gpuTypes:
 gpuTypes:
 - pattern: ""
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `}, "empty pattern"),
-		Entry("an unknown vendor", map[string]string{gpuCatalogKey: `
+		Entry("an empty vendor", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC5*"
-  vendor: amd
-`}, `unknown vendor "amd"`),
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "empty vendor"),
+		Entry("a missing resource", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource without a domain prefix", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a missing productLabel", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+`}, "productLabel"),
+		Entry("an invalid productLabel", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: "not a label"
+`}, "productLabel"),
 		Entry("a default that is not a version", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.9"
@@ -453,13 +512,19 @@ gpuTypes:
 gpuTypes:
 - pattern: "MXC550"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC550"
   vendor: nvidia
+  resource: nvidia.com/gpu
+  productLabel: nvidia.com/gpu.product
 `}, `share the pattern "MXC550"`),
 		Entry("a malformed glob", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC[5"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `}, "not a valid glob"),
 		Entry("a build without an image", map[string]string{gpuCatalogKey: `
 builds:

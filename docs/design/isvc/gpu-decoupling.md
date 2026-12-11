@@ -258,6 +258,8 @@ data:
     gpuTypes:
     - pattern: "MXC5*"          # glob，匹配型号 label 的值
       vendor: metax
+      resource: metax-tech.com/gpu                 # GPU pod 请求的扩展资源名
+      productLabel: metax-tech.com/gpu.product     # 承载型号的节点 label key
       engines:
         sglang:
           default: "0.5.14"          # version 省略时的选择；只有一条线时可不写
@@ -269,6 +271,8 @@ data:
             "0.27.0": vllm-0.27.0-maca-3.8.2.302
     - pattern: "MXC550-PL"      # 精确条目优先于 glob
       vendor: metax
+      resource: metax-tech.com/gpu
+      productLabel: metax-tech.com/gpu.product
       engines:
         sglang:
           versions:
@@ -279,7 +283,7 @@ data:
 
 1. 用户值必须精确等于一个具体型号（不允许 glob 输入）；目录用 pattern 匹配该值。UI 的候选值来自节点的 vendor product label（§8.3），不是目录 pattern。
 2. 匹配优先级：精确 key > 最长/最具体的 pattern；多命中且无法裁决 → `GPUTypeNotFound`（message 列出命中的 pattern）。
-3. `vendor` 决定 GPU 扩展资源名与 product label key（metax → `metax-tech.com/gpu` / `metax-tech.com/gpu.product`）；product label **的 value 是用户提供的具体型号**，不注入 pattern。
+3. 条目直接声明设备插件契约：`resource` 是 GPU pod 请求的扩展资源名（必须是带域名前缀的 qualified name），`productLabel` 是承载型号的节点 label key（合法 label key，`board-type` 这类无前缀写法也可）。二者必填，controller 只做结构校验、不认识任何厂商名——新增厂商 = installer 在目录加条目，operator 零改动。`vendor` 只是身份字符串：用于跨厂商 PD 的 `kvInteropGroup` 判断与排障，不参与调度。product label **的 value 是用户提供的具体型号**，不注入 pattern。
 4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`；没有 `default` → 用 profile 的 asset 槽位名裁决：恰好一条线的构建在 `entrypoints` 里声明了 profile 的至少一个槽位则选它，0 条或多条命中 → `EngineVersionRequired`。引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
 5. PD 场景（profile 含 prefill/decode role）的版本与互通约束：
    - 各 role 解析出的构建必须属于**同一条 `engine.version` 线**；不同 → `PDVersionMismatch`。PD 的 KV/bootstrap 协议按版本兼容，sglang 自身也要求同版本配对（`--pd-version-group-label`）。

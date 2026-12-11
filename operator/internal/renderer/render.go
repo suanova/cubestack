@@ -26,21 +26,6 @@ const (
 	roceResource = "rdma/roce_shared_devices"
 )
 
-// Vendor product labels, written by the vendor device plugin to every GPU
-// node and used as the fact source of the per-role GPU type scheduling
-// constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
-// nvidia nvidia.com/gpu.product=H200, and T-Head records board-type=ZW-M890P.
-//
-// T-Head's label is spelled unlike the other two: it carries the board type on
-// a label T-Head's own device plugin chooses, not a "<domain>/gpu.product"
-// model name, so it is a constant of its own rather than a third entry in a
-// shared spelling.
-const (
-	metaxProductLabel  = "metax-tech.com/gpu.product"
-	nvidiaProductLabel = "nvidia.com/gpu.product"
-	tHeadProductLabel  = "board-type"
-)
-
 // Result is the outcome of a full render: resolved overrides, per-role
 // workload structure and rendered pod templates, rendered asset data, and the
 // resolved source ConfigMap of every asset. Errors is empty when the render
@@ -211,7 +196,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		var roleSelector nodeSelection
 		roleSelector, res.Errors = resolveNodeSelector(ctx, role.Name, role.NodeSelector, res.Errors)
 		selector := mergeNodeSelections(serviceSelector, roleSelector)
-		res.Errors = injectModelSelector(&rr, rt.Vendor, rt.GPUType, selector, res.Errors)
+		res.Errors = injectModelSelector(&rr, rt.ProductLabel, rt.GPUType, selector, res.Errors)
 		// A multi-value selection replaces any podTemplate entry for the same
 		// key: keeping it would AND an equality with the In term, which no node
 		// can satisfy. The gpuType pin is the exception — it is what keeps the
@@ -220,7 +205,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		if rr.PodTemplate.Resources != nil &&
 			rr.PodTemplate.Resources.GPUPerPod != nil &&
 			rt.GPUType != "" {
-			modelPinLabel = productLabel(rt.Vendor)
+			modelPinLabel = rt.ProductLabel
 		}
 		for label, values := range selector {
 			if len(values) > 1 && label != modelPinLabel {
@@ -369,35 +354,17 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 	}
 }
 
-// productLabel is the node label the accelerator vendor's device plugin writes
-// the GPU model to (design §3.2); the resolved GPU type is injected through it.
-// Every vendor the API accepts is named and there is no default arm: a vendor
-// outside the enum labels no model, and the empty key it returns is not a valid
-// selector, so a role carrying it fails admission rather than being pinned onto
-// another vendor's label.
-func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
-	switch vendor {
-	case aiv1alpha1.AcceleratorVendorNvidia:
-		return nvidiaProductLabel
-	case aiv1alpha1.AcceleratorVendorMetax:
-		return metaxProductLabel
-	case aiv1alpha1.AcceleratorVendorTHead:
-		return tHeadProductLabel
-	}
-	return ""
-}
-
 // injectModelSelector pins the role's scheduling to its resolved GPU type
 // (design §3.2/§5.2: the gpuType is the single product value the catalog
-// resolved): it merges a nodeSelector entry on the vendor product label into
-// the pod template. A node selector pinning the vendor label to another value
-// is a ModelSchedulingConflict: the merge would render a pod that can never be
-// scheduled, and the immutable profile must fail at the Rendered stage. The
-// pin may be the role's own podTemplate.nodeSelector, the service-level or
-// role-level nodeSelector template (single value or a multi-value selection,
-// whose In term is AND-combined with the pin). A CPU-only role (no gpuPerPod or
-// no resolved GPU type) is left unconstrained.
-func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, gpuType string, sel nodeSelection, errs []Error) []Error {
+// resolved): it merges a nodeSelector entry on the catalog entry's product
+// label into the pod template. A node selector pinning that label to another
+// value is a ModelSchedulingConflict: the merge would render a pod that can
+// never be scheduled, and the immutable profile must fail at the Rendered
+// stage. The pin may be the role's own podTemplate.nodeSelector, the
+// service-level or role-level nodeSelector template (single value or a
+// multi-value selection, whose In term is AND-combined with the pin). A
+// CPU-only role (no gpuPerPod or no resolved GPU type) is left unconstrained.
+func injectModelSelector(rr *RenderedRole, productLabel, gpuType string, sel nodeSelection, errs []Error) []Error {
 	if gpuType == "" {
 		return errs
 	}
@@ -408,7 +375,7 @@ func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, 
 	if rr.PodTemplate.Resources == nil || rr.PodTemplate.Resources.GPUPerPod == nil {
 		return errs
 	}
-	label := productLabel(vendor)
+	label := productLabel
 
 	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok && pinned != gpuType {
 		return append(errs, Error{

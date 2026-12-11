@@ -545,7 +545,7 @@ spec:
 |---|---|---|---|
 | `spec.modelRef` | string | L0：必填、对象名格式；L2：引用存在性与兼容性（`Resolved`） | 引用 ModelVersion。ModelVersion 的 spec 不可变，因此修改此字段就是切换模型版本，用于升级或回滚。 |
 | `spec.profileRef` | string | L0：必填、对象名格式；L2：引用存在性（`Resolved`） | 引用 InferenceRuntimeProfile。Profile 的 spec 不可变，因此修改此字段就是切换运行配置版本，用于升级或回滚。 |
-| `spec.gpuTypes` | map[string]string | L0：可选、`MaxProperties=16`；L1：key/value 非空，value 不含 `*`/`?` 通配符；L2：key 集合必须**恰好等于** Profile 中请求 GPU（声明了 `podTemplate.resources.gpuPerPod`）的 role 集合，value 必须命中 GPU 目录（`Resolved`） | 每个 GPU role 的卡型：`{<role>: <具体型号>}`，例如 `{prefill: MXC550, decode: MXC900}`。value 必须是具体产品型号而不是目录 pattern；解析链为 `gpuTypes` → GPU 目录条目（vendor）→ 引擎构建（`engine.version` 构建线）→ per-role 镜像与 entrypoint 槽位（§4.1）。缺 key 或多 key（含 CPU-only role）→ `GPUTypeMismatch`；空值或通配 → `GPUTypeInvalid`；未命中目录或匹配歧义 → `GPUTypeNotFound`。全 CPU 的 profile 必须为空（省略），且所有 role 必须显式声明 `image`、所有 asset 必须显式声明 source（此时没有构建可供继承或解析）。 |
+| `spec.gpuTypes` | map[string]string | L0：可选、`MaxProperties=16`；L1：key/value 非空，value 不含 `*`/`?` 通配符；L2：key 集合必须**恰好等于** Profile 中请求 GPU（声明了 `podTemplate.resources.gpuPerPod`）的 role 集合，value 必须命中 GPU 目录（`Resolved`） | 每个 GPU role 的卡型：`{<role>: <具体型号>}`，例如 `{prefill: MXC550, decode: MXC900}`。value 必须是具体产品型号而不是目录 pattern；解析链为 `gpuTypes` → GPU 目录条目（`resource`/`productLabel` 与构建）→ 引擎构建（`engine.version` 构建线）→ per-role 镜像与 entrypoint 槽位（§4.1）。缺 key 或多 key（含 CPU-only role）→ `GPUTypeMismatch`；空值或通配 → `GPUTypeInvalid`；未命中目录或匹配歧义 → `GPUTypeNotFound`。全 CPU 的 profile 必须为空（省略），且所有 role 必须显式声明 `image`、所有 asset 必须显式声明 source（此时没有构建可供继承或解析）。 |
 | `spec.overrides` | map | L2：key 和 value 对照 Profile 的 `overrides[]` 声明校验（`Rendered`），未知 key 或不合法的值在 reconcile 时被拒绝 | 用户填写的可调参数。 |
 | `spec.env` | []object | L0：`name` 匹配 `^[A-Za-z_][A-Za-z0-9_]*$`；`value` 为字面量；`roles` 非空且去重；L1：拒绝 `KUBERNETES_`/`CUBESTACK_` 前缀与 `LD_PRELOAD`、`LD_LIBRARY_PATH`、`PYTHONPATH`、`PYTHONSTARTUP`、`BASH_ENV`，以及同一 role 内的重名；L2：每个 role 必须存在于解析后的 Profile（`Rendered`） | 用户环境变量逃生通道。按 role 合并进渲染后的 `podTemplate.env`，同名覆盖 Profile 值；不参与 `status.profile.revision`，变更触发受影响 role 的滚动。 |
 | `spec.route.aigatewayRouter` | string | L0：可选，枚举 `cubestack-ai-gateway` / `cubestack-ai-gateway-private` | 发布到平台模型目录（Agent Router）的哪条共享路由：`cubestack-ai-gateway`（public）或 `cubestack-ai-gateway-private`（private）。已发布服务成为所选目录里的一个模型：同一目录共享一个入口 hostname，客户端用请求体里的 `model` 字段选服务。空值（或省略 `spec.route`）= 未发布，只提供 ClusterIP 内部端点。 |
@@ -560,16 +560,18 @@ spec:
 
 `spec.gpuTypes` 只声明"每个 GPU role 用哪种卡"；vendor、引擎构建、镜像与 entrypoint 槽位由 controller 通过 GPU 目录解析。
 
-**GPU 目录条目与 vendor 映射**：GPU 目录（`cubestack-system/cubestack-gpu-catalog` 的 `catalog.yaml`）用 `gpuTypes[].pattern` 匹配用户提供的具体型号——精确 pattern 优先，否则最长（最具体）的 glob 胜出；同等具体的多个 pattern 同时命中属于歧义（`GPUTypeNotFound`）。命中的条目给出 vendor，controller 据此注入：
+**GPU 目录条目与设备插件契约**：GPU 目录（`cubestack-system/cubestack-gpu-catalog` 的 `catalog.yaml`）用 `gpuTypes[].pattern` 匹配用户提供的具体型号——精确 pattern 优先，否则最长（最具体）的 glob 胜出；同等具体的多个 pattern 同时命中属于歧义（`GPUTypeNotFound`）。命中的条目直接声明设备契约，controller 按条目注入：
 
-| vendor | GPU 扩展资源名（`gpuPerPod` 的 requests/limits） | 节点型号 label（值为 `gpuTypes` 的具体型号） |
-|---|---|---|
-| `metax` | `metax-tech.com/gpu` | `metax-tech.com/gpu.product` |
-| `nvidia` | `nvidia.com/gpu` | `nvidia.com/gpu.product` |
+| 条目字段 | 注入内容 |
+|---|---|
+| `resource`（必填） | `gpuPerPod` 的 requests/limits 资源名，如 `metax-tech.com/gpu`、`alibabacloud.com/ppu`；必须是带域名前缀的 qualified name |
+| `productLabel`（必填） | 型号钉定的节点 label key，值为 `gpuTypes` 的具体型号；如 `metax-tech.com/gpu.product`、`board-type` |
 
-**型号钉定与调度约束**：GPU 扩展资源通常只区分厂商，不区分具体型号——在混合部署 C500 与 C550 的 MetaX 集群中，两类节点都提供 `metax-tech.com/gpu`。没有型号钉定时，一个针对 C500 验证的 profile 可能被调度到 C550 节点。因此 controller 对请求 GPU 的 role 注入 `nodeSelector[<vendor 型号 label>] = <gpuTypes 的具体型号>`，把兼容性校验范围与实际调度范围对齐；CPU-only role（如 router）不受型号约束，可调度到任意节点。若集群中没有符合钉定条件的节点，Pod 保持 Pending 并由 Kubernetes 调度事件说明原因，而不是落到不兼容的卡型上。
+`vendor` 是条目上的身份字符串，只用于跨厂商 PD 的 `kvInteropGroup` 判断与排障，不参与调度。新增加速器厂商因此只需要 installer 在目录里加条目，operator 不需要发版。
 
-自动钉定与管理员声明的节点选择按 Kubernetes 原生 AND 语义合并。涉及 GPU 型号 label 的声明有三处：`podTemplate.nodeSelector`（Profile 手写）、服务级 `spec.nodeSelector`（值来自 override，并入全部 role）、`roles[].nodeSelector`（逐 role 追加）。若其中任意一处把该厂商型号 label 钉到与解析出的 GPU 类型不同的值（多值选择时其全部值都不包含该型号），调度结果永远无法满足，Controller 判为 `Rendered=False, reason=ModelSchedulingConflict`；等价声明（如 `metax-tech.com/gpu.product: MXC550` 且该 role 的 `gpuTypes` 也是 `MXC550`）与注入一致，不报错。取值是**语法**校验而非**存在性**校验：标签是否真的存在于某个节点由调度器匹配，Operator 不读 Node。
+**型号钉定与调度约束**：GPU 扩展资源通常只区分厂商，不区分具体型号——在混合部署 C500 与 C550 的 MetaX 集群中，两类节点都提供 `metax-tech.com/gpu`。没有型号钉定时，一个针对 C500 验证的 profile 可能被调度到 C550 节点。因此 controller 对请求 GPU 的 role 注入 `nodeSelector[<目录条目的 productLabel>] = <gpuTypes 的具体型号>`，把兼容性校验范围与实际调度范围对齐；CPU-only role（如 router）不受型号约束，可调度到任意节点。若集群中没有符合钉定条件的节点，Pod 保持 Pending 并由 Kubernetes 调度事件说明原因，而不是落到不兼容的卡型上。
+
+自动钉定与管理员声明的节点选择按 Kubernetes 原生 AND 语义合并。涉及 GPU 型号 label 的声明有三处：`podTemplate.nodeSelector`（Profile 手写）、服务级 `spec.nodeSelector`（值来自 override，并入全部 role）、`roles[].nodeSelector`（逐 role 追加）。若其中任意一处把该条目的 productLabel 钉到与解析出的 GPU 类型不同的值（多值选择时其全部值都不包含该型号），调度结果永远无法满足，Controller 判为 `Rendered=False, reason=ModelSchedulingConflict`；等价声明（如 `metax-tech.com/gpu.product: MXC550` 且该 role 的 `gpuTypes` 也是 `MXC550`）与注入一致，不报错。取值是**语法**校验而非**存在性**校验：标签是否真的存在于某个节点由调度器匹配，Operator 不读 Node。
 
 **与多节点 HostPath 的关系**：使用 HostPath 时，模型需预分发到该服务可能调度到的节点。管理员应保证该服务 `gpuTypes` 实际解析到的具体型号所在节点均已完成对应模型的预分发（而不是目录 pattern 覆盖的全部型号），使预分发范围与钉定后的实际调度范围一致。
 

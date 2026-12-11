@@ -24,9 +24,8 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
-
-	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
 const (
@@ -55,12 +54,19 @@ type gpuCatalogBuild struct {
 	Entrypoints    map[string]string `json:"entrypoints"`
 }
 
-// gpuCatalogType maps a GPU type pattern to its vendor and the engine versions
-// available on it.
+// gpuCatalogType maps a GPU type pattern to its device contract and the engine
+// versions available on it. Resource and productLabel are the device plugin's
+// contract — the extended resource name a GPU pod requests and the node label
+// key that carries the model — so supporting a new accelerator vendor is a
+// catalog change with no operator code change. Vendor is an identity string
+// only: it groups builds for the cross-vendor PD KV interop rule and names the
+// vendor in diagnostics.
 type gpuCatalogType struct {
-	Pattern string                       `json:"pattern"`
-	Vendor  aiv1alpha1.AcceleratorVendor `json:"vendor"`
-	Engines map[string]gpuCatalogEngine  `json:"engines"`
+	Pattern      string                      `json:"pattern"`
+	Vendor       string                      `json:"vendor"`
+	Resource     string                      `json:"resource"`
+	ProductLabel string                      `json:"productLabel"`
+	Engines      map[string]gpuCatalogEngine `json:"engines"`
 }
 
 // gpuCatalogEngine is the set of version lines available for one engine on a
@@ -72,8 +78,9 @@ type gpuCatalogEngine struct {
 
 // parseGPUCatalog parses the catalog ConfigMap data. Structural problems
 // (missing catalog.yaml, YAML error, empty, malformed or duplicate pattern,
-// unknown vendor, default not in versions, empty entrypoint slot or ConfigMap
-// name) are returned as errors and surface as CatalogInvalid.
+// empty vendor, invalid resource or productLabel, default not in versions,
+// empty entrypoint slot or ConfigMap name) are returned as errors and surface
+// as CatalogInvalid.
 func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	raw, ok := data[gpuCatalogKey]
 	if !ok {
@@ -104,10 +111,18 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 				prev, i, gpuType.Pattern)
 		}
 		seenPatterns[gpuType.Pattern] = i
-		switch gpuType.Vendor {
-		case aiv1alpha1.AcceleratorVendorMetax, aiv1alpha1.AcceleratorVendorNvidia, aiv1alpha1.AcceleratorVendorTHead:
-		default:
-			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] (%q) has unknown vendor %q", i, gpuType.Pattern, gpuType.Vendor)
+		if gpuType.Vendor == "" {
+			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] (%q) has an empty vendor", i, gpuType.Pattern)
+		}
+		if errs := validation.IsQualifiedName(gpuType.Resource); len(errs) > 0 || !strings.Contains(gpuType.Resource, "/") {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid resource %q: an extended resource name must be a qualified name with a domain prefix",
+				i, gpuType.Pattern, gpuType.Resource)
+		}
+		if errs := validation.IsQualifiedName(gpuType.ProductLabel); len(errs) > 0 {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid productLabel %q: must be a valid label key",
+				i, gpuType.Pattern, gpuType.ProductLabel)
 		}
 		for engine, entry := range gpuType.Engines {
 			if entry.Default == "" {
