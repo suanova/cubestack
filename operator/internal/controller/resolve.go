@@ -132,21 +132,6 @@ func distinctModels(models map[string]*aiv1alpha1.ModelVersion) []*aiv1alpha1.Mo
 	return out
 }
 
-// firstModelRef returns the lexicographically first ModelVersion name of
-// spec.modelRefs. It is the interim single-model selection until per-role
-// resolution lands; sorting keeps the choice deterministic.
-func firstModelRef(isvc *aiv1alpha1.InferenceService) string {
-	names := make([]string, 0, len(isvc.Spec.ModelRefs))
-	for _, name := range isvc.Spec.ModelRefs {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	if len(names) == 0 {
-		return ""
-	}
-	return names[0]
-}
-
 // resolve runs the Resolved checks in order: profile exists, model exists and
 // is compatible, the model storage is compatible with the profile's consumption
 // mode, the runtime resolves through the GPU catalog, every resolved asset

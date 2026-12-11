@@ -603,7 +603,7 @@ func (r *InferenceServiceReconciler) enqueueReferencingServices(ctx context.Cont
 	var ref, indexKey string
 	switch o := obj.(type) {
 	case *aiv1alpha1.ModelVersion:
-		ref, indexKey = o.Name, modelRefIndexKey
+		ref, indexKey = o.Name, modelRefsIndexKey
 	case *aiv1alpha1.InferenceRuntimeProfile:
 		ref, indexKey = o.Name, profileRefIndexKey
 	default:
@@ -742,7 +742,7 @@ func (r *InferenceServiceReconciler) enqueueForSourceCredentialsSecret(ctx conte
 	}
 	var reqs []reconcile.Request
 	for _, mv := range mvList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, modelRefIndexKey, mv.Name)...)
+		reqs = append(reqs, r.referencingServices(ctx, modelRefsIndexKey, mv.Name)...)
 	}
 	return reqs
 }

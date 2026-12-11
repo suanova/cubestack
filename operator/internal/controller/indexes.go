@@ -14,8 +14,11 @@ import (
 // per manager by registerSharedIndexes; controllers must not call IndexField
 // with these names themselves.
 const (
-	// modelRefIndexKey is the cache index field for InferenceService.spec.modelRef.
-	modelRefIndexKey = "spec.modelRef"
+	// modelRefsIndexKey is the cache index field for the values of
+	// InferenceService.spec.modelRefs: every distinct ModelVersion the service
+	// references, so a ModelVersion's usedBy rebuild and watch find the
+	// service through any role entry.
+	modelRefsIndexKey = "spec.modelRefs"
 
 	// profileRefIndexKey is the cache index field for InferenceService.spec.profileRef.
 	profileRefIndexKey = "spec.profileRef"
@@ -61,9 +64,9 @@ func registerSharedIndexes(mgr ctrl.Manager) error {
 
 func registerAllIndexes(mgr ctrl.Manager) error {
 	ctx := context.Background()
-	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, modelRefIndexKey,
+	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, modelRefsIndexKey,
 		func(o client.Object) []string {
-			return []string{firstModelRef(o.(*aiv1alpha1.InferenceService))}
+			return sortedModelRefs(o.(*aiv1alpha1.InferenceService).Spec.ModelRefs)
 		}); err != nil {
 		return err
 	}
