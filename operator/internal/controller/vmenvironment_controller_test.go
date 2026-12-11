@@ -2391,35 +2391,43 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 	// The address gate blocks a start, not a stop: taking a guest down needs no
 	// network, and waiting for one would leave an environment the user is done
-	// with running.
+	// with running. The underlay is attached at creation, so an environment whose
+	// address is unavailable while a guest runs got there by losing the address,
+	// never by gaining one: the claim is bound, the guest comes up, and the claim
+	// then goes back to unready.
 	It("stops an environment whose address is not available", func() {
 		ensureLoopImage()
 		name := vmLoopEnvName + "-underlay-stop"
-		env := createVMLoopEnvironment(name, true)
+		env := createVMLoopUnderlayEnvironment(name)
 		DeferCleanup(func() {
 			deleteVMEnvironment(name)
 		})
 		markVMLoopDiskReady(name)
-		waitForVMState(name, true)
 
-		// The user attaches an underlay whose address is not there: no IPAM
-		// controller runs in this suite, so the claim the environment makes is never
-		// bound.
-		Eventually(func(g Gomega) {
-			latest := &aiv1alpha1.VMEnvironment{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
-			latest.Spec.Network = &aiv1alpha1.VMNetworkSpec{Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool}}
-			g.Expect(k8sClient.Update(ctx, latest)).To(Succeed())
-		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		// The address, written the way IPAM writes it: no IPAM controller runs in
+		// this suite, so the spec puts the claim the environment made into the
+		// state a bound one has.
 		claim := &ipamv1alpha1.IPClaim{}
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
 				Namespace: testNamespace, Name: name + vmIPClaimSuffix,
 			}, claim)).To(Succeed())
+			claim.Status.AssignedIP = vmTestUnderlayAddress
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		waitForVMState(name, true)
 
-		// Running with the address unavailable is what the gate is for: nothing is
-		// rendered, and the guest keeps the address it already holds (§10.4).
+		// The address is unavailable from here on: the claim holds it while its
+		// network is minted again, which Reserved is what IPAM writes. Running with
+		// the address unavailable is what the gate is for: nothing is rendered, and
+		// the guest keeps the address it already holds (§10.4).
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+			setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonReserved,
+				"the address is held while the network carrying it is minted again")
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 		waitForVMState(name, true)
 
 		requestStop(env)
@@ -3636,17 +3644,40 @@ func (c failingUpdateClient) Update(context.Context, client.Object, ...client.Up
 	return c.err
 }
 
+// vmLoopEnvSpec is the loop environment's spec: the smallest environment the
+// controller provisions a guest for. network is the underlay it is created with,
+// if any.
+func vmLoopEnvSpec(running bool, network *aiv1alpha1.VMNetworkSpec) aiv1alpha1.VMEnvironmentSpec {
+	return aiv1alpha1.VMEnvironmentSpec{
+		Image:      vmLoopImageName,
+		Running:    running,
+		Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+		SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+		Network:    network,
+	}
+}
+
 // createVMLoopEnvironment creates an environment of the minimal-loop image in
 // the running state the caller asks for.
 func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironment {
 	env := &aiv1alpha1.VMEnvironment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec: aiv1alpha1.VMEnvironmentSpec{
-			Image:      vmLoopImageName,
-			Running:    running,
-			Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
-			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
-		},
+		Spec:       vmLoopEnvSpec(running, nil),
+	}
+	Expect(k8sClient.Create(ctx, env)).To(Succeed())
+	return env
+}
+
+// createVMLoopUnderlayEnvironment is the same environment with an underlay
+// already attached. The underlay is fixed at creation (the CRD's CEL rule), so an
+// environment that is to carry a layer-2 address has to be created with one; it
+// cannot be attached to a running environment later.
+func createVMLoopUnderlayEnvironment(name string) *aiv1alpha1.VMEnvironment {
+	env := &aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: vmLoopEnvSpec(true, &aiv1alpha1.VMNetworkSpec{
+			Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool},
+		}),
 	}
 	Expect(k8sClient.Create(ctx, env)).To(Succeed())
 	return env
