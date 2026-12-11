@@ -196,7 +196,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
 			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: "10.66.3.5 answers from a MAC the platform does not allocate",
 		})
-		r, _, emitted := underlayReconciler(env, claim, underlayTestPool(vmTestUnderlayPool))
+		r, c, emitted := underlayReconciler(env, claim, underlayTestPool(vmTestUnderlayPool))
 
 		state, err := r.reconcileUnderlay(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
@@ -211,6 +211,27 @@ var _ = Describe("VMEnvironment underlay", func() {
 		// recorded, so the next pass over the same conflict is silent.
 		stored := env.DeepCopy()
 		setVMCondition(&stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, state.reason, state.message)
+		_, err = r.reconcileUnderlay(ctx, stored)
+		Expect(err).NotTo(HaveOccurred())
+		Consistently(emitted).ShouldNot(Receive())
+
+		// The record outlives a readiness blip. IPAM puts the claim back to
+		// Reserved while it mints the NAD the address was carried on, and the
+		// not-ready verdict reports the finding too: the stored message is where
+		// it lives, so a pass that replaced it with one without the finding would
+		// have the warning raised a second time once the address came back.
+		setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonReserved,
+			"the address is held while the network carrying it is minted again")
+		Expect(c.Status().Update(ctx, claim)).To(Succeed())
+		blip, err := r.reconcileUnderlay(ctx, stored)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blip.ready).To(BeFalse())
+		Expect(blip.message).To(ContainSubstring("duplicate"))
+		setVMCondition(&stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, blip.reason, blip.message)
+		Consistently(emitted).ShouldNot(Receive())
+
+		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		Expect(c.Status().Update(ctx, claim)).To(Succeed())
 		_, err = r.reconcileUnderlay(ctx, stored)
 		Expect(err).NotTo(HaveOccurred())
 		Consistently(emitted).ShouldNot(Receive())

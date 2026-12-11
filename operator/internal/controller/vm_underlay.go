@@ -210,8 +210,9 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 		// The address is reported even here: IPAM holds one across a NAD it has to
 		// mint again, and status.ip mirrors what the claim holds. ready stays false,
 		// which is what keeps the render gate closed.
+		message := vmUnderlayMessage(&claim, ready)
 		return vmUnderlayState{requested: true, address: claim.Status.AssignedIP,
-			reason: reason, message: vmUnderlayMessage(&claim, ready)}, nil
+			reason: reason, message: r.reportDuplicateAddress(env, &claim, message)}, nil
 	}
 
 	// Bound: the address is assigned and the NAD carrying it exists. The pool is
@@ -226,23 +227,33 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 		message = fmt.Sprintf("The virtualization platform is ready; the underlay's default gateway is %s, from pool %q", gateway, underlay.Pool)
 	}
 
-	duplicate := meta.FindStatusCondition(claim.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
-	if duplicate != nil && duplicate.Status == metav1.ConditionTrue {
-		// §12.2: an address conflict keeps the phase and adds no condition of its
-		// own. The address is the environment's and works; what IPAM found is a
-		// second holder of it outside the platform's allocation, which the
-		// message carries and the event points at.
-		message = fmt.Sprintf("%s; IPAM reports a duplicate address: %s", message, duplicate.Message)
-		// Raised once per finding: the stored PlatformReady message is where the
-		// finding is recorded, so the same conflict does not re-raise every poll.
-		before := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
-		if before == nil || !strings.Contains(before.Message, duplicate.Message) {
-			r.recordVMDuplicateAddress(env, duplicate.Message)
-		}
-	}
+	// The address is the environment's and works; what IPAM found is a second
+	// holder of it outside the platform's allocation, which the message carries
+	// and the event points at (§12.2).
+	message = r.reportDuplicateAddress(env, &claim, message)
 
 	return vmUnderlayState{requested: true, ready: true, address: claim.Status.AssignedIP,
 		reason: reasonReady, message: message}, nil
+}
+
+// reportDuplicateAddress appends IPAM's duplicate-address finding to the message
+// the environment reports, and raises the event announcing it once per finding.
+// The stored PlatformReady message is where the finding is recorded, so every
+// verdict that reports the claim carries it — a not-ready one included: a claim
+// that goes back to Reserved while its NAD is minted again would otherwise drop
+// the finding from the record and have the warning raised a second time when the
+// address came back. One finding is one warning, whichever verdict first reports
+// it.
+func (r *VMEnvironmentReconciler) reportDuplicateAddress(env *aiv1alpha1.VMEnvironment, claim *ipamv1alpha1.IPClaim, message string) string {
+	duplicate := meta.FindStatusCondition(claim.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
+	if duplicate == nil || duplicate.Status != metav1.ConditionTrue {
+		return message
+	}
+	before := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+	if before == nil || !strings.Contains(before.Message, duplicate.Message) {
+		r.recordVMDuplicateAddress(env, duplicate.Message)
+	}
+	return fmt.Sprintf("%s; IPAM reports a duplicate address: %s", message, duplicate.Message)
 }
 
 // vmUnderlayFailureReason maps the reason IPAM wrote on the claim onto the reason

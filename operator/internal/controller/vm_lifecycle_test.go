@@ -97,9 +97,14 @@ func cdiOwnsClaim(claim *corev1.PersistentVolumeClaim, disk *unstructured.Unstru
 // newLifecycleReconciler wires a reconciler over an in-memory client. The fake
 // client answers Kind-missing lists with their empty list rather than the CRD's
 // absence, which is what the cleanup's unconditional kinds rely on.
+//
+// VMEnvironment and IPClaim both declare a status subresource, so they are
+// registered as such here: a claim's verdict is then written the way the
+// cluster requires it — through Status() — rather than by an update the API
+// server would ignore.
 func newLifecycleReconciler(objs ...client.Object) (*VMEnvironmentReconciler, client.Client, chan string) {
 	c := fake.NewClientBuilder().WithScheme(testScheme).
-		WithStatusSubresource(&aiv1alpha1.VMEnvironment{}).
+		WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
 		WithObjects(objs...).Build()
 	recorder := events.NewFakeRecorder(50)
 	return &VMEnvironmentReconciler{
