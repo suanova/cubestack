@@ -272,7 +272,7 @@ func (r *VMEnvironmentReconciler) stopVMForDeletion(ctx context.Context, env *ai
 		if running {
 			// KubeVirt's own shutdown, and the record keeps running=false so the
 			// instance is not restarted while the cleanup waits for it.
-			return r.applyVirtualMachine(ctx, env, vm, newVirtualMachine(env, false, disks))
+			return r.applyVirtualMachine(ctx, env, vm, newVirtualMachine(env, false, disks, cfg.DNSServers, cfg.ClusterCIDRs))
 		}
 	}
 	if time.Since(env.DeletionTimestamp.Time) < cfg.StopGrace {

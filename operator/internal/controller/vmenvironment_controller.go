@@ -16,7 +16,8 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get
 
 package controller
 
@@ -54,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
@@ -94,11 +96,22 @@ const (
 	// defaultVMNTP is the time source default; an operator overrides it to
 	// match the environment the cluster runs in.
 	defaultVMNTP = "ntp.aliyun.com"
+
+	// defaultVMClusterServiceCIDR and defaultVMClusterPodCIDR are the cluster's
+	// own ranges: where every client that dials the guest's console, sshd or
+	// published ports lives, and where the DNS service the platform names as the
+	// guest's resolver sits (::defaultVMDNS). They are the default of
+	// ::VMEnvironmentControllerConfig.ClusterCIDRs, which an install whose
+	// cluster was built with other ranges overrides.
+	defaultVMClusterServiceCIDR = "10.233.0.0/18"
+	defaultVMClusterPodCIDR     = "10.233.64.0/18"
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
 // the SSH endpoint is published on, the pool it draws from, the storage class
-// the system disk is cloned onto, and the guest's DNS and time sources.
+// the system disk is cloned onto, and the guest's DNS and time sources together
+// with the cluster ranges its pod interface routes when an underlay takes the
+// default route.
 type VMEnvironmentControllerConfig struct {
 	GatewayName               string
 	GatewayNamespace          string
@@ -111,14 +124,18 @@ type VMEnvironmentControllerConfig struct {
 	BootTimeout               time.Duration
 	DNSServers                []string
 	NTPServers                []string
-	// DNSServersConfigured and NTPServersConfigured distinguish an operator's
-	// explicit list from an unset one. An explicitly empty list is a setting —
-	// it leaves the guest's own resolver or time configuration alone — while an
-	// unset one takes the platform default.
-	DNSServersConfigured bool
-	NTPServersConfigured bool
-	KubeVirtNamespace    string
-	KubeVirtName         string
+	ClusterCIDRs              []string
+	// DNSServersConfigured, NTPServersConfigured and ClusterCIDRsConfigured
+	// distinguish an operator's explicit list from an unset one. An explicitly
+	// empty list is a setting — an empty DNS or NTP list leaves the guest's own
+	// resolver or time configuration alone, and an empty CIDR list states that the
+	// guest needs no routes beyond the answers its interfaces are configured from
+	// — while an unset one takes the platform default.
+	DNSServersConfigured   bool
+	NTPServersConfigured   bool
+	ClusterCIDRsConfigured bool
+	KubeVirtNamespace      string
+	KubeVirtName           string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -147,6 +164,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if !c.NTPServersConfigured {
 		c.NTPServers = []string{defaultVMNTP}
+	}
+	if !c.ClusterCIDRsConfigured {
+		c.ClusterCIDRs = []string{defaultVMClusterServiceCIDR, defaultVMClusterPodCIDR}
 	}
 	if c.KubeVirtNamespace == "" {
 		c.KubeVirtNamespace = defaultKubeVirtNamespace
@@ -290,9 +310,9 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
+	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
-		return result, nil
+		return result, err
 	}
 
 	// Cloud-init's credentials. A missing Secret the spec references waits for
@@ -346,7 +366,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachine(env, running, disks)
+	vmDesired := newVirtualMachine(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -594,19 +614,16 @@ func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1
 }
 
 // reconcilePlatformAndStorage checks the platform the environment needs and
-// converges its disks, reporting both on their conditions. handled is set when
-// the pass must stop with result before any workload is rendered: an unusable
-// platform, or a disk that failed.
+// converges its disks, reporting the disks on their condition and returning both
+// verdicts. PlatformReady is the caller's to write: the address step reports on
+// it too, and it takes one verdict for the pass.
+// handled is set when the pass must stop with result before any workload is
+// rendered: an unusable platform, or a disk that failed.
 func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
 	guestRunning bool,
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool) {
 	platform := r.vmPlatformCheck(ctx, cfg)
-	if platform.ready {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, reasonReady, "The virtualization platform is ready")
-	} else {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, platform.reason, platform.message)
-	}
 
 	// The disks are converged before any workload is rendered: their claims are
 	// the VM's volumes, and the clone's progress is what the user watches while
@@ -700,6 +717,93 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
 	return platform, storage, disks, ctrl.Result{}, false
+}
+
+// reconcilePlatformStorageAndNetwork converges what the environment needs
+// before anything is rendered, in the order the design gives them: the platform
+// and its disks (§4.2 steps 3 and 4), then the layer-2 address (step 5), which
+// has to be there before the VirtualMachine naming its network is created.
+// handled reports that the pass stops here with result, and err is non-nil only
+// then, when a step could not be run at all. Converging the three in one
+// function keeps the pass with a single decision point before the render.
+func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	guestRunning bool,
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, guestRunning)
+	if handled {
+		// Nothing below is converged, so the platform's own verdict is the one
+		// this pass reports.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+		return platform, storage, disks, result, true, nil
+	}
+
+	// The address converges next, still before anything is rendered: the IPClaim
+	// holds the address and mints the NAD that the VirtualMachine's second
+	// interface names, and a VM rendered before that NAD exists comes up without
+	// it (design §9.2, §9.3). A claim this pass creates is waited for rather than
+	// read: IPAM's own write wakes this environment through the claim watch.
+	underlay, err := r.reconcileUnderlay(ctx, env)
+	if err != nil {
+		if env.Spec.Running {
+			// The cause is recorded on the status here; the error itself reaches the
+			// manager from the caller, as a later step's does. The platform's verdict
+			// stands, since the address's was never reached.
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+			stepResult, stepErr := r.recordVMStepFailure(desired, err)
+			return platform, storage, disks, stepResult, true, stepErr
+		}
+		// A stop is not gated on the address, and a claim this pass could not read
+		// or create is not an exception (§10.4, and the rule the not-ready block
+		// below states): a guest the user is done with must come down, and an
+		// in-flight stop must reach its deadline. The failure is this pass's verdict
+		// on the address, so it takes the place the address's own verdict would have
+		// taken, and the render below writes the stopped guest exactly as the
+		// not-ready case does — the guest keeps the interface it already has, and no
+		// launcher pod is made for a halted one. Nothing is started while the address
+		// is unresolved either. The address the environment already holds stays on the
+		// status: no claim was read this pass to replace it.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, vmReasonUnderlayUnavailable, err.Error())
+		return platform, storage, disks, ctrl.Result{}, false, nil
+	}
+	desired.Status.IP = underlay.address
+
+	// PlatformReady carries one composed verdict, and is written once: the
+	// platform the environment needs is the platform the cluster serves, or the
+	// address it asks for. Writing the platform's verdict and then replacing it
+	// with the address's renews LastTransitionTime twice within the pass whenever
+	// the two disagree — meta.SetStatusCondition renews it on every status change
+	// — and the pass then stores a status whose only difference from the stored
+	// one is a timestamp: a status write, which through this controller's own
+	// watch is another pass.
+	ready, reason, message := platform.ready, platform.reason, platform.message
+	if underlay.requested {
+		ready, reason, message = underlay.ready, underlay.reason, underlay.message
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
+
+	if underlay.requested && !underlay.ready {
+		if env.Spec.Running {
+			// The platform's resources for this environment are not in place, so
+			// nothing below is rendered — an existing VM is left as it is, and a VM
+			// that is running keeps the address it already holds: a claim that broke
+			// after binding keeps its address (§10.4). The phase stays Pending, never
+			// Failed: a pool the environment cannot get an address from is the
+			// administrator's to fix, and editing the spec cannot change it (§12.2).
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
+			desired.Status.Endpoints = nil
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+		}
+		// A stop is not gated on the address: taking a guest down needs no
+		// network, and waiting for one would leave an environment the user is done
+		// with running, and an in-flight stop short of its deadline. The storage
+		// and credential gates hold to the same rule. Nothing is started here
+		// either — the render below writes a stopped guest, and the route keeps the
+		// verdict the route itself has.
+	}
+	return platform, storage, disks, ctrl.Result{}, false, nil
 }
 
 // reconcileStop drives a stop to completion. A guest still up past the
@@ -1733,10 +1837,6 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
 			message: "spec.network.rdmaEnabled is not supported yet"})
 	}
-	if env.Spec.Network != nil && env.Spec.Network.Underlay != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.network.underlay is not supported yet"})
-	}
 	if env.Spec.Resources.GPU != nil {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
 			message: "spec.resources.gpu is not supported yet"})
@@ -2303,7 +2403,7 @@ func generateVMSSHPassword() (string, error) {
 func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string,
 	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment,
 ) error {
-	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, disks)
+	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, cfg.ClusterCIDRs, disks)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}
@@ -2787,6 +2887,13 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// controller reports). The VMI owns it, not the environment, so a pod
 		// change is mapped back through that reference.
 		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
+	}
+	if ipClaimKindServed(mgr.GetRESTMapper()) {
+		// Owns: the claim is this environment's own child, and what it reports is
+		// this environment's input — the address, and the NAD the address lives
+		// in. Without the watch the address would only ever be noticed at the
+		// next poll, and the environment would render its interfaces late.
+		builder = builder.Owns(&ipamv1alpha1.IPClaim{})
 	}
 	watches := []struct {
 		kind string

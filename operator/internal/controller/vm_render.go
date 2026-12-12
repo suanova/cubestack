@@ -295,19 +295,19 @@ func vmLabels(name string) map[string]string {
 }
 
 func vmRootDiskName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmRootDiskSuffix
+	return derivedName(env.Name, vmRootDiskSuffix)
 }
 
 func vmCloudInitSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmCloudInitSuffix
+	return derivedName(env.Name, vmCloudInitSuffix)
 }
 
 func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmSSHClientKeySuffix
+	return derivedName(env.Name, vmSSHClientKeySuffix)
 }
 
 func vmSSHPasswordSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmSSHPasswordSuffix
+	return derivedName(env.Name, vmSSHPasswordSuffix)
 }
 
 // vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's
@@ -389,7 +389,7 @@ func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageCl
 // keys and, when passwordHash is set, its password; netplan configuration goes
 // in networkdata, because userdata's network section only ever yields DHCP
 // without DNS (design §7.6).
-func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers []string,
+func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers, clusterCIDRs []string,
 	disks []vmDataDiskAttachment,
 ) *corev1.Secret {
 	return &corev1.Secret{
@@ -401,7 +401,7 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers, disks)),
-			vmCloudInitNetworkDataKey: []byte(vmNetworkData(dnsServers)),
+			vmCloudInitNetworkDataKey: []byte(vmNetworkData(env, dnsServers, clusterCIDRs)),
 		},
 	}
 }
@@ -536,13 +536,33 @@ func vmDiskDevicePath(serial string) string {
 }
 
 // vmFirmwareUUID is the guest's SMBIOS UUID, which KubeVirt hands to cloud-init
-// as the instance-id. It must change when the disk boot script does: cloud-init
-// applies user-data once per instance, so without this a disk added, removed or
-// re-mounted while the environment is stopped would never reach the guest.
-// Hashing the environment and the script keeps the identity stable for an
-// unchanged spec, including across a stop and start.
-func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) string {
-	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n")))
+// as the instance-id. It must change whenever what cloud-init applies per
+// instance does: user-data and networkdata are each applied once per instance,
+// so without this a disk added, removed or re-mounted while the environment is
+// stopped would never reach the guest — and nor would an underlay attached to a
+// guest that has already booted, whose interface would stay unconfigured for
+// want of its netplan entry, nor a corrected resolver list or set of cluster
+// ranges, which the pod interface carries. Hashing the environment, the boot
+// script, the interface set and the values the netplan states keeps the identity
+// stable for an unchanged spec, including across a stop and start.
+//
+// The values are hashed rather than the rendered netplan: what has to change the
+// instance-id is a change in what the guest is asked to apply, and hashing the
+// rendering would also make a cosmetic change to it — a reordered line, a
+// reworded comment — restart every guest's per-instance configuration.
+func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment, dnsServers, clusterCIDRs []string) string {
+	// The interface set is part of the seed for the same reason the boot script
+	// is: the netplan is rendered from it, and cloud-init will not re-apply
+	// networkdata to an instance it has already configured. The MAC addresses
+	// cannot change under it — they are derived from the environment's own
+	// identity (::vmInterfaceMAC) — so the set is the whole difference.
+	interfaces := vmPodInterfaceName
+	if vmUnderlaySpec(env) != nil {
+		interfaces += "\n" + vmUnderlayInterfaceName
+	}
+	seed := []string{string(env.UID), strings.Join(vmBootCommands(disks), "\n"), interfaces,
+		strings.Join(dnsServers, ","), strings.Join(clusterCIDRs, ",")}
+	sum := sha256.Sum256([]byte(strings.Join(seed, "\n")))
 	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
 	sum[6] = (sum[6] & 0x0f) | 0x50
 	sum[8] = (sum[8] & 0x3f) | 0x80
@@ -695,36 +715,145 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 	return "auto"
 }
 
-// vmNetworkData renders netplan for the guest's pod-network interface. The
-// interface is matched by driver rather than name: the guest's kernel names a
-// virtio NIC differently across images, and a name that does not exist leaves
-// the guest with no configuration at all. DNS is set here explicitly — the
-// pod network's DHCP answer is not guaranteed to carry it (design §9.3).
-func vmNetworkData(dnsServers []string) string {
+// vmNetworkData renders netplan for the guest's interfaces. The interfaces are
+// matched by MAC address rather than by driver or name: the guest's kernel names
+// a virtio NIC differently across images, a name that does not exist leaves the
+// guest with no configuration at all, and an underlay environment has two virtio
+// NICs that a driver match cannot tell apart. The MAC addresses are the ones the
+// VirtualMachine asks for (::vmInterfaceMAC), so each definition selects exactly
+// one interface. DNS is set on the pod interface alone — the pod network's DHCP
+// answer is not guaranteed to carry it (design §9.3) — and the two default
+// routes DHCP hands out are ordered by the metrics below rather than left to
+// whichever answer arrived last. clusterCIDRs are the cluster's own ranges
+// (::vmPodClusterRoutes).
+func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers, clusterCIDRs []string) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
-	b.WriteString("  default:\n")
+	// The platform states the guest's resolver, so when it states one no interface
+	// accepts the servers the network's answer offers; the servers themselves go on
+	// the pod interface, the one the platform states its resolver for. With none
+	// stated — the operator left the guest's resolver configuration alone — every
+	// interface keeps its answer's, which is the only resolver the guest then has.
+	refuseDHCPDNS := len(dnsServers) > 0
+	vmNetworkEntry(&b, vmPodInterfaceName, vmInterfaceMAC(env, vmPodInterfaceName), dnsServers, vmPodRouteMetric, refuseDHCPDNS,
+		vmPodClusterRoutes(env, clusterCIDRs))
+	if vmUnderlaySpec(env) != nil {
+		// The underlay interface keeps DHCP, which is what this binding expects of
+		// the guest: the NAD's static IPAM assigns the claimed address to the
+		// pod-side interface the bridge plugin creates, and the bridge binding —
+		// not the IPAM plugin — answers DHCP for it out of that address, so the
+		// guest is configured for what the binding serves (§9.1, verified there).
+		// The answer carries the pool's gateway, which is the guest's second
+		// default route and the effective one that PlatformReady reports (§9.3).
+		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric, refuseDHCPDNS, nil)
+	}
+	return b.String()
+}
+
+// vmPodClusterRoutes are the routes the pod interface carries beyond the answer
+// it is configured from, and they exist only because an underlay takes the
+// default route away from it. A destination the guest has no on-link route for is
+// then reached through the pool's gateway (§9.3), and the reply to a pod-network
+// client — a console session, an ssh connection, an application port, all of them
+// dialled from the cluster — is addressed off-link and leaves the guest by the
+// underlay, whose fabric forwards node addresses and does not route the pod or
+// service CIDRs, so nothing carries it back. The cluster's own ranges are what
+// those clients and the DNS service the platform names as the guest's resolver
+// live in, so routing them by the pod interface's gateway — which is on-link, and
+// which reaches the cluster through the binding's own NAT — keeps the pod path
+// the one the platform needs (design §9.1) without moving the default.
+func vmPodClusterRoutes(env *aiv1alpha1.VMEnvironment, clusterCIDRs []string) []vmRoute {
+	if vmUnderlaySpec(env) == nil {
+		return nil
+	}
+	routes := make([]vmRoute, 0, len(clusterCIDRs))
+	for _, cidr := range clusterCIDRs {
+		routes = append(routes, vmRoute{To: cidr, Via: vmPodGatewayIP})
+	}
+	return routes
+}
+
+// vmRoute is one netplan route: the destination it applies to and the gateway it
+// is laid via.
+type vmRoute struct {
+	To  string
+	Via string
+}
+
+// The metrics that order the guest's two default routes against each other.
+// Both interfaces are configured by DHCP and each answer carries a default
+// route, so the metric is what chooses between them; without one the guest's
+// default gateway is whichever interface DHCP configured last. The underlay's
+// gateway is the pool's, which is the effective default gateway the platform
+// reports on PlatformReady (design §9.3), so it takes the lower metric.
+const (
+	vmUnderlayRouteMetric = 100
+	vmPodRouteMetric      = 200
+)
+
+// The pod network's virtual CIDR and the gateway KubeVirt derives from it: the
+// masquerade binding generates the guest's pod-side interface — its address, its
+// gateway and the answer that interface is configured with — from that range.
+// The platform states the range in the VirtualMachine rather than leaving it to
+// the binding's default, because the routes the guest carries name the gateway,
+// which makes it a value this platform has to know rather than one it may
+// assume. KubeVirt splits the range by taking its second address as the gateway
+// and its third as the guest's, and the two constants here are that pair.
+const (
+	vmPodNetworkCIDR = "10.0.2.0/24"
+	vmPodGatewayIP   = "10.0.2.1"
+)
+
+// vmNetworkEntry renders one netplan interface definition: matched by MAC, with
+// DHCP as the only address source, its default route ordered by routeMetric
+// against the other interface's, dnsServers written on it when the caller has
+// any to state for that interface, the answer's own servers refused when
+// refuseDHCPDNS says so (::vmNetworkData decides both, once, for every
+// interface), and routes added on top of what the answer brings.
+func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int, refuseDHCPDNS bool,
+	routes []vmRoute,
+) {
+	fmt.Fprintf(b, "  %s:\n", name)
 	b.WriteString("    match:\n")
-	b.WriteString("      driver: virtio_net\n")
+	fmt.Fprintf(b, "      macaddress: %s\n", mac)
 	b.WriteString("    dhcp4: true\n")
+	b.WriteString("    dhcp4-overrides:\n")
+	fmt.Fprintf(b, "      route-metric: %d\n", routeMetric)
+	if refuseDHCPDNS {
+		// Left at its default, netplan merges the two resolver configurations and
+		// the guest ends up resolving through whichever one the network happened
+		// to hand back (design §9.3).
+		b.WriteString("      use-dns: false\n")
+	}
 	if len(dnsServers) > 0 {
 		b.WriteString("    nameservers:\n")
 		b.WriteString("      addresses:\n")
 		for _, server := range dnsServers {
-			fmt.Fprintf(&b, "        - %s\n", server)
+			fmt.Fprintf(b, "        - %s\n", server)
 		}
 	}
-	return b.String()
+	if len(routes) > 0 {
+		b.WriteString("    routes:\n")
+		for _, route := range routes {
+			fmt.Fprintf(b, "      - to: %s\n", route.To)
+			fmt.Fprintf(b, "        via: %s\n", route.Via)
+		}
+	}
 }
 
 // newVirtualMachine renders the VirtualMachine that runs the guest. Its system
 // disk is the DataVolume's claim; each data disk is attached from its claim and
 // presented the way that claim's volume mode allows — a Block claim as a raw
-// virtio-blk disk, a Filesystem claim as a virtiofs filesystem. Underlay, RDMA
-// and passthrough devices belong to later stories and are refused by the spec
-// gate until then.
-func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment) *unstructured.Unstructured {
+// virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
+// is always there; an underlay environment gets a second interface on the NAD
+// its IPClaim minted, and RDMA and passthrough devices belong to later stories
+// and are refused by the spec gate until then. dnsServers and clusterCIDRs are
+// the platform's own values for what the guest applies once per instance, and
+// reach no further than the guest's identity (::vmFirmwareUUID).
+func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
+	dnsServers, clusterCIDRs []string,
+) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
@@ -776,11 +905,40 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 		deviceDisks = append(deviceDisks, entry)
 	}
 
+	// The pod network is first and always present: the console, the SSH endpoint
+	// and the application ports are published over it, so no underlay problem can
+	// take away the path to the guest (design §9.1). The MAC addresses are what
+	// the guest's netplan matches on (::vmInterfaceMAC).
+	//
+	// Its virtual CIDR is stated rather than left to the binding's default when
+	// there is an underlay, because the guest's netplan names the gateway derived
+	// from it (::vmPodNetworkCIDR).
+	podNetwork := map[string]any{}
+	if vmUnderlaySpec(env) != nil {
+		podNetwork["vmNetworkCIDR"] = vmPodNetworkCIDR
+	}
+	interfaces := []any{
+		map[string]any{nameField: vmPodInterfaceName, "macAddress": vmInterfaceMAC(env, vmPodInterfaceName),
+			"masquerade": map[string]any{}},
+	}
+	networks := []any{
+		map[string]any{nameField: vmPodInterfaceName, "pod": podNetwork},
+	}
+	if vmUnderlaySpec(env) != nil {
+		interfaces = append(interfaces, map[string]any{
+			nameField:    vmUnderlayInterfaceName,
+			"macAddress": vmInterfaceMAC(env, vmUnderlayInterfaceName),
+			"bridge":     map[string]any{},
+		})
+		networks = append(networks, map[string]any{
+			nameField: vmUnderlayInterfaceName,
+			"multus":  map[string]any{"networkName": vmUnderlayNetworkName(env)},
+		})
+	}
+
 	devices := map[string]any{
-		"disks": deviceDisks,
-		"interfaces": []any{
-			map[string]any{nameField: "default", "masquerade": map[string]any{}},
-		},
+		"disks":      deviceDisks,
+		"interfaces": interfaces,
 	}
 	if len(filesystems) > 0 {
 		devices["filesystems"] = filesystems
@@ -799,13 +957,11 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 			// The firmware UUID is also the cloud-init instance-id. Deriving it
 			// from the disk boot script is what makes a changed script reach the
 			// guest on its next boot (::vmFirmwareUUID).
-			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks)},
+			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks, dnsServers, clusterCIDRs)},
 			resourcesField: map[string]any{requestsField: requests},
 			"devices":      devices,
 		},
-		"networks": []any{
-			map[string]any{nameField: "default", "pod": map[string]any{}},
-		},
+		"networks":         networks,
 		"volumes":          volumes,
 		"evictionStrategy": eviction,
 	}

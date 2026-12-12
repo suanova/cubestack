@@ -66,6 +66,7 @@ spec:
         - --vm-boot-timeout={{ .Values.vm.bootTimeout }}
         - --vm-dns-servers={{ join "," .Values.vm.dnsServers }}
         - --vm-ntp-servers={{ join "," .Values.vm.ntpServers }}
+        - --vm-cluster-cidrs={{ join "," .Values.vm.clusterCIDRs }}
         command:
         - /manager
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
