@@ -366,7 +366,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachine(env, running, disks)
+	vmDesired := newVirtualMachine(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -745,12 +745,26 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	// read: IPAM's own write wakes this environment through the claim watch.
 	underlay, err := r.reconcileUnderlay(ctx, env)
 	if err != nil {
-		// The cause is recorded on the status here; the error itself reaches the
-		// manager from the caller, as a later step's does. The platform's verdict
-		// stands, since the address's was never reached.
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
-		stepResult, stepErr := r.recordVMStepFailure(desired, err)
-		return platform, storage, disks, stepResult, true, stepErr
+		if env.Spec.Running {
+			// The cause is recorded on the status here; the error itself reaches the
+			// manager from the caller, as a later step's does. The platform's verdict
+			// stands, since the address's was never reached.
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+			stepResult, stepErr := r.recordVMStepFailure(desired, err)
+			return platform, storage, disks, stepResult, true, stepErr
+		}
+		// A stop is not gated on the address, and a claim this pass could not read
+		// or create is not an exception (§10.4, and the rule the not-ready block
+		// below states): a guest the user is done with must come down, and an
+		// in-flight stop must reach its deadline. The failure is this pass's verdict
+		// on the address, so it takes the place the address's own verdict would have
+		// taken, and the render below writes the stopped guest exactly as the
+		// not-ready case does — the guest keeps the interface it already has, and no
+		// launcher pod is made for a halted one. Nothing is started while the address
+		// is unresolved either. The address the environment already holds stays on the
+		// status: no claim was read this pass to replace it.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, vmReasonUnderlayUnavailable, err.Error())
+		return platform, storage, disks, ctrl.Result{}, false, nil
 	}
 	desired.Status.IP = underlay.address
 

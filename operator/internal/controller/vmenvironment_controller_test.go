@@ -159,6 +159,18 @@ func vmTestEnvironment() *aiv1alpha1.VMEnvironment {
 	}
 }
 
+// testKubeVirtInstallation is the KubeVirt CR an in-memory pass reads the
+// platform's version from, which is what makes the platform ready for it.
+func testKubeVirtInstallation() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		apiVersionField: kubeVirtGVK.GroupVersion().String(),
+		kindField:       kubeVirtGVK.Kind,
+		metadataField: map[string]any{
+			nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
+		statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
+	}}
+}
+
 // recoveredRecordDiskChange drives the timeline in which a VirtualMachine is
 // deleted while an instance it started survives and the spec's disks are edited
 // in the same window, over three passes on its own reconciler, and asserts each
@@ -177,13 +189,7 @@ func recoveredRecordDiskChange(env *aiv1alpha1.VMEnvironment, ran []vmDataDiskAt
 	// Only the platform the pass needs: the record and the disks' claims are what
 	// the pass creates (::reconcileDataDisks). No claim is pre-created, so the one
 	// the spec asks for is resolved by the pass itself.
-	kubeVirt := &unstructured.Unstructured{Object: map[string]any{
-		apiVersionField: kubeVirtGVK.GroupVersion().String(),
-		kindField:       kubeVirtGVK.Kind,
-		metadataField: map[string]any{
-			nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
-		statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
-	}}
+	kubeVirt := testKubeVirtInstallation()
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
 	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
@@ -290,7 +296,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("renders a VM whose root volume is the cloned claim and whose only network is the pod network", func() {
-		vm := newVirtualMachine(env, true, nil)
+		vm := newVirtualMachine(env, true, nil, nil, nil)
 
 		Expect(vm.GetName()).To(Equal(vmTestEnvName))
 		Expect(vm.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
@@ -329,8 +335,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("records a spec hash that changes with the running state", func() {
-		running := newVirtualMachine(env, true, nil)
-		stopped := newVirtualMachine(env, false, nil)
+		running := newVirtualMachine(env, true, nil, nil, nil)
+		stopped := newVirtualMachine(env, false, nil, nil, nil)
 		runningHash, _, _ := unstructured.NestedString(running.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		stoppedHash, _, _ := unstructured.NestedString(stopped.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		Expect(runningHash).NotTo(BeEmpty())
@@ -505,7 +511,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	// understands; the OpenAPI schema that release generates is then applied
 	// on top, since required fields and value constraints live only there.
 	It("renders a VirtualMachine that passes KubeVirt v1.10.0's OpenAPI schema validation", func() {
-		rendered := newVirtualMachine(vmTestEnvironment(), true, nil)
+		rendered := newVirtualMachine(vmTestEnvironment(), true, nil, nil, nil)
 		payload, err := json.Marshal(rendered.Object)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -795,7 +801,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 
 	vmWith := func(running bool, annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), running, nil)
+		vm := newVirtualMachine(vmTestEnvironment(), running, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -917,7 +923,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 
 var _ = Describe("VMEnvironment VM annotation merge", func() {
 	vmWith := func(annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), false, nil)
+		vm := newVirtualMachine(vmTestEnvironment(), false, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -1478,7 +1484,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env := vmTestEnvironment()
 		env.Name = vmTestEnvName + "-gate-refused-stop"
 		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
-		vm := newVirtualMachine(env, false, nil)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		Expect(k8sClient.Create(ctx, vm)).To(Succeed())
@@ -1581,7 +1587,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
 		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size}}
-		vm := newVirtualMachine(env, true, attached)
+		vm := newVirtualMachine(env, true, attached, nil, nil)
 
 		Expect(vmSpecFindings(env, image, nil, nil, vm, attached)).To(BeEmpty())
 
@@ -1608,7 +1614,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// The stored VM is stopped, so no guest is attached to a disk set: a
 		// change and the start can arrive in one edit, and the render pass
 		// writes the new template before it starts the VM.
-		stopped := newVirtualMachine(env, false, attached)
+		stopped := newVirtualMachine(env, false, attached, nil, nil)
 		second := size.DeepCopy()
 		added := []vmDataDiskAttachment{
 			attached[0],
@@ -1637,7 +1643,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
 		}}
-		stoppingVM := newVirtualMachine(env, false, attached)
+		stoppingVM := newVirtualMachine(env, false, attached, nil, nil)
 		second := size.DeepCopy()
 		changed := append(append([]vmDataDiskAttachment(nil), attached...), vmDataDiskAttachment{
 			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
@@ -1684,7 +1690,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		// The refusal is only about the missing record: with the record back, a
 		// change under a running guest is refused as before.
-		stored := newVirtualMachine(env, true, disks)
+		stored := newVirtualMachine(env, true, disks, nil, nil)
 		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stored, changed, vmi)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
@@ -1739,7 +1745,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
 			{Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeBlock},
 		}
-		stored := newVirtualMachine(env, true, storedDisks)
+		stored := newVirtualMachine(env, true, storedDisks, nil, nil)
 		annotations := stored.GetAnnotations()
 		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
 		stored.SetAnnotations(annotations)
@@ -1777,7 +1783,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			{Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim},
 			{Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim},
 		}
-		unlatched := newVirtualMachine(env, true, storedDisks)
+		unlatched := newVirtualMachine(env, true, storedDisks, nil, nil)
 		Expect(controllerutil.SetControllerReference(env, unlatched, testScheme)).To(Succeed())
 		control, controlClient, _ := newLifecycleReconciler(unlatched, drop, image)
 		controlDesired := collects.DeepCopy()
@@ -1789,7 +1795,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 	It("detects known added disks before deferring an unknown external mode", func() {
 		env := vmTestEnvironment()
-		stored := newVirtualMachine(env, true, nil)
+		stored := newVirtualMachine(env, true, nil, nil, nil)
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
 			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
 		}}
@@ -1804,7 +1810,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// its eventual volume mode remains unknown until it exists.
 		unchanged := newVirtualMachine(env, true, []vmDataDiskAttachment{{
 			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
-		}})
+		}}, nil, nil)
 		finding, found = vmDiskChangeFinding(env, unchanged, disks)
 		Expect(found).To(BeFalse())
 	})
@@ -1814,7 +1820,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		stored := newVirtualMachine(env, true, []vmDataDiskAttachment{{
 			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
 			VolumeMode: corev1.PersistentVolumeBlock,
-		}})
+		}}, nil, nil)
 		// The claim has not been created yet, so the resolver can only guess
 		// Filesystem while the stored VM says Block: not a change the user made.
 		missing := []vmDataDiskAttachment{{
@@ -1856,7 +1862,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		size := resource.MustParse("100Gi")
 		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size, MountPath: "/data/one"}
-		vm := newVirtualMachine(env, true, []vmDataDiskAttachment{disk})
+		vm := newVirtualMachine(env, true, []vmDataDiskAttachment{disk}, nil, nil)
 		Expect(vmSpecFindings(env, image, nil, nil, vm, []vmDataDiskAttachment{disk})).To(BeEmpty())
 
 		// The mount path reaches the guest only through cloud-init, which a new
@@ -2687,7 +2693,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env.Spec.Running = false
 		completed := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 		requested := completed.Add(-2 * time.Minute).Format(time.RFC3339)
-		vm := newVirtualMachine(env, false, nil)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmStopRequestedAnnotation:        requested,
 			vmStopCompletedAnnotation:        completed.Format(time.RFC3339),
@@ -2878,7 +2884,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = true
 		env.Name = vmTestEnvName + "-restart-kill"
-		vm := newVirtualMachine(env, false, nil)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmForceStopRequestedAnnotation: requested,
 			vmForceStopAcceptedAnnotation:  requested,
@@ -3629,7 +3635,7 @@ func createStopFixture(name string, annotations map[string]string) (*aiv1alpha1.
 	env := vmTestEnvironment()
 	env.Name = name
 	env.Spec.Running = false
-	vm := newVirtualMachine(env, false, nil)
+	vm := newVirtualMachine(env, false, nil, nil, nil)
 	vm.SetAnnotations(annotations)
 	Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 	DeferCleanup(func() {

@@ -541,10 +541,16 @@ func vmDiskDevicePath(serial string) string {
 // so without this a disk added, removed or re-mounted while the environment is
 // stopped would never reach the guest — and nor would an underlay attached to a
 // guest that has already booted, whose interface would stay unconfigured for
-// want of its netplan entry. Hashing the environment, the boot script and the
-// interfaces keeps the identity stable for an unchanged spec, including across a
-// stop and start.
-func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) string {
+// want of its netplan entry, nor a corrected resolver list or set of cluster
+// ranges, which the pod interface carries. Hashing the environment, the boot
+// script, the interface set and the values the netplan states keeps the identity
+// stable for an unchanged spec, including across a stop and start.
+//
+// The values are hashed rather than the rendered netplan: what has to change the
+// instance-id is a change in what the guest is asked to apply, and hashing the
+// rendering would also make a cosmetic change to it — a reordered line, a
+// reworded comment — restart every guest's per-instance configuration.
+func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment, dnsServers, clusterCIDRs []string) string {
 	// The interface set is part of the seed for the same reason the boot script
 	// is: the netplan is rendered from it, and cloud-init will not re-apply
 	// networkdata to an instance it has already configured. The MAC addresses
@@ -554,7 +560,9 @@ func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment)
 	if vmUnderlaySpec(env) != nil {
 		interfaces += "\n" + vmUnderlayInterfaceName
 	}
-	sum := sha256.Sum256([]byte(string(env.UID) + "\n" + strings.Join(vmBootCommands(disks), "\n") + "\n" + interfaces))
+	seed := []string{string(env.UID), strings.Join(vmBootCommands(disks), "\n"), interfaces,
+		strings.Join(dnsServers, ","), strings.Join(clusterCIDRs, ",")}
+	sum := sha256.Sum256([]byte(strings.Join(seed, "\n")))
 	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
 	sum[6] = (sum[6] & 0x0f) | 0x50
 	sum[8] = (sum[8] & 0x3f) | 0x80
@@ -840,8 +848,12 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 // virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
 // is always there; an underlay environment gets a second interface on the NAD
 // its IPClaim minted, and RDMA and passthrough devices belong to later stories
-// and are refused by the spec gate until then.
-func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment) *unstructured.Unstructured {
+// and are refused by the spec gate until then. dnsServers and clusterCIDRs are
+// the platform's own values for what the guest applies once per instance, and
+// reach no further than the guest's identity (::vmFirmwareUUID).
+func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
+	dnsServers, clusterCIDRs []string,
+) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
@@ -945,7 +957,7 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 			// The firmware UUID is also the cloud-init instance-id. Deriving it
 			// from the disk boot script is what makes a changed script reach the
 			// guest on its next boot (::vmFirmwareUUID).
-			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks)},
+			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks, dnsServers, clusterCIDRs)},
 			resourcesField: map[string]any{requestsField: requests},
 			"devices":      devices,
 		},

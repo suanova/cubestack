@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -211,8 +213,12 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 		// mint again, and status.ip mirrors what the claim holds. ready stays false,
 		// which is what keeps the render gate closed.
 		message := vmUnderlayMessage(&claim, ready)
+		message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+		if err != nil {
+			return vmUnderlayState{requested: true}, err
+		}
 		return vmUnderlayState{requested: true, address: claim.Status.AssignedIP,
-			reason: reason, message: r.reportDuplicateAddress(env, &claim, message)}, nil
+			reason: reason, message: message}, nil
 	}
 
 	// Bound: the address is assigned and the NAD carrying it exists. The pool is
@@ -230,7 +236,10 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 	// The address is the environment's and works; what IPAM found is a second
 	// holder of it outside the platform's allocation, which the message carries
 	// and the event points at (§12.2).
-	message = r.reportDuplicateAddress(env, &claim, message)
+	message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+	if err != nil {
+		return vmUnderlayState{requested: true}, err
+	}
 
 	return vmUnderlayState{requested: true, ready: true, address: claim.Status.AssignedIP,
 		reason: reasonReady, message: message}, nil
@@ -238,22 +247,82 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 
 // reportDuplicateAddress appends IPAM's duplicate-address finding to the message
 // the environment reports, and raises the event announcing it once per finding.
-// The stored PlatformReady message is where the finding is recorded, so every
-// verdict that reports the claim carries it — a not-ready one included: a claim
-// that goes back to Reserved while its NAD is minted again would otherwise drop
-// the finding from the record and have the warning raised a second time when the
-// address came back. One finding is one warning, whichever verdict first reports
-// it.
-func (r *VMEnvironmentReconciler) reportDuplicateAddress(env *aiv1alpha1.VMEnvironment, claim *ipamv1alpha1.IPClaim, message string) string {
+// The finding is in the message every verdict that reports the claim carries; the
+// record of having announced it is the annotation below, kept apart from the
+// message because the message is not the environment's alone — a verdict that
+// does not report the claim (the platform's, a storage gate's, a step failure)
+// replaces it, and a finding read back out of the message would then look like a
+// new one when the claim is next reported. It is cleared when IPAM clears its
+// finding, so a finding that comes back is announced again.
+func (r *VMEnvironmentReconciler) reportDuplicateAddress(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	claim *ipamv1alpha1.IPClaim, message string,
+) (string, error) {
 	duplicate := meta.FindStatusCondition(claim.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
+	recorded := env.Annotations[vmDuplicateAddressAnnotation]
 	if duplicate == nil || duplicate.Status != metav1.ConditionTrue {
-		return message
+		if recorded == "" {
+			return message, nil
+		}
+		return message, r.recordVMDuplicateAddress(ctx, env, "")
 	}
-	before := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
-	if before == nil || !strings.Contains(before.Message, duplicate.Message) {
-		r.recordVMDuplicateAddress(env, duplicate.Message)
+	if recorded != duplicate.Message {
+		// The record goes down before the warning is raised: an announcement whose
+		// record failed would be raised again on the retry.
+		if err := r.recordVMDuplicateAddress(ctx, env, duplicate.Message); err != nil {
+			return "", err
+		}
+		r.announceVMDuplicateAddress(env, duplicate.Message)
 	}
-	return fmt.Sprintf("%s; IPAM reports a duplicate address: %s", message, duplicate.Message)
+	return fmt.Sprintf("%s; IPAM reports a duplicate address: %s", message, duplicate.Message), nil
+}
+
+// vmDuplicateAddressAnnotation records the duplicate-address finding IPAM last
+// reported for the environment, so one finding raises one warning. Its value is
+// the finding's own message, and an absent key means no warning stands.
+const vmDuplicateAddressAnnotation = "ai.cubestack.io/duplicate-address-warned"
+
+// recordVMDuplicateAddress writes the finding the environment has been warned
+// about, or clears it when message is empty. A null value deletes the key in a
+// merge patch, so the same shape serves both directions, and the patch carries
+// nothing but this annotation: the status write at the end of the pass is a
+// separate one, and a merge patch on the whole object would race it.
+func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(ctx context.Context, env *aiv1alpha1.VMEnvironment, message string) error {
+	var value any
+	if message != "" {
+		value = message
+	}
+	body, err := json.Marshal(map[string]any{metadataField: map[string]any{
+		annotationsField: map[string]any{vmDuplicateAddressAnnotation: value},
+	}})
+	if err != nil {
+		return fmt.Errorf("building the duplicate-address record patch: %w", err)
+	}
+	obj := &aiv1alpha1.VMEnvironment{ObjectMeta: metav1.ObjectMeta{Namespace: env.Namespace, Name: env.Name}}
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, body)); err != nil {
+		return fmt.Errorf("recording the duplicate address on %s/%s: %w", env.Namespace, env.Name, err)
+	}
+	// The in-memory copy follows the accepted write, so the rest of this pass
+	// reads the state the cluster is actually in.
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	if message == "" {
+		delete(env.Annotations, vmDuplicateAddressAnnotation)
+	} else {
+		env.Annotations[vmDuplicateAddressAnnotation] = message
+	}
+	return nil
+}
+
+// announceVMDuplicateAddress raises the warning for an address conflict IPAM
+// found between this environment's address and something outside the platform's
+// allocation.
+func (r *VMEnvironmentReconciler) announceVMDuplicateAddress(env *aiv1alpha1.VMEnvironment, message string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, ipamv1alpha1.ReasonDuplicateAddress, ipamv1alpha1.ReasonDuplicateAddress,
+		"VMEnvironment %s/%s: IPAM reports a duplicate address: %s", env.Namespace, env.Name, message)
 }
 
 // vmUnderlayFailureReason maps the reason IPAM wrote on the claim onto the reason
@@ -320,16 +389,6 @@ func (r *VMEnvironmentReconciler) vmUnderlayGateway(ctx context.Context, poolRef
 		return ""
 	}
 	return pool.Spec.NADTemplate.Gateway
-}
-
-// recordVMDuplicateAddress announces an address conflict IPAM found between this
-// environment's address and something outside the platform's allocation.
-func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(env *aiv1alpha1.VMEnvironment, message string) {
-	if r.Recorder == nil {
-		return
-	}
-	r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, ipamv1alpha1.ReasonDuplicateAddress, ipamv1alpha1.ReasonDuplicateAddress,
-		"VMEnvironment %s/%s: IPAM reports a duplicate address: %s", env.Namespace, env.Name, message)
 }
 
 // ipClaimKindServed reports whether the cluster serves IPAM's IPClaim kind,

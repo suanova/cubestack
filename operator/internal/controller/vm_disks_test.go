@@ -115,7 +115,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			VolumeMode: corev1.PersistentVolumeBlock,
 			ReadOnly:   true,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		deviceDisks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
 		Expect(deviceDisks).To(HaveLen(3))
@@ -146,7 +146,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			},
 			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
 		}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		// The stored signature is what a later pass compares the spec against;
 		// a field the renderer writes under the wrong name would surface here as
@@ -163,7 +163,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			VolumeMode: corev1.PersistentVolumeBlock,
 			MountPath:  vmTestDataDiskPath,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		// A mount path reaches the guest through cloud-init, not the VM template,
 		// so the annotation is the only record a later pass can compare against.
@@ -185,13 +185,13 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 	})
 
 	It("changes the firmware UUID when the disk boot script changes", func() {
-		plain := newVirtualMachine(env, true, nil)
+		plain := newVirtualMachine(env, true, nil, nil, nil)
 		mounted := newVirtualMachine(env, true, []vmDataDiskAttachment{{
 			Name:       vmTestDataDiskName,
 			PVCName:    vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock,
 			MountPath:  vmTestDataDiskPath,
-		}})
+		}}, nil, nil)
 
 		firmwareUUID := func(vm *unstructured.Unstructured) string {
 			uuid, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "domain", "firmware", "uuid")
@@ -203,7 +203,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		Expect(firmwareUUID(plain)).To(MatchRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`))
 		// The same spec renders the same identity, so a stop and start alone
 		// does not re-apply cloud-init.
-		Expect(firmwareUUID(newVirtualMachine(env, true, nil))).To(Equal(firmwareUUID(plain)))
+		Expect(firmwareUUID(newVirtualMachine(env, true, nil, nil, nil))).To(Equal(firmwareUUID(plain)))
 	})
 
 	It("presents a Filesystem claim as a virtiofs filesystem", func() {
@@ -212,7 +212,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			PVCName:    vmTestSharedClaim,
 			VolumeMode: corev1.PersistentVolumeFilesystem,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		// Nothing is hot-plugged as a device: a virtiofs tag has no serial.
 		deviceDisks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
@@ -249,7 +249,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 	})
 
 	It("gives the root device a serial so the boot script can find it", func() {
-		vm := newVirtualMachine(env, true, nil)
+		vm := newVirtualMachine(env, true, nil, nil, nil)
 
 		deviceDisks, _, _ := unstructured.NestedSlice(vm.Object, specField, "template", specField, "domain", "devices", "disks")
 		Expect(deviceDisks).To(HaveLen(2))
@@ -265,7 +265,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		strategy, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "evictionStrategy")
 		Expect(strategy).To(Equal("LiveMigrate"))
@@ -276,7 +276,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 			Name: vmTestDataDiskName, PVCName: vmTestSharedClaim,
 			VolumeMode: corev1.PersistentVolumeFilesystem,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 
 		strategy, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "evictionStrategy")
 		Expect(strategy).To(Equal("LiveMigrateIfPossible"))
@@ -659,7 +659,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Exists: true,
 			Size: vmTestQuantity(vmTestDataDiskSize), Requested: vmTestQuantity(vmTestDataDiskSize),
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		r, c, _ := newLifecycleReconciler(vm)
 
@@ -677,7 +677,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 	It("clears the refusal latch once the change no longer applies", func() {
 		env := vmTestEnvironment()
-		vm := newVirtualMachine(env, true, nil)
+		vm := newVirtualMachine(env, true, nil, nil, nil)
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		annotations := vm.GetAnnotations()
 		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
@@ -701,7 +701,7 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 		}}
 		vm := newVirtualMachine(env, false, []vmDataDiskAttachment{{
 			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
-		}})
+		}}, nil, nil)
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		annotations := vm.GetAnnotations()
 		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
@@ -1031,7 +1031,7 @@ var _ = Describe("VMEnvironment data disk migration", func() {
 // which is the shape vmInstanceDataDiskSignature reads (::vmTemplateDataDisks).
 func instanceCarryingDisks(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment) *unstructured.Unstructured {
 	vmi := virtualMachineInstanceFor(env)
-	templateSpec, _, _ := unstructured.NestedMap(newVirtualMachine(env, true, disks).Object, specField, "template", specField)
+	templateSpec, _, _ := unstructured.NestedMap(newVirtualMachine(env, true, disks, nil, nil).Object, specField, "template", specField)
 	ExpectWithOffset(1, unstructured.SetNestedMap(vmi.Object, templateSpec, specField)).To(Succeed())
 	return vmi
 }
@@ -1077,7 +1077,7 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 
 		wanted := append([]vmDataDiskAttachment(nil), ran...)
 		wanted[0].PVCName = vmTestSharedClaim
-		vm := newVirtualMachine(env, false, wanted)
+		vm := newVirtualMachine(env, false, wanted, nil, nil)
 		annotations := vm.GetAnnotations()
 		annotations[vmInstanceDataDiskSignatureAnnotation] = instance
 		vm.SetAnnotations(annotations)
@@ -1104,7 +1104,7 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 		Expect(vmInstanceRecorded(vm)).To(BeFalse(),
 			"the render's own record is not the instance's")
 
@@ -1134,7 +1134,7 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 				VolumeMode: corev1.PersistentVolumeFilesystem,
 			},
 		}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 		stored, mountPathRecorded := vmStoredDataDiskSignature(vm)
 		Expect(stored).To(Equal(vmDataDiskSignature(disks)))
 		Expect(mountPathRecorded).To(BeTrue())
@@ -1149,7 +1149,7 @@ var _ = Describe("VMEnvironment stored disk signature", func() {
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, MountPath: vmTestDataDiskPath, Owned: true,
 		}}
-		vm := newVirtualMachine(env, true, disks)
+		vm := newVirtualMachine(env, true, disks, nil, nil)
 		annotations := vm.GetAnnotations()
 		delete(annotations, vmDataDiskSignatureAnnotation)
 		vm.SetAnnotations(annotations)

@@ -765,7 +765,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		}})
 
 		r, _, _ := newLifecycleReconciler(foreign)
-		created, err := r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil),
+		created, err := r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil, nil, nil),
 			func() client.Object { return newVirtualMachineObject() })
 		Expect(created).To(BeFalse())
 		var conflict vmNameConflict
@@ -779,7 +779,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		owned.SetNamespace(env.Namespace)
 		ownedBy(owned, env)
 		r, _, _ = newLifecycleReconciler(owned)
-		created, err = r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil),
+		created, err = r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil, nil, nil),
 			func() client.Object { return newVirtualMachineObject() })
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created).To(BeFalse())

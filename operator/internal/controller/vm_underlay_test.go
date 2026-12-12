@@ -17,17 +17,22 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
 	"net"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 
 	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
@@ -68,6 +73,37 @@ func underlayReconciler(objs ...client.Object) (*VMEnvironmentReconciler, client
 	return r, c, emitted
 }
 
+// underlayReconcilerUnreadableClaim is the in-memory reconciler whose read of
+// the environment's IPClaim fails, the transient failure an explicit stop is not
+// gated on. The platform is the one the render needs, so the pass reaches the
+// address step rather than stopping at the platform's gate.
+func underlayReconcilerUnreadableClaim(cause error, objs ...client.Object) (*VMEnvironmentReconciler, client.Client) {
+	c := fake.NewClientBuilder().WithScheme(testScheme).
+		WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+		WithObjects(objs...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				if _, isClaim := obj.(*ipamv1alpha1.IPClaim); isClaim {
+					return cause
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPClaim"), meta.RESTScopeNamespace)
+	mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPPool"), meta.RESTScopeRoot)
+	mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+	r, _, _ := newLifecycleReconciler(objs...)
+	r.Client, r.APIReader = c, c
+	r.RESTMapper = mapper
+	r.Config.KubeVirtNamespace = testKubeVirtNamespace
+	r.Config.KubeVirtName = testKubeVirtName
+	return r, c
+}
+
 // underlayClaim is the claim the controller creates, as IPAM would leave it: the
 // environment's own, bound to the pool the spec names.
 func underlayClaim(env *aiv1alpha1.VMEnvironment, pool string) *ipamv1alpha1.IPClaim {
@@ -85,6 +121,21 @@ func setUnderlayClaimReady(claim *ipamv1alpha1.IPClaim, status metav1.ConditionS
 	meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
 		Type: ipamv1alpha1.ConditionReady, Status: status, Reason: reason, Message: message,
 	})
+}
+
+// underlayPlatform is the platform a full pass needs to reach the render: the
+// image the spec asks for, the KubeVirt installation, and the disk's storage
+// class. The address step is what the specs below fail; nothing here is meant to.
+func underlayPlatform() []client.Object {
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	meta.SetStatusCondition(&image.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+	})
+	return []client.Object{
+		image,
+		testKubeVirtInstallation(),
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}},
+	}
 }
 
 // underlayTestPool is the pool the address came from, as IPAM stores it.
@@ -195,13 +246,14 @@ var _ = Describe("VMEnvironment underlay", func() {
 		}
 	})
 
-	It("relays an address conflict without failing the environment", func() {
+	It("relays an address conflict without failing the environment, once per finding", func() {
+		finding := "10.66.3.5 answers from a MAC the platform does not allocate"
 		env := underlayEnvironment()
 		claim := underlayClaim(env, vmTestUnderlayPool)
 		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
 		meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
 			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
-			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: "10.66.3.5 answers from a MAC the platform does not allocate",
+			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: finding,
 		})
 		r, c, emitted := underlayReconciler(env, claim, underlayTestPool(vmTestUnderlayPool))
 
@@ -211,37 +263,86 @@ var _ = Describe("VMEnvironment underlay", func() {
 		// and no condition of its own is added (§12.2).
 		Expect(state.ready).To(BeTrue())
 		Expect(state.message).To(ContainSubstring("duplicate"))
-		Expect(state.message).To(ContainSubstring("a MAC the platform does not allocate"))
+		Expect(state.message).To(ContainSubstring(finding))
 		Eventually(emitted).Should(Receive(ContainSubstring(ipamv1alpha1.ReasonDuplicateAddress)))
 
-		// Raise it once per finding. The stored status is where the finding is
-		// recorded, so the next pass over the same conflict is silent.
-		stored := env.DeepCopy()
-		setVMCondition(&stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, state.reason, state.message)
+		// The record of having announced it is the object's own annotation, and the
+		// finding it names is the record's value.
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmDuplicateAddressAnnotation, finding))
+
+		// Raise it once per finding, whatever the verdict says. The store carries it
+		// through a pass whose verdict does not: a platform failure, or a claim put
+		// back to Reserved while its NAD is minted again, replaces the message the
+		// finding was in, and a pass that read the finding back out of that message
+		// would announce an unchanged finding a second time.
+		stored.Status = aiv1alpha1.VMEnvironmentStatus{}
 		_, err = r.reconcileUnderlay(ctx, stored)
 		Expect(err).NotTo(HaveOccurred())
 		Consistently(emitted).ShouldNot(Receive())
 
-		// The record outlives a readiness blip. IPAM puts the claim back to
-		// Reserved while it mints the NAD the address was carried on, and the
-		// not-ready verdict reports the finding too: the stored message is where
-		// it lives, so a pass that replaced it with one without the finding would
-		// have the warning raised a second time once the address came back.
-		setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonReserved,
-			"the address is held while the network carrying it is minted again")
-		Expect(c.Status().Update(ctx, claim)).To(Succeed())
-		blip, err := r.reconcileUnderlay(ctx, stored)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(blip.ready).To(BeFalse())
-		Expect(blip.message).To(ContainSubstring("duplicate"))
-		setVMCondition(&stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, blip.reason, blip.message)
-		Consistently(emitted).ShouldNot(Receive())
-
-		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		// A finding that changes is a new one, and is announced.
+		meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
+			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: "a second holder appeared",
+		})
 		Expect(c.Status().Update(ctx, claim)).To(Succeed())
 		_, err = r.reconcileUnderlay(ctx, stored)
 		Expect(err).NotTo(HaveOccurred())
-		Consistently(emitted).ShouldNot(Receive())
+		Eventually(emitted).Should(Receive(ContainSubstring("a second holder appeared")))
+
+		// One IPAM clears is forgotten, so a conflict that comes back — the peer put
+		// back on the address — is announced again rather than swallowed.
+		meta.RemoveStatusCondition(&claim.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
+		Expect(c.Status().Update(ctx, claim)).To(Succeed())
+		cleared, err := r.reconcileUnderlay(ctx, stored)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cleared.message).NotTo(ContainSubstring("duplicate"))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).NotTo(HaveKey(vmDuplicateAddressAnnotation))
+	})
+
+	It("finishes a stop whose address step cannot read the claim", func() {
+		cause := errors.New("the claim could not be read")
+		env := underlayEnvironment()
+		// The user has already asked for the stop; the address step then fails.
+		env.Spec.Running = false
+		r, c := underlayReconcilerUnreadableClaim(cause, append(underlayPlatform(), env, underlayClaim(env, vmTestUnderlayPool))...)
+
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		// The stop is not held back by the address step: the pass goes on to write
+		// the stopped guest and run the stop.
+		Expect(err).NotTo(HaveOccurred())
+
+		stored := newVirtualMachineObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(vmStoredRunning(stored)).To(BeFalse(), "the stopped guest is rendered")
+
+		// The failure is still this pass's verdict on the address, so the user sees
+		// what stands in the way of the next start.
+		verdict := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+		Expect(verdict).NotTo(BeNil())
+		Expect(verdict.Status).To(Equal(metav1.ConditionFalse))
+		Expect(verdict.Reason).To(Equal(vmReasonUnderlayUnavailable))
+		Expect(verdict.Message).To(ContainSubstring(cause.Error()))
+	})
+
+	It("does not render a start while the address step fails", func() {
+		cause := errors.New("the claim could not be read")
+		env := underlayEnvironment()
+		r, c := underlayReconcilerUnreadableClaim(cause, append(underlayPlatform(), env)...)
+
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		// A start is blocked on the address like any other unresolved step: the
+		// error reaches the manager for backoff, and nothing is rendered.
+		Expect(err).To(MatchError(cause))
+		Expect(desired.Status.Phase).NotTo(BeNil())
+		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		stored := newVirtualMachineObject()
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
 	})
 
 	It("leaves the environment alone when it asks for no underlay", func() {
@@ -312,7 +413,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 var _ = Describe("VMEnvironment underlay rendering", func() {
 	It("attaches the second interface to the NAD the claim mints", func() {
 		env := underlayEnvironment()
-		vm := newVirtualMachine(env, true, nil)
+		vm := newVirtualMachine(env, true, nil, nil, nil)
 
 		interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
 		Expect(interfaces).To(HaveLen(2))
@@ -345,7 +446,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// assuming the binding's default: a value the netplan names is one this
 		// operator has to know, not one it may leave to whoever changes a default.
 		podNetworkOf := func(env *aiv1alpha1.VMEnvironment) map[string]any {
-			vm := newVirtualMachine(env, true, nil)
+			vm := newVirtualMachine(env, true, nil, nil, nil)
 			networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
 			pod, _, _ := unstructured.NestedMap(networks[0].(map[string]any), "pod")
 			return pod
@@ -461,7 +562,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// the platform already publishes services over.
 		Expect(vmInterfaceMAC(attached, vmPodInterfaceName)).To(Equal(vmInterfaceMAC(plain, vmPodInterfaceName)))
 		for _, env := range []*aiv1alpha1.VMEnvironment{plain, attached} {
-			vm := newVirtualMachine(env, true, nil)
+			vm := newVirtualMachine(env, true, nil, nil, nil)
 			interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
 			Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env, vmPodInterfaceName)))
 		}
@@ -503,10 +604,32 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// whose netplan gains an interface needs a new instance-id or its next
 		// start comes up without the configuration (::vmFirmwareUUID). The two
 		// fixtures share an identity, so the interfaces are the whole difference.
-		Expect(vmFirmwareUUID(attached, nil)).NotTo(Equal(vmFirmwareUUID(plain, nil)))
+		Expect(vmFirmwareUUID(attached, nil, nil, nil)).NotTo(Equal(vmFirmwareUUID(plain, nil, nil, nil)))
 		// Stable for an unchanged spec, so an ordinary stop and start does not
 		// re-run per-instance configuration.
-		Expect(vmFirmwareUUID(attached, nil)).To(Equal(vmFirmwareUUID(attached.DeepCopy(), nil)))
-		Expect(vmFirmwareUUID(plain, nil)).To(Equal(vmFirmwareUUID(plain.DeepCopy(), nil)))
+		Expect(vmFirmwareUUID(attached, nil, nil, nil)).To(Equal(vmFirmwareUUID(attached.DeepCopy(), nil, nil, nil)))
+		Expect(vmFirmwareUUID(plain, nil, nil, nil)).To(Equal(vmFirmwareUUID(plain.DeepCopy(), nil, nil, nil)))
+	})
+
+	It("gives a guest that has already booted a new instance-id when the platform's own values change", func() {
+		env := underlayEnvironment()
+		cidrs := []string{testVMServiceCIDR, testVMPodCIDR}
+		dns := []string{testVMDNSServer}
+
+		// The netplan states the resolver and the routes the pod interface carries,
+		// and cloud-init applies it once per instance: correcting either value
+		// leaves an already-booted guest on the old one — including the resolver it
+		// resolves names through — unless the instance-id changes with them
+		// (::vmFirmwareUUID). The same holds for a reordering that is not a
+		// correction, which is why the values are hashed rather than rendered.
+		before := vmFirmwareUUID(env, nil, dns, cidrs)
+		otherCidrs := []string{testVMServiceCIDR, "10.1.128.0/18"}
+		Expect(vmFirmwareUUID(env, nil, dns, otherCidrs)).NotTo(Equal(before))
+		Expect(vmFirmwareUUID(env, nil, []string{"10.0.0.54"}, cidrs)).NotTo(Equal(before))
+		// An underlay environment is the one whose netplan carries the routes, but
+		// the resolver is stated for every environment, so the identity follows the
+		// values rather than the interfaces.
+		plain := vmTestEnvironment()
+		Expect(vmFirmwareUUID(plain, nil, dns, cidrs)).NotTo(Equal(vmFirmwareUUID(plain, nil, dns, nil)))
 	})
 })
