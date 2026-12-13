@@ -315,16 +315,14 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	// The address gate reads the pass's own decision to have the guest run, not the
-	// spec: the stop half of a restart asks for a halted guest while the spec still
-	// says running, and the deadline of a stop in flight is enforced below the gate
-	// (::reconcileStop), which the gate would skip. A pass that is asking for a
-	// running guest keeps returning at the gate, so a start stays blocked until the
-	// address is usable. The lifecycle block below makes the same decision, on the
-	// same stored objects, for the render.
-	startWanted, _, _ := vmRunningDecision(env, vm, vmi, now)
+	// The address gate inside reads the pass's own decision to have the guest run
+	// rather than the spec: the stop half of a restart asks for a halted guest while
+	// the spec still says running, and the deadline of a stop in flight is enforced
+	// below the gate (::reconcileStop), which returning at the gate would skip. The
+	// decision needs the disks the platform and storage step resolves, so the step
+	// makes it where they are in hand (::reconcilePlatformStorageAndNetwork).
 	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(
-		ctx, env, desired, image, dv, disks, cfg, vmi != nil, startWanted)
+		ctx, env, desired, image, dv, disks, cfg, vm, vmi, now)
 	if handled {
 		return result, err
 	}
@@ -740,20 +738,32 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 // handled reports that the pass stops here with result, and err is non-nil only
 // then, when a step could not be run at all. Converging the three in one
 // function keeps the pass with a single decision point before the render.
-// startWanted is the pass's own decision to have the guest run, which the
-// address gate reads in place of the spec: a stop in flight is not gated on the
-// address, and a start is.
+//
+// The address gate reads the pass's own decision to have the guest run, made
+// here because it is made on the disks the step above resolved: the stop half of
+// a restart asks for a halted guest while the spec still says running, and a
+// record lost under an instance that survived is recovered by a stop
+// (::vmUnrecordedDiskChange). A pass that is asking for a running guest keeps
+// returning at the gate, so a start stays blocked until the address is usable.
+// The lifecycle block below makes the same decision again at the write, for the
+// render, where its stop clock is stamped (::reconcile).
 func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
-	guestRunning, startWanted bool,
+	vm, vmi *unstructured.Unstructured, now time.Time,
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
-	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, guestRunning)
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
 		// Nothing below is converged, so the platform's own verdict is the one
 		// this pass reports.
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
 		return platform, storage, disks, result, true, nil
 	}
+
+	startWanted, _, stopRequested := vmRunningDecision(env, vm, vmi, now)
+	// The recovery stop folds into the decision here: it is a stop this pass asks
+	// for, so it is not gated on the address either. Its comparison is the one the
+	// render below makes, against the disks just resolved.
+	_, startWanted, _ = vmUnrecordedDiskChange(env, vm, vmi, disks, startWanted, stopRequested, now)
 
 	// The address converges next, still before anything is rendered: the IPClaim
 	// holds the address and mints the NAD that the VirtualMachine's second
@@ -773,9 +783,10 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 		// A stop is not gated on the address, and a claim this pass could not read
 		// or create is not an exception (§10.4, and the rule the not-ready block
 		// below states): a guest the user is done with must come down, and an
-		// in-flight stop must reach its deadline — including the stop half of a
-		// restart, which asks for a halted guest while the spec still says running,
-		// or a restart could hang on an address no user action shortens. The failure
+		// in-flight stop must reach its deadline — the stop half of a restart and
+		// the recovery stop for a record lost under a surviving instance included,
+		// both of which ask for a halted guest while the spec still says running, or
+		// a stop could hang on an address no user action shortens. The failure
 		// is this pass's verdict on the address, so it takes the place the address's
 		// own verdict would have taken, and the render below writes the stopped guest
 		// exactly as the not-ready case does — the guest keeps the interface it
@@ -818,10 +829,11 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 		// A stop is not gated on the address: taking a guest down needs no
 		// network, and waiting for one would leave an environment the user is done
 		// with running, and an in-flight stop short of its deadline — the stop half
-		// of a restart included, which is why this reads the pass's own decision
-		// rather than the spec. The storage and credential gates hold to the same
-		// rule. Nothing is started here either — the render below writes a stopped
-		// guest, and the route keeps the verdict the route itself has.
+		// of a restart and the recovery stop for a lost record included, which is
+		// why this reads the pass's own decision rather than the spec. The storage
+		// and credential gates hold to the same rule. Nothing is started here
+		// either — the render below writes a stopped guest, and the route keeps the
+		// verdict the route itself has.
 	}
 	return platform, storage, disks, ctrl.Result{}, false, nil
 }

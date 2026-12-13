@@ -156,9 +156,9 @@ func underlayPlatform() []client.Object {
 }
 
 // underlayTestPool is the pool the address came from, as IPAM stores it.
-func underlayTestPool(pool string) *ipamv1alpha1.IPPool {
+func underlayTestPool() *ipamv1alpha1.IPPool {
 	return &ipamv1alpha1.IPPool{
-		ObjectMeta: metav1.ObjectMeta{Name: pool},
+		ObjectMeta: metav1.ObjectMeta{Name: vmTestUnderlayPool},
 		Spec: ipamv1alpha1.IPPoolSpec{
 			NADTemplate: &ipamv1alpha1.NADTemplate{Gateway: vmTestUnderlayGateway},
 		},
@@ -193,7 +193,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 		env := underlayEnvironment()
 		claim := underlayClaim(env, vmTestUnderlayPool)
 		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
-		r, _, _ := underlayReconciler(env, claim, underlayTestPool(vmTestUnderlayPool))
+		r, _, _ := underlayReconciler(env, claim, underlayTestPool())
 
 		state, err := r.reconcileUnderlay(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
@@ -272,7 +272,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
 			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: finding,
 		})
-		r, c, emitted := underlayReconciler(env, claim, underlayTestPool(vmTestUnderlayPool))
+		r, c, emitted := underlayReconciler(env, claim, underlayTestPool())
 
 		state, err := r.reconcileUnderlay(ctx, env)
 		Expect(err).NotTo(HaveOccurred())
@@ -402,7 +402,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
 			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: finding,
 		})
-		r, c := underlayFullReconciler(append(underlayPlatform(), env, claim, underlayTestPool(vmTestUnderlayPool))...)
+		r, c := underlayFullReconciler(append(underlayPlatform(), env, claim, underlayTestPool())...)
 
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
 		// Writing the record advances the stored object's version. The status write
@@ -416,6 +416,53 @@ var _ = Describe("VMEnvironment underlay", func() {
 		verdict := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
 		Expect(verdict).NotTo(BeNil())
 		Expect(verdict.Message).To(ContainSubstring(finding))
+	})
+
+	It("clears the duplicate-address record and stores the pass's status together", func() {
+		env := underlayEnvironment()
+		env.Annotations = map[string]string{vmDuplicateAddressAnnotation: "an earlier finding"}
+		claim := underlayClaim(env, vmTestUnderlayPool)
+		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		r, c := underlayFullReconciler(append(underlayPlatform(), env, claim, underlayTestPool())...)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		// The clearing patch advances the stored version exactly as the recording
+		// one does, and the status write follows it in the same pass: the record the
+		// environment no longer stands warned by, and the verdict that stopped
+		// carrying it, land together.
+		Expect(err).NotTo(HaveOccurred())
+
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).NotTo(HaveKey(vmDuplicateAddressAnnotation))
+		verdict := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+		Expect(verdict).NotTo(BeNil())
+		Expect(verdict.Status).To(Equal(metav1.ConditionTrue))
+		Expect(verdict.Message).NotTo(ContainSubstring("an earlier finding"))
+	})
+
+	It("recovers a record lost under a surviving instance without waiting for the address", func() {
+		cause := errors.New("the claim could not be read")
+		// The record is gone while the instance it started survives, and the disks
+		// that instance runs are not the spec's — read back from the instance itself
+		// (::vmInstanceDataDiskSignature). This pass recovers by writing the recreated
+		// record halted (::vmUnrecordedDiskChange), which is a stop, so the address
+		// may not hold it up.
+		env := underlayEnvironment()
+		vmi := instanceCarryingDisks(env, []vmDataDiskAttachment{{Name: "logdata", PVCName: "logdata-pvc"}})
+		r, c := underlayReconcilerUnreadableClaim(cause, append(underlayPlatform(), env, vmi)...)
+
+		_, err := r.reconcile(ctx, env, env.DeepCopy())
+		Expect(err).NotTo(HaveOccurred())
+
+		// The pass did not stop at the address: the recreated record exists, asks
+		// for a halted guest, and names the disks the instance actually runs.
+		stored := newVirtualMachine(env, false, nil, nil, nil)
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(stored), stored)).To(Succeed())
+		running, _, err := unstructured.NestedBool(stored.Object, specField, "running")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(running).To(BeFalse(), "the recreated record asks for a halted guest")
+		Expect(stored.GetAnnotations()).To(HaveKey(vmInstanceDataDiskSignatureAnnotation))
 	})
 
 	It("leaves the environment alone when it asks for no underlay", func() {
