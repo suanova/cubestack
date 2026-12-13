@@ -302,7 +302,10 @@ func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(ctx context.Context, 
 		return fmt.Errorf("recording the duplicate address on %s/%s: %w", env.Namespace, env.Name, err)
 	}
 	// The in-memory copy follows the accepted write, so the rest of this pass
-	// reads the state the cluster is actually in.
+	// reads the state the cluster is actually in — the version the write landed
+	// at included, since the status write at the end of the pass is built from a
+	// copy of this object and would otherwise be refused as a conflict.
+	env.ResourceVersion = obj.ResourceVersion
 	if env.Annotations == nil {
 		env.Annotations = map[string]string{}
 	}

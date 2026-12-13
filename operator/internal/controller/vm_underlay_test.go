@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -98,6 +100,21 @@ func underlayReconcilerUnreadableClaim(cause error, objs ...client.Object) (*VME
 	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
 	r, _, _ := newLifecycleReconciler(objs...)
 	r.Client, r.APIReader = c, c
+	r.RESTMapper = mapper
+	r.Config.KubeVirtNamespace = testKubeVirtNamespace
+	r.Config.KubeVirtName = testKubeVirtName
+	return r, c
+}
+
+// underlayFullReconciler is the in-memory reconciler a whole pass runs on: the
+// IPAM kinds the address step reads, and the KubeVirt kinds the render writes.
+func underlayFullReconciler(objs ...client.Object) (*VMEnvironmentReconciler, client.Client) {
+	r, c, _ := underlayReconciler(objs...)
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPClaim"), meta.RESTScopeNamespace)
+	mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPPool"), meta.RESTScopeRoot)
+	mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
 	r.RESTMapper = mapper
 	r.Config.KubeVirtNamespace = testKubeVirtNamespace
 	r.Config.KubeVirtName = testKubeVirtName
@@ -343,6 +360,62 @@ var _ = Describe("VMEnvironment underlay", func() {
 		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
 		stored := newVirtualMachineObject()
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
+	})
+
+	It("keeps the deadline of a restart that is already stopping", func() {
+		cause := errors.New("the claim could not be read")
+		// A restart in its stop half: the spec still asks for a running guest, while
+		// the record already carries the stop it was given and the instance that stop
+		// applies to is still there, past the grace.
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
+		env := underlayEnvironment()
+		env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested}
+		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm.SetUID(types.UID("vm-" + env.Name))
+		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested})
+		ownedBy(vm, env)
+		vmi := virtualMachineInstanceFor(env)
+		r, c := underlayReconcilerUnreadableClaim(cause, append(underlayPlatform(), env, vm, vmi)...)
+
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		// The address step's failure is this pass's verdict on the address, and it
+		// does not lift a deadline the stop already has: the guest comes down, and a
+		// later pass starts it once the address is usable again.
+		Expect(err).NotTo(HaveOccurred())
+		verdict := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+		Expect(verdict).NotTo(BeNil())
+		Expect(verdict.Status).To(Equal(metav1.ConditionFalse))
+		Expect(verdict.Reason).To(Equal(vmReasonUnderlayUnavailable))
+		Expect(verdict.Message).To(ContainSubstring(cause.Error()))
+
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).To(BeTrue(),
+			"the guest a restart is stopping is force-stopped past its grace")
+	})
+
+	It("stores the pass's status when it records a duplicate-address finding", func() {
+		finding := "10.66.3.5 answers from a MAC the platform does not allocate"
+		env := underlayEnvironment()
+		claim := underlayClaim(env, vmTestUnderlayPool)
+		setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
+			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: finding,
+		})
+		r, c := underlayFullReconciler(append(underlayPlatform(), env, claim, underlayTestPool(vmTestUnderlayPool))...)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		// Writing the record advances the stored object's version. The status write
+		// at the end of the pass follows the write rather than failing against it:
+		// the finding and the pass that reports it land together.
+		Expect(err).NotTo(HaveOccurred())
+
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmDuplicateAddressAnnotation, finding))
+		verdict := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+		Expect(verdict).NotTo(BeNil())
+		Expect(verdict.Message).To(ContainSubstring(finding))
 	})
 
 	It("leaves the environment alone when it asks for no underlay", func() {

@@ -257,6 +257,11 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// The status write is the pass's record of what it saw. It runs even when a
 	// step failed, so the failure is on the object rather than only in the log.
+	// It carries the version the pass's read copy ended at: a step may have written
+	// the environment's own metadata — the duplicate-address record
+	// (::recordVMDuplicateAddress) — which advances the stored object's version, and
+	// the copy this pass has been updating would then be refused as a conflict.
+	desired.ResourceVersion = env.ResourceVersion
 	if !apiequality.Semantic.DeepEqual(env.Status, desired.Status) {
 		if err := r.Status().Update(ctx, desired); err != nil {
 			return ctrl.Result{}, err
@@ -310,7 +315,16 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
+	// The address gate reads the pass's own decision to have the guest run, not the
+	// spec: the stop half of a restart asks for a halted guest while the spec still
+	// says running, and the deadline of a stop in flight is enforced below the gate
+	// (::reconcileStop), which the gate would skip. A pass that is asking for a
+	// running guest keeps returning at the gate, so a start stays blocked until the
+	// address is usable. The lifecycle block below makes the same decision, on the
+	// same stored objects, for the render.
+	startWanted, _, _ := vmRunningDecision(env, vm, vmi, now)
+	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(
+		ctx, env, desired, image, dv, disks, cfg, vmi != nil, startWanted)
 	if handled {
 		return result, err
 	}
@@ -726,9 +740,12 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 // handled reports that the pass stops here with result, and err is non-nil only
 // then, when a step could not be run at all. Converging the three in one
 // function keeps the pass with a single decision point before the render.
+// startWanted is the pass's own decision to have the guest run, which the
+// address gate reads in place of the spec: a stop in flight is not gated on the
+// address, and a start is.
 func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
-	guestRunning bool,
+	guestRunning, startWanted bool,
 ) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
 	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, guestRunning)
 	if handled {
@@ -745,7 +762,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	// read: IPAM's own write wakes this environment through the claim watch.
 	underlay, err := r.reconcileUnderlay(ctx, env)
 	if err != nil {
-		if env.Spec.Running {
+		if startWanted {
 			// The cause is recorded on the status here; the error itself reaches the
 			// manager from the caller, as a later step's does. The platform's verdict
 			// stands, since the address's was never reached.
@@ -756,13 +773,15 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 		// A stop is not gated on the address, and a claim this pass could not read
 		// or create is not an exception (§10.4, and the rule the not-ready block
 		// below states): a guest the user is done with must come down, and an
-		// in-flight stop must reach its deadline. The failure is this pass's verdict
-		// on the address, so it takes the place the address's own verdict would have
-		// taken, and the render below writes the stopped guest exactly as the
-		// not-ready case does — the guest keeps the interface it already has, and no
-		// launcher pod is made for a halted one. Nothing is started while the address
-		// is unresolved either. The address the environment already holds stays on the
-		// status: no claim was read this pass to replace it.
+		// in-flight stop must reach its deadline — including the stop half of a
+		// restart, which asks for a halted guest while the spec still says running,
+		// or a restart could hang on an address no user action shortens. The failure
+		// is this pass's verdict on the address, so it takes the place the address's
+		// own verdict would have taken, and the render below writes the stopped guest
+		// exactly as the not-ready case does — the guest keeps the interface it
+		// already has, and no launcher pod is made for a halted one. Nothing is
+		// started while the address is unresolved either. The address the environment
+		// already holds stays on the status: no claim was read this pass to replace it.
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, vmReasonUnderlayUnavailable, err.Error())
 		return platform, storage, disks, ctrl.Result{}, false, nil
 	}
@@ -783,7 +802,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
 
 	if underlay.requested && !underlay.ready {
-		if env.Spec.Running {
+		if startWanted {
 			// The platform's resources for this environment are not in place, so
 			// nothing below is rendered — an existing VM is left as it is, and a VM
 			// that is running keeps the address it already holds: a claim that broke
@@ -798,10 +817,11 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 		}
 		// A stop is not gated on the address: taking a guest down needs no
 		// network, and waiting for one would leave an environment the user is done
-		// with running, and an in-flight stop short of its deadline. The storage
-		// and credential gates hold to the same rule. Nothing is started here
-		// either — the render below writes a stopped guest, and the route keeps the
-		// verdict the route itself has.
+		// with running, and an in-flight stop short of its deadline — the stop half
+		// of a restart included, which is why this reads the pass's own decision
+		// rather than the spec. The storage and credential gates hold to the same
+		// rule. Nothing is started here either — the render below writes a stopped
+		// guest, and the route keeps the verdict the route itself has.
 	}
 	return platform, storage, disks, ctrl.Result{}, false, nil
 }
