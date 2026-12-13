@@ -310,6 +310,39 @@ func testGPURole(name, image string) aiv1alpha1.Role {
 	}
 }
 
+// testSGPURole requests a shared slice of one card through extendedResources
+// instead of gpuPerPod.
+func testSGPURole() aiv1alpha1.Role {
+	return aiv1alpha1.Role{
+		Name: runtimeWorkerRole,
+		PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{
+				ExtendedResources: "metax-tech.com/sgpu=1,metax-tech.com/vcore=50,metax-tech.com/vmemory=24",
+			},
+		},
+	}
+}
+
+// customCatalog carries one metax custom build, so a custom GPU role that
+// leaves its image empty can inherit it.
+func customCatalog() *gpuCatalog {
+	const version = "0.1.0"
+	return &gpuCatalog{
+		Builds: map[string]gpuCatalogBuild{
+			"custom-med-serve": {Engine: runtimeEngineCustom, Version: version, Image: runtimeCustomImage},
+		},
+		GPUTypes: []gpuCatalogType{{
+			Pattern:      runtimeGPUTypeMetax,
+			Vendor:       testVendorMetax,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			Engines: map[string]gpuCatalogEngine{runtimeEngineCustom: {
+				Versions: map[string]string{version: "custom-med-serve"},
+			}},
+		}},
+	}
+}
+
 func testCPURole(name, image string) aiv1alpha1.Role {
 	return aiv1alpha1.Role{Name: name, PodTemplate: aiv1alpha1.PodTemplate{Image: image}}
 }
@@ -516,7 +549,58 @@ var _ = Describe("runtime resolution", func() {
 				catalog: vendorOnlyCatalog(),
 			},
 			"", ""),
+		Entry("missing an sGPU role key",
+			runtimeCase{
+				isvc: runtimeTestISVC(map[string]string{}),
+				profile: runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+					testSlotAsset(runtimeEntrypointSlot),
+				}, testSGPURole()),
+				catalog: runtimeCatalog,
+			},
+			reasonGPUTypeMismatch, "missing roles: "+runtimeWorkerRole),
+		Entry("sGPU role whose product resolves to another vendor",
+			runtimeCase{
+				isvc: runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeNvidia}),
+				profile: runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+					testSlotAsset(runtimeEntrypointSlot),
+				}, testSGPURole()),
+				catalog: runtimeCatalog,
+			},
+			reasonGPUTypeMismatch, "resolves to vendor nvidia"),
+		Entry("custom sGPU role inherits a catalog build image",
+			runtimeCase{
+				isvc: runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}),
+				profile: runtimeTestProfile("custom-sgpu", runtimeEngineCustom, "", []aiv1alpha1.Asset{
+					testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+				}, testSGPURole()),
+				catalog: customCatalog(),
+			},
+			"", ""),
 	)
+
+	It("resolves an sGPU role image from the catalog", func() {
+		profile := runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
+		}, testSGPURole())
+
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}), profile, runtimeCatalog, nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeMetax))
+	})
+
+	It("does not treat RDMA extended resources as a GPU request", func() {
+		role := aiv1alpha1.Role{Name: runtimeServerRole, PodTemplate: aiv1alpha1.PodTemplate{
+			Image:     "registry.example/cpu:1",
+			Resources: &aiv1alpha1.PodResources{ExtendedResources: "rdma/roce_shared_devices=1"},
+		}}
+		profile := runtimeTestProfile("cpu-rdma", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, role)
+
+		rr := resolveRuntimes(runtimeTestISVC(nil), profile, nil, nil)
+		Expect(rr.reason).To(BeEmpty())
+	})
 
 	It("resolves an all-CPU fully explicit profile without a catalog", func() {
 		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{

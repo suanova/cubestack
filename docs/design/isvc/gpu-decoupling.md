@@ -171,7 +171,7 @@ assets:
 - 构建声明了该槽位时，source 用构建的映射，**覆盖** profile 的 `configMapRef`：目录对该槽位负责，脚本与镜像因此始终来自同一个构建。
 - 构建未声明该槽位时（目录不表态），用 profile 的 `configMapRef`（`custom` 引擎与"目录只提供镜像"的逃生口）；两者都没有 → `EntrypointNotFound`。
 
-本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。
+本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），**或** `podTemplate.resources.extendedResources` 里声明了设备插件发布的 GPU 资源（如 `metax-tech.com/sgpu`，用于一张卡切成多片的 sGPU）。`gpuPerPod` 按字段存在判定而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。`extendedResources` 里的 GPU 资源按字面名判定（模板形式在 render 前无法分类）；这类 role 的 GPU 资源由 profile 自己声明，渲染器只写声明的资源，不注入 `gpuPerPod` 对应的整卡资源，目录负责 vendor、构建与镜像。`extendedResources` 里同时携带的 RDMA 等非 GPU 资源不影响该判定。
 
 `podTemplate.image` 注入规则：
 
@@ -183,7 +183,7 @@ assets:
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
 - 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
 - 全 CPU 的 profile：`gpuTypes` 必须为空，所有 role 的 image 与全部 asset source 必须显式声明，不查询目录。
-- `custom` 引擎：显式 image + 显式 source；目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎），不触发 `EngineUnavailable`。
+- `custom` 引擎：显式 source（脚本是模型级产物）；GPU role 的 image 可省略，由目录里该卡型的 `custom` 构建注入；CPU role 仍需显式 image（没有 GPU role 可继承构建）。目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎）；省略了 image 而目录没有对应构建时报 `EngineUnavailable`。
 
 ### 4.3 profile 的定位：模型族
 
