@@ -57,9 +57,13 @@ const derivedNameLimit = 63
 // under the long one is not found again. For a key or token Secret that is an
 // identity the user already holds — a pinned host key, a downloaded private
 // key, a saved token — and for a disk it is the claim the guest's data is in.
-// The band is a resource name of about 49 characters or more, depending on the
-// suffix: below it every pair fits and is unchanged, and inside it only the
-// pairs that were never a DNS name are the ones this rule alters.
+//
+// How long a resource name has to be to reach the shortening is the suffix's
+// business, and the suffixes differ: 49 characters for a DevEnvironment's
+// longest ("-ssh-client-key"), 26 for a data disk whose own name is at its
+// 32-character cap ("-data-" and the disk). Below that every pair fits and is
+// unchanged, and from there up only the pairs that were never a DNS name are
+// the ones this rule alters.
 func derivedName(name, suffix string) string {
 	candidate := name + suffix
 	if isResolvableName(candidate) {

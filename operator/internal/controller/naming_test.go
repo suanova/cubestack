@@ -24,9 +24,9 @@ var _ = Describe("derivedName", func() {
 	})
 
 	It("bounds a pair that is longer than a label and keeps two apart", func() {
-		// 63 characters is what the VMEnvironment CRD allows, so the longest suffix
-		// makes one label of 70: the pair has to be shortened, and not in a way that
-		// collapses two names sharing a prefix onto one object.
+		// 63 characters is what the VMEnvironment CRD allows, so the pair below is
+		// one label of 78: it has to be shortened, and not in a way that collapses
+		// two names sharing a prefix onto one object.
 		long := strings.Repeat("a", derivedNameLimit)
 		first := derivedName(long, "-ssh-client-key")
 		Expect(len(first)).To(BeNumerically("<=", derivedNameLimit))
@@ -66,11 +66,18 @@ var _ = Describe("derivedName", func() {
 			jupyterTokenSecretName(devenv),
 			webRouteName(devenv),
 			listenerSetName(devenv),
-			podName(devenv),
 		}
 		for _, name := range names {
 			Expect(validation.IsDNS1123Subdomain(name)).To(BeEmpty(), name)
 			Expect(len(name)).To(BeNumerically("<=", derivedNameLimit), name)
 		}
+
+		// The pod is not one of them: it is the StatefulSet's name with the ordinal
+		// appended, which no rule of the platform's may shorten — a shortened pod
+		// name is a pod that does not exist, and ::environmentPod and the activity
+		// agent's Role both name this one. A name long enough to leave no room for
+		// the ordinal is a StatefulSet that cannot render its pod, which the name
+		// cap owns rather than this derivation.
+		Expect(podName(devenv)).To(Equal(env.Name + "-0"))
 	})
 })

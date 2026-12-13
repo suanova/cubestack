@@ -5001,8 +5001,21 @@ func (r *DevEnvironmentReconciler) environmentPod(ctx context.Context, env *aiv1
 	return pod, nil
 }
 
+// podName is the environment's ordinal-0 pod. The pod is the StatefulSet
+// controller's to name, not the platform's: a pod carries the set's name with
+// the ordinal appended, and the set is named for the environment
+// (::desiredStatefulSet). So this is the one name here that no rule of ours
+// shortens — a pod named anything else is a pod that does not exist, and
+// ::environmentPod would miss the running pod while ::desiredActivityAgentRBAC
+// granted its single write to nothing.
+//
+// An environment whose name leaves no room for the ordinal is one the
+// StatefulSet cannot create a pod for at all: the pod name goes into the
+// apps.StatefulSetPodNameLabel, which holds 63, so the pod the set renders is
+// refused. That is the type's own name cap at work, not something a shorter name
+// here could repair.
 func podName(env *aiv1alpha1.DevEnvironment) string {
-	return derivedName(env.Name, "-0")
+	return env.Name + "-0"
 }
 
 // envLabels are the labels every managed resource carries: the owning
