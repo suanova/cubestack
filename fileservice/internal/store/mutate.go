@@ -28,7 +28,13 @@ func CreateDirectory(fsys *vfs.FS, rel string, uid, gid int) error {
 	err := fsys.Mkdir(rel, dirMode)
 	switch {
 	case err == nil:
-		return fsys.ChownNoFollow(rel, uid, gid)
+		if err := fsys.ChownNoFollow(rel, uid, gid); err != nil {
+			// A directory the space's user cannot write to is worse than none:
+			// take back the name we just created, as an upload does.
+			_ = fsys.Remove(rel)
+			return err
+		}
+		return nil
 	case errors.Is(err, vfs.ErrExists):
 		info, statErr := fsys.Stat(rel)
 		if statErr != nil {

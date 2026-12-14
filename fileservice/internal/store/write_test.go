@@ -365,6 +365,24 @@ func TestCreateDirectoryRules(t *testing.T) {
 	}
 }
 
+func TestCreateDirectoryDoesNotLeaveWhatItCannotOwn(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: every chown succeeds, so the failure cannot be provoked")
+	}
+	root := t.TempDir()
+	fsys := spaceAt(t, root)
+
+	// A directory whose owner cannot be set must not stay: the space's own user
+	// could not write into it, and nobody else would know why it is there.
+	err := CreateDirectory(fsys, "notes", os.Getuid()+4242, os.Getgid())
+	if err == nil {
+		t.Fatal("CreateDirectory claimed a directory it could not give away")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "notes")); !os.IsNotExist(err) {
+		t.Error("the directory was left behind")
+	}
+}
+
 func TestRenameRules(t *testing.T) {
 	root := t.TempDir()
 	fsys := spaceAt(t, root)

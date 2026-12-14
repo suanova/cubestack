@@ -230,7 +230,7 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 			// every listing of it — which is what keeps it out of archives too,
 			// since a walk lists through here. Only there: a name a tenant gives
 			// one of their own subdirectories is theirs to see.
-			if name := de.Name(); name > after && !(rel == "." && name == TempDirName) {
+			if name := de.Name(); name > after && (rel != "." || name != TempDirName) {
 				window = append(window, name)
 			}
 		}

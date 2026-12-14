@@ -38,26 +38,22 @@ func Reserved(rel string) bool {
 // owner both able to write.
 const ownRootMode = 0o755
 
-// checkParent verifies every component above the last one, and returns the
-// parent directory and the entry name. The last component is the name being
-// created or looked up, so it is deliberately not checked here: whether it may
-// exist is the operation's own question (and the kernel answers it atomically).
-func (f *FS) checkParent(rel string) (string, string, error) {
+// checkParent verifies every component above the last one. The last component is
+// the name being created or looked up, so it is deliberately not checked here:
+// whether it may exist is the operation's own question, and the kernel answers
+// that one atomically.
+func (f *FS) checkParent(rel string) error {
 	if rel == "." {
-		return "", "", fmt.Errorf("%w: %q names the space root", ErrBadPath, rel)
+		return fmt.Errorf("%w: %q names the space root", ErrBadPath, rel)
 	}
 	dir, base := path.Split(rel)
-	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" {
 		dir = "."
 	}
 	if base == "" || base == "." || base == ".." {
-		return "", "", fmt.Errorf("%w: %q does not name an entry", ErrBadPath, rel)
+		return fmt.Errorf("%w: %q does not name an entry", ErrBadPath, rel)
 	}
-	if err := f.check(dir); err != nil {
-		return "", "", err
-	}
-	return dir, base, nil
+	return f.check(dir)
 }
 
 // join is the space-relative join the rest of the package uses.
@@ -100,7 +96,7 @@ func ownedByRoot(info os.FileInfo) bool {
 // in between, this changes the link — which is inert — instead of whatever it
 // ends up pointing at.
 func (f *FS) ChownNoFollow(rel string, uid, gid int) error {
-	if _, _, err := f.checkParent(rel); err != nil {
+	if err := f.checkParent(rel); err != nil {
 		return err
 	}
 	return f.root.Lchown(rel, uid, gid)
@@ -110,7 +106,7 @@ func (f *FS) ChownNoFollow(rel string, uid, gid int) error {
 // tree one level at a time (design §8.2). An existing name is ErrExists, which
 // the caller turns into "fine" or "conflict" depending on what it found there.
 func (f *FS) Mkdir(rel string, perm os.FileMode) error {
-	if _, _, err := f.checkParent(rel); err != nil {
+	if err := f.checkParent(rel); err != nil {
 		return err
 	}
 	if err := f.root.Mkdir(rel, perm); err != nil {
@@ -126,7 +122,7 @@ func (f *FS) Mkdir(rel string, perm os.FileMode) error {
 // upload's staging file is made: a name that cannot be reused, so two uploads
 // can never share one.
 func (f *FS) CreateExclusive(rel string, perm os.FileMode) (*os.File, error) {
-	if _, _, err := f.checkParent(rel); err != nil {
+	if err := f.checkParent(rel); err != nil {
 		return nil, err
 	}
 	file, err := f.root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
@@ -147,7 +143,7 @@ func (f *FS) Link(oldRel, newRel string) error {
 	if err := f.check(oldRel); err != nil {
 		return err
 	}
-	if _, _, err := f.checkParent(newRel); err != nil {
+	if err := f.checkParent(newRel); err != nil {
 		return err
 	}
 	if err := f.root.Link(oldRel, newRel); err != nil {
@@ -170,7 +166,7 @@ func (f *FS) Rename(oldRel, newRel string) error {
 	if err := f.check(oldRel); err != nil {
 		return err
 	}
-	if _, _, err := f.checkParent(newRel); err != nil {
+	if err := f.checkParent(newRel); err != nil {
 		return err
 	}
 	return f.root.Rename(oldRel, newRel)
@@ -181,7 +177,7 @@ func (f *FS) Rename(oldRel, newRel string) error {
 // type — unlink and rmdir do not follow a symlink, so removing one deletes the
 // link and nothing else.
 func (f *FS) Remove(rel string) error {
-	if _, _, err := f.checkParent(rel); err != nil {
+	if err := f.checkParent(rel); err != nil {
 		return err
 	}
 	if err := f.root.Remove(rel); err != nil {
@@ -208,7 +204,7 @@ func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	if rel == "." {
 		return 0, fmt.Errorf("%w: the space root cannot be deleted", ErrBadPath)
 	}
-	if _, _, err := f.checkParent(rel); err != nil {
+	if err := f.checkParent(rel); err != nil {
 		return 0, err
 	}
 	return f.removeTree(ctx, rel, limits)

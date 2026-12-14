@@ -65,12 +65,10 @@ func writeServer(t *testing.T, root string, tune func(*Config)) *Server {
 	}}, cfg, discardLogger())
 }
 
-func doReq(t *testing.T, srv *Server, method, target, uid string, body io.Reader) *httptest.ResponseRecorder {
+func doReq(t *testing.T, srv *Server, method, target string, body io.Reader) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, target, body)
-	if uid != "" {
-		req.Header.Set("X-PVC-UID", uid)
-	}
+	req.Header.Set("X-PVC-UID", "uid-1")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	return rec
@@ -124,7 +122,7 @@ func TestTheStagingDirectoryIsRefusedByEveryRoute(t *testing.T) {
 		{http.MethodDelete, base + "/entry?path=" + vfs.TempDirName + "&recursive=true", nil},
 	}
 	for _, w := range writes {
-		rec := doReq(t, srv, w.method, w.target, "uid-1", w.body)
+		rec := doReq(t, srv, w.method, w.target, w.body)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s %s = %d, want 400", w.method, w.target, rec.Code)
 		}
@@ -143,11 +141,11 @@ func TestUploadCommitsAndIsInvisibleWhileItRuns(t *testing.T) {
 
 	// The parent has to exist, and creating it is the client's call — which is
 	// also how a directory upload walks a tree.
-	if rec := doReq(t, srv, http.MethodPost, base+"/directories", "uid-1", jsonBody(map[string]string{"path": "notes"})); rec.Code != http.StatusNoContent {
+	if rec := doReq(t, srv, http.MethodPost, base+"/directories", jsonBody(map[string]string{"path": "notes"})); rec.Code != http.StatusNoContent {
 		t.Fatalf("create notes = %d, body %s", rec.Code, rec.Body)
 	}
 
-	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=notes/hello.txt", "uid-1", strings.NewReader("hello"))
+	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=notes/hello.txt", strings.NewReader("hello"))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("upload = %d, body %s", rec.Code, rec.Body)
 	}
@@ -177,7 +175,7 @@ func TestUploadRefusesWhatItCannotSettle(t *testing.T) {
 	// A name that is already there: refused before a byte is sent, and refused
 	// again at the commit if it appears meanwhile.
 	srv := writeServer(t, root, nil)
-	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=taken.txt", "uid-1", strings.NewReader("second"))
+	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=taken.txt", strings.NewReader("second"))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("upload onto an existing name = %d, want 409", rec.Code)
 	}
@@ -189,7 +187,7 @@ func TestUploadRefusesWhatItCannotSettle(t *testing.T) {
 	}
 
 	// The staging directory is not reachable through the API.
-	rec = doReq(t, srv, http.MethodPost, base+"/uploads?path="+vfs.TempDirName+"/up-1", "uid-1", strings.NewReader("x"))
+	rec = doReq(t, srv, http.MethodPost, base+"/uploads?path="+vfs.TempDirName+"/up-1", strings.NewReader("x"))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("upload into the staging directory = %d, want 400", rec.Code)
 	}
@@ -200,7 +198,7 @@ func TestUploadRefusesWhatItCannotSettle(t *testing.T) {
 		MountRoot: root, MaxConcurrent: 1, MaxDirEntries: 10, MaxDirScan: 10, MaxDirDepth: 2, OpTimeout: time.Second,
 		UploadMaxBytes: 1 << 20, UploadTimeout: time.Minute,
 	}, discardLogger())
-	rec = doReq(t, untyped, http.MethodPost, base+"/uploads?path=x.txt", "uid-1", strings.NewReader("x"))
+	rec = doReq(t, untyped, http.MethodPost, base+"/uploads?path=x.txt", strings.NewReader("x"))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("upload into an untyped space = %d, want 422", rec.Code)
 	}
@@ -211,7 +209,7 @@ func TestUploadRefusesWhatItCannotSettle(t *testing.T) {
 	// Over the cap: refused, and nothing committed. No chown happens on this
 	// path, so this case runs wherever the tests do.
 	capped := writeServer(t, newSpace(t, nil), func(c *Config) { c.UploadMaxBytes = 8 })
-	rec = doReq(t, capped, http.MethodPost, base+"/uploads?path=big.bin", "uid-1", strings.NewReader(strings.Repeat("x", 64)))
+	rec = doReq(t, capped, http.MethodPost, base+"/uploads?path=big.bin", strings.NewReader(strings.Repeat("x", 64)))
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("upload over the cap = %d, want 413", rec.Code)
 	}
@@ -234,7 +232,7 @@ func TestUploadCutsOffAClientThatStopsSending(t *testing.T) {
 
 	// Headers, then a body that never completes. Without the read deadline this
 	// read blocks forever, holding one of the replica's concurrency slots.
-	fmt.Fprintf(conn, "POST %s/uploads?path=stalled.txt HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Length: 10\r\n\r\n", base)
+	_, _ = fmt.Fprintf(conn, "POST %s/uploads?path=stalled.txt HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Length: 10\r\n\r\n", base)
 	if _, err := conn.Write([]byte("abc")); err != nil {
 		t.Fatalf("write the partial body: %v", err)
 	}
@@ -264,7 +262,7 @@ func firstLine(b []byte) string {
 func TestUploadNeedsItsParentToExist(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := writeServer(t, root, nil)
-	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=missing/hello.txt", "uid-1", strings.NewReader("x"))
+	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=missing/hello.txt", strings.NewReader("x"))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("upload into a missing directory = %d, want 404", rec.Code)
 	}
@@ -296,7 +294,7 @@ func TestUploadRefusesToCommitWhenTheSpaceWentAway(t *testing.T) {
 		UploadMaxBytes: 1 << 20, UploadTimeout: time.Minute,
 	}, discardLogger())
 
-	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=doc.txt", "uid-1", strings.NewReader("payload"))
+	rec := doReq(t, srv, http.MethodPost, base+"/uploads?path=doc.txt", strings.NewReader("payload"))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("upload whose recheck failed = %d, want 409 (the space is deleting)", rec.Code)
 	}
@@ -311,12 +309,16 @@ func TestUploadRefusesToCommitWhenTheSpaceWentAway(t *testing.T) {
 	}
 }
 
-func TestCreateDirectoryIsIdempotentAndRefusesWhatIsThere(t *testing.T) {
-	root := newSpace(t, map[string][]byte{"file.txt": []byte("x")})
+// TestCreateDirectoryIsIdempotent: the two creates succeed and the second is not
+// a conflict. Creating a directory gives it to the space's owner, so this needs
+// the permission the service's container has and a developer's run may not.
+func TestCreateDirectoryIsIdempotent(t *testing.T) {
+	requireOwnerChown(t, containerOwner, containerOwner)
+	root := newSpace(t, nil)
 	srv := writeServer(t, root, nil)
 
 	for _, path := range []string{"notes", "notes"} {
-		rec := doReq(t, srv, http.MethodPost, base+"/directories", "uid-1", jsonBody(map[string]string{"path": path}))
+		rec := doReq(t, srv, http.MethodPost, base+"/directories", jsonBody(map[string]string{"path": path}))
 		if rec.Code != http.StatusNoContent {
 			t.Fatalf("create %q = %d, want 204", path, rec.Code)
 		}
@@ -324,8 +326,35 @@ func TestCreateDirectoryIsIdempotentAndRefusesWhatIsThere(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(root, "notes")); err != nil || !info.IsDir() {
 		t.Fatalf("notes is not a directory: %v", err)
 	}
+}
 
-	rec := doReq(t, srv, http.MethodPost, base+"/directories", "uid-1", jsonBody(map[string]string{"path": "file.txt"}))
+// TestCreateDirectoryDoesNotCommitWhatItCannotOwn is the mirror of the guard
+// above: this one runs where the process *cannot* give a directory to the
+// container type's owner (a CI runner that is neither root nor 1000), and pins
+// that the request fails instead of leaving a directory nobody can write to.
+func TestCreateDirectoryDoesNotCommitWhatItCannotOwn(t *testing.T) {
+	if os.Geteuid() == 0 || os.Getuid() == containerOwner {
+		t.Skip("this process can give a directory to the container type's owner")
+	}
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, nil)
+
+	rec := doReq(t, srv, http.MethodPost, base+"/directories", jsonBody(map[string]string{"path": "notes"}))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("create directory = %d, want 500 (the owner cannot be set)", rec.Code)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "notes")); !os.IsNotExist(err) {
+		t.Error("a directory that could not be given to the space's owner was left behind")
+	}
+}
+
+// TestCreateDirectoryRefusesWhatIsThere covers the refusals, none of which
+// creates anything — so they run wherever the tests do, owner permission or not.
+func TestCreateDirectoryRefusesWhatIsThere(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"file.txt": []byte("x")})
+	srv := writeServer(t, root, nil)
+
+	rec := doReq(t, srv, http.MethodPost, base+"/directories", jsonBody(map[string]string{"path": "file.txt"}))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("create onto a file = %d, want 409", rec.Code)
 	}
@@ -333,11 +362,11 @@ func TestCreateDirectoryIsIdempotentAndRefusesWhatIsThere(t *testing.T) {
 		t.Errorf("code = %q, want %q", code, codeNotADir)
 	}
 
-	rec = doReq(t, srv, http.MethodPost, base+"/directories", "uid-1", jsonBody(map[string]string{"path": vfs.TempDirName}))
+	rec = doReq(t, srv, http.MethodPost, base+"/directories", jsonBody(map[string]string{"path": vfs.TempDirName}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("create in the staging directory = %d, want 400", rec.Code)
 	}
-	rec = doReq(t, srv, http.MethodPost, base+"/directories", "uid-1", strings.NewReader("not json"))
+	rec = doReq(t, srv, http.MethodPost, base+"/directories", strings.NewReader("not json"))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("create with a malformed body = %d, want 400", rec.Code)
 	}
@@ -350,7 +379,7 @@ func TestRenameMovesWithinTheDirectoryAndRefusesToReplace(t *testing.T) {
 	root := newSpace(t, map[string][]byte{"hello.txt": []byte("one"), "taken.txt": []byte("two")})
 	srv := writeServer(t, root, nil)
 
-	rec := doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "hello.txt", "newName": "hello-v2.txt"}))
+	rec := doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "hello.txt", "newName": "hello-v2.txt"}))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("rename = %d, body %s", rec.Code, rec.Body)
 	}
@@ -358,7 +387,7 @@ func TestRenameMovesWithinTheDirectoryAndRefusesToReplace(t *testing.T) {
 		t.Fatalf("renamed content = %q, %v", body, err)
 	}
 
-	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": "taken.txt"}))
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": "taken.txt"}))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("rename onto an existing name = %d, want 409", rec.Code)
 	}
@@ -370,17 +399,17 @@ func TestRenameMovesWithinTheDirectoryAndRefusesToReplace(t *testing.T) {
 	}
 
 	// newName is one component: a separator would be a move into a subdirectory.
-	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": "notes/x.txt"}))
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": "notes/x.txt"}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("rename with a path in newName = %d, want 400", rec.Code)
 	}
-	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": vfs.TempDirName}))
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": vfs.TempDirName}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("rename onto the staging directory = %d, want 400", rec.Code)
 	}
 	// The space root is not a thing to rename, and saying so beats the EBUSY a
 	// rename of "." would surface as an internal error.
-	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": ".", "newName": "whole-space"}))
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": ".", "newName": "whole-space"}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("renaming the space root = %d, want 400", rec.Code)
 	}
@@ -390,7 +419,7 @@ func TestRenameMovesWithinTheDirectoryAndRefusesToReplace(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
 		t.Skipf("mkfifo unavailable: %v", err)
 	}
-	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "pipe", "newName": "pipe2"}))
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "pipe", "newName": "pipe2"}))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("renaming a FIFO = %d, want 422", rec.Code)
 	}
@@ -440,7 +469,7 @@ func TestDeleteRulesThroughTheAPI(t *testing.T) {
 	})
 	srv := writeServer(t, root, nil)
 
-	rec := doReq(t, srv, http.MethodDelete, base+"/entry?path=one.txt", "uid-1", nil)
+	rec := doReq(t, srv, http.MethodDelete, base+"/entry?path=one.txt", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("delete a file = %d, body %s", rec.Code, rec.Body)
 	}
@@ -449,7 +478,7 @@ func TestDeleteRulesThroughTheAPI(t *testing.T) {
 	}
 
 	// A non-empty directory needs the caller to say so.
-	rec = doReq(t, srv, http.MethodDelete, base+"/entry?path=tree", "uid-1", nil)
+	rec = doReq(t, srv, http.MethodDelete, base+"/entry?path=tree", nil)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("delete a non-empty dir without recursive = %d, want 409", rec.Code)
 	}
@@ -459,7 +488,7 @@ func TestDeleteRulesThroughTheAPI(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "tree", "a")); err != nil {
 		t.Errorf("a refused delete removed something: %v", err)
 	}
-	rec = doReq(t, srv, http.MethodDelete, base+"/entry?path=tree&recursive=true", "uid-1", nil)
+	rec = doReq(t, srv, http.MethodDelete, base+"/entry?path=tree&recursive=true", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("recursive delete = %d, body %s", rec.Code, rec.Body)
 	}
@@ -469,7 +498,7 @@ func TestDeleteRulesThroughTheAPI(t *testing.T) {
 
 	// The space root and the staging directory are out of reach.
 	for _, path := range []string{".", vfs.TempDirName, vfs.TempDirName + "/up-1"} {
-		rec = doReq(t, srv, http.MethodDelete, base+"/entry?path="+path+"&recursive=true", "uid-1", nil)
+		rec = doReq(t, srv, http.MethodDelete, base+"/entry?path="+path+"&recursive=true", nil)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("delete %q = %d, want 400", path, rec.Code)
 		}
@@ -482,7 +511,7 @@ func TestDeleteReportsAPartialDelete(t *testing.T) {
 	// has to be told about rather than left to guess.
 	srv := writeServer(t, root, func(c *Config) { c.MaxDirScan = 1 })
 
-	rec := doReq(t, srv, http.MethodDelete, base+"/entry?path=many&recursive=true", "uid-1", nil)
+	rec := doReq(t, srv, http.MethodDelete, base+"/entry?path=many&recursive=true", nil)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("bounded recursive delete = %d, body %s", rec.Code, rec.Body)
 	}
