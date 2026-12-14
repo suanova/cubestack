@@ -23,8 +23,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -68,10 +66,6 @@ const (
 
 	// s3SourceKey is CDI's S3 branch of a DataVolume's source.
 	s3SourceKey = "s3"
-
-	// maxDataVolumeNameLength is the DNS-1123 subdomain limit a DataVolume's
-	// name must satisfy.
-	maxDataVolumeNameLength = 253
 
 	// nameField and urlField are the DataVolume keys naming a source and its
 	// address, shared by the rendering code and the specs reading it back.
@@ -215,24 +209,12 @@ func (r *VMImageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 // goldenDataVolumeName is the name of the platform's copy of an image's disk.
-// A name close to the 253-character limit cannot take the suffix, so the long
-// ones are truncated and given a digest of the image name, exactly as
-// DefaultNADName does for a long VM name: truncating alone would let two names
-// sharing a prefix collapse onto one DataVolume.
+// The suffix does not always fit on a catalogue image's name, so the pair is
+// bounded the way every derived name is (::derivedName): the long ones are
+// shortened and given a digest of the image name, because truncating alone
+// would let two names sharing a prefix collapse onto one DataVolume.
 func goldenDataVolumeName(imageName string) string {
-	if len(imageName)+len(goldenDataVolumeSuffix) <= maxDataVolumeNameLength {
-		return imageName + goldenDataVolumeSuffix
-	}
-
-	sum := sha256.Sum256([]byte(imageName))
-	digest := hex.EncodeToString(sum[:4])
-
-	keep := maxDataVolumeNameLength - len(goldenDataVolumeSuffix) - 1 - len(digest)
-	// A truncation can leave the kept prefix ending in '-' or '.', which is
-	// not a legal place for a label boundary once the digest is appended.
-	prefix := strings.TrimRight(imageName[:keep], "-.")
-
-	return prefix + "-" + digest + goldenDataVolumeSuffix
+	return derivedName(imageName, goldenDataVolumeSuffix)
 }
 
 // newGoldenDataVolume renders the platform's copy of the golden disk: a

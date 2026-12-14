@@ -94,15 +94,18 @@ spec:
           - --rdma-roce-resource=rdma/roce_shared_devices
           # VMEnvironment (KubeVirt) platform settings. The root disk is cloned
           # onto this storage class; the guest gets these resolvers and time
-          # servers through cloud-init. The stop grace is how long a guest is
-          # given to shut down before it is destroyed, and the boot timeout is
-          # how long it may take to reach the guest agent. The helm chart renders
-          # these flags from its vm.* values instead.
+          # servers through cloud-init, and it routes the cluster's own ranges by
+          # its pod interface whenever an underlay takes its default route. The
+          # stop grace is how long a guest is given to shut down before it is
+          # destroyed, and the boot timeout is how long it may take to reach the
+          # guest agent. The helm chart renders these flags from its vm.* values
+          # instead.
           - --vm-disk-storage-class=ceph-rbd-kubevirt
           - --vm-stop-grace=120s
           - --vm-boot-timeout=10m
           - --vm-dns-servers=10.233.0.3
           - --vm-ntp-servers=ntp.aliyun.com
+          - --vm-cluster-cidrs=10.233.0.0/18,10.233.64.0/18
         image: controller:latest
         imagePullPolicy: IfNotPresent
         name: manager

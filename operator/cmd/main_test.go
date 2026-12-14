@@ -54,3 +54,33 @@ func TestValidateRDMAResource(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateVMClusterCIDR(t *testing.T) {
+	cases := []struct {
+		value string
+		ok    bool
+	}{
+		{"10.233.0.0/18", true},
+		{"10.233.64.0/18", true},
+		{"10.0.0.0/8", true},
+		{"0.0.0.0/0", true},
+		{"10.233.0.0", false},
+		{"10.233.0.0/33", false},
+		{"10.233.0.0/-1", false},
+		{"", false},
+		{"not a cidr", false},
+		// An IPv6 prefix parses, so only the family check catches it — and the
+		// pod network's routes are laid via an IPv4 gateway.
+		{"fd00::/8", false},
+		{"2001:db8::/32", false},
+	}
+	for _, c := range cases {
+		err := validateVMClusterCIDR(c.value)
+		if c.ok && err != nil {
+			t.Errorf("validateVMClusterCIDR(%q) = %v, want nil", c.value, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("validateVMClusterCIDR(%q) = nil, want an error", c.value)
+		}
+	}
+}

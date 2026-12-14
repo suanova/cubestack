@@ -19,6 +19,7 @@ package ipam
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -28,9 +29,11 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -620,6 +623,46 @@ var _ = Describe("IPClaim Controller", func() {
 		reconcileClaim(testNamespace, "claims-waning-ip")
 		Expect(ready(getClaim(testNamespace, "claims-waning-ip")).Status).To(Equal(metav1.ConditionTrue))
 		Expect(getNAD("claims-waning-static").GetDeletionTimestamp()).To(BeNil())
+	})
+
+	It("takes readiness back when the NAD cannot be ensured again", func() {
+		// The NAD goes away, and the pass that finds it gone cannot mint it again. That
+		// failure is neither a foreign object nor a terminating one, and it is the one
+		// that used to return before readiness was taken back — so a claim the pass
+		// before had bound went on asserting the network the VM's interface names, and a
+		// start reading it rendered without one.
+		createPool("claims-gone", testPoolSpec())
+		createClaim(testNamespace, "claims-gone-ip", "claims-gone", "claims-gone-static")
+
+		reconcileClaim(testNamespace, "claims-gone-ip")
+		Expect(ready(getClaim(testNamespace, "claims-gone-ip")).Status).To(Equal(metav1.ConditionTrue))
+
+		Expect(k8sClient.Delete(ctx, getNAD("claims-gone-static"))).To(Succeed())
+
+		// A client of its own whose NAD writes fail: the suite's would mint it again.
+		watching, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		failing := &IPClaimReconciler{
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Client: interceptor.NewClient(watching, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if obj.GetObjectKind().GroupVersionKind() == networkAttachmentDefinitionGVK {
+						return errors.New("the NAD could not be created")
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}),
+		}
+		_, err = failing.Reconcile(ctx, requestFor(testNamespace, "claims-gone-ip"))
+		Expect(err).To(HaveOccurred(), "the failure is retried rather than reported")
+
+		gone := getClaim(testNamespace, "claims-gone-ip")
+		Expect(ready(gone).Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready(gone).Reason).To(Equal(ipamv1alpha1.ReasonReserved))
+		// The address stays held: it is the claim's, and the retry is what mints the
+		// network it is for.
+		Expect(gone.Status.AssignedIP).To(Equal(testFirstIP))
 	})
 
 	It("refuses a NAD claim on a cluster that does not serve the kind", func() {
