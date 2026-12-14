@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Probe the exact primitives the data-space write path will use, on the real
 // CephFS, through the Go API rather than through raw syscalls: os.Root and its
 // write methods, the fd-level chown/chmod, flock, and the link+unlink commit.
@@ -15,7 +17,9 @@ import (
 	"time"
 )
 
-var (passed, failed int)
+var (
+	passed, failed int
+)
 
 func check(label string, ok bool, detail string) {
 	if ok {

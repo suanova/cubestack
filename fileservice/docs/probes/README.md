@@ -10,14 +10,14 @@
 
 ```bash
 MOUNT=$(grep -m1 ' /volumes/csi ' /proc/mounts | awk '{print $2}')
-# 1) renameat2 支持吗（结论应当是不支持）
-sudo python3 renameat2-probe.py "$MOUNT"
-# 2) link() 能充当原子且不覆盖的提交吗
-sudo python3 link-probe.py "$MOUNT"
-# 3) 实现真正要用的 Go 原语（os.Root 的写方法 + flock + fd 级属主）在真机上是否成立
-CGO_ENABLED=0 go build -o /tmp/root-write-probe root-write-probe.go
-sudo /tmp/root-write-probe "$MOUNT"
+sudo python3 renameat2-probe.py "$MOUNT"   # 12 项，实测 8 通过
+sudo python3 link-probe.py "$MOUNT"        # 12 项，实测全通过
+go run root-write-probe.go "$MOUNT"        # 25 项，实测全通过
 ```
+
+`root-write-probe.go` 带 `//go:build ignore`：它是一段独立程序，按文件名运行即可
+（`go run root-write-probe.go`），但不进 `go build ./...`、`go vet` 和 lint 的包集合——
+这正是 Go 里放"树内程序"的惯用法。
 
 三个脚本都在目标目录下自建一个带时间戳的探针目录，结束前删除它，不碰空间里的其他文件。
 
@@ -25,7 +25,7 @@ sudo /tmp/root-write-probe "$MOUNT"
 
 | 结论 | 证据 |
 |-|-|
-| **`renameat2(RENAME_NOREPLACE)` 不可用** | 目标已存在 → `EEXIST`（VFS 通用检查，未到文件系统）；**目标不存在（真正要改名的路径）→ `EINVAL`**；`RENAME_EXCHANGE` → `EINVAL`（该客户端只注册了 `.rename`，没有 `rename2`）。8/12 通过，三个"失败"项正是 EINVAL 那三条 |
+| **`renameat2(RENAME_NOREPLACE)` 不可用** | 目标已存在 → `EEXIST`（VFS 通用检查，未到文件系统）；**目标不存在（真正要改名的路径，含提交用的空名字）→ `EINVAL`**；`RENAME_EXCHANGE` → `EINVAL`（该客户端只注册了 `.rename`，没有 `rename2`）。12 项里 **4 项失败**：空名字上的 NOREPLACE 改名、以及两次"把临时文件提交到空名字"——都是 EINVAL |
 | **`link()` 可用，且正是需要的原语** | 12/12 通过：空闲目标 ok 且目标就是临时文件的 inode、`unlink` 后 nlink 回到 1；已存在目标 → `EEXIST` 且原文件未动、临时文件留下待清理；目录源 → `EPERM`；跨目录（同一 fs）ok |
 | **Go 层原语全部成立** | 25/25 通过：`Root.Mkdir`/`OpenFile(O_EXCL)`/`flock(LOCK_EX\|LOCK_NB)`（含第二次 open 拿不到锁 → `EWOULDBLOCK`）/`fd.Sync`/`fd.Chown`/`fd.Chmod`/`Root.Link`/`Root.Remove`/`Root.Rename`/越界 `../` 被拒 |
 
