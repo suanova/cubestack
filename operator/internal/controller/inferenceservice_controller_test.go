@@ -516,6 +516,69 @@ var _ = Describe("InferenceService controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 		})
 
+		It("echoes each role's synced credentials source for heterogeneous S3 services", func() {
+			irp := perRoleModelProfile("status-role-creds", "w4a8", "w8a8")
+			irp.Spec.Roles[0].PodTemplate.Mounts = nil
+			irp.Spec.Roles[1].PodTemplate.Mounts = nil
+			irp.Spec.Roles[0].PodTemplate.Env = append(irp.Spec.Roles[0].PodTemplate.Env,
+				aiv1alpha1.EnvVar{Name: "CREDS_FILE", Value: ptrTo("{{ model.credentialsPath }}")})
+			irp.Spec.Roles[1].PodTemplate.Env = append(irp.Spec.Roles[1].PodTemplate.Env,
+				aiv1alpha1.EnvVar{Name: "CREDS_FILE", Value: ptrTo("{{ model.credentialsPath }}")})
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			sourceA := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "status-role-creds-src-a", Namespace: systemNamespace},
+				Data:       map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte("a")},
+			}
+			sourceB := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "status-role-creds-src-b", Namespace: systemNamespace},
+				Data:       map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte("b")},
+			}
+			for _, src := range []*corev1.Secret{sourceA, sourceB} {
+				Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, src))).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, src) }()
+			}
+
+			mvA := validS3ModelVersion("status-role-creds-a", sourceA.Name)
+			mvA.Spec.Quantization = "w4a8"
+			mvB := validS3ModelVersion("status-role-creds-b", sourceB.Name)
+			mvB.Spec.Quantization = "w8a8"
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+				patchStorageResolved(mv.Name)
+			}
+
+			isvc := validInferenceService("status-role-creds", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			_, reconcileErr := reconcileISVC(ctx, isvc.Name)
+			Expect(reconcileErr).NotTo(HaveOccurred(), "direct reconcile")
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionProvisioned)).To(BeTrue())
+				// Heterogeneous: no service-level echo, so each role carries
+				// the sync audit of its own model's credentials copy.
+				g.Expect(got.Status.Model).To(BeNil())
+				sources := map[string]string{}
+				for _, role := range got.Status.Roles {
+					if role.Credentials != nil {
+						sources[role.Name] = role.Credentials.Source
+					}
+				}
+				g.Expect(sources).To(Equal(map[string]string{
+					"prefill": sourceA.Name,
+					"decode":  sourceB.Name,
+				}))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("rolls out only the role whose model changed", func() {
 			irp := perRoleModelProfile("rollout-role-model", "w4a8", "w8a8", "int4")
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())

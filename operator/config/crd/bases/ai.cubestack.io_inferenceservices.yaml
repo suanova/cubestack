@@ -400,6 +400,26 @@ spec:
                   description: RoleStatus reports the resolved topology of one role,
                     for billing and quota.
                   properties:
+                    credentials:
+                      description: |-
+                        Credentials echoes the synced S3 credentials copy source of the role's
+                        model; only present when that model is S3 with credentialsRef set. The
+                        service-level status.model.credentials covers single-model services;
+                        this per-role echo is the audit trail for heterogeneous ones, where
+                        status.model is empty (design §3.3).
+                      properties:
+                        resourceVersion:
+                          description: ResourceVersion is the source Secret resourceVersion
+                            the copy was synced from.
+                          type: string
+                        source:
+                          description: Source is the source credentials Secret name
+                            in cubestack-system.
+                          type: string
+                      required:
+                      - resourceVersion
+                      - source
+                      type: object
                     gpuType:
                       description: GPUType is the resolved GPU product type of the
                         role; empty for CPU-only roles.

@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -279,6 +280,31 @@ var _ = Describe("InferenceService L1 admission", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("modelRefs must map role names to ModelVersion names"))
+		})
+
+		It("rejects a service and model name pair whose derived resource names exceed 253 characters", func() {
+			setupISVCVAP()
+			defer cleanupISVCVAP()
+
+			// The longest derived name is <isvc>-model-main-<mv>-credentials:
+			// 253 - len("-model-main-") - len("-credentials") = 229 characters
+			// shared between the service and model names. A service name of 200
+			// leaves 29 for the model name.
+			serviceName := "a" + strings.Repeat("b", 199) // 200 characters
+			modelName := "m" + strings.Repeat("n", 28)    // 29 characters → exactly 229
+			isvc := validInferenceService(serviceName)
+			isvc.Spec.ModelRefs = map[string]string{testPrefillRole: modelName}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "boundary case must be accepted")
+			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+
+			// One character longer on the model name overflows the derived
+			// credentials Secret name.
+			isvc = validInferenceService(serviceName)
+			isvc.Spec.ModelRefs = map[string]string{testPrefillRole: modelName + "n"}
+			err := k8sClient.Create(ctx, isvc)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("modelRefs derived names must fit 253 characters"))
 		})
 	})
 })

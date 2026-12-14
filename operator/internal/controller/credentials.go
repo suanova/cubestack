@@ -44,24 +44,24 @@ const (
 // cubestack-system, ownerRef to the service, annotations recording the source
 // name and resourceVersion. Rotation of the source Secret re-syncs the copy;
 // the copy is create/update-only — never deleted here, the ownerRef GC removes
-// it with the service. It returns the synced source echo, or nil when not
-// applicable (non-S3 storage or no credentialsRef).
-func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Context, isvc *aiv1alpha1.InferenceService, models map[string]*aiv1alpha1.ModelVersion) (*aiv1alpha1.ModelCredentialsStatus, error) {
+// it with the service. The returned map is keyed by ModelVersion name and
+// holds the synced source echo of every model that has one; a service with a
+// single distinct model additionally mirrors it into status.model.credentials
+// (design §3.3).
+func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Context, isvc *aiv1alpha1.InferenceService, models map[string]*aiv1alpha1.ModelVersion) (map[string]*aiv1alpha1.ModelCredentialsStatus, error) {
 	distinct := distinctModels(models)
 	multi := len(distinct) > 1
-	var echo *aiv1alpha1.ModelCredentialsStatus
+	echoes := make(map[string]*aiv1alpha1.ModelCredentialsStatus, len(distinct))
 	for _, model := range distinct {
 		status, err := r.provisionModelCredential(ctx, isvc, model, modelCredentialsSecretName(isvc.Name, model.Name, multi))
 		if err != nil {
 			return nil, err
 		}
-		// The status echo describes the service-level model: only a single
-		// distinct model has one (design §3.3).
-		if !multi {
-			echo = status
+		if status != nil {
+			echoes[model.Name] = status
 		}
 	}
-	return echo, nil
+	return echoes, nil
 }
 
 // provisionModelCredential syncs one model's credentials copy.

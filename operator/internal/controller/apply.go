@@ -87,7 +87,7 @@ func (e serviceApplyErr) Unwrap() error { return e.err }
 // workloads consume (vendor for the GPU resource and image, GPU type for the
 // status echo). It returns the per-role status (static topology plus observed
 // readiness).
-func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
+func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, runtimes map[string]renderer.RoleRuntime, credEchoes map[string]*aiv1alpha1.ModelCredentialsStatus) ([]aiv1alpha1.RoleStatus, *applyResult, error) {
 	multiModel := len(distinctModels(models)) > 1
 	order, err := topoOrder(profile.Spec.Roles, profile.Spec.Endpoint.Role)
 	if err != nil {
@@ -118,8 +118,10 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		}
 		rt := runtimes[name]
 		modelName := ""
+		var roleCreds *aiv1alpha1.ModelCredentialsStatus
 		if m := models[role.Name]; m != nil {
 			modelName = m.Name
+			roleCreds = credEchoes[m.Name]
 		}
 		prefix := fmt.Sprintf("%s-%s", isvc.Name, role.Name)
 		desiredPrefixes[prefix] = true
@@ -142,7 +144,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			if !ready {
 				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
 				setProgressing(res, ProgressingReconciling)
-				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt, modelName))
+				statuses = append(statuses, roleStatus(role, rr, isvc, nil, false, rt, modelName, roleCreds))
 				continue
 			}
 			if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
@@ -205,7 +207,7 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		if err != nil {
 			return statuses, nil, err
 		}
-		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt, modelName))
+		statuses = append(statuses, roleStatus(role, rr, isvc, existing, ready, rt, modelName, roleCreds))
 	}
 
 	deferred, err := r.applyServiceMonitor(ctx, isvc, profile)
@@ -633,7 +635,7 @@ func (r *InferenceServiceReconciler) roleReady(ctx context.Context, isvc *aiv1al
 // is read from the existing workload's status (0 when it does not exist).
 // ServiceName is reported only when the role declares a service — a role
 // without one has no Service to point at.
-func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime, modelName string) aiv1alpha1.RoleStatus {
+func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alpha1.InferenceService, existing client.Object, ready bool, rt renderer.RoleRuntime, modelName string, credentials *aiv1alpha1.ModelCredentialsStatus) aiv1alpha1.RoleStatus {
 	st := aiv1alpha1.RoleStatus{
 		Name:          role.Name,
 		Kind:          role.Workload.Kind,
@@ -644,6 +646,7 @@ func roleStatus(role *aiv1alpha1.Role, rr *renderer.RenderedRole, isvc *aiv1alph
 		GPUType:       rt.GPUType,
 		Image:         rr.PodTemplate.Image,
 		Model:         modelName,
+		Credentials:   credentials,
 	}
 	if role.Service != nil {
 		st.ServiceName = fmt.Sprintf("%s-%s", isvc.Name, role.Name)

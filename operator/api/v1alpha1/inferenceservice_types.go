@@ -292,6 +292,14 @@ type RoleStatus struct {
 	// Model is the name of the ModelVersion the role resolves to.
 	// +optional
 	Model string `json:"model,omitempty"`
+
+	// Credentials echoes the synced S3 credentials copy source of the role's
+	// model; only present when that model is S3 with credentialsRef set. The
+	// service-level status.model.credentials covers single-model services;
+	// this per-role echo is the audit trail for heterogeneous ones, where
+	// status.model is empty (design §3.3).
+	// +optional
+	Credentials *ModelCredentialsStatus `json:"credentials,omitempty"`
 }
 
 // EndpointStatus reports the service endpoints.

@@ -258,7 +258,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
-		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.models)
+		credEchoes, err := r.provisionModelCredentials(ctx, &isvc, resolved.models)
 		if err != nil {
 			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
 			statusErr := writeStatus()
@@ -270,14 +270,18 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{}, err
 		}
 		desired.Status.Assets = assetStatuses
-		// The credentials echo is only filled on a fully provisioned state; on
-		// any earlier path desired.Status.Model.Credentials stays nil.
-		if credStatus != nil && desired.Status.Model != nil {
-			desired.Status.Model.Credentials = credStatus
+		// The service-level credentials echo describes the single distinct
+		// model; a heterogeneous service reports each role's copy in
+		// status.roles[].credentials instead (design §3.3). Filled only on a
+		// fully provisioned state: on any earlier path it stays nil.
+		if len(credEchoes) == 1 && desired.Status.Model != nil {
+			for _, echo := range credEchoes {
+				desired.Status.Model.Credentials = echo
+			}
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
 
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
