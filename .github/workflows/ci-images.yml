@@ -175,6 +175,7 @@ jobs:
           # Only main moves `latest`. A release branch publishes its commit-addressed
           # tag and stops here, so a 2.1 point release cannot repoint the channel.
           if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            make -C images push-${IMAGE} PUSH_LATEST=0 TAG="${TAG}"
             echo "release branch ${GITHUB_REF_NAME}: pushed ${TAG}; latest stays on main"
             exit 0
           fi
