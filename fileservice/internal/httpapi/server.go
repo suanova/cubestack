@@ -396,10 +396,19 @@ func (s *Server) abortAfterWrite(what, rel string, err error) {
 	panic(http.ErrAbortHandler)
 }
 
+// relativePath reads and validates the ?path= of any endpoint that takes one,
+// and refuses the staging directory. Every route — read or write — goes through
+// here, because the staging directory is the service's own and the API must not
+// be able to reach it at all (design §8.1); hiding it from listings is not the
+// same as refusing to name it.
 func (s *Server) relativePath(w http.ResponseWriter, r *http.Request) (string, bool) {
 	rel, err := vfs.Rel(r.URL.Query().Get("path"))
 	if err != nil {
 		s.writePathError(w, err)
+		return "", false
+	}
+	if vfs.Reserved(rel) {
+		writeError(w, http.StatusBadRequest, codeBadPath, "the staging directory is not reachable through the API")
 		return "", false
 	}
 	return rel, true

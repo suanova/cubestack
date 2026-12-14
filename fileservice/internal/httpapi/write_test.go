@@ -80,6 +80,59 @@ func jsonBody(v any) io.Reader {
 
 const containerOwner = 1000
 
+// TestTheStagingDirectoryIsRefusedByEveryRoute: hiding it from a listing is not
+// the same as refusing to name it, and every route takes a path.
+func TestTheStagingDirectoryIsRefusedByEveryRoute(t *testing.T) {
+	root := newSpace(t, nil)
+	staging := filepath.Join(root, vfs.TempDirName)
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "up-1"), []byte("in flight"), 0o600); err != nil {
+		t.Fatalf("seed staging: %v", err)
+	}
+	srv := writeServer(t, root, nil)
+
+	reads := []string{
+		base + "/files?path=" + vfs.TempDirName,
+		base + "/files?path=" + vfs.TempDirName + "/up-1",
+		base + "/preview?path=" + vfs.TempDirName + "/up-1",
+		base + "/download?path=" + vfs.TempDirName + "/up-1",
+		base + "/download?path=" + vfs.TempDirName,
+	}
+	for _, target := range reads {
+		rec := do(t, srv, target, "uid-1")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", target, rec.Code)
+		}
+		if code := decodeError(t, rec).Code; code != codeBadPath {
+			t.Errorf("%s code = %q, want %q", target, code, codeBadPath)
+		}
+	}
+
+	writes := []struct {
+		method, target string
+		body           io.Reader
+	}{
+		{http.MethodPost, base + "/uploads?path=" + vfs.TempDirName + "/up-2", strings.NewReader("x")},
+		{http.MethodPost, base + "/directories", jsonBody(map[string]string{"path": vfs.TempDirName + "/sub"})},
+		{http.MethodPost, base + "/rename", jsonBody(map[string]string{"path": vfs.TempDirName + "/up-1", "newName": "moved"})},
+		{http.MethodPost, base + "/rename", jsonBody(map[string]string{"path": "notes", "newName": vfs.TempDirName})},
+		{http.MethodDelete, base + "/entry?path=" + vfs.TempDirName + "&recursive=true", nil},
+	}
+	for _, w := range writes {
+		rec := doReq(t, srv, w.method, w.target, "uid-1", w.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s %s = %d, want 400", w.method, w.target, rec.Code)
+		}
+	}
+	// Nothing the refusals touched is gone: the staging file is still there for
+	// the sweep to decide about.
+	if _, err := os.Lstat(filepath.Join(staging, "up-1")); err != nil {
+		t.Errorf("a refused request removed the staging file: %v", err)
+	}
+}
+
 func TestUploadCommitsAndIsInvisibleWhileItRuns(t *testing.T) {
 	requireOwnerChown(t, containerOwner, containerOwner)
 	root := newSpace(t, nil)

@@ -331,8 +331,10 @@ func TestReadDirHidesTheStagingDirectory(t *testing.T) {
 			t.Error("the staging directory is listed")
 		}
 	}
-	// Listing the staging directory itself still works: the sweep reads it, and
-	// so does anyone diagnosing a stuck upload.
+	// Listing the staging directory itself still works through this package: the
+	// sweep reads it directly, and so does anyone diagnosing a stuck upload. The
+	// API refuses the path outright (see the httpapi tests) — do not read this as
+	// the directory being reachable from outside.
 	inside, err := f.ReadDir(context.Background(), TempDirName, "", 100, 1000)
 	if err != nil {
 		t.Fatalf("ReadDir staging: %v", err)

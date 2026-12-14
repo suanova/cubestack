@@ -32,21 +32,6 @@ import (
 // hundred bytes, and anything larger is not a request this API makes.
 const maxBodyBytes = 1 << 12
 
-// writePath reads and validates the ?path= of a write, refusing the staging
-// directory: it exists for the service, and the API must not reach it (§8.1).
-func (s *Server) writePath(w http.ResponseWriter, r *http.Request) (string, bool) {
-	rel, err := vfs.Rel(r.URL.Query().Get("path"))
-	if err != nil {
-		s.writePathError(w, err)
-		return "", false
-	}
-	if vfs.Reserved(rel) {
-		writeError(w, http.StatusBadRequest, codeBadPath, "the staging directory is not reachable through the API")
-		return "", false
-	}
-	return rel, true
-}
-
 // ownerFor is the uid/gid this space's content belongs to. A space whose type is
 // missing or unknown is refused rather than guessed (design §5.4).
 func (s *Server) ownerFor(w http.ResponseWriter, vol *resolve.Volume) (int, int, bool) {
@@ -76,7 +61,7 @@ func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bo
 // which re-reads the claim so a space deleted mid-upload does not receive bytes.
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, vol *resolve.Volume) {
-		rel, ok := s.writePath(w, r)
+		rel, ok := s.relativePath(w, r)
 		if !ok {
 			return
 		}
@@ -217,7 +202,7 @@ func (s *Server) rename(w http.ResponseWriter, r *http.Request) {
 // budgets a listing has (design §8.2).
 func (s *Server) deleteEntry(w http.ResponseWriter, r *http.Request) {
 	s.withSpace(w, r, func(ctx context.Context, fsys *vfs.FS, _ *resolve.Volume) {
-		rel, ok := s.writePath(w, r)
+		rel, ok := s.relativePath(w, r)
 		if !ok {
 			return
 		}
