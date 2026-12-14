@@ -173,7 +173,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		}
 		ctx.role = roleV
 		rr.PodTemplate, res.Errors = renderPodTemplate(ctx, rr.PodTemplate, res.Errors)
-		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, res.Errors)
+		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, rt.Resource, res.Errors)
 		// RoCE reaches the host's RDMA device through the host network
 		// namespace, so a role that requests the RoCE resource gets host
 		// networking and the DNS policy that keeps cluster DNS working there.
@@ -754,11 +754,14 @@ func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Erro
 // one per entry. An empty resolved value adds no resource, and so does an
 // absent field. Each pair is checked after resolution: the name must be a
 // domain-qualified extended resource name that does not collide with cpu,
-// memory or either vendor's GPU resource, and the count must be a positive
-// integer. A bad pair fails the render with InvalidOverride, so a typo
-// surfaces on the Rendered condition instead of leaving every replica Pending
-// on a resource no node can satisfy.
-func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, errs []Error) (map[string]int64, []Error) {
+// memory, the role's GPU resource or any vendor's GPU resource, and the
+// count must be a positive integer. A bad pair fails the render with
+// InvalidOverride, so a typo surfaces on the Rendered condition instead of
+// leaving every replica Pending on a resource no node can satisfy.
+// gpuResource is the extended resource name the role's gpuPerPod requests
+// (RoleRuntime.Resource, declared by its catalog entry); it is empty for a
+// CPU-only role.
+func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, gpuResource string, errs []Error) (map[string]int64, []Error) {
 	if resources == nil || resources.ExtendedResources == "" {
 		return nil, errs
 	}
@@ -782,7 +785,7 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 				Msg:    fmt.Sprintf("%s does not resolve to a name=count pair: %q", subject, item),
 			})
 		}
-		if msg := validateExtendedResourceName(name); msg != "" {
+		if msg := validateExtendedResourceName(name, gpuResource); msg != "" {
 			return nil, append(errs, Error{
 				Reason: ReasonInvalidOverride,
 				Msg:    fmt.Sprintf("%s name %q %s", subject, name, msg),
@@ -811,8 +814,17 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 // field was a map: a qualified name (content.IsLabelKey, the function
 // pkg/util/validation re-exports as IsQualifiedName) with a domain prefix, not
 // a native resource, not a vendor's GPU resource (gpuPerPod owns those)
-// and not the reserved requests. prefix.
-func validateExtendedResourceName(name string) string {
+// and not the reserved requests. prefix. gpuResource is the role's own GPU
+// resource — the catalog entry's resource, which may be any vendor's or a
+// site-defined name — and is rejected too: buildPodSpec writes the additional
+// resources after the gpuPerPod request, so a matching name would silently
+// replace the GPU count. The standard vendor names stay rejected even when
+// the role resolved no GPU type, because requesting a GPU through
+// extendedResources would bypass gpuPerPod's scheduling constraints.
+func validateExtendedResourceName(name, gpuResource string) string {
+	if gpuResource != "" && name == gpuResource {
+		return fmt.Sprintf("must not collide with the GPU resource %q gpuPerPod requests", gpuResource)
+	}
 	switch name {
 	case "cpu", "memory":
 		return "must not collide with the native resource"

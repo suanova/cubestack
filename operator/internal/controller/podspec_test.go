@@ -59,6 +59,11 @@ const (
 	testProductLabelMetax  = "metax-tech.com/gpu.product"
 	testProductLabelTHead  = "board-type"
 
+	// The catalog device contract of the MetaX entries: the vendor identity
+	// string and the extended resource name a GPU pod requests.
+	testVendorMetax   = "metax"
+	testResourceMetax = "metax-tech.com/gpu"
+
 	// A node label that is not about the accelerator, which is what a selector
 	// is usually for. A model pin and a user's selector never write the same key
 	// unless the user aims one at the vendor's own label.
@@ -303,7 +308,7 @@ var _ = Describe("buildPodSpec", func() {
 		}
 		runtimes := map[string]renderer.RoleRuntime{
 			"prefill": {Resource: "nvidia.com/gpu"},
-			"decode":  {Resource: "metax-tech.com/gpu"},
+			"decode":  {Resource: testResourceMetax},
 		}
 
 		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor("prefill"), &renderer.Result{}, modelHostPath(), runtimes)

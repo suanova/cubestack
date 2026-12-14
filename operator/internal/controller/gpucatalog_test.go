@@ -376,9 +376,9 @@ gpuTypes:
 			Builds: map[string]gpuCatalogBuild{},
 			GPUTypes: []gpuCatalogType{{
 				Pattern:      "MXC550",
-				Vendor:       "metax",
-				Resource:     "metax-tech.com/gpu",
-				ProductLabel: "metax-tech.com/gpu.product",
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					"sglang": {Versions: map[string]string{"0.5.14": "sglang-missing"}},
 				},
@@ -400,9 +400,9 @@ gpuTypes:
 			},
 			GPUTypes: []gpuCatalogType{{
 				Pattern:      testGPUModelMXC550,
-				Vendor:       "metax",
-				Resource:     "metax-tech.com/gpu",
-				ProductLabel: "metax-tech.com/gpu.product",
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "vllm-0.27.0"}},
 				},
@@ -424,9 +424,9 @@ gpuTypes:
 			},
 			GPUTypes: []gpuCatalogType{{
 				Pattern:      testGPUModelMXC550,
-				Vendor:       "metax",
-				Resource:     "metax-tech.com/gpu",
-				ProductLabel: "metax-tech.com/gpu.product",
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "sglang-old"}},
 				},
@@ -481,6 +481,20 @@ gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
   resource: gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource in the reserved requests. namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: requests.example.com/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource in the native kubernetes.io/ namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: kubernetes.io/gpu
   productLabel: metax-tech.com/gpu.product
 `}, "resource"),
 		Entry("a missing productLabel", map[string]string{gpuCatalogKey: `

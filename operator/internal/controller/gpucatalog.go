@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
@@ -117,6 +118,18 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 		if errs := validation.IsQualifiedName(gpuType.Resource); len(errs) > 0 || !strings.Contains(gpuType.Resource, "/") {
 			return nil, fmt.Errorf(
 				"GPU catalog gpuTypes[%d] (%q) has an invalid resource %q: an extended resource name must be a qualified name with a domain prefix",
+				i, gpuType.Pattern, gpuType.Resource)
+		}
+		// A qualified name is not yet a resource the apiserver accepts: an
+		// extended resource may not live in a native namespace. Mirror
+		// k8s.io/kubernetes' helper.IsExtendedResourceName — the requests.
+		// prefix is reserved for the standard requests.<resource> names, and
+		// any name in the kubernetes.io/ namespace is native — so that a typo
+		// surfaces as CatalogInvalid instead of a pod admission failure.
+		if strings.HasPrefix(gpuType.Resource, corev1.DefaultResourceRequestsPrefix) ||
+			strings.Contains(gpuType.Resource, corev1.ResourceDefaultNamespacePrefix) {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid resource %q: an extended resource name must not use a native or reserved namespace",
 				i, gpuType.Pattern, gpuType.Resource)
 		}
 		if errs := validation.IsQualifiedName(gpuType.ProductLabel); len(errs) > 0 {

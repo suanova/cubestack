@@ -25,6 +25,9 @@ const (
 	// extendedResourcesTemplate is the shipped declaration that forwards the
 	// override to the role's extended resources.
 	extendedResourcesTemplate = "{{ overrides.extendedResources }}"
+	// rdmaResource is an RDMA extended resource a role requests alongside its
+	// GPU, distinct from every vendor's GPU resource.
+	rdmaResource = "rdma/ib_shared_devices"
 	// decodeRole is the second GPU role of a PD separation.
 	decodeRole = "decode"
 	// routerRole is the CPU-only endpoint role of a PD separation.
@@ -231,8 +234,8 @@ var _ = Describe("Render", func() {
 		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{
-			"rdma/ib_shared_devices": 2,
-			"example.com/foo":        1,
+			rdmaResource:      2,
+			"example.com/foo": 1,
 		}))
 	})
 
@@ -299,7 +302,7 @@ var _ = Describe("Render", func() {
 		}
 		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
-		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{"rdma/ib_shared_devices": 2}))
+		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
 		Expect(res.Roles[1].PodTemplate.HostNetwork).To(BeNil())
 		Expect(res.Roles[1].PodTemplate.DNSPolicy).To(BeEmpty())
 	})
@@ -376,6 +379,35 @@ var _ = Describe("Render", func() {
 	gpuRuntimes := func(productLabel, gpuType string) map[string]RoleRuntime {
 		return map[string]RoleRuntime{prefillRole: {ProductLabel: productLabel, GPUType: gpuType}}
 	}
+
+	It("rejects an extended resource that collides with the role's catalog GPU resource", func() {
+		// The catalog declares the resource a GPU pod requests, so a name equal
+		// to it would overwrite the gpuPerPod request in the pod spec
+		// (buildPodSpec writes the additional resources last). The fixed vendor
+		// list cannot catch a catalog-declared resource outside it.
+		p := renderProfile()
+		gpuPrefill(p)
+		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = "acme.example/gpu=1"
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: "acme.example/gpu", ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
+		}
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
+		Expect(res.Errors[0].Msg).To(ContainSubstring(`"acme.example/gpu"`))
+	})
+
+	It("accepts a distinct extended resource on a role with a catalog GPU resource", func() {
+		p := renderProfile()
+		gpuPrefill(p)
+		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = "rdma/ib_shared_devices=2"
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: "acme.example/gpu", ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
+		}
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		Expect(res.Errors).To(BeEmpty())
+		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
+	})
 
 	It("injects the role's gpuType as the product-label nodeSelector on the GPU role only", func() {
 		p := renderProfile()
