@@ -419,7 +419,7 @@ issue #53 的"一份 profile 服务多个模型"按族达成：同族所有 chec
 
 | 位置 | 改动 |
 | --- | --- |
-| `cubestack-installer`（或 operator chart） | 下发 `cubestack-gpu-catalog` ConfigMap；升级流程同步镜像/entrypoint |
+| `cubestack-installer`（或 operator chart） | 下发 `cubestack-gpu-catalog` ConfigMap；升级流程同步镜像/entrypoint。目录与 controller 必须同一次发布升级（严格解码 + 必填字段，双向不兼容，见 `api.md` §6.2） |
 | `operator/config/vap/inferenceruntimeprofile_policy.yaml` | 放宽命名规则；删除 accelerator/image 必填规则；`engine.version` 改为可选并校验构建线格式（禁止 MACA/厂商词）；asset source 可选规则；删除 role accelerator 规则（D11） |
 | `operator/config/vap/inferenceservice_policy.yaml` | `gpuTypes` key/value 格式 |
 | `docs/design/isvc/api.md` | 同步 profile/ISVC 语义、reason 列表、status 字段 |

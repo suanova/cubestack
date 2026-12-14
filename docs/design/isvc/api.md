@@ -403,7 +403,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 | `command` / `args` | list | — | 支持 `{{ }}` 渲染，也支持运行期的 `$()` 和 `${}` 变量。 |
 | `env[]` | list | L0：`value` 与 `fieldRef` 二选一 | `{name, value}` 或 `{name, fieldRef}`。`value` 支持 `{{ }}` 和 `$()`；后者可引用通过 `envFrom` 注入的环境变量。 |
 | `envFromAssets[]` | list[asset 别名] | — | 将渲染后的指定 ConfigMap 以 `envFrom` 方式注入 Pod。 |
-| `resources` | object | L0：`extendedResources` 只能是逗号分隔的 `name=count` 对或单个 `{{ ... }}` 占位符（Pattern）。L2：渲染后每对须解析为域限定扩展资源名（`domain/name`）、不得与 `cpu`/`memory`/两厂商 GPU 扩展资源名冲突，count 为正整数，否则 `InvalidOverride` | `{cpu, memory, gpuPerPod, extendedResources?}`。`cpu` 和 `memory` 写入 requests；`gpuPerPod` 按 GPU 厂商映射为扩展资源，并同时写入 requests 和 limits；`extendedResources` 是逗号分隔的 `name=count` 字符串，可整体引用 `{{ overrides.* }}`（`stringList` 每个元素一项），解析后每项同时写入 requests 和 limits（与 `gpuPerPod` 语义一致），用于 RDMA 等附加扩展资源；空值不注入任何资源。之所以是 string 而非 map：扩展资源名属于集群（站点用 IB 还是 RoCE、设备插件把它命名成什么），不是 Profile 的事实，而 map 的 key 不能模板化。 |
+| `resources` | object | L0：`extendedResources` 只能是逗号分隔的 `name=count` 对或单个 `{{ ... }}` 占位符（Pattern）。L2：渲染后每对须解析为域限定扩展资源名（`domain/name`）、不得与 `cpu`/`memory`/该 role 的 GPU 扩展资源名（GPU 目录条目的 `resource`）冲突，count 为正整数，否则 `InvalidOverride` | `{cpu, memory, gpuPerPod, extendedResources?}`。`cpu` 和 `memory` 写入 requests；`gpuPerPod` 按 GPU 厂商映射为扩展资源，并同时写入 requests 和 limits；`extendedResources` 是逗号分隔的 `name=count` 字符串，可整体引用 `{{ overrides.* }}`（`stringList` 每个元素一项），解析后每项同时写入 requests 和 limits（与 `gpuPerPod` 语义一致），用于 RDMA 等附加扩展资源；空值不注入任何资源。之所以是 string 而非 map：扩展资源名属于集群（站点用 IB 还是 RoCE、设备插件把它命名成什么），不是 Profile 的事实，而 map 的 key 不能模板化。 |
 | `securityContext` | object | — | `{privileged?, runAsUser?, runAsGroup?}`。三个字段可分别设置。 |
 | `terminationGracePeriodSeconds` | int | L0：可选，默认 30 | 需要等待连接摘流或 checkpoint 写入时可适当增大。 |
 | `mounts[]` | list | L0：`model` 固定 `main`、`readOnly` 固定 `true` | 模型挂载声明：`{model: main, at: <容器内路径>, readOnly: true}`。Profile 指定容器内挂载位置，ModelVersion 指定模型的存储方式。仅卷类策略（`HostPath`/`Dynamic`/`Static`）声明；`S3` 策略以 URI 消费模型，不声明 `mounts[]`（§4.5）。 |
@@ -1004,6 +1004,7 @@ ModelVersion 与 InferenceRuntimeProfile 的 spec 均不可变（§3.1、§3.2�
 
 - **Profile VAP 的校验时机不同**：命名规则 `<engine>-` 前缀只在 CREATE 时校验，策略部署前创建的存量对象即使名称不带该前缀也仍可继续做 metadata 更新；但 `engine.version` 的构建线规则（格式 + 禁止 MACA/厂商 token）在 CREATE 与 UPDATE 上都会执行。存量 profile 若在 `engine.version` 写入了厂商 token（如 `vendor-0.5.12-rc1`），连 metadata-only 更新都会被 VAP 拒绝。升级前需把这些 profile 重建为构建线写法（如 `0.5.12`），并同步迁移引用它的 `profileRef`。
 - **`gpuTypes` 没有兼容推导**：GPU role 存在而 `spec.gpuTypes` 缺失（或多出 key）时直接 `Resolved=False, reason=GPUTypeMismatch`——实现是终态语义，没有从旧 `accelerator` 推导的迁移路径，`GPUTypeRequired` 不属于本 API。升级后需为每个引用 GPU profile 的存量服务写入逐 role 卡型；候选值取节点 vendor product label 上的具体型号。
+- **GPU 目录与 controller 必须同一次发布升级**：目录条目的 `resource` / `productLabel` 是必填字段，新 controller 遇到缺少它们的旧目录直接 `CatalogInvalid`；目录是严格解码（`UnmarshalStrict`），旧 controller 遇到带新字段的目录同样 `CatalogInvalid`。因此没有"先升目录"或"先升 controller"的兼容顺序：installer 必须把 `cubestack-gpu-catalog` ConfigMap 与 operator 镜像/Chart 作为同一次发布同时更新（目录由 installer 维护，不由 Chart 安装，见 `operator/config/catalog/`）。升级窗口内 GPU 服务 `Resolved=False, reason=CatalogInvalid`、工作负载停止更新，但已运行的 Pod 不受影响；两侧都更新后下一次 reconcile 恢复。回滚同样必须成对回滚。
 - **GPU 目录与构建线**：`cubestack-system/cubestack-gpu-catalog` 由 installer 维护，目录 ConfigMap 变化会触发所有服务的 reconcile。影响该服务解析结果的部分（镜像、entrypoint CM 名/内容）进入模板 hash 并滚动服务，无关条目不滚动（§4.4、§5.1）；需要固定构建线的 profile 显式写 `engine.version`——它只固定构建线，不固定线内构建。
 
 ## 7. TODO
