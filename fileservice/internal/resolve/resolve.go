@@ -34,6 +34,15 @@ var (
 	ErrUnsupported = errors.New("unsupported storage backend")
 	ErrConfig      = errors.New("storage configuration error")
 	ErrUnavailable = errors.New("storage lookup failed")
+	ErrTypeInvalid = errors.New("data space type is missing or unknown")
+)
+
+// The fixed file identities of the two space types (design §5.4). A container
+// space belongs to the uid its environments run as; a VM space to the host-side
+// virtiofsd identity, which the guest reaches through root/sudo.
+const (
+	containerOwnerUID, containerOwnerGID = 1000, 1000
+	vmOwnerUID, vmOwnerGID               = 107, 107
 )
 
 type Volume struct {
@@ -42,6 +51,25 @@ type Volume struct {
 	PVCUID    types.UID
 	PVName    string
 	SpaceRoot string
+	// Type is the claim's data-space-type annotation, empty when it states none.
+	// It decides the owner of everything the service writes; the design makes it
+	// immutable after creation, so caching it with the rest of the volume is safe.
+	Type string
+}
+
+// Owner is the uid/gid new content in this space belongs to.
+//
+// A space whose type is missing or not one of the two is an error, not a guess:
+// the design forbids inferring it from the claim's name, from the files already
+// in the space, or from whoever is asking (§5.4).
+func (v *Volume) Owner() (int, int, error) {
+	switch v.Type {
+	case config.DataSpaceTypeContainer:
+		return containerOwnerUID, containerOwnerGID, nil
+	case config.DataSpaceTypeVM:
+		return vmOwnerUID, vmOwnerGID, nil
+	}
+	return 0, 0, fmt.Errorf("%w: %q", ErrTypeInvalid, v.Type)
 }
 
 type Config struct {
@@ -117,6 +145,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, name string, uid type
 	if err != nil {
 		return nil, err
 	}
+	vol.Type = pvc.Annotations[config.DataSpaceTypeAnnotation]
 	r.store(vol)
 	return vol, nil
 }

@@ -30,15 +30,32 @@ const (
 	codeBadLimit   = "INVALID_LIMIT"
 	codeInternal   = "INTERNAL_ERROR"
 	codeTimeout    = "REQUEST_TIMEOUT"
+	codeBadRequest = "INVALID_REQUEST"
+
+	// The write path's codes (design §8, §10.2).
+	codeFileExists   = "FILE_ALREADY_EXISTS"
+	codeDirNotEmpty  = "DIRECTORY_NOT_EMPTY"
+	codeNotADir      = "NOT_A_DIRECTORY"
+	codeEntryMissing = "ENTRY_NOT_FOUND"
+	codeDirLimit     = "DIRECTORY_LIMIT_EXCEEDED"
+	codeTypeInvalid  = "DATA_SPACE_TYPE_INVALID"
 )
 
 type errorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Partial marks a recursive delete that failed after removing something:
+	// the client is told both that it failed and that the directory is now
+	// shorter than it was (design §10.2).
+	Partial bool `json:"partial,omitempty"`
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeErrorBody(w, status, errorBody{Code: code, Message: message})
+}
+
+func writeErrorBody(w http.ResponseWriter, status int, body errorBody) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(errorBody{Code: code, Message: message})
+	_ = json.NewEncoder(w).Encode(body)
 }

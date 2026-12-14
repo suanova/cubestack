@@ -47,6 +47,18 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MaxDirScan != 50000 {
 		t.Errorf("MaxDirScan = %d, want 50000", cfg.MaxDirScan)
 	}
+	if cfg.UploadMaxBytes != 1<<30 {
+		t.Errorf("UploadMaxBytes = %d, want 1GiB", cfg.UploadMaxBytes)
+	}
+	if cfg.UploadTimeout != 30*time.Minute {
+		t.Errorf("UploadTimeout = %v, want 30m", cfg.UploadTimeout)
+	}
+	if cfg.TempRetention != time.Hour {
+		t.Errorf("TempRetention = %v, want 1h", cfg.TempRetention)
+	}
+	if cfg.SweepInterval != 5*time.Minute {
+		t.Errorf("SweepInterval = %v, want 5m", cfg.SweepInterval)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -95,6 +107,10 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		"zero concurrency":    {"FILE_SERVICE_MAX_CONCURRENT": "0"},
 		"zero zip entries":    {"FILE_SERVICE_MAX_ZIP_ENTRIES": "0"},
 		"zero dir scan":       {"FILE_SERVICE_MAX_DIR_SCAN": "0"},
+		"zero upload bytes":   {"FILE_SERVICE_UPLOAD_MAX_BYTES": "0"},
+		"zero upload timeout": {"FILE_SERVICE_UPLOAD_TIMEOUT": "0s"},
+		"zero retention":      {"FILE_SERVICE_TEMP_RETENTION": "0s"},
+		"zero sweep interval": {"FILE_SERVICE_SWEEP_INTERVAL": "0s"},
 		"empty csi driver":    {"FILE_SERVICE_CSI_DRIVER": ""},
 		"unparseable ttl":     {"FILE_SERVICE_CACHE_TTL": "soon"},
 	}

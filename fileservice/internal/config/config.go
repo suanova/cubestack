@@ -16,6 +16,18 @@ import (
 // creation and the IAM reconciler trusts it; the file service only reads it.
 const DataSpaceLabel = "ai.cubestack.io/data-space"
 
+// DataSpaceTypeAnnotation is the use convention whose file owner the service
+// maps for anything it writes: container → 1000:1000, vm → 107:107. It is read
+// from the claim, never inferred from a name or from the files already there
+// (design §5.4), and it fixes the owner of the space root on the first write.
+const DataSpaceTypeAnnotation = "ai.cubestack.io/data-space-type"
+
+// The two types the owner mapping knows.
+const (
+	DataSpaceTypeContainer = "container"
+	DataSpaceTypeVM        = "vm"
+)
+
 type Config struct {
 	ListenAddr      string
 	MountRoot       string
@@ -32,6 +44,12 @@ type Config struct {
 	MaxDirScan      int
 	OpTimeout       time.Duration
 	LogLevel        string
+
+	// The write path's own limits (design §8, §8.1).
+	UploadMaxBytes int64
+	UploadTimeout  time.Duration
+	TempRetention  time.Duration
+	SweepInterval  time.Duration
 }
 
 // lookup reports a variable's value and whether it is set at all. Presence is
@@ -78,6 +96,18 @@ func load(getenv lookup) (Config, error) {
 	if cfg.MaxDirScan, err = intVal(getenv, "FILE_SERVICE_MAX_DIR_SCAN", 50000); err != nil {
 		return Config{}, err
 	}
+	if cfg.UploadMaxBytes, err = int64Val(getenv, "FILE_SERVICE_UPLOAD_MAX_BYTES", 1<<30); err != nil {
+		return Config{}, err
+	}
+	if cfg.UploadTimeout, err = dur(getenv, "FILE_SERVICE_UPLOAD_TIMEOUT", 30*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.TempRetention, err = dur(getenv, "FILE_SERVICE_TEMP_RETENTION", time.Hour); err != nil {
+		return Config{}, err
+	}
+	if cfg.SweepInterval, err = dur(getenv, "FILE_SERVICE_SWEEP_INTERVAL", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
 
 	if !filepath.IsAbs(cfg.MountRoot) {
 		return Config{}, fmt.Errorf("FILE_SERVICE_MOUNT_ROOT must be absolute, got %q", cfg.MountRoot)
@@ -121,6 +151,18 @@ func load(getenv lookup) (Config, error) {
 	}
 	if cfg.MaxDirScan <= 0 {
 		return Config{}, fmt.Errorf("FILE_SERVICE_MAX_DIR_SCAN must be positive, got %d", cfg.MaxDirScan)
+	}
+	if cfg.UploadMaxBytes <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_UPLOAD_MAX_BYTES must be positive, got %d", cfg.UploadMaxBytes)
+	}
+	if cfg.UploadTimeout <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_UPLOAD_TIMEOUT must be positive, got %s", cfg.UploadTimeout)
+	}
+	if cfg.TempRetention <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_TEMP_RETENTION must be positive, got %s", cfg.TempRetention)
+	}
+	if cfg.SweepInterval <= 0 {
+		return Config{}, fmt.Errorf("FILE_SERVICE_SWEEP_INTERVAL must be positive, got %s", cfg.SweepInterval)
 	}
 	return cfg, nil
 }

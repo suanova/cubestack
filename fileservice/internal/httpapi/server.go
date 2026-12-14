@@ -39,6 +39,13 @@ type Config struct {
 	MaxDirScan      int
 	MaxConcurrent   int
 	OpTimeout       time.Duration
+	// The write path's own limits (design §8, §8.1).
+	UploadMaxBytes int64
+	UploadTimeout  time.Duration
+	TempRetention  time.Duration
+	// SweepInterval is how often a space may be swept for staging leftovers. Zero
+	// or less disables the sweep, which is how the unit tests stay quiet.
+	SweepInterval time.Duration
 	// AdmissionTimeout bounds how long a request waits for a concurrency slot
 	// before it is declined. It is separate from OpTimeout because a download
 	// holds its slot for the whole (write-timeout-free) stream, so a queue of
@@ -58,11 +65,22 @@ type Server struct {
 	zip          func(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits store.Limits) error
 	downloadFile func(file *os.File, size int64, w io.Writer) error
 	sem          chan struct{}
+	// The staging sweep is rate-limited per space; tests move its clock.
+	swept *sweepTrigger
+	now   func() time.Time
 }
 
 // defaultAdmissionTimeout bounds a request's wait for a concurrency slot when the
 // caller leaves Config.AdmissionTimeout unset.
 const defaultAdmissionTimeout = 5 * time.Second
+
+// The write path's own defaults, for a caller that builds a Config by hand (the
+// service itself always gets them from config.Load). A zero here would otherwise
+// mean "refuse every upload" and "expire every upload immediately".
+const (
+	defaultUploadTimeout  = 30 * time.Minute
+	defaultUploadMaxBytes = 1 << 30
+)
 
 func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 	// A zero-value Config would make the semaphore unbuffered, deadlocking every
@@ -73,6 +91,12 @@ func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 	if cfg.AdmissionTimeout <= 0 {
 		cfg.AdmissionTimeout = defaultAdmissionTimeout
 	}
+	if cfg.UploadTimeout <= 0 {
+		cfg.UploadTimeout = defaultUploadTimeout
+	}
+	if cfg.UploadMaxBytes <= 0 {
+		cfg.UploadMaxBytes = defaultUploadMaxBytes
+	}
 	return &Server{
 		resolver:     resolver,
 		cfg:          cfg,
@@ -81,6 +105,8 @@ func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 		zip:          store.Zip,
 		downloadFile: store.DownloadFile,
 		sem:          make(chan struct{}, cfg.MaxConcurrent),
+		swept:        &sweepTrigger{},
+		now:          time.Now,
 	}
 }
 
@@ -96,6 +122,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+pvcBase+"/files", s.files)
 	mux.HandleFunc("GET "+pvcBase+"/preview", s.preview)
 	mux.HandleFunc("GET "+pvcBase+"/download", s.download)
+	mux.HandleFunc("POST "+pvcBase+"/uploads", s.upload)
+	mux.HandleFunc("POST "+pvcBase+"/directories", s.createDirectory)
+	mux.HandleFunc("POST "+pvcBase+"/rename", s.rename)
+	mux.HandleFunc("DELETE "+pvcBase+"/entry", s.deleteEntry)
 	return s.logRequests(mux)
 }
 
@@ -146,6 +176,9 @@ func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx c
 		s.writeResolveError(w, err)
 		return
 	}
+	// Access is when a space becomes due a sweep (design §8.1). It runs in the
+	// background: a request never waits for the cleaner.
+	s.maybeSweep(vol)
 
 	fsys, err := s.open(vol.SpaceRoot)
 	if err != nil {

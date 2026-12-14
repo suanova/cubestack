@@ -10,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/suanova/cubestack/fileservice/internal/config"
 )
 
 const (
@@ -50,7 +52,8 @@ func managedPVC() *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns, Name: pvcName, UID: pvcUID,
-			Labels: map[string]string{"ai.cubestack.io/data-space": "true"},
+			Labels:      map[string]string{"ai.cubestack.io/data-space": "true"},
+			Annotations: map[string]string{"ai.cubestack.io/data-space-type": "container"},
 		},
 		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
@@ -243,5 +246,67 @@ func TestResolveSurfacesLookupFailureAsUnavailable(t *testing.T) {
 	r := New(&fakeReader{err: errors.New("apiserver down")}, testConfig(), nil)
 	if _, err := r.Resolve(context.Background(), ns, pvcName, pvcUID); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+// TestResolveCarriesTheSpaceType: the owner of everything the service writes
+// comes off the claim, so the resolved volume has to carry it.
+func TestResolveCarriesTheSpaceType(t *testing.T) {
+	r := New(&fakeReader{pvc: managedPVC(), pv: cephFSPV()}, testConfig(), nil)
+	vol, err := r.Resolve(context.Background(), ns, pvcName, pvcUID)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if vol.Type != config.DataSpaceTypeContainer {
+		t.Errorf("Type = %q, want %q", vol.Type, config.DataSpaceTypeContainer)
+	}
+	uid, gid, err := vol.Owner()
+	if err != nil || uid != 1000 || gid != 1000 {
+		t.Errorf("Owner() = (%d, %d, %v), want (1000, 1000, nil)", uid, gid, err)
+	}
+
+	// A claim that states no type still resolves — the space is listed and read
+	// like any other — but it has no owner to write as, and that is an error
+	// rather than a guess (design §5.4).
+	bare := managedPVC()
+	bare.Annotations = nil
+	r = New(&fakeReader{pvc: bare, pv: cephFSPV()}, testConfig(), nil)
+	vol, err = r.Resolve(context.Background(), ns, pvcName, pvcUID)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if vol.Type != "" {
+		t.Errorf("Type = %q, want empty", vol.Type)
+	}
+	if _, _, err := vol.Owner(); !errors.Is(err, ErrTypeInvalid) {
+		t.Errorf("Owner() of an untyped space = %v, want ErrTypeInvalid", err)
+	}
+}
+
+func TestOwnerMapsTheTwoTypesAndNothingElse(t *testing.T) {
+	cases := []struct {
+		typ     string
+		uid     int
+		gid     int
+		wantErr bool
+	}{
+		{config.DataSpaceTypeContainer, 1000, 1000, false},
+		{config.DataSpaceTypeVM, 107, 107, false},
+		{"", 0, 0, true},
+		{"disk", 0, 0, true},
+		// The annotation is an enum, not a case-insensitive word.
+		{"Container", 0, 0, true},
+	}
+	for _, c := range cases {
+		uid, gid, err := (&Volume{Type: c.typ}).Owner()
+		if c.wantErr {
+			if !errors.Is(err, ErrTypeInvalid) {
+				t.Errorf("Owner(%q) err = %v, want ErrTypeInvalid", c.typ, err)
+			}
+			continue
+		}
+		if err != nil || uid != c.uid || gid != c.gid {
+			t.Errorf("Owner(%q) = (%d, %d, %v), want (%d, %d, nil)", c.typ, uid, gid, err, c.uid, c.gid)
+		}
 	}
 }

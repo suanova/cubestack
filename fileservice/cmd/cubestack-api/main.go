@@ -49,6 +49,10 @@ func run() error {
 		MaxDirScan:      cfg.MaxDirScan,
 		MaxConcurrent:   cfg.MaxConcurrent,
 		OpTimeout:       cfg.OpTimeout,
+		UploadMaxBytes:  cfg.UploadMaxBytes,
+		UploadTimeout:   cfg.UploadTimeout,
+		TempRetention:   cfg.TempRetention,
+		SweepInterval:   cfg.SweepInterval,
 	}, log).Handler()
 
 	server := &http.Server{
