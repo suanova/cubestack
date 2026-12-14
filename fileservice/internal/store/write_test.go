@@ -293,6 +293,39 @@ func TestSweepRemovesAbandonedStagingFilesOnly(t *testing.T) {
 	}
 }
 
+func TestSweepStopsAtItsEntryBudget(t *testing.T) {
+	root := t.TempDir()
+	fsys := spaceAt(t, root)
+	if err := fsys.Mkdir(vfs.TempDirName, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, name := range []string{"up-1", "up-2", "up-3"} {
+		path := filepath.Join(root, vfs.TempDirName, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+	}
+
+	// The property: one sweep removes at most the budget, leaves the rest for
+	// the next visit, and says how many it took. (It holds today because the
+	// budget is also ReadDir's scan budget; the test pins the behaviour, not the
+	// coupling that currently produces it.)
+	result, err := Sweep(context.Background(), fsys, time.Now(), SweepOptions{Retention: time.Hour, MaxEntries: 2})
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if result.Removed != 2 {
+		t.Errorf("removed = %d, want the budget of 2", result.Removed)
+	}
+	if left := stagingFiles(t, root); len(left) != 1 {
+		t.Errorf("staging left = %v, want one entry", left)
+	}
+}
+
 func TestSweepOfASpaceThatNeverUploadedIsNotAnError(t *testing.T) {
 	root := t.TempDir()
 	fsys := spaceAt(t, root)

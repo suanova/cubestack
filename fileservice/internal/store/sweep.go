@@ -50,6 +50,12 @@ func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) 
 			return result, err
 		}
 		for _, entry := range page.Entries {
+			// Explicit, though the budget is also the scan budget passed below and
+			// a page therefore cannot hold more names than it. The two are coupled
+			// by convention, not by type.
+			if result.Removed+result.Failed >= opts.MaxEntries {
+				return result, nil
+			}
 			if entry.IsDir || entry.ModTime.After(cutoff) {
 				continue
 			}

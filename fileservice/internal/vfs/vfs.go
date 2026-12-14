@@ -60,7 +60,9 @@ func Rel(p string) (string, error) {
 		return "", fmt.Errorf("%w: %q escapes the space", ErrBadPath, p)
 	}
 	for _, part := range strings.Split(clean, "/") {
-		if part == "" || part == "." || part == ".." {
+		// A NUL cannot appear in a path the kernel will take: refusing it here
+		// keeps a malformed path a 400 instead of an EINVAL that reads as a fault.
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
 			return "", fmt.Errorf("%w: %q", ErrBadPath, p)
 		}
 	}
@@ -70,7 +72,7 @@ func Rel(p string) (string, error) {
 // Name validates a single file name: the last component of anything the API
 // creates, and the newName of a rename. One component, so a separator is
 // refused rather than followed — "a/b" would otherwise be a move into a
-// subdirectory, which is not what a rename is (§8: 同目录改名).
+// subdirectory, and design §8 keeps a rename inside its own directory.
 func Name(name string) error {
 	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || strings.ContainsRune(name, 0) {
 		return fmt.Errorf("%w: %q is not a file name", ErrBadPath, name)
@@ -224,10 +226,11 @@ func (f *FS) ReadDir(ctx context.Context, rel, after string, page, scanBudget in
 		}
 		for _, de := range batch {
 			scanned++
-			// The staging directory is hidden from every listing — which is what
-			// also keeps it out of archives and out of a recursive delete, since
-			// both walk this same call.
-			if name := de.Name(); name > after && name != TempDirName {
+			// The staging directory sits at the space root and is hidden from
+			// every listing of it — which is what keeps it out of archives too,
+			// since a walk lists through here. Only there: a name a tenant gives
+			// one of their own subdirectories is theirs to see.
+			if name := de.Name(); name > after && !(rel == "." && name == TempDirName) {
 				window = append(window, name)
 			}
 		}

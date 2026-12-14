@@ -342,4 +342,31 @@ func TestReadDirHidesTheStagingDirectory(t *testing.T) {
 	if len(inside.Entries) != 1 || inside.Entries[0].Name != "up-1" {
 		t.Errorf("staging entries = %v, want [up-1]", entryNames(inside.Entries))
 	}
+
+	// Hiding is the staging directory's own name at the space root, not the name
+	// anywhere: a tenant may call one of their subdirectories that, and a listing
+	// that dropped it would hide their data from them and from an archive.
+	if err := f.Mkdir("notes", 0o755); err != nil {
+		t.Fatalf("Mkdir notes: %v", err)
+	}
+	if err := f.Mkdir("notes/"+TempDirName, 0o755); err != nil {
+		t.Fatalf("Mkdir a nested one: %v", err)
+	}
+	nested, err := f.ReadDir(context.Background(), "notes", "", 100, 1000)
+	if err != nil {
+		t.Fatalf("ReadDir notes: %v", err)
+	}
+	if len(nested.Entries) != 1 || nested.Entries[0].Name != TempDirName {
+		t.Errorf("nested entries = %v, want [%s]", entryNames(nested.Entries), TempDirName)
+	}
+}
+
+func TestRelRefusesANulPath(t *testing.T) {
+	// The kernel answers EINVAL for a path carrying a NUL, which the API would
+	// report as a fault; the malformed path is the caller's.
+	for _, p := range []string{"a\x00b", "dir/a\x00b"} {
+		if _, err := Rel(p); !errors.Is(err, ErrBadPath) {
+			t.Errorf("Rel(%q) = %v, want ErrBadPath", p, err)
+		}
+	}
 }
