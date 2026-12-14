@@ -21,12 +21,9 @@ const dirMode = 0o755
 // a directory — a conflict the caller answers as one, not an internal fault.
 var ErrNotADirectory = errors.New("not a directory")
 
-// CreateDirectory makes one directory and gives it to the space's owner.
-//
-// One level per call, which is how a directory upload walks down a tree (§8.2):
-// a missing parent is an error rather than something this creates silently.
-// An existing name is not an error when it is already a directory — the caller
-// reuses it — and a conflict when it is anything else.
+// CreateDirectory makes one directory and gives it to the space's owner: one
+// level per call, as a directory upload walks down a tree, with an existing
+// directory reused and anything else at that name a conflict (§8.2).
 func CreateDirectory(fsys *vfs.FS, rel string, uid, gid int) error {
 	err := fsys.Mkdir(rel, dirMode)
 	switch {
@@ -47,15 +44,9 @@ func CreateDirectory(fsys *vfs.FS, rel string, uid, gid int) error {
 }
 
 // Rename moves one entry within its own directory and refuses to replace a name
-// that is already taken.
-//
-// A file is moved with the atomic no-overwrite primitive: the new name is taken
-// or the call fails with vfs.ErrExists, and nothing already there is touched. A
-// directory gets that promise only from a check first — link refuses directories,
-// and this filesystem has no renameat2 to refuse with (measured: EINVAL on
-// CephFS, see vfs). The window that leaves is stated rather than hidden: two
-// callers renaming different entries onto one name at the same instant can have
-// the later one win. That is the one gap in this API's no-overwrite promise.
+// that is taken. A file is moved atomically (link + unlink); a directory only
+// after a check, because link refuses directories and this filesystem has no
+// renameat2 — the window that leaves is stated under vfs.Rename.
 func Rename(fsys *vfs.FS, rel, newName string) error {
 	if err := vfs.Name(newName); err != nil {
 		return err

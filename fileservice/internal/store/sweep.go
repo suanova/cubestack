@@ -11,19 +11,15 @@ import (
 	"github.com/suanova/cubestack/fileservice/internal/vfs"
 )
 
-// The staging sweep (design §8.1). It scans only the staging directory, considers
-// only files older than the retention, and takes an exclusive lock on each
-// candidate before removing it — so a live upload is never interrupted, and a
-// lock or I/O error means "leave it", never "force it". Nothing here needs list
-// or watch access to Kubernetes, and a space that is never visited is simply
-// swept later: the retention is a threshold, not a deadline.
+// The staging sweep (design §8.1): it scans only the staging directory, only
+// considers files older than the retention, and takes a lock on each candidate
+// before removing it, so a lock or I/O error means "leave it", never "force it".
 type SweepOptions struct {
 	// Retention is how long a staging file may sit unused before it is a
 	// candidate. A file a live upload holds is skipped whatever its age.
 	Retention time.Duration
-	// MaxEntries bounds how many entries one sweep walks, and MaxDepth how deep
-	// it will look: the staging directory is flat, so anything deeper is not
-	// ours and is left alone rather than followed.
+	// MaxEntries bounds how many entries one sweep walks. The staging directory
+	// is flat and sweepOne never descends, so there is no depth bound to set.
 	MaxEntries int
 }
 
@@ -37,14 +33,9 @@ type SweepResult struct {
 	Failed int
 }
 
-// Sweep removes the staging files that no upload is holding and that have been
-// idle for longer than the retention. `now` is a parameter so a test can move
-// the clock.
-//
-// A missing staging directory is not an error: it means nothing has been
-// uploaded into this space yet. The returned error is only for a failure that
-// stops the scan itself — a cancelled request, or a directory that cannot be
-// read — because skipping a single file is the designed behaviour, not a fault.
+// Sweep removes the staging files no upload is holding that have been idle for
+// longer than the retention, and answers what it did. `now` is a parameter so a
+// test can move the clock; a missing staging directory is not an error.
 func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) (SweepResult, error) {
 	var result SweepResult
 	cutoff := now.Add(-opts.Retention)
@@ -82,14 +73,10 @@ func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) 
 // ours and shallow, so a page is enough to walk it without holding it all.
 const sweepPage = 256
 
-// sweepOne removes one candidate, or reports that it is in use.
-//
-// The order the design asks for, and the reason for each step: open without
-// creating, truncating or following anything; take the lock without waiting (a
-// held lock is a live upload, not a fault); then, holding it, check the age
-// again and confirm the path still names the descriptor the lock was taken on —
-// both can have changed while this was waiting for the scan — and only then
-// unlink. A file that has already been committed or removed is simply gone.
+// sweepOne removes one candidate, or reports that it is in use: open without
+// creating, truncating or following anything; take the lock without waiting; and
+// holding it, re-check the age and that the path still names the descriptor the
+// lock was taken on, before unlinking.
 func sweepOne(fsys *vfs.FS, rel string, cutoff time.Time) (bool, error) {
 	file, err := fsys.OpenFile(rel)
 	if err != nil {

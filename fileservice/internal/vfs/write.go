@@ -1,18 +1,6 @@
-// The write side of one space directory.
-//
-// Every primitive here goes through the same os.Root and the same per-component
-// symlink check as the read side, so a write cannot reach a path a read would
-// refuse. Two properties are worth stating up front because they are not what a
-// POSIX-flavoured intuition expects:
-//
-//   - The no-overwrite commit is Link, not renameat2. Measured on this cluster's
-//     CephFS, renameat2(RENAME_NOREPLACE) answers EINVAL for any rename that
-//     would actually happen — the kernel client registers no rename2 — while
-//     link(2) either creates the name or fails with EEXIST, and never touches an
-//     existing entry (design §8 asks for exactly that and requires it measured).
-//
-//   - Directories have no atomic no-overwrite rename here, so Rename carries no
-//     such promise and its caller checks first. See Rename.
+// The write side of one space directory: the same os.Root and the same
+// per-component symlink check as the read side, so a write cannot reach a path
+// a read would refuse. The commit is Link, not renameat2 — see docs/probes.
 package vfs
 
 import (
@@ -81,11 +69,8 @@ func join(dir, name string) string {
 }
 
 // InitRoot gives the space root to the owner its type implies, but only while
-// the root is still root-owned — which is how the CSI driver leaves a fresh
-// subvolume. A root that has since been given to someone else is left as it is:
-// the design asks for this once, before first use, not for every request to
-// re-impose it, and a tenant who changed it themselves should keep their change
-// (design §5.4).
+// CSI's root-owned one is still there: the design asks for this once, and a
+// tenant's own chown is theirs to keep (design §5.4).
 func (f *FS) InitRoot(uid, gid int) error {
 	info, err := f.root.Stat(".")
 	if err != nil {
@@ -174,12 +159,14 @@ func (f *FS) Link(oldRel, newRel string) error {
 	return nil
 }
 
-// Rename moves one entry within the space, and carries no no-overwrite promise:
-// rename(2) replaces an existing target, and this backend offers nothing atomic
-// to refuse with (renameat2 answers EINVAL here — see the package comment).
-// The caller decides what that costs: files are moved with Link+Remove instead,
-// which is atomic, and a directory is checked first and the window accepted.
+// Rename moves one entry within the space, with no no-overwrite promise:
+// rename(2) replaces a target and nothing here can refuse atomically. A caller
+// that needs the promise moves files with Link+Remove, and must check first for
+// a directory — where two callers racing onto one name can have the later win.
 func (f *FS) Rename(oldRel, newRel string) error {
+	if oldRel == "." {
+		return fmt.Errorf("%w: the space root cannot be renamed", ErrBadPath)
+	}
 	if err := f.check(oldRel); err != nil {
 		return err
 	}
@@ -192,10 +179,7 @@ func (f *FS) Rename(oldRel, newRel string) error {
 // Remove deletes one entry: a file, a symlink, a special file, or an empty
 // directory. Only the components above it are checked, never the target's own
 // type — unlink and rmdir do not follow a symlink, so removing one deletes the
-// link and nothing else, and a directory holding entries the read side would not
-// serve stays deletable. A directory with anything in it is ErrNotEmpty rather
-// than a partial delete: recursion is the caller's decision, made explicitly in
-// the API, and its own operation.
+// link and nothing else.
 func (f *FS) Remove(rel string) error {
 	if _, _, err := f.checkParent(rel); err != nil {
 		return err
@@ -218,19 +202,8 @@ type RemoveLimits struct {
 }
 
 // RemoveTree deletes rel and everything under it, depth-first, and answers how
-// many entries it removed.
-//
-// It enumerates each directory through the directory handle rather than through
-// ReadDir: ReadDir returns only what the API can serve, and a delete must not be
-// blocked by an entry that is merely unserveable — a symlink or a FIFO inside a
-// directory would otherwise leave that directory undeletable forever. What it
-// removes is the entry itself (never what a symlink points at), and each entry
-// is classified with Lstat, so the descent never follows a link out of the space.
-//
-// It stops at the first error and reports what it removed before it: a partial
-// delete is never rolled back (design §8.2). A directory written to while it is
-// being emptied can outlive the call — that is the documented "not guaranteed to
-// delete it all in one pass", not a fault.
+// many entries it removed. It enumerates through the directory handle, not
+// ReadDir: a delete must not be blocked by an entry that is merely unserveable.
 func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (int, error) {
 	if rel == "." {
 		return 0, fmt.Errorf("%w: the space root cannot be deleted", ErrBadPath)

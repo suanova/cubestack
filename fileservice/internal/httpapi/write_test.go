@@ -3,12 +3,15 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -214,6 +217,50 @@ func TestUploadRefusesWhatItCannotSettle(t *testing.T) {
 	}
 }
 
+// TestUploadCutsOffAClientThatStopsSending drives a real server, because the
+// property under test is a deadline on the connection: a handler wrapper that
+// hides the ResponseWriter turns it into a no-op, and a recorder cannot tell.
+func TestUploadCutsOffAClientThatStopsSending(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, func(c *Config) { c.UploadTimeout = 300 * time.Millisecond })
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the test server: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Headers, then a body that never completes. Without the read deadline this
+	// read blocks forever, holding one of the replica's concurrency slots.
+	fmt.Fprintf(conn, "POST %s/uploads?path=stalled.txt HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Length: 10\r\n\r\n", base)
+	if _, err := conn.Write([]byte("abc")); err != nil {
+		t.Fatalf("write the partial body: %v", err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set the test read deadline: %v", err)
+	}
+	answer, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the stalled upload was never answered: %v", err)
+	}
+	if !strings.Contains(string(answer), "504") {
+		t.Errorf("the stalled upload was answered with %q, want a 504 timeout", firstLine(answer))
+	}
+	if _, err := os.Lstat(filepath.Join(root, "stalled.txt")); !os.IsNotExist(err) {
+		t.Error("a stalled upload committed a file")
+	}
+}
+
+func firstLine(b []byte) string {
+	if i := strings.IndexByte(string(b), '\n'); i >= 0 {
+		return strings.TrimSpace(string(b[:i]))
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func TestUploadNeedsItsParentToExist(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := writeServer(t, root, nil)
@@ -330,6 +377,52 @@ func TestRenameMovesWithinTheDirectoryAndRefusesToReplace(t *testing.T) {
 	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "hello-v2.txt", "newName": vfs.TempDirName}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("rename onto the staging directory = %d, want 400", rec.Code)
+	}
+	// The space root is not a thing to rename, and saying so beats the EBUSY a
+	// rename of "." would surface as an internal error.
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": ".", "newName": "whole-space"}))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("renaming the space root = %d, want 400", rec.Code)
+	}
+
+	// An entry the read side would not serve is refused with the code it uses
+	// there, not with an internal error.
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", "uid-1", jsonBody(map[string]string{"path": "pipe", "newName": "pipe2"}))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("renaming a FIFO = %d, want 422", rec.Code)
+	}
+	if code := decodeError(t, rec).Code; code != codeFileType {
+		t.Errorf("code = %q, want %q", code, codeFileType)
+	}
+}
+
+func TestSweepTriggerIsRateLimitedAndBounded(t *testing.T) {
+	trigger := &sweepTrigger{}
+	start := time.Now()
+	interval := 5 * time.Minute
+
+	if !trigger.claim("uid-1", start, interval) {
+		t.Error("the first visit to a space should be due a sweep")
+	}
+	if trigger.claim("uid-1", start.Add(time.Minute), interval) {
+		t.Error("a second visit inside the interval should not be")
+	}
+	if !trigger.claim("uid-1", start.Add(interval), interval) {
+		t.Error("a visit after the interval should be due one")
+	}
+
+	// A long-lived replica must not accumulate one entry per space it has ever
+	// served. Claims an interval apart: each one makes the previous stale, and a
+	// stale entry cannot suppress anything, so it goes.
+	for i := 0; i < 100; i++ {
+		at := start.Add(time.Duration(i) * interval)
+		trigger.claim(types.UID(fmt.Sprintf("space-%d", i)), at, interval)
+	}
+	if len(trigger.last) > 1 {
+		t.Errorf("the trigger kept %d entries, want only those inside one interval", len(trigger.last))
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"syscall"
 
@@ -38,19 +39,9 @@ type UploadOptions struct {
 	Recheck func() error
 }
 
-// Upload writes one file into dir and commits it under name.
-//
-// The order is the design's §8.1: a random, never-reused name in the space's
-// staging directory, created exclusively; an exclusive lock on that descriptor
-// before anything is written; the body streamed through a bounded buffer; a
-// sync; the caller's recheck; owner and mode set on the descriptor; and only then
-// the commit — a link, which either takes the name or fails with ErrExists and
-// never replaces a file that is already there.
-//
-// Every failure before the commit removes the staging file and leaves the space
-// as it was. A failure after it (the link landed, the response did not) is
-// reported as what it is: the file exists, and the caller tells the client the
-// result is unconfirmed rather than that nothing happened.
+// Upload writes one file into dir and commits it under name, in the order design
+// §8.1 asks for. Every failure before the commit removes the staging file; the
+// one failure after it (the link landed, the response did not) is reported.
 func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader, opts UploadOptions) (int64, error) {
 	if err := ensureStaging(fsys); err != nil {
 		return 0, err
@@ -84,7 +75,13 @@ func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader,
 		return 0, err
 	}
 
-	written, err := io.Copy(file, io.LimitReader(body, opts.MaxBytes+1))
+	// One byte past the cap so an over-limit body is detected exactly; a
+	// MaxInt64 cap would overflow to a negative limit and read nothing at all.
+	limit := opts.MaxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	written, err := io.Copy(file, io.LimitReader(body, limit))
 	if err != nil {
 		return written, err
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,28 @@ func TestUploadCommitsAndLeavesNoStagingBehind(t *testing.T) {
 	}
 	if left := stagingFiles(t, root); len(left) != 0 {
 		t.Errorf("staging left behind: %v", left)
+	}
+}
+
+func TestUploadWithTheLargestCapStillCountsBytes(t *testing.T) {
+	root := t.TempDir()
+	fsys := spaceAt(t, root)
+	uid, gid := mine()
+
+	// The cap is a config knob, so it can be its type's maximum: the "one byte
+	// past" read must not overflow into a negative limit, which reads nothing and
+	// would commit an empty file as a success.
+	written, err := Upload(context.Background(), fsys, ".", "doc.txt", strings.NewReader("payload"), UploadOptions{
+		UID: uid, GID: gid, MaxBytes: math.MaxInt64,
+	})
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if written != int64(len("payload")) {
+		t.Errorf("written = %d, want %d", written, len("payload"))
+	}
+	if body, err := os.ReadFile(filepath.Join(root, "doc.txt")); err != nil || string(body) != "payload" {
+		t.Fatalf("committed content = %q, %v", body, err)
 	}
 }
 

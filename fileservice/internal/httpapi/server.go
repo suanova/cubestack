@@ -498,6 +498,11 @@ type statusRecorder struct {
 	wrote  bool
 }
 
+// Unwrap lets http.NewResponseController reach the writer underneath. The
+// upload's read deadline is set through it, and a wrapper that hides the real
+// writer turns that deadline into a silent no-op.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
 	r.wrote = true

@@ -1,10 +1,7 @@
-// The write endpoints: upload, directory, rename, delete.
-//
-// They share three rules. Nothing here may name the staging directory. Anything
-// that creates content needs the space's owner, which comes from the claim's type
-// and is refused rather than guessed when the claim states none. And a failure is
-// reported as what it is: a refused request, a partial delete, or a space that
-// went away while the bytes were in flight.
+// The write endpoints: upload, directory, rename, delete. They share the rules
+// that nothing may name the staging directory, that creating content needs the
+// claim's type for an owner (refused rather than guessed, §5.4), and that a
+// failure is reported as the failure it was.
 package httpapi
 
 import (
@@ -53,12 +50,9 @@ func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bo
 	return true
 }
 
-// upload writes one file into the space and commits it under :path.
-//
-// The pre-flight checks here are courtesy, not guarantee: they keep a request
-// that cannot win from streaming a gigabyte first. What actually decides is the
-// commit, which either takes the name or fails, and the recheck just before it,
-// which re-reads the claim so a space deleted mid-upload does not receive bytes.
+// upload writes one file into the space and commits it under :path. The
+// pre-flight checks are courtesy — they keep a doomed request from streaming a
+// gigabyte first — and the commit plus the recheck before it are what decide.
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	s.withSpace(w, r, func(_ context.Context, fsys *vfs.FS, vol *resolve.Volume) {
 		rel, ok := s.relativePath(w, r)
@@ -86,9 +80,10 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), s.cfg.UploadTimeout)
 		defer cancel()
 		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.cfg.UploadTimeout)); err != nil {
-			// A writer that cannot carry a read deadline (a test recorder, an
-			// exotic wrapper) still has the context above.
-			s.log.Debug("upload read deadline unavailable", "err", err)
+			// Nothing else bounds a body read that never completes: a context is
+			// not consulted while a Read blocks, so a client that stops sending
+			// would hold this slot until it goes away.
+			s.log.Warn("upload read deadline unavailable", "err", err)
 		}
 
 		switch _, err := fsys.Stat(rel); {
@@ -258,8 +253,7 @@ func (s *Server) writeMutationError(w http.ResponseWriter, err error) {
 // protocol — and this is the one place they become protocol.
 func mutationError(err error) (int, string, string) {
 	switch {
-	case errors.Is(err, vfs.ErrBadPath), errors.Is(err, vfs.ErrSymlink),
-		errors.Is(err, store.ErrStagingReplaced), errors.Is(err, syscall.ENOTDIR):
+	case errors.Is(err, vfs.ErrBadPath), errors.Is(err, vfs.ErrSymlink), errors.Is(err, syscall.ENOTDIR):
 		return http.StatusBadRequest, codeBadPath, err.Error()
 	case errors.Is(err, store.ErrTooLarge):
 		return http.StatusRequestEntityTooLarge, codeTooLarge, err.Error()
@@ -269,12 +263,19 @@ func mutationError(err error) (int, string, string) {
 		return http.StatusConflict, codeDirNotEmpty, err.Error()
 	case errors.Is(err, store.ErrNotADirectory):
 		return http.StatusConflict, codeNotADir, err.Error()
+	case errors.Is(err, vfs.ErrUnsupportedType):
+		// The same answer the read side gives a FIFO, socket or device.
+		return http.StatusUnprocessableEntity, codeFileType, err.Error()
 	case errors.Is(err, vfs.ErrTooManyEntries):
 		return http.StatusUnprocessableEntity, codeDirLimit, err.Error()
 	case errors.Is(err, os.ErrNotExist):
 		return http.StatusNotFound, codeEntryMissing, err.Error()
 	case errors.Is(err, resolve.ErrTypeInvalid):
 		return http.StatusUnprocessableEntity, codeTypeInvalid, err.Error()
+	case errors.Is(err, store.ErrStagingReplaced):
+		// Nothing the caller did: the staging path stopped naming the file the
+		// lock was taken on. It must be visible, not folded into the 400s.
+		return http.StatusInternalServerError, codeInternal, "the staging file was replaced"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return http.StatusGatewayTimeout, codeTimeout, "the operation timed out"
 	default:
@@ -298,7 +299,15 @@ func (t *sweepTrigger) claim(uid types.UID, now time.Time, interval time.Duratio
 	if t.last == nil {
 		t.last = make(map[types.UID]time.Time)
 	}
-	if last, ok := t.last[uid]; ok && now.Sub(last) < interval {
+	// An entry older than the interval can no longer suppress anything, so
+	// dropping it keeps the map to the spaces this replica touched in one
+	// interval instead of every space it has ever served.
+	for seen, at := range t.last {
+		if now.Sub(at) >= interval {
+			delete(t.last, seen)
+		}
+	}
+	if _, ok := t.last[uid]; ok {
 		return false
 	}
 	t.last[uid] = now
