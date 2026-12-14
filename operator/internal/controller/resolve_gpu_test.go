@@ -512,6 +512,25 @@ var _ = Describe("GPU resolve", func() {
 
 		Expect(r.resolveRuntime(ctx, gpuCatalogService("gpu-resolve-transient", profile.Name, "mv"), rr)).NotTo(Succeed())
 	})
+
+	It("propagates a transient catalog read error for an all-CPU profile that declares extendedResources", func() {
+		// The profile reads the catalog for its resource set even without a
+		// GPU role. Swallowing a transient read failure would resolve with
+		// an empty set and let the extendedResources pair request a catalog
+		// GPU without gpuPerPod's product-type pin — the bypass the resource
+		// set exists to close.
+		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		})
+		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: gpuResolveAcmeResource + "=1",
+		}
+		inner := fake.NewClientBuilder().WithScheme(testScheme).Build()
+		r := &InferenceServiceReconciler{Client: failCatalogGet{Client: inner}, Scheme: testScheme}
+		rr := &resolveResult{profile: profile}
+
+		Expect(r.resolveRuntime(ctx, runtimeTestISVC(nil), rr)).NotTo(Succeed())
+	})
 })
 
 // failCatalogGet simulates a transient API failure on the GPU catalog read.
