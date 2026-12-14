@@ -1,0 +1,66 @@
+{{- /*
+staticVolume.enabled=false renders no claim here, so a PVC named
+.Values.staticVolume.name must already exist in .Values.namespace — the operator
+may supply that volume itself. The Deployment references the claim
+unconditionally, hence the reference lives outside this guard.
+*/ -}}
+{{- if .Values.staticVolume.enabled }}
+# Points at the approved parent directory inside an existing CephFS. It carries
+# no business data of its own and is never provisioned, expanded or reclaimed
+# with a claim: Retain plus a pre-bound claim mean deleting either object leaves
+# the CephFS subtree alone (design §7.2).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  # Named after the claim on purpose — one file service per cluster owns the
+  # parent mount. Retained, so removing the release leaves the volume behind.
+  name: {{ .Values.staticVolume.name }}
+  labels:
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
+    cubestack.io/static-volume: "true"
+spec:
+  capacity:
+    storage: {{ .Values.staticVolume.capacity }}
+  accessModes:
+    - ReadWriteMany
+  volumeMode: Filesystem
+  persistentVolumeReclaimPolicy: Retain
+  # Empty on purpose: a static volume must not pick up a StorageClass's Delete
+  # policy or its parameters.
+  storageClassName: ""
+  claimRef:
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    namespace: {{ .Values.namespace }}
+    name: {{ .Values.staticVolume.name }}
+  csi:
+    driver: {{ .Values.storage.csiDriver }}
+    volumeHandle: {{ .Values.staticVolume.name }}
+    nodeStageSecretRef:
+      name: {{ .Values.staticVolume.nodeStageSecret.name }}
+      namespace: {{ .Values.staticVolume.nodeStageSecret.namespace }}
+    volumeAttributes:
+      clusterID: {{ .Values.staticVolume.clusterID | quote }}
+      fsName: {{ .Values.storage.fsName | quote }}
+      staticVolume: "true"
+      rootPath: {{ .Values.storage.rootPath | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.staticVolume.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "cubestack-file-api-chart.labels" . | nindent 4 }}
+    cubestack.io/static-volume: "true"
+spec:
+  accessModes:
+    - ReadWriteMany
+  volumeMode: Filesystem
+  storageClassName: ""
+  # Pre-bound, so the claim never triggers dynamic provisioning.
+  volumeName: {{ .Values.staticVolume.name }}
+  resources:
+    requests:
+      storage: {{ .Values.staticVolume.capacity }}
+{{- end }}

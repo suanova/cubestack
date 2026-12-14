@@ -1,0 +1,124 @@
+# Default values for cubestack-file-api-chart.
+
+# Override the base name used for Kubernetes labels (app.kubernetes.io/name):
+# the chart name is cubestack-file-api-chart, the component is
+# cubestack-file-api.
+nameOverride: cubestack-file-api
+
+image:
+  # Registry host the platform publishes under. Pinned so spec.global.imageRegistry
+  # has a registry to replace (the operator cannot read this file).
+  registry: harbor.isuanova.com
+  repository: suanova/cubestack-file-api
+  # Empty means the chart's appVersion, which a bare install follows as `latest`.
+  # A release pins the immutable tag it locked, and the operator injects that tag.
+  tag: ""
+  # Always pulls when a pod does start. A bare `helm upgrade` does not roll the
+  # pods while the rendered template is unchanged; the operator-driven install
+  # changes the injected tag and therefore does roll them.
+  pullPolicy: Always
+
+# Two replicas spread across nodes: the parent mount is shared state, and each
+# replica keeps its own directory cache (design §4.2).
+replicaCount: 2
+
+# SIGTERM drain window: the binary waits up to 30s for in-flight transfers
+# (main.go) plus a 10s header timeout, while Kubernetes' 30s default would
+# SIGKILL mid-drain. Keep this above that 40s sum.
+terminationGracePeriodSeconds: 40
+
+# Extra environment variables for the container.
+env: {}
+
+resources:
+  limits:
+    cpu: "1"
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+
+podSecurityContext:
+  # Reads files owned by 1000:1000 (containers) and 107:107 (virtiofs), so it
+  # runs as root. Root alone cannot read another owner's 0600 file — that needs
+  # DAC_OVERRIDE, added back in securityContext. Not privileged (see RBAC rules).
+  runAsNonRoot: false
+  runAsUser: 0
+  runAsGroup: 0
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - "ALL"
+    # Root without DAC_OVERRIDE cannot read another owner's 0600 file: it gets
+    # EACCES. This is the one capability dropped-with-ALL that the service needs.
+    add:
+      - "DAC_OVERRIDE"
+
+namespace: cubestack-system
+
+# error | warn | info | debug
+logLevel: info
+
+# Port the API binds at the container. The containerPort (named `http`), both
+# probes (via that name), the NetworkPolicy and the Service's targetPort all
+# derive from it. The Service's serving `port: 80` is a literal, deliberately
+# fixed; only its targetPort follows the container.
+port: 8080
+
+# Limits and storage wiring, all passed to the process as environment. Each key
+# is one FILE_SERVICE_* variable internal/config reads, and every numeric one
+# must stay positive: the config layer rejects a zero instead of widening.
+storage:
+  # Where the static management claim below is mounted in the container. The
+  # mount is read-only until a write path is added; a future write path must
+  # flip it deliberately.
+  mountPath: /cephfs
+  # The approved CephFS parent directory. Space directories are resolved beneath
+  # it; anything outside is refused (design §7.2).
+  rootPath: /volumes/csi
+  fsName: cephfs
+  # Must name a CSIDriver the cluster actually has (`kubectl get csidriver`) and,
+  # on a Rook install, the same string the binary is handed for the PV it reads:
+  # Rook's default is <ceph-namespace>.cephfs.csi.ceph.com, i.e. rook-ceph.…
+  csiDriver: rook-ceph.cephfs.csi.ceph.com
+  cacheTTL: 30s
+  cacheSize: 1024
+  previewMaxBytes: 1048576
+  maxDirEntries: 5000
+  # Directory entries one listing may walk / entries one archive may hold.
+  maxDirScan: 50000
+  maxZipEntries: 50000
+  maxDirDepth: 8
+  opTimeout: 30s
+  maxConcurrent: 8
+
+# The static management volume: this chart owns the parent-directory mount the
+# service reads every space through. It points at an existing CephFS subtree and
+# is never provisioned or deleted with a business claim (design §7.2).
+staticVolume:
+  enabled: true
+  name: cubestack-file-api-cephfs
+  capacity: 1Gi
+  clusterID: rook-ceph
+  # CephX identity the CSI node plugin mounts the parent directory with. This is
+  # the platform's existing node credential for now; a path-restricted user
+  # (mds allow rw path=/volumes/csi) is the pre-GA replacement — issue #597.
+  nodeStageSecret:
+    name: rook-csi-cephfs-node
+    namespace: rook-ceph
+
+networkPolicy:
+  enabled: true
+  # With no internal authentication in this phase (issue #597), the network
+  # policy is the boundary: only the Portal in this namespace may reach the API.
+  portalName: cubestack-portal
