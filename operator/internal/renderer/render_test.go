@@ -28,6 +28,9 @@ const (
 	// rdmaResource is an RDMA extended resource a role requests alongside its
 	// GPU, distinct from every vendor's GPU resource.
 	rdmaResource = "rdma/ib_shared_devices"
+	// acmeResource is a GPU resource a site-defined catalog entry declares: a
+	// name the renderer does not hard-code, so only the catalog can supply it.
+	acmeResource = "acme.example/gpu"
 	// decodeRole is the second GPU role of a PD separation.
 	decodeRole = "decode"
 	// routerRole is the CPU-only endpoint role of a PD separation.
@@ -170,7 +173,7 @@ func renderModel() *aiv1alpha1.ModelVersion {
 
 var _ = Describe("Render", func() {
 	It("renders all variable namespaces and resolves workload structure", func() {
-		res := Render(renderISVC(), renderProfile(), renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil)
+		res := Render(renderISVC(), renderProfile(), renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Overrides).To(Equal(map[string]string{overridePrefillReplicas: "3", overrideMode: "pd", overrideReplicaPlacement: "preferred", overrideNodeSelector: ""}))
 		Expect(res.PodAntiAffinityPolicy).To(Equal("preferred"), "the profile default resolves through the templated declaration")
@@ -197,7 +200,7 @@ var _ = Describe("Render", func() {
 
 	It("echoes the resolved asset sources", func() {
 		sources := map[string]string{bootstrapAsset: "cm-bootstrap-v2"}
-		res := Render(renderISVC(), renderProfile(), renderModel(), nil, nil, sources)
+		res := Render(renderISVC(), renderProfile(), renderModel(), nil, nil, nil, sources)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.AssetSources).To(Equal(sources))
 	})
@@ -206,7 +209,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		tpl := intstr.FromString("{{ overrides.prefillReplicas }}")
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{GPUPerPod: &tpl}
-		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		// prefillReplicas resolves to "3" in renderISVC.
 		Expect(res.Roles[1].PodTemplate.Resources.GPUPerPod.Type).To(Equal(intstr.Int))
@@ -220,7 +223,7 @@ var _ = Describe("Render", func() {
 		// mode resolves to "pd" (a string), which is not a positive integer.
 		tpl := intstr.FromString("{{ overrides.mode }}")
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{GPUPerPod: &tpl}
-		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 	})
@@ -231,7 +234,7 @@ var _ = Describe("Render", func() {
 			GPUPerPod:         ptrTo(intstr.FromInt32(8)),
 			ExtendedResources: "rdma/ib_shared_devices=2,example.com/foo=1",
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{
 			rdmaResource:      2,
@@ -254,7 +257,7 @@ var _ = Describe("Render", func() {
 		isvc.Spec.Overrides[overrideExtendedResources] = apiextensionsv1.JSON{
 			Raw: []byte(`["rdma/roce_shared_devices=4","example.com/foo=1"]`),
 		}
-		res := Render(isvc, p, renderModel(), nil, nil, nil)
+		res := Render(isvc, p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{
 			"rdma/roce_shared_devices": 4,
@@ -282,7 +285,7 @@ var _ = Describe("Render", func() {
 		isvc.Spec.Overrides[overrideExtendedResources] = apiextensionsv1.JSON{
 			Raw: []byte(`["rdma/roce_shared_devices=4"]`),
 		}
-		res := Render(isvc, p, renderModel(), nil, nil, nil)
+		res := Render(isvc, p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles).To(HaveLen(3))
 		// Both GPU roles of the PD separation request RoCE.
@@ -300,7 +303,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: "rdma/ib_shared_devices=2",
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
 		Expect(res.Roles[1].PodTemplate.HostNetwork).To(BeNil())
@@ -313,7 +316,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: "rdma/HCA=1," + longName + "=1",
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{"rdma/HCA": 1, longName: 1}))
 	})
@@ -328,7 +331,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: extendedResourcesTemplate,
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(BeNil())
 	})
@@ -338,7 +341,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: "{{ model.name }}=2",
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})
@@ -349,7 +352,7 @@ var _ = Describe("Render", func() {
 			p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 				ExtendedResources: value,
 			}
-			res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+			res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 			Expect(res.Errors).To(HaveLen(1))
 			Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 		},
@@ -380,18 +383,30 @@ var _ = Describe("Render", func() {
 		return map[string]RoleRuntime{prefillRole: {ProductLabel: productLabel, GPUType: gpuType}}
 	}
 
-	It("rejects an extended resource that collides with the role's catalog GPU resource", func() {
+	It("rejects an extended resource that collides with a catalog GPU resource", func() {
 		// The catalog declares the resource a GPU pod requests, so a name equal
 		// to it would overwrite the gpuPerPod request in the pod spec
 		// (buildPodSpec writes the additional resources last). The fixed vendor
 		// list cannot catch a catalog-declared resource outside it.
 		p := renderProfile()
 		gpuPrefill(p)
-		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = "acme.example/gpu=1"
+		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = acmeResource + "=1"
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Resource: "acme.example/gpu", ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
+			prefillRole: {Resource: acmeResource, ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, map[string]bool{acmeResource: true}, nil)
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
+		Expect(res.Errors[0].Msg).To(ContainSubstring(`"acme.example/gpu"`))
+	})
+
+	It("rejects a catalog GPU resource on a CPU-only role", func() {
+		// A role without gpuPerPod resolves no GPU type and carries no product-
+		// label pin, so requesting a catalog GPU through extendedResources would
+		// grant it a device the platform never constrained to a model.
+		p := renderProfile()
+		p.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{ExtendedResources: acmeResource + "=1"}
+		res := Render(renderISVC(), p, renderModel(), nil, nil, map[string]bool{acmeResource: true}, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 		Expect(res.Errors[0].Msg).To(ContainSubstring(`"acme.example/gpu"`))
@@ -400,11 +415,11 @@ var _ = Describe("Render", func() {
 	It("accepts a distinct extended resource on a role with a catalog GPU resource", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = "rdma/ib_shared_devices=2"
+		p.Spec.Roles[1].PodTemplate.Resources.ExtendedResources = rdmaResource + "=2"
 		runtimes := map[string]RoleRuntime{
-			prefillRole: {Resource: "acme.example/gpu", ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
+			prefillRole: {Resource: acmeResource, ProductLabel: "acme.example/gpu.product", GPUType: "ACME9000"},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, map[string]bool{acmeResource: true}, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
 	})
@@ -412,7 +427,7 @@ var _ = Describe("Render", func() {
 	It("injects the role's gpuType as the product-label nodeSelector on the GPU role only", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty(), "the CPU-only router role is not constrained to GPU nodes")
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -421,7 +436,7 @@ var _ = Describe("Render", func() {
 	It("injects the gpuType under the runtime vendor's product label", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200}))
 	})
@@ -429,7 +444,7 @@ var _ = Describe("Render", func() {
 	It("injects the gpuType under T-Head's own board-type label", func() {
 		p := renderProfile()
 		gpuPrefill(p)
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(tHeadProductLabel, tHeadModelM890P), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(tHeadProductLabel, tHeadModelM890P), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{tHeadProductLabel: tHeadModelM890P}))
 	})
@@ -438,7 +453,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		gpuPrefill(p)
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{metaxProductLabel: metaxModelC900}
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("contradicts"))
@@ -450,7 +465,7 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		gpuPrefill(p)
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{nvidiaProductLabel: nvidiaModelH200, "pool": "gpu"}
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(nvidiaProductLabel, nvidiaModelH200), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200, "pool": "gpu"}))
 	})
@@ -464,7 +479,7 @@ var _ = Describe("Render", func() {
 			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
 			routerRole:  {ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC900}))
 	})
@@ -481,12 +496,12 @@ var _ = Describe("Render", func() {
 		}
 		// A pin equal to the role's own gpuType is consistent…
 		p.Spec.Roles[2].PodTemplate.NodeSelector = map[string]string{nvidiaProductLabel: nvidiaModelH200}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		// …and one naming another product type is the reported conflict, even
 		// when it is the gpuType of the prefill role.
 		p.Spec.Roles[2].PodTemplate.NodeSelector = map[string]string{nvidiaProductLabel: metaxModelC500}
-		res = Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res = Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 	})
@@ -500,7 +515,7 @@ var _ = Describe("Render", func() {
 			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
 			routerRole:  {ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty())
 		// The GPU role still gets its runtime constraint.
@@ -513,7 +528,7 @@ var _ = Describe("Render", func() {
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {ProductLabel: metaxProductLabel, GPUType: metaxModelC500, Image: "registry.local/catalog:v2"},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.Image).To(Equal("registry.local/catalog:v2"))
 		// A role without a runtime image keeps its profile image.
@@ -522,7 +537,7 @@ var _ = Describe("Render", func() {
 
 	It("keeps the explicit image", func() {
 		p := renderProfile()
-		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.Image).To(Equal("registry.local/engine:v1"))
 	})
@@ -530,7 +545,7 @@ var _ = Describe("Render", func() {
 	It("defaults replicas to 1 when unset", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].Workload.Replicas = nil
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].Replicas).To(Equal(int64(1)))
 	})
@@ -560,7 +575,7 @@ var _ = Describe("Render", func() {
 			p := renderProfile()
 			isvc := renderISVC()
 			mutate(p, isvc)
-			res := Render(isvc, p, renderModel(), nil, nil, nil)
+			res := Render(isvc, p, renderModel(), nil, nil, nil, nil)
 			if wantReason == noError {
 				Expect(res.Errors).To(BeEmpty())
 				Expect(res.PodAntiAffinityPolicy).To(Equal(wantPolicy))
@@ -585,7 +600,7 @@ var _ = Describe("Render", func() {
 	It("reports no policy when the profile declares no podAntiAffinity", func() {
 		p := renderProfile()
 		p.Spec.PodAntiAffinity = nil
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.PodAntiAffinityPolicy).To(BeEmpty(), "the controller injects only what the profile declares")
 	})
@@ -616,7 +631,7 @@ var _ = Describe("Render", func() {
 			isvc := renderISVC()
 			gpuPrefill(p)
 			mutate(p, isvc)
-			res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+			res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 			if wantReason != noError {
 				Expect(res.Errors).To(HaveLen(1))
 				Expect(res.Errors[0].Reason).To(Equal(wantReason))
@@ -668,7 +683,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["kubernetes.io/hostname=worker-a","kubernetes.io/hostname=worker-b"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		want := []NodeAffinityRequirement{{Label: hostnameLabel, Values: []string{"worker-a", "worker-b"}}}
 		Expect(res.Roles[0].NodeAffinityRequirements).To(Equal(want))
@@ -684,7 +699,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].NodeSelector = "{{ overrides.nodeSelector }}"
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["kubernetes.io/hostname=worker-c"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].NodeAffinityRequirements).To(Equal([]NodeAffinityRequirement{{Label: hostnameLabel, Values: []string{"worker-a", "worker-b"}}}))
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty())
@@ -698,7 +713,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{nodePoolLabel: "cpu"}
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["node-pool=gpu-a","node-pool=gpu-b"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		// The fixed equality would AND with the In term and match no node.
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -710,7 +725,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["`+metaxProductLabel+`=`+metaxModelC500+`","`+metaxProductLabel+`=`+metaxModelC550+`"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		// Dropping the pin would let the role land on the other selected model.
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -722,7 +737,7 @@ var _ = Describe("Render", func() {
 		gpuPrefill(p)
 		isvc := renderISVC()
 		stringListNodeSelector(p, isvc, `["`+metaxProductLabel+`=`+metaxModelC550+`","`+metaxProductLabel+`=`+metaxModelC900+`"]`)
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 	})
@@ -733,7 +748,7 @@ var _ = Describe("Render", func() {
 		p.Spec.NodeSelector = ""
 		isvc := renderISVC()
 		isvc.Spec.Overrides[overrideNodeSelector] = apiextensionsv1.JSON{Raw: []byte(`"node-pool=inference"`)}
-		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+		res := Render(isvc, p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty(), "a profile that declares no nodeSelector merges nothing, whatever the user sets")
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -748,7 +763,7 @@ var _ = Describe("Render", func() {
 			gpuPrefill(p)
 			p.Spec.NodeSelector = "node-pool=inference"
 			p.Spec.Roles[1].NodeSelector = rolePair
-			res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil)
+			res := Render(renderISVC(), p, renderModel(), nil, gpuRuntimes(metaxProductLabel, metaxModelC500), nil, nil)
 			if wantReason != noError {
 				Expect(res.Errors).To(HaveLen(1))
 				Expect(res.Errors[0].Reason).To(Equal(wantReason))
@@ -770,7 +785,7 @@ var _ = Describe("Render", func() {
 	It("names the role in a role-level node selector error", func() {
 		p := renderProfile()
 		p.Spec.Roles[1].NodeSelector = "{{ overrides.mode }}"
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Msg).To(ContainSubstring(`role "prefill" nodeSelector`))
 	})
@@ -778,7 +793,7 @@ var _ = Describe("Render", func() {
 	It("fails with UnknownPlaceholder for unknown variables", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].PodTemplate.Env = append(p.Spec.Roles[0].PodTemplate.Env, envValue("BAD", "{{ bogus.x }}"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonUnknownPlaceholder))
 	})
@@ -786,7 +801,7 @@ var _ = Describe("Render", func() {
 	It("fails with PhaseViolation for role-level variables in asset data", func() {
 		p := renderProfile()
 		p.Spec.Assets[0].ConfigMapRef = &aiv1alpha1.AssetConfigMapRef{Name: "cm-bootstrap"}
-		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {"script": "{{ role.group.size }}"}}, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), map[string]map[string]string{bootstrapAsset: {"script": "{{ role.group.size }}"}}, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})
@@ -799,7 +814,7 @@ var _ = Describe("Render", func() {
 				"z": "{{ overrides.undeclared }}",
 				"a": "{{ role.group.size }}",
 			},
-		}, nil, nil)
+		}, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(2))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation)) // key "a" renders first
 		Expect(res.Errors[1].Reason).To(Equal(ReasonUnknownPlaceholder))
@@ -808,7 +823,7 @@ var _ = Describe("Render", func() {
 	It("fails with PhaseViolation for non-override variables in workload structure", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].Workload.Replicas = ptrTo(intstr.FromString("{{ model.name }}"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})
@@ -816,7 +831,7 @@ var _ = Describe("Render", func() {
 	It("fails with ModelNotMounted when a role references model.path without a mount", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].PodTemplate.Mounts = nil
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelNotMounted))
 	})
@@ -824,7 +839,7 @@ var _ = Describe("Render", func() {
 	It("fails with InvalidOverride when replicas do not resolve to an integer", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].Workload.Replicas = ptrTo(intstr.FromString("{{ overrides.mode }}"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 	})
@@ -832,7 +847,7 @@ var _ = Describe("Render", func() {
 	It("rejects replicas beyond the Kubernetes int32 range", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].Workload.Replicas = ptrTo(intstr.FromString("2147483648"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("int32"))
@@ -841,7 +856,7 @@ var _ = Describe("Render", func() {
 	It("rejects a group size beyond the Kubernetes int32 range", func() {
 		p := renderProfile()
 		p.Spec.Roles[1].Workload.Group.Size = intstr.FromString("-2147483649")
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 		Expect(res.Errors[0].Msg).To(ContainSubstring("int32"))
@@ -850,14 +865,14 @@ var _ = Describe("Render", func() {
 	It("fails with UnknownPlaceholder for role.group.size in a Deployment role", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].PodTemplate.Env = append(p.Spec.Roles[0].PodTemplate.Env, envValue("BAD", "{{ role.group.size }}"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonUnknownPlaceholder))
 	})
 
 	It("does not mutate the input profile", func() {
 		p := renderProfile()
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(p.Spec.Roles[0].PodTemplate.Env[0].Value).To(Equal(stringPtr("{{ profile.vars.launcher }}")))
 		Expect(p.Spec.Roles[1].PodTemplate.Env[0].Value).To(Equal(stringPtr("{{ role.group.size }}")))
@@ -866,7 +881,7 @@ var _ = Describe("Render", func() {
 	It("fails with UnknownPlaceholder for overrides variables with extra segments", func() {
 		p := renderProfile()
 		p.Spec.Roles[0].PodTemplate.Env = append(p.Spec.Roles[0].PodTemplate.Env, envValue("BAD", "{{ overrides.prefillReplicas.extra }}"))
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonUnknownPlaceholder))
 	})
@@ -876,7 +891,7 @@ var _ = Describe("Render", func() {
 			isvc := renderISVC()
 			isvc.Spec.Env = []aiv1alpha1.UserEnvVar{{Name: "A", Value: "1", Roles: []string{decodeRole}}}
 
-			res := Render(isvc, renderProfile(), renderModel(), nil, nil, nil)
+			res := Render(isvc, renderProfile(), renderModel(), nil, nil, nil, nil)
 			Expect(res.Errors).To(HaveLen(1))
 			Expect(res.Errors[0].Reason).To(Equal(ReasonUnknownEnvRole))
 			Expect(res.Errors[0].Msg).To(ContainSubstring("decode"))
@@ -889,7 +904,7 @@ var _ = Describe("Render", func() {
 				{Name: "A", Value: "router-value", Roles: []string{routerRole}},
 			}
 
-			res := Render(isvc, renderProfile(), renderModel(), nil, nil, nil)
+			res := Render(isvc, renderProfile(), renderModel(), nil, nil, nil, nil)
 			Expect(res.Errors).To(BeEmpty())
 			Expect(envOf(res.Roles[1].PodTemplate.Env, "A")).To(Equal("prefill-value"))
 			Expect(envOf(res.Roles[0].PodTemplate.Env, "A")).To(Equal("router-value"))
@@ -905,7 +920,7 @@ var _ = Describe("Render", func() {
 				{Name: "A_FIRST", Value: "a", Roles: []string{prefillRole}},
 			}
 
-			res := Render(isvc, p, renderModel(), nil, nil, nil)
+			res := Render(isvc, p, renderModel(), nil, nil, nil, nil)
 			Expect(res.Errors).To(BeEmpty())
 
 			env := res.Roles[1].PodTemplate.Env

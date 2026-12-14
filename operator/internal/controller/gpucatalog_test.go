@@ -497,6 +497,13 @@ gpuTypes:
   resource: kubernetes.io/gpu
   productLabel: metax-tech.com/gpu.product
 `}, "resource"),
+		Entry("a resource containing the native kubernetes.io/ namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: vendor.kubernetes.io/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
 		Entry("a missing productLabel", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC5*"

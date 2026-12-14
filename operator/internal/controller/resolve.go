@@ -41,6 +41,7 @@ type resolveResult struct {
 	assets       map[string]map[string]string // asset name → source ConfigMap data
 	assetSources map[string]string            // asset name → source ConfigMap name
 	runtimes     map[string]renderer.RoleRuntime
+	gpuResources map[string]bool  // every gpuTypes[].resource the catalog declares
 	buildID      string           // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild // set only when every GPU role agrees on one build
 	// slotSourceMissing records that an asset source resolved from a catalog
@@ -231,6 +232,7 @@ func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *a
 	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
 	rr.assetSources = resolved.assetSources
 	rr.runtimes = resolved.runtimes
+	rr.gpuResources = resolved.gpuResources
 	rr.buildID = resolved.buildID
 	rr.build = resolved.build
 	rr.failures = append(rr.failures, resolved.failures...)

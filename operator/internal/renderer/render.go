@@ -90,10 +90,12 @@ type NodeAffinityRequirement struct {
 // resolves the overrides, resolves the workload structure (replicas, group
 // size), renders the pod template templated fields, and renders the asset
 // data in the service-level context. runtimes is the controller's resolved
-// per-role runtime (vendor, GPU type and effective image); assetSources is the
-// resolved source ConfigMap of every asset, echoed into Result for the
-// controller's hashing.
-func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
+// per-role runtime (vendor, GPU type and effective image); gpuResources is the
+// extended resource name of every GPU type the platform catalog declares, so
+// an extendedResources pair can never request a GPU outside gpuPerPod; and
+// assetSources is the resolved source ConfigMap of every asset, echoed into
+// Result for the controller's hashing.
+func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, gpuResources map[string]bool, assetSources map[string]string) Result {
 	res := Result{
 		Overrides:    map[string]string{},
 		Assets:       make(map[string]map[string]string),
@@ -173,7 +175,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		}
 		ctx.role = roleV
 		rr.PodTemplate, res.Errors = renderPodTemplate(ctx, rr.PodTemplate, res.Errors)
-		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, rt.Resource, res.Errors)
+		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, gpuResources, res.Errors)
 		// RoCE reaches the host's RDMA device through the host network
 		// namespace, so a role that requests the RoCE resource gets host
 		// networking and the DNS policy that keeps cluster DNS working there.
@@ -754,14 +756,14 @@ func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Erro
 // one per entry. An empty resolved value adds no resource, and so does an
 // absent field. Each pair is checked after resolution: the name must be a
 // domain-qualified extended resource name that does not collide with cpu,
-// memory, the role's GPU resource or any vendor's GPU resource, and the
-// count must be a positive integer. A bad pair fails the render with
-// InvalidOverride, so a typo surfaces on the Rendered condition instead of
-// leaving every replica Pending on a resource no node can satisfy.
-// gpuResource is the extended resource name the role's gpuPerPod requests
-// (RoleRuntime.Resource, declared by its catalog entry); it is empty for a
-// CPU-only role.
-func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, gpuResource string, errs []Error) (map[string]int64, []Error) {
+// memory, any catalog-declared GPU resource or the standard vendor GPU
+// resources, and the count must be a positive integer. A bad pair fails the
+// render with InvalidOverride, so a typo surfaces on the Rendered condition
+// instead of leaving every replica Pending on a resource no node can satisfy.
+// gpuResources is the extended resource name of every catalog GPU type: a role
+// must not request a GPU through extendedResources, whichever role it is —
+// gpuPerPod owns the GPU request and its scheduling constraint.
+func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, gpuResources map[string]bool, errs []Error) (map[string]int64, []Error) {
 	if resources == nil || resources.ExtendedResources == "" {
 		return nil, errs
 	}
@@ -785,7 +787,7 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 				Msg:    fmt.Sprintf("%s does not resolve to a name=count pair: %q", subject, item),
 			})
 		}
-		if msg := validateExtendedResourceName(name, gpuResource); msg != "" {
+		if msg := validateExtendedResourceName(name, gpuResources); msg != "" {
 			return nil, append(errs, Error{
 				Reason: ReasonInvalidOverride,
 				Msg:    fmt.Sprintf("%s name %q %s", subject, name, msg),
@@ -813,17 +815,19 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 // name, or "" when it can. The rules mirror the ones the VAP applied while the
 // field was a map: a qualified name (content.IsLabelKey, the function
 // pkg/util/validation re-exports as IsQualifiedName) with a domain prefix, not
-// a native resource, not a vendor's GPU resource (gpuPerPod owns those)
-// and not the reserved requests. prefix. gpuResource is the role's own GPU
-// resource — the catalog entry's resource, which may be any vendor's or a
-// site-defined name — and is rejected too: buildPodSpec writes the additional
-// resources after the gpuPerPod request, so a matching name would silently
-// replace the GPU count. The standard vendor names stay rejected even when
-// the role resolved no GPU type, because requesting a GPU through
-// extendedResources would bypass gpuPerPod's scheduling constraints.
-func validateExtendedResourceName(name, gpuResource string) string {
-	if gpuResource != "" && name == gpuResource {
-		return fmt.Sprintf("must not collide with the GPU resource %q gpuPerPod requests", gpuResource)
+// a native resource, not a catalog-declared GPU resource (gpuPerPod owns
+// those) and not the reserved requests. prefix. gpuResources is the extended
+// resource name of every catalog GPU type, so the check covers any vendor's or
+// a site-defined name, not only the role's own: buildPodSpec writes the
+// additional resources after the gpuPerPod request, so a matching name would
+// silently replace the GPU count on a GPU role — and on a CPU-only role it
+// would grant a GPU the platform never pinned to a product type. The standard
+// vendor names stay rejected even when the catalog does not declare them,
+// because requesting a GPU through extendedResources would bypass gpuPerPod's
+// scheduling constraints.
+func validateExtendedResourceName(name string, gpuResources map[string]bool) string {
+	if gpuResources[name] {
+		return fmt.Sprintf("must not collide with the GPU resource %q the catalog declares", name)
 	}
 	switch name {
 	case "cpu", "memory":

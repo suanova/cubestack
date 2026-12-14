@@ -47,11 +47,13 @@ const (
 const customEngine = "custom"
 
 // runtimeResolution is the outcome of resolving isvc.spec.gpuTypes through the
-// GPU catalog: the per-role runtime facts, the source ConfigMap of every
-// asset, and the failures to report on the Resolved condition. BuildID and
-// Build are set only when every GPU role resolved to the same build.
+// GPU catalog: the per-role runtime facts, the extended resource name of every
+// catalog GPU type, the source ConfigMap of every asset, and the failures to
+// report on the Resolved condition. BuildID and Build are set only when every
+// GPU role resolved to the same build.
 type runtimeResolution struct {
 	runtimes     map[string]renderer.RoleRuntime
+	gpuResources map[string]bool   // every gpuTypes[].resource the catalog declares
 	assetSources map[string]string // asset name -> source ConfigMap name
 	buildID      string            // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild
@@ -152,6 +154,11 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		}
 		return rr
 	}
+	// Every resource the catalog declares is a GPU device: the renderer rejects
+	// an extendedResources pair naming any of them, whichever role carries it,
+	// so a GPU request can only come from gpuPerPod. A catalog that does not
+	// cover the service's own types still contributes its resources here.
+	rr.gpuResources = catalogGPUResources(catalog)
 
 	// Rule 5: resolve each GPU type to its catalog entry and report every miss.
 	targets := make([]gpuRole, 0, len(gpuRoles))
@@ -228,6 +235,19 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 
 	// Rule 11: runtimes is complete; assetSources was filled by rule 7.
 	return rr
+}
+
+// catalogGPUResources returns the extended resource name of every GPU type the
+// catalog declares, or nil when the catalog was not read (an all-CPU profile).
+func catalogGPUResources(catalog *gpuCatalog) map[string]bool {
+	if catalog == nil {
+		return nil
+	}
+	resources := make(map[string]bool, len(catalog.GPUTypes))
+	for _, gpuType := range catalog.GPUTypes {
+		resources[gpuType.Resource] = true
+	}
+	return resources
 }
 
 // resolveCustomRuntimes validates a custom-engine profile: every role image and

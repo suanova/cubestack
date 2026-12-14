@@ -591,6 +591,9 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.buildID).To(Equal(runtimeMainBuildID))
 		Expect(rr.build).NotTo(BeNil())
 		Expect(rr.build.Image).To(Equal(runtimeMainImage))
+		// Every catalog GPU resource is reserved for gpuPerPod, whichever role
+		// a profile would list it on.
+		Expect(rr.gpuResources).To(Equal(map[string]bool{testResourceMetax: true, testResourceNvidia: true}))
 	})
 
 	It("reports ImageAmbiguous when the CPU role faces several builds", func() {
