@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -35,12 +37,50 @@ func errIs(err error, want syscall.Errno) bool {
 	return errors.Is(err, want)
 }
 
-func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: dsprobe <dir>")
+// cephRootOrExit refuses to measure anything but the CephFS the file service
+// reads: an empty or mistyped argument would otherwise measure whatever
+// filesystem the current directory is on, and still print a full pass count.
+func cephRootOrExit(path string) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to run: %q is not a path (%v)\n", path, err)
 		os.Exit(2)
 	}
-	dir := os.Args[1]
+	if info, err := os.Stat(real); err != nil || !info.IsDir() {
+		fmt.Fprintf(os.Stderr, "refusing to run: %s is not a directory\n", real)
+		os.Exit(2)
+	}
+	mounts, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to run: cannot read /proc/mounts: %v\n", err)
+		os.Exit(2)
+	}
+	point, fstype := "", ""
+	for _, line := range strings.Split(string(mounts), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		if real != fields[1] && !strings.HasPrefix(real, strings.TrimSuffix(fields[1], "/")+"/") {
+			continue
+		}
+		if len(fields[1]) > len(point) {
+			point, fstype = fields[1], fields[2]
+		}
+	}
+	if fstype != "ceph" {
+		fmt.Fprintf(os.Stderr, "refusing to run: %s is on %q (%s), not CephFS\n", real, fstype, point)
+		os.Exit(2)
+	}
+	return real
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: root-write-probe <dir-on-cephfs>")
+		os.Exit(2)
+	}
+	dir := cephRootOrExit(os.Args[1])
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open root %s: %v\n", dir, err)

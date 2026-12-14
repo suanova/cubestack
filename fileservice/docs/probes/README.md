@@ -9,11 +9,19 @@
 静态卷 global mount（与服务进程看到的是同一份 CephFS）：
 
 ```bash
-MOUNT=$(grep -m1 ' /volumes/csi ' /proc/mounts | awk '{print $2}')
+# 文件服务自己的静态卷挂载：设备名以 :/volumes/csi 结尾的那一条（挂载点不是 /volumes/csi）
+awk '$3 == "ceph" && $1 ~ /:\/volumes\/csi$/ {print $2; exit}' /proc/mounts
+grep ceph /proc/mounts   # 候选都在这儿；挑错也不会静默跑错文件系统，见下
+
+MOUNT=<上面那条命令的输出>
 sudo python3 renameat2-probe.py "$MOUNT"   # 12 项，实测 8 通过
 sudo python3 link-probe.py "$MOUNT"        # 12 项，实测全通过
 go run root-write-probe.go "$MOUNT"        # 25 项，实测全通过
 ```
+
+三个探针都会**先校验参数是 CephFS 上的目录**（查 `/proc/mounts` 的 fstype 必须是 `ceph`），
+不是就直接退出——否则一个空参数会去量当前目录所在的文件系统，还照样打印"全部通过"，
+那就成了关于错误对象的证据。
 
 `root-write-probe.go` 带 `//go:build ignore`：它是一段独立程序，按文件名运行即可
 （`go run root-write-probe.go`），但不进 `go build ./...`、`go vet` 和 lint 的包集合——

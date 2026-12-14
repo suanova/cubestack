@@ -53,7 +53,34 @@ def check(label, expect, got):
     print(f"  {'OK  ' if ok else 'FAIL'}  {label}\n          expect={expect}  got={got}")
 
 
-root = sys.argv[1]
+def ceph_root_or_die(path):
+    """Refuse to measure anything but the CephFS the file service reads.
+
+    Without this an empty or mistyped argument measures the current directory on
+    whatever filesystem that is, and still prints a pass count — evidence about
+    the wrong thing, which is worse than no evidence.
+    """
+    if not path:
+        sys.exit("refusing to run: no mount path given (see README.md)")
+    real = os.path.realpath(path)
+    if not os.path.isdir(real):
+        sys.exit(f"refusing to run: {path} is not a directory")
+    best = None
+    with open("/proc/mounts") as mounts:
+        for line in mounts:
+            device, mountpoint, fstype = line.split()[:3]
+            if (real == mountpoint or real.startswith(mountpoint.rstrip("/") + "/")) and (
+                best is None or len(mountpoint) > len(best[0])
+            ):
+                best = (mountpoint, fstype)
+    if best is None:
+        sys.exit(f"refusing to run: {path} is not under a mount point")
+    if best[1] != "ceph":
+        sys.exit(f"refusing to run: {path} is on {best[1]} ({best[0]}), not CephFS")
+    return real
+
+
+root = ceph_root_or_die(sys.argv[1])
 print(f"CephFS probe root: {root}")
 d = os.path.join(root, f"zj-renameat2-probe-{int(time.time())}")
 os.makedirs(d, exist_ok=True)

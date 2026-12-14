@@ -293,9 +293,13 @@ curl -sS -o /dev/null -w "missing parent: %{http_code}\n" -X POST --header="X-PV
 
 ```bash
 # 3) 属主与权限：新内容属于空间类型，权限 0644
+#    先算出空间目录在父挂载下的相对路径；${REL:?} 兜底，空值会让下面指到父挂载根而不是空间
+PV=$(kubectl -n "$NS" get pvc "$NAME" -o jsonpath='{.spec.volumeName}')
+SUB=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.subvolumePath}')
+REL=${SUB#/volumes/csi}
 kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
   --profile=general --custom=/tmp/fsapi-debug.json \
-  -- sh -c "ls -ln '/cephfs$REL/notes'"
+  -- sh -c "ls -ln '/cephfs${REL:?}/notes'"
 ```
 
 期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `notes` 同样是
@@ -311,22 +315,28 @@ curl -sS -o /dev/null -w "staging path: %{http_code}\n" --header="X-PVC-UID: $PV
 ```
 
 期望：第一条的 entries 里**没有** `.cubestack-tmp`；第二条 `400` `INVALID_PATH`。上传进行中时在
-ephemeral container 里 `ls -ln '/cephfs$REL/.cubestack-tmp'` 能看到暂存文件，那是它与 API 的区别。
+ephemeral container 里 `ls -ln '/cephfs${REL:?}/.cubestack-tmp'` 能看到暂存文件，那是它与 API 的区别。
 
 ```bash
 # 5) 改名：同目录、newName 只允许文件名、不许覆盖
+#    newName 是**同目录内的兄弟名**，不是空间根路径：先放一个兄弟文件，才有"目标已存在"可撞
+printf 'keep\n' > /tmp/write-keep.txt
+curl -sS -o /dev/null -w "upload keep: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary @/tmp/write-keep.txt "$LOCAL/uploads?path=notes/keep.txt"
 curl -sS -o /dev/null -w "rename: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
   --data-binary '{"path":"notes/hello.txt","newName":"hello-v2.txt"}' "$LOCAL/rename"
-curl -sS -o /dev/null -w "onto existing: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+curl -sS -o /dev/null -w "onto a sibling: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes/hello-v2.txt","newName":"notes"}' "$LOCAL/rename"
+  --data-binary '{"path":"notes/hello-v2.txt","newName":"keep.txt"}' "$LOCAL/rename"
 curl -sS -o /dev/null -w "path in newName: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
   --data-binary '{"path":"notes/hello-v2.txt","newName":"sub/x.txt"}' "$LOCAL/rename"
 ```
 
-期望：`204`；`409` `FILE_ALREADY_EXISTS`（且 `notes` 未被替换）；`400` `INVALID_PATH`。
+期望：`204`；`409` `FILE_ALREADY_EXISTS`（撞的是 `notes/keep.txt`，且它未被替换）；`400` `INVALID_PATH`。
+把目标写成 `notes`（空间根视角的名字）不会撞到任何东西——那是同目录下一个新名字 `notes/notes`，
+所以这一条**不要**用它当反例。
 
 ```bash
 # 6) 删除：文件、非空目录（必须显式 recursive）、空间根
@@ -336,8 +346,8 @@ curl -sS -o /dev/null -w "recursive: %{http_code}\n" -X DELETE --header="X-PVC-U
 curl -sS -o /dev/null -w "root: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=.&recursive=true"
 ```
 
-期望：`204`；目录非空时 `409` `DIRECTORY_NOT_EMPTY`（先别删里面的文件，才看得到这一条）；带
-`recursive=true` 后 `204`；空间根 `400` `INVALID_PATH`。
+期望：`204`；目录非空时 `409` `DIRECTORY_NOT_EMPTY`（上一步留下的 `keep.txt` 还在，才看得到这一条）；
+带 `recursive=true` 后 `204`（`keep.txt` 一并删除）；空间根 `400` `INVALID_PATH`。
 
 ```bash
 # 7) 类型缺失就拒绝写入：拿一个可丢弃的 PVC 去掉 annotation，上传应 422 DATA_SPACE_TYPE_INVALID
