@@ -102,6 +102,19 @@ func profileRequestsGPU(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 	return false
 }
 
+// profileDeclaresExtendedResources reports whether any role declares
+// extendedResources. Such a profile reads the catalog for its GPU resource
+// set even without a GPU role: a CPU-only role must not request a GPU through
+// extendedResources, which would bypass gpuPerPod's product-type pin.
+func profileDeclaresExtendedResources(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
+	for i := range profile.Spec.Roles {
+		if res := profile.Spec.Roles[i].PodTemplate.Resources; res != nil && res.ExtendedResources != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveRuntimes resolves the per-role GPU type, engine build, image and asset
 // sources of isvc against profile and the platform GPU catalog (design
 // §4.1/§4.4). It is pure: catalogErr reports a catalog that exists but could

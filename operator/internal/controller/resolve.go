@@ -214,19 +214,28 @@ func assetMissingOrigin(asset aiv1alpha1.Asset, source string) (origin string, p
 }
 
 // resolveRuntime merges the per-role runtime resolution into rr. The GPU
-// catalog is read only when the profile has a GPU role: an all-CPU profile with
-// explicit images and sources resolves without one (design §4.2), so a
-// transient catalog read failure must not delay it. For profiles that need the
-// catalog, a transient read failure is returned so Reconcile retries with
-// backoff; a missing or structurally invalid catalog is recorded by the
+// catalog is read when the profile has a GPU role or any role declares
+// extendedResources: an all-CPU profile with explicit images and sources and
+// no extended resource resolves without one (design §4.2), so a transient
+// catalog read failure must not delay it. A profile that declares
+// extendedResources reads the catalog for its resource set alone — a missing
+// ConfigMap contributes no GPU names and does not fail the profile, while a
+// transient read failure is returned so Reconcile retries with backoff. A
+// missing or structurally invalid catalog for a GPU profile is recorded by the
 // resolver as a Resolved failure (CatalogInvalid).
 func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *aiv1alpha1.InferenceService, rr *resolveResult) error {
 	var catalog *gpuCatalog
 	var catalogErr error
-	if profileRequestsGPU(rr.profile) {
+	gpuProfile := profileRequestsGPU(rr.profile)
+	if gpuProfile || profileDeclaresExtendedResources(rr.profile) {
 		catalog, catalogErr = r.loadGPUCatalog(ctx)
-		if catalogErr != nil && !isCatalogParseError(catalogErr) {
+		if catalogErr != nil && !isCatalogParseError(catalogErr) && gpuProfile {
 			return catalogErr
+		}
+		if catalogErr != nil && !gpuProfile {
+			// An all-CPU profile: the unparsable catalog contributes no
+			// resource names, and nothing else in the resolution needs it.
+			catalog, catalogErr = nil, nil
 		}
 	}
 	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)

@@ -50,6 +50,10 @@ const (
 	gpuResolveQuantization = "w8a8"
 	// gpuResolveGlobType is a catalog pattern, never a concrete product type.
 	gpuResolveGlobType = "MXC5*"
+	// gpuResolveAcmeResource is the extended resource name of a site-defined
+	// catalog entry: no hard-coded vendor list carries it, so only the catalog
+	// can supply it.
+	gpuResolveAcmeResource = "acme.example/gpu"
 )
 
 // gpuCatalogConfigMap is the platform GPU catalog ConfigMap.
@@ -59,6 +63,19 @@ func gpuCatalogConfigMap() *corev1.ConfigMap {
 		Data:       map[string]string{gpuCatalogKey: runtimeCatalogYAML},
 	}
 }
+
+// gpuResolveAcmeEntry declares a GPU type whose extended resource name no
+// hard-coded vendor list carries: only the catalog can name it, so specs
+// exercising the catalog-derived resource set must install it.
+const gpuResolveAcmeEntry = `- pattern: "ACME9000"
+  vendor: acme
+  resource: acme.example/gpu
+  productLabel: acme.example/gpu.product
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-0.5.14-maca
+`
 
 // gpuCatalogProfile is a GPU profile: a prefill role requesting 8 GPUs and a
 // CPU-only Deployment router. The prefill role declares no image: the runtime
@@ -421,6 +438,55 @@ var _ = Describe("GPU resolve", func() {
 			g.Expect(got.Status.Runtime.Engine).To(Equal(runtimeEngine))
 			g.Expect(got.Status.Runtime.Build).To(BeEmpty())
 			g.Expect(got.Status.Runtime.Image).To(BeEmpty())
+		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("rejects extendedResources naming a catalog GPU resource on an all-CPU profile", func() {
+		// An all-CPU profile never resolves a GPU role, but its
+		// extendedResources can still name one: the resource set must come
+		// from the catalog regardless, or the CPU-only role would receive a
+		// GPU — the one request gpuPerPod alone may impose a product-type pin
+		// for — without any pin. The resource is acme.example/gpu, which no
+		// hard-coded vendor list names: only the catalog can supply it.
+		profile := validResolveProfile("gpu-resolve-cpu-ext-res-profile")
+		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: gpuResolveAcmeResource + "=1",
+		}
+		mv := validModelVersion("gpu-resolve-cpu-ext-res-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-ext-res", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		catalog := gpuCatalogConfigMap()
+		catalog.Data[gpuCatalogKey] = runtimeCatalogYAML + gpuResolveAcmeEntry
+		createGPUResolveResource(catalog)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionRendered)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(cond.Reason).To(Equal("InvalidOverride"))
+			g.Expect(cond.Message).To(ContainSubstring(gpuResolveAcmeResource))
+		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("resolves an all-CPU profile when no catalog exists", func() {
+		// The catalog is read for its resource set, but a missing ConfigMap
+		// must not fail an all-CPU profile: it contributes no GPU names, and
+		// an all-CPU profile with explicit images and sources needs nothing
+		// else from it (design §4.2).
+		profile := validResolveProfile("gpu-resolve-cpu-no-catalog-profile")
+		mv := validModelVersion("gpu-resolve-cpu-no-catalog-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-no-catalog", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
 		}, "15s", "200ms").Should(Succeed())
 	})
 
