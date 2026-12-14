@@ -102,11 +102,14 @@ func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader,
 			return written, err
 		}
 	}
-	if err := file.Chown(opts.UID, opts.GID); err != nil {
-		return written, fmt.Errorf("set the file owner: %w", err)
-	}
+	// Mode before owner, and both before the commit. The order matters on the
+	// real deployment: the service is root without CAP_FOWNER, so once the file
+	// belongs to the space's user it may no longer chmod it.
 	if err := file.Chmod(uploadMode); err != nil {
 		return written, fmt.Errorf("set the file mode: %w", err)
+	}
+	if err := file.Chown(opts.UID, opts.GID); err != nil {
+		return written, fmt.Errorf("set the file owner: %w", err)
 	}
 
 	target := join(dir, name)

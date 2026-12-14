@@ -59,10 +59,17 @@ securityContext:
   capabilities:
     drop:
       - "ALL"
-    # Root without DAC_OVERRIDE cannot read another owner's 0600 file: it gets
-    # EACCES. This is the one capability dropped-with-ALL that the service needs.
+    # Root alone is not enough for what the service does, and neither capability
+    # is optional:
+    #  - DAC_OVERRIDE: uid 0 without it cannot read another owner's 0600 file,
+    #    which is exactly what a space holds (1000:1000 or 107:107).
+    #  - CHOWN: the write path gives every file and directory it creates to the
+    #    space's owner (design §5.4). Without it the upload answers EPERM at the
+    #    chown, which is how it was measured on a cluster.
+    # The mode is set before the owner is given away, so FOWNER is not needed.
     add:
       - "DAC_OVERRIDE"
+      - "CHOWN"
 
 namespace: cubestack-system
 

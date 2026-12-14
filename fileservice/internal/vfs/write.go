@@ -94,10 +94,12 @@ func (f *FS) InitRoot(uid, gid int) error {
 	if !ownedByRoot(info) {
 		return nil
 	}
-	if err := f.root.Chown(".", uid, gid); err != nil {
+	// Mode before owner: the service is root without CAP_FOWNER, so once the
+	// directory belongs to the space's user it may no longer chmod it.
+	if err := f.root.Chmod(".", ownRootMode); err != nil {
 		return err
 	}
-	return f.root.Chmod(".", ownRootMode)
+	return f.root.Chown(".", uid, gid)
 }
 
 // ownedByRoot reports whether a directory is still the root-owned one CSI

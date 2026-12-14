@@ -299,8 +299,9 @@ kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
 ```
 
 期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `notes` 同样是
-`1000 1000`。内网集群拉不到 `busybox:1.36` 时换成节点上已有的镜像
-（例如 `docker.io/library/busybox:1.38.0`）。
+`1000 1000`。**这一步同时验证容器拿到了 `CHOWN` 能力**：chart 里 `capabilities.drop: [ALL]` 只加回了
+`DAC_OVERRIDE` 和 `CHOWN`，缺后者时 chown 直接 `EPERM`、写入返回 500（实测过）。内网集群拉不到
+`busybox:1.36` 时换成节点上已有的镜像（例如 `docker.io/library/busybox:1.38.0`）。
 
 ```bash
 # 4) 暂存目录对 API 不可见：列表里没有它，显式请求被拒
