@@ -54,7 +54,7 @@ func applyReconciler() *InferenceServiceReconciler {
 func isvcForApply(name string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"router": testModelRef}, ProfileRef: "prof"},
+		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{testApplyRouterRole: testModelRef}, ProfileRef: "prof"},
 	}
 }
 
@@ -98,7 +98,7 @@ var _ = Describe("applyWorkloads", func() {
 	It("creates Services and workloads of all roles with ownerRef and labels", func() {
 		name := "apply-create"
 		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
-		prof := validRenderProfile("apply-create-prof") // Deployment role "router"
+		prof := validRenderProfile("apply-create-prof") // Deployment role testApplyRouterRole
 		prof.Spec.Roles[0].Service = &aiv1alpha1.RoleService{
 			Ports: []aiv1alpha1.ServicePort{{Name: testPortName, Port: 8001, TargetPort: ptrTo(intstr.FromString(testPortName))}},
 		}

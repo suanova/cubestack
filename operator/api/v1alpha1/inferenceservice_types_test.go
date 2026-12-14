@@ -240,7 +240,7 @@ var _ = Describe("InferenceService", func() {
 				"isvc-invalid-model-refs-max",
 				func(s *InferenceServiceSpec) {
 					s.ModelRefs = map[string]string{}
-					for i := 0; i < 17; i++ {
+					for i := range 17 {
 						s.ModelRefs[fmt.Sprintf("role-%d", i)] = testModelRef
 					}
 				},

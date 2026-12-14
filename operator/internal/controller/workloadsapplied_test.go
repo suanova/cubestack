@@ -73,7 +73,7 @@ func reconcileWith(ctx context.Context, r *InferenceServiceReconciler, name, ns 
 func isvcRefs(name string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{"router": name + "-mv"}, ProfileRef: name + "-prof"},
+		Spec:       aiv1alpha1.InferenceServiceSpec{ModelRefs: map[string]string{testApplyRouterRole: name + "-mv"}, ProfileRef: name + "-prof"},
 	}
 }
 

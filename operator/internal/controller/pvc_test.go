@@ -66,7 +66,7 @@ var _ = Describe("model storage provisioning", func() {
 
 		isvc := validInferenceService(name, mv.Name)
 		isvc.Spec.ProfileRef = irp.Name
-		isvc.Spec.ModelRefs = map[string]string{"prefill": mv.Name, "decode": mv.Name}
+		isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mv.Name, testApplyDecodeRole: mv.Name}
 		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 		defer deleteOrphan(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name + "-model-main", Namespace: testNamespace}})
@@ -86,19 +86,19 @@ var _ = Describe("model storage provisioning", func() {
 
 		// Both roles' pods bind the shared claim.
 		Eventually(func(g Gomega) {
-			g.Expect(modelClaimOf(g, name, "prefill")).To(Equal(name + "-model-main"))
-			g.Expect(modelClaimOf(g, name, "decode")).To(Equal(name + "-model-main"))
+			g.Expect(modelClaimOf(g, name, testApplyPrefillRole)).To(Equal(name + "-model-main"))
+			g.Expect(modelClaimOf(g, name, testApplyDecodeRole)).To(Equal(name + "-model-main"))
 		}, "15s", "200ms").Should(Succeed())
 	})
 
 	It("provisions one PVC per distinct model", func() {
 		name := "pvc-multi"
-		irp := perRoleModelProfile(name, "w4a8", "w8a8")
+		irp := perRoleModelProfile(name, testQuantizationW4A8, "w8a8")
 		Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
 		mvA := validDynamicModelVersion(name+"-w4a8", "sc-a")
-		mvA.Spec.Quantization = "w4a8"
+		mvA.Spec.Quantization = testQuantizationW4A8
 		mvB := validDynamicModelVersion(name+"-w8a8", "sc-b")
 		for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
 			Expect(k8sClient.Create(ctx, mv)).To(Succeed())
@@ -108,7 +108,7 @@ var _ = Describe("model storage provisioning", func() {
 
 		isvc := validInferenceService(name, mvA.Name)
 		isvc.Spec.ProfileRef = irp.Name
-		isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+		isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -123,8 +123,8 @@ var _ = Describe("model storage provisioning", func() {
 
 		// Each role's pod binds the claim of its own entry.
 		Eventually(func(g Gomega) {
-			g.Expect(modelClaimOf(g, name, "prefill")).To(Equal(name + "-model-main-" + mvA.Name))
-			g.Expect(modelClaimOf(g, name, "decode")).To(Equal(name + "-model-main-" + mvB.Name))
+			g.Expect(modelClaimOf(g, name, testApplyPrefillRole)).To(Equal(name + "-model-main-" + mvA.Name))
+			g.Expect(modelClaimOf(g, name, testApplyDecodeRole)).To(Equal(name + "-model-main-" + mvB.Name))
 		}, "15s", "200ms").Should(Succeed())
 	})
 
@@ -138,7 +138,7 @@ var _ = Describe("model storage provisioning", func() {
 		defer func() { _ = k8sClient.Delete(ctx, source) }()
 
 		// S3 models are consumed by URI: the profile must not declare mounts.
-		irp := perRoleModelProfile(name, "w4a8", "w8a8")
+		irp := perRoleModelProfile(name, testQuantizationW4A8, "w8a8")
 		for i := range irp.Spec.Roles {
 			irp.Spec.Roles[i].PodTemplate.Mounts = nil
 		}
@@ -146,7 +146,7 @@ var _ = Describe("model storage provisioning", func() {
 		defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
 		mvA := validModelVersion(name + "-w4a8")
-		mvA.Spec.Quantization = "w4a8"
+		mvA.Spec.Quantization = testQuantizationW4A8
 		mvA.Spec.Storage = aiv1alpha1.ModelStorage{
 			Strategy: aiv1alpha1.StorageStrategyS3,
 			S3:       &aiv1alpha1.S3Storage{URI: "s3://bucket/w4a8", CredentialsRef: &aiv1alpha1.S3CredentialsRef{Name: source.Name}},
@@ -164,7 +164,7 @@ var _ = Describe("model storage provisioning", func() {
 
 		isvc := validInferenceService(name, mvA.Name)
 		isvc.Spec.ProfileRef = irp.Name
-		isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+		isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 

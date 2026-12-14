@@ -43,6 +43,15 @@ const testOverridePrefillReplicas = "prefillReplicas"
 // testOverrideMode is the string-enum override name declared by validRenderProfile.
 const testOverrideMode = "mode"
 
+// testQuantizationW4A8 is the heterogeneous profile's prefill quantization:
+// it differs from gpuResolveQuantization (w8a8) so the specs exercise two
+// distinct models.
+const testQuantizationW4A8 = "w4a8"
+
+// testCredentialsFileEnv is the env var name the S3 profiles wire
+// {{ model.credentialsPath }} to (their launcher's credential-file flag).
+const testCredentialsFileEnv = "CREDS_FILE"
+
 // testModelRef is the modelRef the owner-fixture services reference (the CRD
 // requires a non-empty value).
 const testModelRef = "model-ref"
@@ -113,8 +122,8 @@ func perRoleModelProfile(name string, quantizations ...string) *aiv1alpha1.Infer
 				Architectures: []string{"deepseek_v4"},
 				Quantization:  quantizations,
 			},
-			Roles:    []aiv1alpha1.Role{role("prefill"), role("decode")},
-			Endpoint: aiv1alpha1.EndpointSpec{Role: "prefill"},
+			Roles:    []aiv1alpha1.Role{role(testApplyPrefillRole), role(testApplyDecodeRole)},
+			Endpoint: aiv1alpha1.EndpointSpec{Role: testApplyPrefillRole},
 		},
 	}
 }
@@ -169,7 +178,7 @@ func s3RenderProfile(name string, credsEnv bool) *aiv1alpha1.InferenceRuntimePro
 		{Name: testEnvModelPath, Value: ptrTo("{{ model.path }}")},
 	}
 	if credsEnv {
-		envs = append(envs, aiv1alpha1.EnvVar{Name: "CREDS_FILE", Value: ptrTo("{{ model.credentialsPath }}")})
+		envs = append(envs, aiv1alpha1.EnvVar{Name: testCredentialsFileEnv, Value: ptrTo("{{ model.credentialsPath }}")})
 	}
 	irp.Spec.Roles[0].PodTemplate.Env = envs
 	return irp
@@ -295,7 +304,7 @@ var _ = Describe("InferenceService controller", func() {
 				S3:       &aiv1alpha1.S3Storage{URI: "s3://bucket/model"},
 			}
 			// decode: a quantization the profile does not accept.
-			w4 := modelVersionVariant("isvc-priority-w4", "deepseek-v4-flash", "w4a8")
+			w4 := modelVersionVariant("isvc-priority-w4", "deepseek-v4-flash", testQuantizationW4A8)
 			for _, mv := range []*aiv1alpha1.ModelVersion{s3, w4} {
 				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
 				defer func() { _ = k8sClient.Delete(ctx, mv) }()
@@ -303,7 +312,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-priority", s3.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": s3.Name, "decode": w4.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: s3.Name, testApplyDecodeRole: w4.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -314,7 +323,7 @@ var _ = Describe("InferenceService controller", func() {
 				g.Expect(cond).ToNot(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal("ModelIncompatible"))
-				g.Expect(cond.Message).To(ContainSubstring("decode"))
+				g.Expect(cond.Message).To(ContainSubstring(testApplyDecodeRole))
 				g.Expect(cond.Message).To(ContainSubstring(s3.Name))
 			}, "15s", "200ms").Should(Succeed())
 		})
@@ -345,11 +354,11 @@ var _ = Describe("InferenceService controller", func() {
 		})
 
 		It("resolves one model per role", func() {
-			irp := perRoleModelProfile("isvc-per-role", "w4a8", "w8a8")
+			irp := perRoleModelProfile("isvc-per-role", testQuantizationW4A8, "w8a8")
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
-			mvA := modelVersionVariant("isvc-per-role-a", "deepseek-v4-flash", "w4a8")
+			mvA := modelVersionVariant("isvc-per-role-a", "deepseek-v4-flash", testQuantizationW4A8)
 			mvB := modelVersionVariant("isvc-per-role-b", "deepseek-v4-flash", "w8a8")
 			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
 				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
@@ -358,7 +367,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-per-role", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -380,7 +389,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-modelrefs-unknown-role", mv.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mv.Name, "decode": mv.Name, "worker": mv.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mv.Name, testApplyDecodeRole: mv.Name, "worker": mv.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -409,7 +418,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-modelrefs-family", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -434,7 +443,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-modelrefs-missing-role", mv.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"decode": mv.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyDecodeRole: mv.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -445,7 +454,7 @@ var _ = Describe("InferenceService controller", func() {
 				g.Expect(cond).ToNot(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal("ModelRefMismatch"))
-				g.Expect(cond.Message).To(ContainSubstring("prefill"))
+				g.Expect(cond.Message).To(ContainSubstring(testApplyPrefillRole))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
@@ -455,7 +464,7 @@ var _ = Describe("InferenceService controller", func() {
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
 			mvA := modelVersionVariant("isvc-modelrefs-incompat-a", "deepseek-v4-flash", "w8a8")
-			mvB := modelVersionVariant("isvc-modelrefs-incompat-b", "deepseek-v4-flash", "w4a8")
+			mvB := modelVersionVariant("isvc-modelrefs-incompat-b", "deepseek-v4-flash", testQuantizationW4A8)
 			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
 				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
 				defer func() { _ = k8sClient.Delete(ctx, mv) }()
@@ -463,7 +472,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("isvc-modelrefs-incompat", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -474,17 +483,17 @@ var _ = Describe("InferenceService controller", func() {
 				g.Expect(cond).ToNot(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal("ModelIncompatible"))
-				g.Expect(cond.Message).To(ContainSubstring("decode"))
+				g.Expect(cond.Message).To(ContainSubstring(testApplyDecodeRole))
 				g.Expect(cond.Message).To(ContainSubstring(mvB.Name))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
 		It("echoes the role model and clears the service-level model for heterogeneous services", func() {
-			irp := perRoleModelProfile("status-role-model", "w4a8", "w8a8")
+			irp := perRoleModelProfile("status-role-model", testQuantizationW4A8, "w8a8")
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
-			mvA := modelVersionVariant("status-role-model-a", "deepseek-v4-flash", "w4a8")
+			mvA := modelVersionVariant("status-role-model-a", "deepseek-v4-flash", testQuantizationW4A8)
 			mvB := modelVersionVariant("status-role-model-b", "deepseek-v4-flash", "w8a8")
 			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
 				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
@@ -493,7 +502,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("status-role-model", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -511,19 +520,19 @@ var _ = Describe("InferenceService controller", func() {
 				for _, role := range got.Status.Roles {
 					roles[role.Name] = role.Model
 				}
-				g.Expect(roles["prefill"]).To(Equal(mvA.Name))
-				g.Expect(roles["decode"]).To(Equal(mvB.Name))
+				g.Expect(roles[testApplyPrefillRole]).To(Equal(mvA.Name))
+				g.Expect(roles[testApplyDecodeRole]).To(Equal(mvB.Name))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
 		It("echoes each role's synced credentials source for heterogeneous S3 services", func() {
-			irp := perRoleModelProfile("status-role-creds", "w4a8", "w8a8")
+			irp := perRoleModelProfile("status-role-creds", testQuantizationW4A8, "w8a8")
 			irp.Spec.Roles[0].PodTemplate.Mounts = nil
 			irp.Spec.Roles[1].PodTemplate.Mounts = nil
 			irp.Spec.Roles[0].PodTemplate.Env = append(irp.Spec.Roles[0].PodTemplate.Env,
-				aiv1alpha1.EnvVar{Name: "CREDS_FILE", Value: ptrTo("{{ model.credentialsPath }}")})
+				aiv1alpha1.EnvVar{Name: testCredentialsFileEnv, Value: ptrTo("{{ model.credentialsPath }}")})
 			irp.Spec.Roles[1].PodTemplate.Env = append(irp.Spec.Roles[1].PodTemplate.Env,
-				aiv1alpha1.EnvVar{Name: "CREDS_FILE", Value: ptrTo("{{ model.credentialsPath }}")})
+				aiv1alpha1.EnvVar{Name: testCredentialsFileEnv, Value: ptrTo("{{ model.credentialsPath }}")})
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
@@ -541,7 +550,7 @@ var _ = Describe("InferenceService controller", func() {
 			}
 
 			mvA := validS3ModelVersion("status-role-creds-a", sourceA.Name)
-			mvA.Spec.Quantization = "w4a8"
+			mvA.Spec.Quantization = testQuantizationW4A8
 			mvB := validS3ModelVersion("status-role-creds-b", sourceB.Name)
 			mvB.Spec.Quantization = "w8a8"
 			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
@@ -552,7 +561,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("status-role-creds", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -573,18 +582,18 @@ var _ = Describe("InferenceService controller", func() {
 					}
 				}
 				g.Expect(sources).To(Equal(map[string]string{
-					"prefill": sourceA.Name,
-					"decode":  sourceB.Name,
+					testApplyPrefillRole: sourceA.Name,
+					testApplyDecodeRole:  sourceB.Name,
 				}))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
 		It("rolls out only the role whose model changed", func() {
-			irp := perRoleModelProfile("rollout-role-model", "w4a8", "w8a8", "int4")
+			irp := perRoleModelProfile("rollout-role-model", testQuantizationW4A8, "w8a8", "int4")
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
-			mvA := modelVersionVariant("rollout-role-model-a", "deepseek-v4-flash", "w4a8")
+			mvA := modelVersionVariant("rollout-role-model-a", "deepseek-v4-flash", testQuantizationW4A8)
 			mvA.Spec.Storage.HostPath.Path = "/workspace/models/a"
 			mvB := modelVersionVariant("rollout-role-model-b", "deepseek-v4-flash", "w8a8")
 			mvB.Spec.Storage.HostPath.Path = "/workspace/models/b"
@@ -597,7 +606,7 @@ var _ = Describe("InferenceService controller", func() {
 
 			isvc := validInferenceService("rollout-role-model", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -609,8 +618,8 @@ var _ = Describe("InferenceService controller", func() {
 
 			var prefillHash, decodeHash string
 			Eventually(func(g Gomega) {
-				prefillHash = hashOf(g, "prefill")
-				decodeHash = hashOf(g, "decode")
+				prefillHash = hashOf(g, testApplyPrefillRole)
+				decodeHash = hashOf(g, testApplyDecodeRole)
 				g.Expect(prefillHash).NotTo(BeEmpty())
 				g.Expect(decodeHash).NotTo(BeEmpty())
 			}, "15s", "200ms").Should(Succeed())
@@ -622,15 +631,15 @@ var _ = Describe("InferenceService controller", func() {
 				if err := k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got); err != nil {
 					return err
 				}
-				got.Spec.ModelRefs = map[string]string{"prefill": mvC.Name, "decode": mvB.Name}
+				got.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvC.Name, testApplyDecodeRole: mvB.Name}
 				return k8sClient.Update(ctx, got)
 			}, "15s", "200ms").Should(Succeed())
 
 			Eventually(func(g Gomega) {
-				g.Expect(hashOf(g, "prefill")).NotTo(Equal(prefillHash))
+				g.Expect(hashOf(g, testApplyPrefillRole)).NotTo(Equal(prefillHash))
 			}, "15s", "200ms").Should(Succeed())
 			Eventually(func(g Gomega) {
-				g.Expect(hashOf(g, "decode")).To(Equal(decodeHash))
+				g.Expect(hashOf(g, testApplyDecodeRole)).To(Equal(decodeHash))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
@@ -1950,7 +1959,7 @@ var _ = Describe("InferenceService controller", func() {
 				corev1.VolumeMount{Name: aiv1alpha1.ModelCredentialsVolumeName, MountPath: aiv1alpha1.ModelCredentialsDir, ReadOnly: true}))
 			envs := dep.Spec.Template.Spec.Containers[0].Env
 			Expect(envs).To(ContainElement(corev1.EnvVar{Name: testEnvModelPath, Value: mv.Spec.Storage.S3.URI}))
-			Expect(envs).To(ContainElement(corev1.EnvVar{Name: "CREDS_FILE", Value: aiv1alpha1.ModelCredentialsFilePath}))
+			Expect(envs).To(ContainElement(corev1.EnvVar{Name: testCredentialsFileEnv, Value: aiv1alpha1.ModelCredentialsFilePath}))
 
 			// The status echo records the synced source version.
 			Eventually(func(g Gomega) {

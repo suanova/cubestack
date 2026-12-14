@@ -11,7 +11,7 @@ import (
 )
 
 func podSpecWithImage(image string) corev1.PodSpec {
-	return corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: image}}}
+	return corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: image}}}
 }
 
 var _ = Describe("templateHashAnnotations", func() {

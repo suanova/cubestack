@@ -112,7 +112,7 @@ func renderProfile() *aiv1alpha1.InferenceRuntimeProfile {
 			NodeSelector: "{{ overrides.nodeSelector }}",
 			Roles: []aiv1alpha1.Role{
 				{
-					Name:     "router",
+					Name:     routerRole,
 					Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment, Replicas: ptrTo(intstr.FromString("{{ overrides.prefillReplicas }}"))},
 					PodTemplate: aiv1alpha1.PodTemplate{
 						Image: "registry.local/router:v1",
@@ -128,7 +128,7 @@ func renderProfile() *aiv1alpha1.InferenceRuntimeProfile {
 					},
 				},
 				{
-					Name:     "prefill",
+					Name:     prefillRole,
 					Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindLeaderWorkerSet, Group: &aiv1alpha1.WorkloadGroup{Size: intstr.FromString("{{ overrides.prefillReplicas }}"), StartupPolicy: aiv1alpha1.StartupPolicyLeaderCreated}},
 					PodTemplate: aiv1alpha1.PodTemplate{
 						Image:  "registry.local/engine:v1",
@@ -137,7 +137,7 @@ func renderProfile() *aiv1alpha1.InferenceRuntimeProfile {
 					},
 				},
 			},
-			Endpoint: aiv1alpha1.EndpointSpec{Role: "router"},
+			Endpoint: aiv1alpha1.EndpointSpec{Role: routerRole},
 		},
 	}
 }
@@ -146,7 +146,7 @@ func renderISVC() *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "dsv4-flash-pd", Namespace: "project-a"},
 		Spec: aiv1alpha1.InferenceServiceSpec{
-			ModelRefs:  map[string]string{"prefill": "deepseek-v4-flash-w8a8-v1"},
+			ModelRefs:  map[string]string{prefillRole: "deepseek-v4-flash-w8a8-v1"},
 			ProfileRef: "sglang-dsv4-pd",
 			Overrides:  map[string]apiextensionsv1.JSON{overridePrefillReplicas: {Raw: []byte("3")}},
 		},
@@ -178,7 +178,7 @@ var _ = Describe("Render", func() {
 
 		Expect(res.Roles).To(HaveLen(2))
 		router := res.Roles[0]
-		Expect(router.Name).To(Equal("router"))
+		Expect(router.Name).To(Equal(routerRole))
 		Expect(router.Replicas).To(Equal(int64(3)))
 		Expect(router.GroupSize).To(Equal(int64(0)))
 		Expect(router.PodTemplate.Env[0].Value).To(Equal(stringPtr("sglang")))
@@ -191,7 +191,7 @@ var _ = Describe("Render", func() {
 		prefill := res.Roles[1]
 		Expect(prefill.GroupSize).To(Equal(int64(3)))
 		Expect(prefill.PodTemplate.Env[0].Value).To(Equal(stringPtr("3")))
-		Expect(prefill.PodTemplate.Env[1].Value).To(Equal(stringPtr("prefill")))
+		Expect(prefill.PodTemplate.Env[1].Value).To(Equal(stringPtr(prefillRole)))
 
 		Expect(res.Assets).To(Equal(map[string]map[string]string{bootstrapAsset: {assetDataKey: assetDataValue}}))
 	})
@@ -487,7 +487,7 @@ var _ = Describe("Render", func() {
 		w4.Spec.Quantization = "w4a8"
 		w8 := renderModel()
 
-		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{"router": w4, "prefill": w8}, nil, nil, nil)
+		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{routerRole: w4, prefillRole: w8}, nil, nil, nil)
 
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].PodTemplate.Env).To(ContainElement(envValue("QUANTIZATION", "w4a8")))
@@ -507,7 +507,7 @@ var _ = Describe("Render", func() {
 		other := renderModel()
 		other.Name = "deepseek-v4-flash-w4a8-v1"
 		other.Spec.Version = "w4a8-v1"
-		models := map[string]*aiv1alpha1.ModelVersion{"router": mv, "prefill": other}
+		models := map[string]*aiv1alpha1.ModelVersion{routerRole: mv, prefillRole: other}
 		res = Render(renderISVC(), p, models, assetData, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelAmbiguous))
@@ -517,15 +517,15 @@ var _ = Describe("Render", func() {
 		p := renderProfile()
 		// The router role references {{ model.name }} and {{ model.path }};
 		// with only the prefill entry the renderer must name the missing role.
-		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{"prefill": renderModel()}, nil, nil, nil)
+		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{prefillRole: renderModel()}, nil, nil, nil)
 		Expect(res.Errors).NotTo(BeEmpty())
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelNotAssigned))
-		Expect(res.Errors[0].Msg).To(ContainSubstring("router"))
+		Expect(res.Errors[0].Msg).To(ContainSubstring(routerRole))
 
 		// The same role without model references renders: an entry is required
 		// only to consume the model.
 		p.Spec.Roles[0].PodTemplate.Env = nil
-		res = Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{"prefill": renderModel()}, nil, nil, nil)
+		res = Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{prefillRole: renderModel()}, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 	})
 
@@ -545,7 +545,7 @@ var _ = Describe("Render", func() {
 			HostPath: &aiv1alpha1.HostPathStorage{Path: "/models/deepseek-v4-flash"},
 		}
 
-		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{"router": s3, "prefill": host}, nil, nil, nil)
+		res := Render(renderISVC(), p, map[string]*aiv1alpha1.ModelVersion{routerRole: s3, prefillRole: host}, nil, nil, nil)
 
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[0].UsesCredentials).To(BeTrue())

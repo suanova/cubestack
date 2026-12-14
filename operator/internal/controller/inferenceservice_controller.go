@@ -232,41 +232,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// asset ConfigMaps.
 	res := ctrl.Result{}
 	if len(rendered.Errors) == 0 {
-		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered, resolved.assetSources)
+		assetStatuses, credEchoes, err := r.provisionRendered(ctx, &isvc, resolved, &rendered, desired, writeStatus)
 		if err != nil {
-			setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
-			return ctrl.Result{}, err
-		}
-		if err := r.provisionModelPVCs(ctx, &isvc, resolved.models); err != nil {
-			reason := "PVCCreateFailed"
-			var idErr *storageIdentityErr
-			if errors.As(err, &idErr) {
-				reason = "StorageIdentityChanged"
-			}
-			setProvisionedCondition(&desired.Status.Conditions, reason, err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
-			return ctrl.Result{}, err
-		}
-		credEchoes, err := r.provisionModelCredentials(ctx, &isvc, resolved.models)
-		if err != nil {
-			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
 		desired.Status.Assets = assetStatuses
@@ -365,6 +332,43 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return res, writeStatus()
+}
+
+// provisionRendered provisions the rendered asset ConfigMaps, the model PVCs
+// of every distinct model and the S3 credentials copies. On failure it records
+// the Provisioned condition reason, writes the status through writeStatus and
+// returns the error so the reconcile is requeued — the status write must not
+// swallow it. The returned credentials echoes are keyed by ModelVersion name.
+func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, desired *aiv1alpha1.InferenceService, writeStatus func() error) ([]aiv1alpha1.AssetStatus, map[string]*aiv1alpha1.ModelCredentialsStatus, error) {
+	assetStatuses, err := r.provisionAssets(ctx, isvc, resolved.profile, rendered, resolved.assetSources)
+	if err != nil {
+		setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	if err := r.provisionModelPVCs(ctx, isvc, resolved.models); err != nil {
+		reason := "PVCCreateFailed"
+		var idErr *storageIdentityErr
+		if errors.As(err, &idErr) {
+			reason = "StorageIdentityChanged"
+		}
+		setProvisionedCondition(&desired.Status.Conditions, reason, err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	credEchoes, err := r.provisionModelCredentials(ctx, isvc, resolved.models)
+	if err != nil {
+		setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	return assetStatuses, credEchoes, nil
 }
 
 // markRenderFailed records a pass whose render failed: the applied-result

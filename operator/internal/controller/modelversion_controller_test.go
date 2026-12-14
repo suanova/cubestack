@@ -35,8 +35,8 @@ func validModelVersion(name string) *aiv1alpha1.ModelVersion {
 		Spec: aiv1alpha1.ModelVersionSpec{
 			Model:        "deepseek-v4-flash",
 			Version:      "w8a8-v1",
-			Architecture: "deepseek_v4",
-			Quantization: "w8a8",
+			Architecture: gpuResolveArchitecture,
+			Quantization: gpuResolveQuantization,
 			Storage: aiv1alpha1.ModelStorage{
 				Strategy: aiv1alpha1.StorageStrategyHostPath,
 				HostPath: &aiv1alpha1.HostPathStorage{Path: "/workspace/models/deepseek-v4-flash"},
@@ -49,7 +49,7 @@ func validInferenceService(name, modelRef string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: aiv1alpha1.InferenceServiceSpec{
-			ModelRefs:  map[string]string{"router": modelRef},
+			ModelRefs:  map[string]string{testApplyRouterRole: modelRef},
 			ProfileRef: "sglang-dsv4-pd",
 		},
 	}
@@ -102,7 +102,7 @@ func validS3ModelVersion(name, credsSecret string) *aiv1alpha1.ModelVersion {
 var _ = Describe("ModelVersion controller", func() {
 	Context("usedBy reverse index", func() {
 		It("includes a service in usedBy through modelRefs", func() {
-			irp := perRoleModelProfile("mv-usedby-per-role", "w8a8")
+			irp := perRoleModelProfile("mv-usedby-per-role", gpuResolveQuantization)
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
@@ -115,7 +115,7 @@ var _ = Describe("ModelVersion controller", func() {
 
 			isvc := validInferenceService("mv-usedby-svc", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -130,7 +130,7 @@ var _ = Describe("ModelVersion controller", func() {
 		})
 
 		It("re-resolves a service when a referenced ModelVersion is deleted", func() {
-			irp := perRoleModelProfile("mv-usedby-delete", "w8a8")
+			irp := perRoleModelProfile("mv-usedby-delete", gpuResolveQuantization)
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
@@ -143,7 +143,7 @@ var _ = Describe("ModelVersion controller", func() {
 
 			isvc := validInferenceService("mv-usedby-delete-svc", mvA.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mvA.Name, "decode": mvB.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -169,7 +169,7 @@ var _ = Describe("ModelVersion controller", func() {
 		})
 
 		It("deduplicates a ModelVersion referenced by two roles", func() {
-			irp := perRoleModelProfile("mv-usedby-shared", "w8a8")
+			irp := perRoleModelProfile("mv-usedby-shared", gpuResolveQuantization)
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, irp) }()
 
@@ -179,7 +179,7 @@ var _ = Describe("ModelVersion controller", func() {
 
 			isvc := validInferenceService("mv-usedby-shared-svc", mv.Name)
 			isvc.Spec.ProfileRef = irp.Name
-			isvc.Spec.ModelRefs = map[string]string{"prefill": mv.Name, "decode": mv.Name}
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mv.Name, testApplyDecodeRole: mv.Name}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
 
@@ -253,7 +253,7 @@ var _ = Describe("ModelVersion controller", func() {
 			// status, so the object created above may be stale.
 			fresh := &aiv1alpha1.InferenceService{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, fresh)).To(Succeed())
-			fresh.Spec.ModelRefs = map[string]string{"router": mvNew.Name}
+			fresh.Spec.ModelRefs = map[string]string{testApplyRouterRole: mvNew.Name}
 			Expect(k8sClient.Update(ctx, fresh)).To(Succeed())
 
 			Eventually(func(g Gomega) {

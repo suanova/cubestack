@@ -260,7 +260,7 @@ var _ = Describe("InferenceService L1 admission", func() {
 			setupISVCVAP()
 			defer cleanupISVCVAP()
 
-			for i, value := range []string{"DeepSeek-V4", "deepseek_v4", "deepseek v4"} {
+			for i, value := range []string{"DeepSeek-V4", testModelArchitecture, "deepseek v4"} {
 				isvc := validInferenceService(fmt.Sprintf("model-refs-bad-value-%d", i))
 				isvc.Spec.ModelRefs = map[string]string{testPrefillRole: value}
 				err := k8sClient.Create(ctx, isvc)
