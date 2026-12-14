@@ -1,0 +1,122 @@
+"""Measure renameat2(RENAME_NOREPLACE) on the CephFS the file service sees.
+
+The design (§8, revision 261) requires this to be measured rather than assumed:
+"上传采用空间内唯一临时文件和禁止覆盖的原子提交，须实测文件系统支持".
+A filesystem that rejects the flag (EINVAL/ENOSYS) forces a different commit
+strategy, so the outcome decides the implementation.
+
+Run as root on a node, against a path inside a CephFS mount.
+"""
+import ctypes
+import errno
+import os
+import shutil
+import sys
+import time
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+SYS_renameat2 = 316  # x86_64
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
+
+
+def renameat2(old, new, flags):
+    rc = libc.syscall(
+        SYS_renameat2,
+        ctypes.c_int(AT_FDCWD),
+        old.encode(),
+        ctypes.c_int(AT_FDCWD),
+        new.encode(),
+        ctypes.c_uint(flags),
+    )
+    if rc == 0:
+        return "ok"
+    return errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
+
+
+def plain_rename(old, new):
+    try:
+        os.rename(old, new)
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+
+
+results = []
+
+
+def check(label, expect, got):
+    ok = got == expect
+    results.append(ok)
+    print(f"  {'OK  ' if ok else 'FAIL'}  {label}\n          expect={expect}  got={got}")
+
+
+root = sys.argv[1]
+print(f"CephFS probe root: {root}")
+d = os.path.join(root, f"zj-renameat2-probe-{int(time.time())}")
+os.makedirs(d, exist_ok=True)
+
+
+def p(*parts):
+    return os.path.join(d, *parts)
+
+
+def write(name, data=b"x"):
+    with open(p(name), "wb") as f:
+        f.write(data)
+
+
+try:
+    # 0. the syscall number/signature itself is right: flags=0 must behave like rename(2)
+    write("plain-src")
+    check("renameat2(flags=0) onto a free name", "ok", renameat2(p("plain-src"), p("plain-dst"), 0))
+
+    # 1. the control: a plain rename DOES overwrite, so case 2 is not trivially true
+    write("over-src", b"new")
+    write("over-dst", b"old")
+    check("os.rename onto an existing file (control: overwrites)", "ok", plain_rename(p("over-src"), p("over-dst")))
+    with open(p("over-dst"), "rb") as f:
+        check("  ...and the target now holds the source bytes", "new", f.read().decode())
+
+    # 2. the property the commit relies on: NOREPLACE refuses an existing target
+    write("np-src")
+    write("np-dst")
+    check("renameat2(NOREPLACE) onto an existing FILE", "EEXIST", renameat2(p("np-src"), p("np-dst"), RENAME_NOREPLACE))
+    check("  ...and both files are still there", "yes", "yes" if os.path.exists(p("np-src")) and os.path.exists(p("np-dst")) else "no")
+
+    # 3. NOREPLACE onto a free name still works (the commit path itself)
+    check("renameat2(NOREPLACE) onto a FREE name", "ok", renameat2(p("np-src"), p("np-free"), RENAME_NOREPLACE))
+    check("  ...and the file moved", "yes", "yes" if os.path.exists(p("np-free")) and not os.path.exists(p("np-src")) else "no")
+
+    # 4. directories: an existing (even empty) target directory must be refused
+    os.makedirs(p("dir-src"), exist_ok=True)
+    os.makedirs(p("dir-dst"), exist_ok=True)
+    check("renameat2(NOREPLACE) onto an existing empty DIR", "EEXIST", renameat2(p("dir-src"), p("dir-dst"), RENAME_NOREPLACE))
+
+    os.makedirs(p("dir-full/inner"), exist_ok=True)
+    write("dir-full/inner/f")
+    check("renameat2(NOREPLACE) onto an existing NON-EMPTY DIR", "EEXIST", renameat2(p("dir-src"), p("dir-full"), RENAME_NOREPLACE))
+
+    # 5. a missing source is still ENOENT, not a flag error
+    check("renameat2(NOREPLACE) with a missing source", "ENOENT", renameat2(p("gone"), p("anywhere"), RENAME_NOREPLACE))
+
+    # 6. does the client implement rename2 at all? EXCHANGE answers that
+    write("ex-a", b"A")
+    write("ex-b", b"B")
+    exchange = renameat2(p("ex-a"), p("ex-b"), RENAME_EXCHANGE)
+    print(f"  info  renameat2(RENAME_EXCHANGE) = {exchange}  (EINVAL here means the client only has .rename, which is fine)")
+
+    # 7. the commit shape the upload will use: temp file in a hidden dir, then NOREPLACE into place
+    os.makedirs(p(".tmp"), exist_ok=True)
+    write(".tmp/tmp-abc", b"payload")
+    check("commit a temp file into a free name", "ok", renameat2(p(".tmp/tmp-abc"), p("committed"), RENAME_NOREPLACE))
+    write(".tmp/tmp-def", b"payload")
+    check("commit onto a name that appeared meanwhile", "EEXIST", renameat2(p(".tmp/tmp-def"), p("committed"), RENAME_NOREPLACE))
+
+    print()
+    print(f"RESULT: {sum(results)}/{len(results)} checks passed")
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+    print(f"cleaned up {d}")

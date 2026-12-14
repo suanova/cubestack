@@ -100,15 +100,24 @@ spec:
               value: {{ .Values.storage.opTimeout | quote }}
             - name: FILE_SERVICE_MAX_CONCURRENT
               value: {{ .Values.storage.maxConcurrent | int64 | quote }}
+            - name: FILE_SERVICE_UPLOAD_MAX_BYTES
+              value: {{ .Values.storage.uploadMaxBytes | int64 | quote }}
+            - name: FILE_SERVICE_UPLOAD_TIMEOUT
+              value: {{ .Values.storage.uploadTimeout | quote }}
+            - name: FILE_SERVICE_TEMP_RETENTION
+              value: {{ .Values.storage.tempRetention | quote }}
+            - name: FILE_SERVICE_SWEEP_INTERVAL
+              value: {{ .Values.storage.sweepInterval | quote }}
             - name: FILE_SERVICE_LOG_LEVEL
               value: {{ .Values.logLevel | quote }}
           volumeMounts:
             - name: cephfs-parent
               mountPath: {{ .Values.storage.mountPath }}
-              # Read-only this phase: the API has no write path, so the mount
-              # rules out modifying any space even if the process is compromised.
-              # A future write path must flip this deliberately.
-              readOnly: true
+              # Read-write: the write path commits uploads and creates
+              # directories through this mount, and the service's own path,
+              # symlink and owner checks are what bound it. Flipping this back to
+              # read-only would leave the write endpoints answering failures.
+              readOnly: false
           livenessProbe:
             httpGet:
               path: /healthz

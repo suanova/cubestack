@@ -32,6 +32,7 @@ ephemeral container 也能做 API 检查（`localhost:8080` 与 Pod 共享网络
 | 2 安装 | | ✅ |
 | 3 静态卷可读写 | | ✅ |
 | 4 内部 API | | ✅ |
+| 4.1 写路径 | 提交原语可本地复测 | ✅ |
 | 5 数据一致性 | | ✅ |
 | 6 拒绝场景 | | ✅ |
 | 7 权限接地 | | ✅ |
@@ -240,6 +241,127 @@ kubectl -n cubestack-system exec deploy/cubestack-portal -- \
   重复请求同一页会重新扫描同样的"前 N 个名字"窗口，无法前进，所以不要把它当成 `more`；
 - 响应带 `Cache-Control: no-store`；要看响应头时给 `wget` 加 `-S`（状态行和 headers 打到
   stderr）。
+
+### 4.1 写路径（上传 / 新建目录 / 改名 / 删除）
+
+写操作都要带 `X-PVC-UID`，并受空间类型约束：新内容的属主按 `ai.cubestack.io/data-space-type` 映射
+（container → `1000:1000`，vm → `107:107`），**类型缺失或非法就拒绝写入**。下面沿用 §4 设好的
+`$NS`、`$NAME`、`$PVC_UID`、`$P`、`$SVC`，命令仍在同一个 shell 里按顺序跑。
+
+**先复测提交原语**。这是设计要求的"禁止覆盖的原子提交须实测"那一步，结论与脚本见
+`docs/probes/README.md`：`renameat2(RENAME_NOREPLACE)` 在真正需要改名时返回 `EINVAL`，
+`link(2)` 才是可用的原语。换一套 CephFS（别的发行版、别的内核）时要重跑。
+
+Portal 的 wget 只能流式到 stdout、根文件系统也不可写，所以上传从**工作站**发、经 port-forward 打
+Service；文件在空间里的落点由服务端决定，不需要落到本地或 Portal。
+
+```bash
+PF_PORT=18082
+kubectl -n cubestack-system port-forward svc/cubestack-file-api "$PF_PORT:80" \
+  >/tmp/verify-pf-write.out 2>&1 &
+PF_PID=$!
+LOCAL="http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/$NAME"
+for _ in $(seq 1 50); do
+  curl -fsS -o /dev/null "http://127.0.0.1:$PF_PORT/healthz" 2>/dev/null && break
+  sleep 0.2
+done
+
+# 1) 新建目录：多层逐级调用；同名目录已存在也算成功（目录上传会复用它）
+curl -sS -o /dev/null -w "mkdir: %{http_code}\n" -X POST \
+  --header="X-PVC-UID: $PVC_UID" --header="Content-Type: application/json" \
+  --data-binary '{"path":"notes"}' "$LOCAL/directories"
+curl -sS -o /dev/null -w "mkdir again: %{http_code}\n" -X POST \
+  --header="X-PVC-UID: $PVC_UID" --header="Content-Type: application/json" \
+  --data-binary '{"path":"notes"}' "$LOCAL/directories"
+```
+
+期望：两次都是 `204`。对**一个文件**调同一个接口则应 `409` `NOT_A_DIRECTORY`（拿列表里任一文件名试）。
+
+```bash
+# 2) 上传：流式、≤1 GiB、同名拒绝
+printf 'hello from the write path\n' > /tmp/write-hello.txt
+curl -sS -X POST --header="X-PVC-UID: $PVC_UID" --data-binary @/tmp/write-hello.txt \
+  "$LOCAL/uploads?path=notes/hello.txt"; echo
+curl -sS -o /dev/null -w "same name: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=notes/hello.txt"
+curl -sS -o /dev/null -w "missing parent: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=no-such-dir/hello.txt"
+```
+
+期望：第一条 `201`，响应体形如 `{"path":"notes/hello.txt","size":26}`；同名第二条 `409`
+`FILE_ALREADY_EXISTS`；父目录不存在 `404` `ENTRY_NOT_FOUND` —— 父目录是调用方的责任（目录上传逐级创建）。
+
+```bash
+# 3) 属主与权限：新内容属于空间类型，权限 0644
+kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
+  --profile=general --custom=/tmp/fsapi-debug.json \
+  -- sh -c "ls -ln '/cephfs$REL/notes'"
+```
+
+期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `notes` 同样是
+`1000 1000`。内网集群拉不到 `busybox:1.36` 时换成节点上已有的镜像
+（例如 `docker.io/library/busybox:1.38.0`）。
+
+```bash
+# 4) 暂存目录对 API 不可见：列表里没有它，显式请求被拒
+curl -sS --header="X-PVC-UID: $PVC_UID" "$LOCAL/files?path=." ; echo
+curl -sS -o /dev/null -w "staging path: %{http_code}\n" --header="X-PVC-UID: $PVC_UID" \
+  "$LOCAL/files?path=.cubestack-tmp"
+```
+
+期望：第一条的 entries 里**没有** `.cubestack-tmp`；第二条 `400` `INVALID_PATH`。上传进行中时在
+ephemeral container 里 `ls -ln '/cephfs$REL/.cubestack-tmp'` 能看到暂存文件，那是它与 API 的区别。
+
+```bash
+# 5) 改名：同目录、newName 只允许文件名、不许覆盖
+curl -sS -o /dev/null -w "rename: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --header="Content-Type: application/json" \
+  --data-binary '{"path":"notes/hello.txt","newName":"hello-v2.txt"}' "$LOCAL/rename"
+curl -sS -o /dev/null -w "onto existing: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --header="Content-Type: application/json" \
+  --data-binary '{"path":"notes/hello-v2.txt","newName":"notes"}' "$LOCAL/rename"
+curl -sS -o /dev/null -w "path in newName: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --header="Content-Type: application/json" \
+  --data-binary '{"path":"notes/hello-v2.txt","newName":"sub/x.txt"}' "$LOCAL/rename"
+```
+
+期望：`204`；`409` `FILE_ALREADY_EXISTS`（且 `notes` 未被替换）；`400` `INVALID_PATH`。
+
+```bash
+# 6) 删除：文件、非空目录（必须显式 recursive）、空间根
+curl -sS -o /dev/null -w "file: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes/hello-v2.txt"
+curl -sS -o /dev/null -w "non-empty: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes"
+curl -sS -o /dev/null -w "recursive: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes&recursive=true"
+curl -sS -o /dev/null -w "root: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=.&recursive=true"
+```
+
+期望：`204`；目录非空时 `409` `DIRECTORY_NOT_EMPTY`（先别删里面的文件，才看得到这一条）；带
+`recursive=true` 后 `204`；空间根 `400` `INVALID_PATH`。
+
+```bash
+# 7) 类型缺失就拒绝写入：拿一个可丢弃的 PVC 去掉 annotation，上传应 422 DATA_SPACE_TYPE_INVALID
+kubectl -n "$NS" annotate pvc <throwaway-pvc> ai.cubestack.io/data-space-type- 2>/dev/null || true
+curl -sS -o /dev/null -w "untyped: %{http_code}\n" -X POST --header="X-PVC-UID: <该 PVC 的 UID>" \
+  --data-binary @/tmp/write-hello.txt "$SVC/internal/v1/namespaces/$NS/pvcs/<throwaway-pvc>/uploads?path=x.txt"
+```
+
+期望：`422` `DATA_SPACE_TYPE_INVALID`——服务端不从名字、现有文件属主或访问者推断类型。
+
+```bash
+# 收掉本次转发
+kill "$PF_PID" 2>/dev/null
+wait "$PF_PID" 2>/dev/null || true
+rm -f /tmp/write-hello.txt /tmp/verify-pf-write.out
+```
+
+**两条只能观察、不适合在 runbook 里断言的行为**，一并说明：
+
+- **清理不会打断正在进行的上传**：清理只扫暂存目录，且对每个候选先取 `LOCK_EX|LOCK_NB`，拿不到就
+  跳过。上传全程持有同一文件句柄和锁，直到提交结束才关闭。要观察它，把
+  `FILE_SERVICE_TEMP_RETENTION` 调到很小、同时做一次慢速大文件上传，再在 ephemeral container 里看
+  暂存文件是否还在。
+- **低频空间不保证到点回收**：清理由空间访问触发、按 `FILE_SERVICE_SWEEP_INTERVAL` 限频，所以保留时间
+  是"可清理阈值"，不是"到期即删"。
 
 ## 5. 数据一致性
 

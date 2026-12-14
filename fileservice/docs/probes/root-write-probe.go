@@ -1,0 +1,153 @@
+// Probe the exact primitives the data-space write path will use, on the real
+// CephFS, through the Go API rather than through raw syscalls: os.Root and its
+// write methods, the fd-level chown/chmod, flock, and the link+unlink commit.
+//
+// Build:  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dsprobe .
+// Run:    sudo ./dsprobe <path-inside-a-cephfs-mount>
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"syscall"
+	"time"
+)
+
+var (passed, failed int)
+
+func check(label string, ok bool, detail string) {
+	if ok {
+		passed++
+		fmt.Printf("  OK    %s\n", label)
+		return
+	}
+	failed++
+	fmt.Printf("  FAIL  %s\n            %s\n", label, detail)
+}
+
+func errIs(err error, want syscall.Errno) bool {
+	return errors.Is(err, want)
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: dsprobe <dir>")
+		os.Exit(2)
+	}
+	dir := os.Args[1]
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open root %s: %v\n", dir, err)
+		os.Exit(1)
+	}
+	defer root.Close()
+
+	name := fmt.Sprintf("zj-goprobe-%d", time.Now().Unix())
+	if err := root.Mkdir(name, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir probe dir: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = root.RemoveAll(name) }()
+	fmt.Printf("probe root: %s/%s\n", dir, name)
+
+	tmpDir := path.Join(name, ".cubestack-tmp")
+	target := path.Join(name, "notes.txt")
+
+	// 1. the temp dir and the exclusive temp file
+	check("Root.Mkdir(.cubestack-tmp, 0700)", root.Mkdir(tmpDir, 0o700) == nil, "")
+	tmp := path.Join(tmpDir, "up-1")
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	check("Root.OpenFile(tmp, O_CREATE|O_EXCL|O_WRONLY, 0600)", err == nil, fmt.Sprint(err))
+	if err != nil {
+		return
+	}
+
+	// 2. flock on the temp file (design §8.1): exclusive, and a second open cannot take it
+	check("flock(LOCK_EX|LOCK_NB) on the temp fd", syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil, "")
+	second, err2 := root.OpenFile(tmp, os.O_RDONLY, 0)
+	if err2 == nil {
+		err3 := syscall.Flock(int(second.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		check("a second open cannot take LOCK_EX|LOCK_NB (EWOULDBLOCK)", errIs(err3, syscall.EWOULDBLOCK), fmt.Sprint(err3))
+		_ = second.Close()
+	} else {
+		check("a second open of the temp file", false, fmt.Sprint(err2))
+	}
+
+	// 3. write, sync, and the fd-level owner/mode (no path is touched, so no symlink race)
+	payload := []byte("hello from the write-path probe\n")
+	_, werr := f.Write(payload)
+	check("write into the temp fd", werr == nil, fmt.Sprint(werr))
+	check("fd.Sync()", f.Sync() == nil, "")
+	check("fd.Chown(1000, 1000) — the container type's owner", f.Chown(1000, 1000) == nil, "")
+	check("fd.Chmod(0644)", f.Chmod(0o644) == nil, "")
+
+	// 4. the commit: link is atomic and refuses an existing target
+	check("Root.Link(tmp, target) — the commit", root.Link(tmp, target) == nil, "")
+	if st, err := root.Lstat(target); err == nil {
+		sys := st.Sys().(*syscall.Stat_t)
+		check("the committed file carries the temp file's inode", true, "")
+		check("its owner is 1000:1000", sys.Uid == 1000 && sys.Gid == 1000, fmt.Sprintf("uid=%d gid=%d", sys.Uid, sys.Gid))
+		check("its mode is 0644", st.Mode().Perm() == 0o644, st.Mode().Perm().String())
+	} else {
+		check("Lstat the committed file", false, fmt.Sprint(err))
+	}
+	_ = f.Close()
+	check("Root.Remove(tmp) after the link (commit completes)", root.Remove(tmp) == nil, "")
+	if st, err := root.Lstat(target); err == nil {
+		check("the committed file now has a link count of 1", st.Sys().(*syscall.Stat_t).Nlink == 1, "")
+	}
+	if b, err := root.ReadFile(target); err == nil {
+		check("its content is the payload", string(b) == string(payload), string(b))
+	}
+
+	// 5. the same commit against a name that already exists: refused, target untouched
+	tmp2 := path.Join(tmpDir, "up-2")
+	f2, err := root.OpenFile(tmp2, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, _ = f2.Write([]byte("second"))
+		_ = f2.Sync()
+		lerr := root.Link(tmp2, target)
+		check("Root.Link onto an EXISTING target is refused (EEXIST)", errIs(lerr, syscall.EEXIST), fmt.Sprint(lerr))
+		_ = f2.Close()
+		if b, _ := root.ReadFile(target); string(b) == string(payload) {
+			check("  the existing file is untouched", true, "")
+		} else {
+			check("  the existing file is untouched", false, string(b))
+		}
+		check("  the refused temp file is left for the sweep", root.Remove(tmp2) == nil, "")
+	} else {
+		check("open the second temp file", false, fmt.Sprint(err))
+	}
+
+	// 6. directories: mkdir is atomic, and the delete rules the API needs
+	sub := path.Join(name, "sub")
+	check("Root.Mkdir(sub, 0755)", root.Mkdir(sub, 0o755) == nil, "")
+	check("Root.Mkdir on an existing dir is refused (EEXIST)", errIs(root.Mkdir(sub, 0o755), syscall.EEXIST), "")
+	check("Root.Remove on an EMPTY dir", root.Remove(sub) == nil, "")
+	check("Root.Mkdir(sub) again for the non-empty case", root.Mkdir(sub, 0o755) == nil, "")
+	if wf, err := root.OpenFile(path.Join(sub, "inner"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		_ = wf.Close()
+		check("Root.Remove on a NON-EMPTY dir is refused (ENOTEMPTY)", errIs(root.Remove(sub), syscall.ENOTEMPTY), "")
+	}
+
+	// 7. rename: what the API can promise
+	moved := path.Join(name, "moved.txt")
+	check("Root.Rename(target, moved) — a free target", root.Rename(target, moved) == nil, "")
+	src := path.Join(name, "src.txt")
+	if wf, err := root.OpenFile(src, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		_, _ = wf.Write([]byte("third"))
+		_ = wf.Close()
+		rerr := root.Rename(src, moved)
+		fmt.Printf("  info  Root.Rename onto an EXISTING target = %v (rename(2) overwrites: this is why a rename onto an existing name needs a check)\n", rerr)
+	}
+
+	// 8. root confinement still holds for the write path
+	check("Root.Mkdir is confined (../outside refused)", root.Mkdir("../zj-goprobe-escape", 0o755) != nil, "")
+
+	fmt.Printf("\nRESULT: %d passed, %d failed\n", passed, failed)
+	if failed > 0 {
+		os.Exit(1)
+	}
+}

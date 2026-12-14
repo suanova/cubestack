@@ -80,8 +80,9 @@ port: 8080
 # must stay positive: the config layer rejects a zero instead of widening.
 storage:
   # Where the static management claim below is mounted in the container. The
-  # mount is read-only until a write path is added; a future write path must
-  # flip it deliberately.
+  # mount is read-write: the write path commits uploads through it, and the
+  # service's own path checks are what keep that inside a space. Making it
+  # read-only again would take the write endpoints with it.
   mountPath: /cephfs
   # The approved CephFS parent directory. Space directories are resolved beneath
   # it; anything outside is refused (design §7.2).
@@ -101,6 +102,14 @@ storage:
   maxDirDepth: 8
   opTimeout: 30s
   maxConcurrent: 8
+  # The write path (design §8, §8.1). The upload cap is the phase's 1 GiB; the
+  # upload timeout bounds one request; the retention is how long an abandoned
+  # staging file may sit before a sweep may remove it; the sweep interval is how
+  # often a space may be swept at all.
+  uploadMaxBytes: 1073741824
+  uploadTimeout: 30m
+  tempRetention: 1h
+  sweepInterval: 5m
 
 # The static management volume: this chart owns the parent-directory mount the
 # service reads every space through. It points at an existing CephFS subtree and

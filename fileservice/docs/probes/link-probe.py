@@ -1,0 +1,93 @@
+"""Measure the link()+unlink() commit on the same CephFS mount.
+
+renameat2(RENAME_NOREPLACE) turned out to be EINVAL for any real rename on this
+client (see the sibling probe), so the atomic no-overwrite commit the design
+demands has to come from somewhere else. `link(2)` is the candidate: POSIX
+requires it to fail with EEXIST when the target exists, and it is atomic.
+
+A commit becomes: write the temp file, fsync, chown/chmod on the fd, then
+link(temp, target) — which either wins outright or loses with EEXIST — and
+finally unlink(temp). This probe answers, on this filesystem:
+
+  1. does link() work at all for a regular file,
+  2. does it refuse an existing target with EEXIST (the property that matters),
+  3. does the committed file carry the temp file's inode (it is the same file,
+     not a copy) and a link count back to 1 after the unlink,
+  4. what link() does when either side is a directory.
+"""
+import errno
+import os
+import shutil
+import sys
+import time
+
+results = []
+
+
+def check(label, expect, got):
+    ok = got == expect
+    results.append(ok)
+    print(f"  {'OK  ' if ok else 'FAIL'}  {label}\n          expect={expect}  got={got}")
+
+
+def code(fn):
+    try:
+        fn()
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+
+
+root = sys.argv[1]
+print(f"CephFS probe root: {root}")
+d = os.path.join(root, f"zj-link-probe-{int(time.time())}")
+os.makedirs(d)
+os.makedirs(os.path.join(d, ".tmp"))
+
+
+def p(*parts):
+    return os.path.join(d, *parts)
+
+
+def write(name, data):
+    with open(name, "wb") as f:
+        f.write(data)
+    return name
+
+
+try:
+    # 1 + 2 + 3: the commit itself, once with a free target and once against one that exists
+    tmp1 = write(p(".tmp", "up-1"), b"payload one")
+    ino_tmp = os.lstat(tmp1).st_ino
+    check("link(temp, free target)", "ok", code(lambda: os.link(tmp1, p("doc.txt"))))
+    check("  the target is the temp file's inode", ino_tmp, os.lstat(p("doc.txt")).st_ino)
+    check("  its content is what was written", "payload one", open(p("doc.txt")).read())
+    check("unlink(temp) after the link (commit completes)", "ok", code(lambda: os.unlink(tmp1)))
+    check("  the committed file has a link count of 1", 1, os.lstat(p("doc.txt")).st_nlink)
+
+    tmp2 = write(p(".tmp", "up-2"), b"payload two")
+    check("link(temp, an EXISTING target)", "EEXIST", code(lambda: os.link(tmp2, p("doc.txt"))))
+    check("  the existing file is untouched", "payload one", open(p("doc.txt")).read())
+    check("  the refused temp file is still there to be swept", "yes", "yes" if os.path.exists(tmp2) else "no")
+
+    # 4: directories on either side
+    os.makedirs(p("adir"))
+    check("link() a directory source", "EPERM", code(lambda: os.link(p("adir"), p("aliased"))))
+    tmp3 = write(p(".tmp", "up-3"), b"payload three")
+    check("link() onto an existing DIRECTORY target", "EEXIST", code(lambda: os.link(tmp3, p("adir"))))
+
+    # the sequence the sweep does: a stale temp with no committed twin
+    stale = write(p(".tmp", "stale"), b"junk")
+    check("unlink a stale temp (the sweep's action)", "ok", code(lambda: os.unlink(stale)))
+
+    # crossing directories inside the same filesystem is what the commit does
+    # (the temp dir and the target dir are both inside the space)
+    os.makedirs(p("sub"))
+    tmp4 = write(p(".tmp", "up-4"), b"payload four")
+    check("link() across two directories of the same fs", "ok", code(lambda: os.link(tmp4, p("sub", "nested.txt"))))
+
+    print()
+    print(f"RESULT: {sum(results)}/{len(results)} checks passed")
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+    print(f"cleaned up {d}")
