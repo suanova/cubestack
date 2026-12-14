@@ -8,10 +8,12 @@ name: CI Images
 # does not dispatch the public installer; in the other direction, notify-release hands the
 # pin the digests a merge published, so the two cannot part ways.
 # Two triggers, two kinds of tag: a merge to main publishes a commit-addressed
-# tag plus `latest`; a `vX.Y.Z` tag publishes the release version it names.
+# tag plus `latest`; a `vX.Y.Z` tag publishes the release version it names. A
+# release branch publishes a commit-addressed tag too, but never moves `latest`
+# (that tag tracks main).
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-*']
     tags: ['v*']
 
 permissions: {}
@@ -170,6 +172,13 @@ jobs:
             exit 0
           fi
 
+          # Only main moves `latest`. A release branch publishes its commit-addressed
+          # tag and stops here, so a 2.1 point release cannot repoint the channel.
+          if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "release branch ${GITHUB_REF_NAME}: pushed ${TAG}; latest stays on main"
+            exit 0
+          fi
+
           # PUSH_LATEST=0: the mutable tag is moved below, and only if this run's image
           # is still the newest image content on main.
           make -C images push-${IMAGE} PUSH_LATEST=0 TAG="${TAG}"
@@ -232,6 +241,22 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Resolve the release line
+        id: line
+        # Read here so the pin lands on the line this branch belongs to: main
+        # publishes 2.2, release-2.1 publishes 2.1. The receiver resolves an
+        # absent line to whatever is current, which a maintenance branch must
+        # not be pinned to.
+        run: |
+          set -euo pipefail
+          line="$(tr -d '[:space:]' < VERSION_LINE)"
+          [[ "${line}" =~ ^[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::invalid VERSION_LINE: '${line}'"; exit 1; }
+          if [[ "${GITHUB_REF_NAME}" == release-* && "${GITHUB_REF_NAME}" != "release-${line}" ]]; then
+            echo "::error::VERSION_LINE=${line} does not match ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          echo "line=${line}" >> "${GITHUB_OUTPUT}"
       - name: Set up Buildx
         # `buildx imagetools inspect` reads a published manifest without pulling or
         # building anything, which is the only way to ask a 10.5 GiB vendor image what
@@ -297,15 +322,16 @@ jobs:
           IMAGES_JSON: ${{ steps.publish.outputs.images_json }}
         run: |
           set -euo pipefail
-          # No `line`: this workflow publishes from main only, which is the line the
-          # receiver resolves by default. A `v*` tag is excluded by the job's `if` —
-          # it publishes the version tag, not the commit-addressed one named here.
+          # The line this branch publishes, so main pins 2.2 and release-2.1 pins
+          # 2.1. A `v*` tag is excluded by the job's `if`: it publishes the version
+          # tag, not the commit-addressed one named here.
           payload="$(jq -nc \
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg component "dev-lab" \
+            --arg line "${{ steps.line.outputs.line }}" \
             --argjson images "${IMAGES_JSON}" \
-            '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,component:$component,images:$images}}')"
+            '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,component:$component,line:$line,images:$images}}')"
           for i in 1 2 3; do
             if printf '%s' "${payload}" | gh api --method POST \
                 repos/suanova/cubestack-release/dispatches --input -; then
