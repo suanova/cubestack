@@ -625,6 +625,10 @@ var _ = Describe("InferenceService controller", func() {
 					testApplyPrefillRole: sourceA.Name,
 					testApplyDecodeRole:  sourceB.Name,
 				}))
+				g.Expect(got.Status.CredentialsCopies).To(ConsistOf(
+					aiv1alpha1.ModelCredentialsCopyStatus{Name: modelCredentialsSecretName(isvc.Name, mvA.Name, true), Source: sourceA.Name},
+					aiv1alpha1.ModelCredentialsCopyStatus{Name: modelCredentialsSecretName(isvc.Name, mvB.Name, true), Source: sourceB.Name},
+				))
 			}, "15s", "200ms").Should(Succeed())
 		})
 
@@ -2008,6 +2012,7 @@ var _ = Describe("InferenceService controller", func() {
 				g.Expect(got.Status.Model.Credentials).ToNot(BeNil())
 				g.Expect(got.Status.Model.Credentials.Source).To(Equal(source.Name))
 				g.Expect(got.Status.Model.Credentials.ResourceVersion).To(Equal(source.ResourceVersion))
+				g.Expect(got.Status.CredentialsCopies).To(ContainElement(aiv1alpha1.ModelCredentialsCopyStatus{Name: copyName, Source: source.Name}))
 			}, "15s", "200ms").Should(Succeed())
 
 			// Rotate the source Secret in place: the copy re-syncs and the echo

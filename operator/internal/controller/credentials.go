@@ -18,11 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -43,6 +42,16 @@ const (
 	credentialsVersionAnnotationKey = "ai.cubestack.io/credentials-source-version"
 )
 
+// credentialSource returns the source credentials Secret of a model that
+// needs an S3 credentials copy, or false when the model needs none.
+func credentialSource(model *aiv1alpha1.ModelVersion) (string, bool) {
+	if model.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 ||
+		model.Spec.Storage.S3 == nil || model.Spec.Storage.S3.CredentialsRef == nil {
+		return "", false
+	}
+	return model.Spec.Storage.S3.CredentialsRef.Name, true
+}
+
 // provisionModelCredentials creates or syncs the S3 credentials Secret copy of
 // every distinct S3 model the service resolves (design §3.1 S3 strategy): content copied verbatim from the source Secret in
 // cubestack-system, ownerRef to the service, annotations recording the source
@@ -52,151 +61,101 @@ const (
 // holds the synced source echo of every model that has one; a service with a
 // single distinct model additionally mirrors it into status.model.credentials
 // (design §3.3).
-func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Context, isvc *aiv1alpha1.InferenceService, models map[string]*aiv1alpha1.ModelVersion) (map[string]*aiv1alpha1.ModelCredentialsStatus, error) {
+//
+// The ledger is the controller-written status record of every credentials copy
+// this service has provisioned and its trusted source. Copies still present
+// after their models leave spec.modelRefs keep syncing from the ledger until
+// the service is deleted, so retiring workloads and running Pods continue to
+// receive rotations (design §3.3).
+func (r *InferenceServiceReconciler) provisionModelCredentials(
+	ctx context.Context,
+	isvc *aiv1alpha1.InferenceService,
+	models map[string]*aiv1alpha1.ModelVersion,
+	ledger []aiv1alpha1.ModelCredentialsCopyStatus,
+) (map[string]*aiv1alpha1.ModelCredentialsStatus, []aiv1alpha1.ModelCredentialsCopyStatus, error) {
 	distinct := distinctModels(models)
 	multi := len(distinct) > 1
 	echoes := make(map[string]*aiv1alpha1.ModelCredentialsStatus, len(distinct))
 	desired := make(map[string]bool, len(distinct))
-	trustedSources := make(map[string]bool, len(distinct))
+	ledgerByCopy := make(map[string]string, len(ledger)+len(distinct))
+	for _, entry := range ledger {
+		ledgerByCopy[entry.Name] = entry.Source
+	}
+
+	var errs []error
 	for _, model := range distinct {
+		sourceName, ok := credentialSource(model)
+		if !ok {
+			continue
+		}
 		name := modelCredentialsSecretName(isvc.Name, model.Name, multi)
+		desired[name] = true
+		ledgerByCopy[name] = sourceName
 		status, err := r.provisionModelCredential(ctx, isvc, model, name)
 		if err != nil {
-			return nil, err
+			errs = append(errs, fmt.Errorf("credentials copy %s: %w", name, err))
+			continue
 		}
 		if status != nil {
 			echoes[model.Name] = status
-			desired[name] = true
-			trustedSources[model.Spec.Storage.S3.CredentialsRef.Name] = true
 		}
 	}
-	if err := r.syncLiveCredentialCopies(ctx, isvc, desired, trustedSources); err != nil {
-		return nil, err
+
+	newLedger := make([]aiv1alpha1.ModelCredentialsCopyStatus, 0, len(ledgerByCopy))
+	for name, source := range ledgerByCopy {
+		newLedger = append(newLedger, aiv1alpha1.ModelCredentialsCopyStatus{Name: name, Source: source})
 	}
-	return echoes, nil
+	slices.SortFunc(newLedger, func(a, b aiv1alpha1.ModelCredentialsCopyStatus) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	for _, entry := range newLedger {
+		if desired[entry.Name] {
+			continue
+		}
+		if err := r.syncRetiredCredentialCopy(ctx, isvc, entry); err != nil {
+			r.reportRetiredCredentialSyncError(isvc, entry.Name, err)
+		}
+	}
+
+	return echoes, newLedger, errors.Join(errs...)
 }
 
-// syncLiveCredentialCopies keeps every credentials copy still mounted by the
-// service's existing workloads in sync with its source Secret. A modelRefs
-// change can rename the copies (the distinct-model naming rule) before a
-// dependency-gated workload adopts its new template; until it retires, the
-// copy it mounts must keep receiving rotations (design §3.1).
-func (r *InferenceServiceReconciler) syncLiveCredentialCopies(ctx context.Context, isvc *aiv1alpha1.InferenceService, desired, trustedSources map[string]bool) error {
-	names, err := r.liveCredentialSecretNames(ctx, isvc)
-	if err != nil {
+// syncRetiredCredentialCopy refreshes a credentials copy from the ledger that
+// is no longer in the desired set but may still be mounted by a retiring
+// workload or running Pod (design §3.1 S3). The source comes only from the
+// controller-written ledger, never from the copy's name, annotations or owner
+// references.
+func (r *InferenceServiceReconciler) syncRetiredCredentialCopy(ctx context.Context, isvc *aiv1alpha1.InferenceService, entry aiv1alpha1.ModelCredentialsCopyStatus) error {
+	copy := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Name: entry.Name, Namespace: isvc.Namespace}, copy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
-	for _, name := range names {
-		if desired[name] {
-			continue
-		}
-		copy := &corev1.Secret{}
-		if err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: isvc.Namespace}, copy); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		if owner := metav1.GetControllerOf(copy); owner == nil || owner.UID != isvc.UID {
-			continue
-		}
-		sourceName, err := r.liveCredentialSource(ctx, isvc.Name, name, copy, trustedSources)
-		if err != nil {
-			return err
-		}
-		if sourceName == "" {
-			continue
-		}
-		if err := r.syncLiveCredentialCopy(ctx, copy, sourceName); err != nil {
-			return err
-		}
+	if owner := metav1.GetControllerOf(copy); owner == nil || owner.UID != isvc.UID {
+		return nil
 	}
-	return nil
+	return r.syncCredentialCopy(ctx, copy, entry.Source)
 }
 
-// liveCredentialSource resolves the source Secret name of a live credentials
-// copy from trusted platform objects; the copy's own annotations are mutable
-// in the user namespace and cannot be trusted on their own. A suffixed copy
-// names its ModelVersion, whose credentialsRef supplies the source. The
-// legacy single-model name carries no ModelVersion: it accepts its recorded
-// source only when that source belongs to one of the service's resolved
-// models.
-func (r *InferenceServiceReconciler) liveCredentialSource(ctx context.Context, isvcName, copyName string, copy *corev1.Secret, trustedSources map[string]bool) (string, error) {
-	if copyName == isvcName+"-model-main-credentials" {
-		source := copy.Annotations[credentialsSourceAnnotationKey]
-		if trustedSources[source] {
-			return source, nil
-		}
-		return "", nil
+// reportRetiredCredentialSyncError surfaces a retired-copy sync failure as a
+// Warning Event without failing the reconcile: the desired copies provisioned,
+// and the replacement templates must still apply so the workloads mounting
+// the retired copy can retire.
+func (r *InferenceServiceReconciler) reportRetiredCredentialSyncError(isvc *aiv1alpha1.InferenceService, copyName string, err error) {
+	if r.Recorder == nil {
+		return
 	}
-	prefix := isvcName + "-model-main-"
-	const suffix = "-credentials"
-	if !strings.HasPrefix(copyName, prefix) || !strings.HasSuffix(copyName, suffix) {
-		return "", nil
-	}
-	mvName := strings.TrimSuffix(strings.TrimPrefix(copyName, prefix), suffix)
-	if mvName == "" {
-		return "", nil
-	}
-	mv := &aiv1alpha1.ModelVersion{}
-	if err := r.Get(ctx, client.ObjectKey{Name: mvName}, mv); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	if mv.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 ||
-		mv.Spec.Storage.S3 == nil || mv.Spec.Storage.S3.CredentialsRef == nil {
-		return "", nil
-	}
-	return mv.Spec.Storage.S3.CredentialsRef.Name, nil
+	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "SecretCopyFailed",
+		"retired credentials copy %s: %v", copyName, err)
 }
 
-// liveCredentialSecretNames returns the credentials Secret names mounted by
-// the service's existing workloads.
-func (r *InferenceServiceReconciler) liveCredentialSecretNames(ctx context.Context, isvc *aiv1alpha1.InferenceService) ([]string, error) {
-	var deps appsv1.DeploymentList
-	if err := r.List(ctx, &deps, client.InNamespace(isvc.Namespace), client.MatchingLabels{managedByLabelKey: managedByValue}); err != nil {
-		return nil, err
-	}
-	var lws leaderworkersetv1.LeaderWorkerSetList
-	if err := r.List(ctx, &lws, client.InNamespace(isvc.Namespace), client.MatchingLabels{managedByLabelKey: managedByValue}); err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	add := func(obj client.Object) {
-		owner := metav1.GetControllerOf(obj)
-		if owner == nil || owner.UID != isvc.UID {
-			return
-		}
-		pt, ok := workloadPodTemplate(obj)
-		if !ok {
-			return
-		}
-		for i := range pt.Spec.Volumes {
-			v := &pt.Spec.Volumes[i]
-			if v.Name == aiv1alpha1.ModelCredentialsVolumeName && v.Secret != nil && v.Secret.SecretName != "" {
-				seen[v.Secret.SecretName] = true
-			}
-		}
-	}
-	for i := range deps.Items {
-		add(&deps.Items[i])
-	}
-	for i := range lws.Items {
-		add(&lws.Items[i])
-	}
-	names := make([]string, 0, len(seen))
-	for name := range seen {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names, nil
-}
-
-// syncLiveCredentialCopy refreshes a live-workload credentials copy from the
-// validated source Secret.
-func (r *InferenceServiceReconciler) syncLiveCredentialCopy(ctx context.Context, copy *corev1.Secret, sourceName string) error {
+// syncCredentialCopy refreshes a credentials copy from a validated source
+// Secret. A missing source is left untouched: there is nothing left to rotate
+// into the copy.
+func (r *InferenceServiceReconciler) syncCredentialCopy(ctx context.Context, copy *corev1.Secret, sourceName string) error {
 	source := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: sourceName}, source); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -214,6 +173,7 @@ func (r *InferenceServiceReconciler) syncLiveCredentialCopy(ctx context.Context,
 	}
 	if apiequality.Semantic.DeepEqual(copy.Data, source.Data) &&
 		copy.Type == secretType &&
+		copy.Annotations[credentialsSourceAnnotationKey] == source.Name &&
 		copy.Annotations[credentialsVersionAnnotationKey] == source.ResourceVersion {
 		return nil
 	}
@@ -223,19 +183,20 @@ func (r *InferenceServiceReconciler) syncLiveCredentialCopy(ctx context.Context,
 	if updated.Annotations == nil {
 		updated.Annotations = map[string]string{}
 	}
+	updated.Annotations[credentialsSourceAnnotationKey] = source.Name
 	updated.Annotations[credentialsVersionAnnotationKey] = source.ResourceVersion
 	return r.Update(ctx, updated)
 }
 
 // provisionModelCredential syncs one model's credentials copy.
 func (r *InferenceServiceReconciler) provisionModelCredential(ctx context.Context, isvc *aiv1alpha1.InferenceService, model *aiv1alpha1.ModelVersion, secretName string) (*aiv1alpha1.ModelCredentialsStatus, error) {
-	if model.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 ||
-		model.Spec.Storage.S3 == nil || model.Spec.Storage.S3.CredentialsRef == nil {
+	sourceName, ok := credentialSource(model)
+	if !ok {
 		return nil, nil
 	}
 
 	source := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: model.Spec.Storage.S3.CredentialsRef.Name}, source); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: sourceName}, source); err != nil {
 		return nil, err
 	}
 	// The single-key contract is enforced here rather than at the mount: the

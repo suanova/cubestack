@@ -237,6 +237,20 @@ type ModelCredentialsStatus struct {
 	ResourceVersion string `json:"resourceVersion"`
 }
 
+// ModelCredentialsCopyStatus records one S3 credentials copy the controller
+// has provisioned for this service and the source credentials Secret it syncs
+// from. The ledger is controller-written status so a retired copy still mounted
+// by an old workload or running Pod can keep rotating after its model leaves
+// spec.modelRefs, while a namespaced Secret or workload cannot select an
+// arbitrary source (design §3.3).
+type ModelCredentialsCopyStatus struct {
+	// Name is the credentials copy Secret name in the service namespace.
+	Name string `json:"name"`
+
+	// Source is the source credentials Secret name in cubestack-system.
+	Source string `json:"source"`
+}
+
 // RuntimeStatus echoes the engine runtime resolved through the GPU catalog.
 // Build and Image are only set when every GPU role resolves to the same build;
 // with heterogeneous roles roles[].image is authoritative.
@@ -399,6 +413,14 @@ type InferenceServiceStatus struct {
 	// Runtime echoes the engine runtime resolved through the GPU catalog.
 	// +optional
 	Runtime *RuntimeStatus `json:"runtime,omitempty"`
+
+	// CredentialsCopies records every S3 credentials copy this service has
+	// provisioned and its trusted source Secret. The controller keeps each
+	// remaining copy synced on source rotation, including copies whose models
+	// left spec.modelRefs but are still mounted by retiring workloads
+	// (design §3.3).
+	// +optional
+	CredentialsCopies []ModelCredentialsCopyStatus `json:"credentialsCopies,omitempty"`
 
 	// conditions represent the current state of the InferenceService resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.

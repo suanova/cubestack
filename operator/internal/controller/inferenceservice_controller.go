@@ -360,7 +360,8 @@ func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc
 		}
 		return nil, nil, err
 	}
-	credEchoes, err := r.provisionModelCredentials(ctx, isvc, resolved.models)
+	credEchoes, ledger, err := r.provisionModelCredentials(ctx, isvc, resolved.models, desired.Status.CredentialsCopies)
+	desired.Status.CredentialsCopies = ledger
 	if err != nil {
 		setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
 		if statusErr := writeStatus(); statusErr != nil {
