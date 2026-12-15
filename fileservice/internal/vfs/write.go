@@ -92,28 +92,42 @@ func ownedByRoot(info os.FileInfo) bool {
 	return ok && sys.Uid == 0 && sys.Gid == 0
 }
 
-// ChownNoFollow gives rel to uid/gid without following it. The write path uses
-// it on a directory it has just created: if that name was swapped for a symlink
-// in between, this changes the link — which is inert — instead of whatever it
-// ends up pointing at.
-func (f *FS) ChownNoFollow(rel string, uid, gid int) error {
-	if err := f.checkParent(rel); err != nil {
-		return err
-	}
+// splitRel splits a space-relative path into its parent directory and leaf name.
+func splitRel(rel string) (string, string) {
 	dir, base := path.Split(rel)
 	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" {
 		dir = "."
 	}
+	return dir, base
+}
+
+// ChownNoFollow gives the entry at rel to uid/gid on its own descriptor, and
+// only while it still names expected — a symlink or a replacement is refused.
+func (f *FS) ChownNoFollow(rel string, expected os.FileInfo, uid, gid int) error {
+	if err := f.checkParent(rel); err != nil {
+		return err
+	}
+	dir, base := splitRel(rel)
 	parent, err := f.openDirAt(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = parent.Close() }()
-	if err := unix.Fchownat(int(parent.Fd()), base, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
-	return nil
+	file := os.NewFile(uintptr(fd), base)
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if expected != nil && !os.SameFile(expected, info) {
+		return fmt.Errorf("chown %s: the entry is no longer the one created", rel)
+	}
+	return unix.Fchown(int(file.Fd()), uid, gid)
 }
 
 // Mkdir creates one directory. Its parent must already exist: the API creates a
@@ -151,8 +165,8 @@ func (f *FS) CreateExclusive(rel string, perm os.FileMode) (*os.File, error) {
 
 // Link creates newRel as a second name for oldRel, and is the commit step of an
 // upload: it either takes the name or fails with ErrExists, and an entry that is
-// already there is never touched. Both names are checked first, so a symlink
-// anywhere above either one is refused as it would be on the read side.
+// already there is never touched. Both parents are opened without following
+// symlinks and linkat runs relative to those descriptors.
 func (f *FS) Link(oldRel, newRel string) error {
 	if err := f.check(oldRel); err != nil {
 		return err
@@ -160,8 +174,27 @@ func (f *FS) Link(oldRel, newRel string) error {
 	if err := f.checkParent(newRel); err != nil {
 		return err
 	}
-	if err := f.root.Link(oldRel, newRel); err != nil {
-		if errors.Is(err, fs.ErrExist) {
+	srcDir, srcBase := splitRel(oldRel)
+	dstDir, dstBase := splitRel(newRel)
+	srcParent, err := f.openDirAt(srcDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcParent.Close() }()
+	dstParent, err := f.openDirAt(dstDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstParent.Close() }()
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(srcParent.Fd()), srcBase, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fmt.Errorf("%w: %s", ErrSymlink, oldRel)
+	}
+	if err := unix.Linkat(int(srcParent.Fd()), srcBase, int(dstParent.Fd()), dstBase, 0); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
 			return fmt.Errorf("%w: %s", ErrExists, newRel)
 		}
 		return err
@@ -222,11 +255,7 @@ func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	if err := f.checkParent(rel); err != nil {
 		return 0, err
 	}
-	dir, base := path.Split(rel)
-	dir = strings.TrimSuffix(dir, "/")
-	if dir == "" {
-		dir = "."
-	}
+	dir, base := splitRel(rel)
 	parent, err := f.openDirAt(dir)
 	if err != nil {
 		return 0, err
@@ -321,6 +350,11 @@ func (f *FS) removeAt(ctx context.Context, parent *os.File, name, rel string, li
 			}
 		}
 	}
+	var opened unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &opened); err != nil {
+		_ = dir.Close()
+		return removed, err
+	}
 	if err := dir.Close(); err != nil {
 		return removed, err
 	}
@@ -331,6 +365,14 @@ func (f *FS) removeAt(ctx context.Context, parent *os.File, name, rel string, li
 	// of n directories spends n more removals than the caller allowed.
 	if removed >= limits.MaxEntries {
 		return removed, fmt.Errorf("%w: %s exceeds the entry limit of %d", ErrTooManyEntries, rel, limits.MaxEntries)
+	}
+	// Revalidate that the name still names the directory that was traversed.
+	var now unix.Stat_t
+	if err := unix.Fstatat(int(parent.Fd()), name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return removed, err
+	}
+	if now.Dev != opened.Dev || now.Ino != opened.Ino {
+		return removed, fmt.Errorf("remove %s: the name no longer names the directory that was listed", rel)
 	}
 	if err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err != nil {
 		if errors.Is(err, syscall.ENOTEMPTY) {

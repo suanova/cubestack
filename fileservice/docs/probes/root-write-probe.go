@@ -65,11 +65,13 @@ func cephRootOrExit(path string) string {
 		if len(fields) < 3 {
 			continue
 		}
-		if real != fields[1] && !strings.HasPrefix(real, strings.TrimSuffix(fields[1], "/")+"/") {
+		// /proc/mounts escapes space, tab, newline and backslash as \ooo.
+		mountpoint := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[1])
+		if real != mountpoint && !strings.HasPrefix(real, strings.TrimSuffix(mountpoint, "/")+"/") {
 			continue
 		}
-		if len(fields[1]) > len(point) {
-			point, fstype = fields[1], fields[2]
+		if len(mountpoint) > len(point) {
+			point, fstype = mountpoint, fields[2]
 		}
 	}
 	if fstype != "ceph" {
@@ -121,7 +123,7 @@ func run() int {
 
 	// 2. flock on the temp file (design §8.1): exclusive, and a second open cannot take it
 	check("flock(LOCK_EX|LOCK_NB) on the temp fd", syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil, "")
-	second, err2 := root.OpenFile(tmp, os.O_RDONLY, 0)
+	second, err2 := root.OpenFile(tmp, os.O_WRONLY, 0)
 	if err2 == nil {
 		err3 := syscall.Flock(int(second.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		check("a second open cannot take LOCK_EX|LOCK_NB (EWOULDBLOCK)", errIs(err3, syscall.EWOULDBLOCK), fmt.Sprint(err3))

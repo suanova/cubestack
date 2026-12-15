@@ -71,6 +71,13 @@ def ceph_root_or_die(path):
     with open("/proc/mounts") as mounts:
         for line in mounts:
             device, mountpoint, fstype = line.split()[:3]
+            # /proc/mounts escapes space, tab, newline and backslash as \ooo.
+            mountpoint = (
+                mountpoint.replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+            )
             if (real == mountpoint or real.startswith(mountpoint.rstrip("/") + "/")) and (
                 best is None or len(mountpoint) > len(best[0])
             ):
