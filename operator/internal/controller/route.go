@@ -757,6 +757,15 @@ func (r *InferenceServiceReconciler) peerModelName(ctx context.Context, svc *aiv
 	if svc.Status.Model != nil {
 		return svc.Status.Model.Name, nil
 	}
+	// References that have not resolved successfully (or a spec newer than the
+	// last observed status) must not drive the override: the retained workloads
+	// still serve the last applied family.
+	if cond := meta.FindStatusCondition(svc.Status.Conditions, aiv1alpha1.ConditionResolved); cond != nil && cond.Status != metav1.ConditionTrue {
+		return previous, nil
+	}
+	if svc.Status.ObservedGeneration > 0 && svc.Status.ObservedGeneration != svc.Generation {
+		return previous, nil
+	}
 	var family string
 	resolved := 0
 	for _, ref := range sortedModelRefs(svc.Spec.ModelRefs) {

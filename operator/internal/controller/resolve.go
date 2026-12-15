@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 	"github.com/suanova/cubestack/internal/renderer"
@@ -336,6 +337,12 @@ func (r *InferenceServiceReconciler) fetchModelVersions(ctx context.Context, ref
 	modelsByRef := make(map[string]*aiv1alpha1.ModelVersion, len(refs))
 	var missingRefs []string
 	for _, ref := range refs {
+		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+			// Values are validated by the VAP, but a malformed reference must
+			// still resolve to a failure rather than a retried BadRequest.
+			missingRefs = append(missingRefs, ref)
+			continue
+		}
 		mv := &aiv1alpha1.ModelVersion{}
 		if err := r.Get(ctx, types.NamespacedName{Name: ref}, mv); err != nil {
 			if apierrors.IsNotFound(err) {

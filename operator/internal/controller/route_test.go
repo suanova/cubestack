@@ -582,15 +582,18 @@ var _ = Describe("checkRoute", func() {
 		}
 		Expect(k8sClient.Create(ctx, peer)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, peer) }()
-		persistCatalogObjects(peer.Name)
+		r := routeReconciler()
+		// Seed the peer's catalog objects and rule as a successful reconcile
+		// would, before another service rebuilds the shared route.
+		_, err := r.checkRoute(ctx, mustGetISVC(ctx, peer.Name), routeProfile(peer.Name+"-prof"), readyEndpoint(peer.Name), mvA.Spec.Model)
+		Expect(err).NotTo(HaveOccurred())
 
 		caller := routeISVC("route-caller", true)
 		caller.Spec.Route.ModelName = "caller-model"
 		Expect(k8sClient.Create(ctx, caller)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, caller) }()
 
-		r := routeReconciler()
-		_, err := r.checkRoute(ctx, mustGetISVC(ctx, caller.Name), routeProfile(caller.Name+"-prof"), readyEndpoint(caller.Name), testEngineModel)
+		_, err = r.checkRoute(ctx, mustGetISVC(ctx, caller.Name), routeProfile(caller.Name+"-prof"), readyEndpoint(caller.Name), testEngineModel)
 		Expect(err).NotTo(HaveOccurred())
 
 		route := sharedCatalogRoute()
@@ -647,6 +650,34 @@ var _ = Describe("checkRoute", func() {
 			Expect(idx).To(BeNumerically(">=", 0))
 			Expect(route.Spec.Rules[idx].BackendRefs[0].ModelNameOverride).To(Equal(mvGood.Spec.Model))
 		}
+	})
+
+	It("keeps the previous served model while a peer's resolution is not valid", func() {
+		mvNew := modelVersionVariant("route-status-bad-new", "qwen3", "w8a8")
+		Expect(k8sClient.Create(ctx, mvNew)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, mvNew) }()
+
+		peer := routeISVC("route-status-bad", true)
+		peer.Spec.ModelRefs = map[string]string{
+			testApplyPrefillRole: mvNew.Name,
+			testApplyDecodeRole:  mvNew.Name,
+		}
+		peer.Status.Conditions = []metav1.Condition{{
+			Type: aiv1alpha1.ConditionResolved, Status: metav1.ConditionFalse,
+			Reason: "ModelRefMismatch", Message: "rejected edit",
+		}}
+		r := routeReconciler()
+		name, err := r.peerModelName(ctx, peer, "previous-family")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("previous-family"))
+
+		// A spec newer than the status has not been resolved yet either.
+		peer.Status.Conditions = nil
+		peer.Generation = 2
+		peer.Status.ObservedGeneration = 1
+		name, err = r.peerModelName(ctx, peer, "previous-family")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("previous-family"))
 	})
 
 	It("reports ModelNameConflict for the later service claiming the same model name", func() {

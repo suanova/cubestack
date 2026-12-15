@@ -231,4 +231,30 @@ var _ = Describe("provisionModelCredentials", func() {
 		Expect(desired.Data).To(Equal(srcGood.Data))
 		Eventually(recorder.Events, "5s").Should(Receive(ContainSubstring("SecretCopyFailed")))
 	})
+
+	It("enqueues a service whose credentials-copy ledger references a rotated source", func() {
+		isvc := createCredISVC("cred-watch")
+		sourceName := "cred-watch-retired-src"
+		Eventually(func() error {
+			got := &aiv1alpha1.InferenceService{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(isvc), got); err != nil {
+				return err
+			}
+			got.Status.CredentialsCopies = []aiv1alpha1.ModelCredentialsCopyStatus{{
+				Name:   isvc.Name + "-model-main-credentials",
+				Source: sourceName,
+			}}
+			return k8sClient.Status().Update(ctx, got)
+		}, "5s", "100ms").Should(Succeed())
+
+		r := &InferenceServiceReconciler{Client: testMgr.GetClient(), Scheme: testScheme}
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sourceName, Namespace: systemNamespace}}
+		Eventually(func(g Gomega) {
+			names := map[string]bool{}
+			for _, req := range r.enqueueForSourceCredentialsSecret(ctx, secret) {
+				names[req.Name] = true
+			}
+			g.Expect(names).To(HaveKey(isvc.Name))
+		}, "5s", "100ms").Should(Succeed())
+	})
 })

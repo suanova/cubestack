@@ -289,6 +289,27 @@ var _ = Describe("InferenceService controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 		})
 
+		It("marks Resolved false with ModelNotFound for a modelRef that is not a valid object name", func() {
+			irp := validResolveProfile("isvc-modelrefs-invalid-name")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			isvc := validInferenceService("isvc-modelrefs-invalid-name", "Not_Valid_Name")
+			isvc.Spec.ProfileRef = irp.Name
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionResolved)
+				g.Expect(cond).ToNot(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("ModelNotFound"))
+				g.Expect(cond.Message).To(ContainSubstring("Not_Valid_Name"))
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("prefers ModelIncompatible over a storage failure in an earlier role", func() {
 			// Role order must not let an earlier role's storage failure mask a
 			// later role's model incompatibility: the documented reason priority

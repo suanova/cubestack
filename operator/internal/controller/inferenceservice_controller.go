@@ -735,23 +735,35 @@ func (r *InferenceServiceReconciler) enqueueForSourceConfigMap(ctx context.Conte
 }
 
 // enqueueForSourceCredentialsSecret maps a Secret in cubestack-system to the
-// services whose ModelVersion references it via storage.s3.credentialsRef:
-// rotating the source Secret re-syncs the credentials copies (design §3.1).
+// services whose credentials copies reference it: rotating the source Secret
+// re-syncs the credentials copies (design §3.1). The ledger index reaches
+// services whose copy is retired (its model left spec.modelRefs), and the
+// ModelVersion/modelRefs path covers services whose ledger has not landed yet.
 // Unrelated Secrets short-circuit cheaply.
 func (r *InferenceServiceReconciler) enqueueForSourceCredentialsSecret(ctx context.Context, obj client.Object) []reconcile.Request {
 	secret := obj.(*corev1.Secret)
 	if secret.Namespace != systemNamespace {
 		return nil
 	}
+	reqs := r.referencingServices(ctx, credentialsCopySourceIndexKey, secret.Name)
+	seen := make(map[types.NamespacedName]bool, len(reqs))
+	for _, req := range reqs {
+		seen[req.NamespacedName] = true
+	}
 	mvList := &aiv1alpha1.ModelVersionList{}
 	if err := r.List(ctx, mvList, client.MatchingFields{credentialsRefIndexKey: secret.Name}); err != nil {
-		// A failed index lookup drops the event; the copy is still re-synced on
-		// the next service reconcile.
-		return nil
+		// A failed ModelVersion index lookup drops that path; the ledger path
+		// above may still have matched.
+		return reqs
 	}
-	var reqs []reconcile.Request
 	for _, mv := range mvList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, modelRefsIndexKey, mv.Name)...)
+		for _, req := range r.referencingServices(ctx, modelRefsIndexKey, mv.Name) {
+			if seen[req.NamespacedName] {
+				continue
+			}
+			seen[req.NamespacedName] = true
+			reqs = append(reqs, req)
+		}
 	}
 	return reqs
 }
