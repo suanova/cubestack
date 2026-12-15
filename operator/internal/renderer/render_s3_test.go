@@ -95,8 +95,7 @@ var _ = Describe("Render (S3 strategy)", func() {
 	It("keeps {{ model.credentialsPath }} out of the service-level asset context", func() {
 		p := renderProfile()
 		asset := p.Spec.Assets[0]
-		res := Render(renderISVC(), p, roleModels(p, s3RenderModel(true)),
-			map[string]map[string]string{asset.Name: {assetDataKey: "{{ model.credentialsPath }}"}}, nil, nil, nil)
+		res := Render(renderISVC(), p, roleModels(p, s3RenderModel(true)), map[string]map[string]string{asset.Name: {assetDataKey: "{{ model.credentialsPath }}"}}, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})

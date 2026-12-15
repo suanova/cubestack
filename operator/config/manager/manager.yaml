@@ -106,6 +106,10 @@ spec:
           - --vm-dns-servers=10.233.0.3
           - --vm-ntp-servers=ntp.aliyun.com
           - --vm-cluster-cidrs=10.233.0.0/18,10.233.64.0/18
+          # Namespace of the vm-console-proxy Service the VMEnvironment
+          # controller publishes console HTTPRoutes to. The helm chart renders
+          # this flag from the release namespace.
+          - --console-proxy-namespace=cubestack-system
         image: controller:latest
         imagePullPolicy: IfNotPresent
         name: manager
