@@ -558,15 +558,6 @@ var _ = Describe("runtime resolution", func() {
 				catalog: runtimeCatalog,
 			},
 			reasonGPUTypeMismatch, "missing roles: "+runtimeWorkerRole),
-		Entry("sGPU role whose product resolves to another vendor",
-			runtimeCase{
-				isvc: runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeNvidia}),
-				profile: runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
-					testSlotAsset(runtimeEntrypointSlot),
-				}, testSGPURole()),
-				catalog: runtimeCatalog,
-			},
-			reasonGPUTypeMismatch, "resolves to vendor nvidia"),
 		Entry("custom sGPU role inherits a catalog build image",
 			runtimeCase{
 				isvc: runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}),
@@ -589,17 +580,19 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeMetax))
 	})
 
-	It("does not treat RDMA extended resources as a GPU request", func() {
-		role := aiv1alpha1.Role{Name: runtimeServerRole, PodTemplate: aiv1alpha1.PodTemplate{
-			Image:     "registry.example/cpu:1",
-			Resources: &aiv1alpha1.PodResources{ExtendedResources: "rdma/roce_shared_devices=1"},
+	It("treats a whole-card GPU resource declared in extendedResources as a GPU role", func() {
+		role := aiv1alpha1.Role{Name: runtimeWorkerRole, PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{ExtendedResources: "nvidia.com/gpu=1"},
 		}}
-		profile := runtimeTestProfile("cpu-rdma", runtimeEngine, "", []aiv1alpha1.Asset{
-			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		profile := runtimeTestProfile("vllm-nvidia-ext", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
 		}, role)
 
-		rr := resolveRuntimes(runtimeTestISVC(nil), profile, nil, nil)
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeNvidia}), profile, runtimeCatalog, nil)
 		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeNvidiaImage))
+		Expect(rr.runtimes[runtimeWorkerRole].Resource).To(Equal("nvidia.com/gpu"))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeNvidia))
 	})
 
 	It("resolves an all-CPU fully explicit profile without a catalog", func() {

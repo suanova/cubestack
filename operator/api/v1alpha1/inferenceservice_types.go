@@ -166,10 +166,10 @@ type InferenceServiceSpec struct {
 	// GpuTypes maps a role name to the GPU product type that role runs on. Keys
 	// must equal the set of roles in the resolved profile that request GPUs:
 	// podTemplate.resources.gpuPerPod is set, or
-	// podTemplate.resources.extendedResources names an accelerator resource such
-	// as metax-tech.com/sgpu. Missing or extra keys fail resolution. Values are
-	// concrete product types (e.g. MXC550), never patterns, and must resolve
-	// through the platform GPU catalog.
+	// podTemplate.resources.extendedResources is non-empty (e.g. a shared
+	// metax-tech.com/sgpu slice). Missing or extra keys fail resolution. Values
+	// are concrete product types (e.g. MXC550), never patterns, and must
+	// resolve through the platform GPU catalog.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=16
 	GpuTypes map[string]string `json:"gpuTypes,omitempty"`

@@ -387,11 +387,10 @@ type PodResources struct {
 	// integer. A bad pair fails the render with InvalidOverride, and an empty
 	// resolved value adds no resource.
 	//
-	// Naming a GPU resource here (e.g. metax-tech.com/sgpu for a shared slice)
-	// also makes the role a GPU role for catalog resolution: gpuTypes must name
-	// it, and the catalog supplies the vendor, engine build and image. The
-	// declared resource list is used as written; gpuPerPod is not involved, so
-	// no whole-card resource is injected.
+	// Declaring extendedResources also makes the role a GPU role for catalog
+	// resolution: gpuTypes must name it, and the catalog supplies the vendor,
+	// engine build and image. The declared resource list is used as written;
+	// gpuPerPod is not involved, so no whole-card resource is injected.
 	// +optional
 	// +kubebuilder:validation:Pattern="^([^{}=]+=[1-9][0-9]*(,[^{}=]+=[1-9][0-9]*)*|[{]{2}[^{}]*[}]{2})$"
 	ExtendedResources string `json:"extendedResources,omitempty"`

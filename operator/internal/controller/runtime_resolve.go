@@ -83,64 +83,17 @@ type roleBuild struct {
 	build *gpuCatalogBuild
 }
 
-// acceleratorExtendedResources are the extended resources device plugins
-// publish for GPUs. A vendor that slices one card across pods (MetaX sGPU)
-// requests the slice through extendedResources instead of gpuPerPod, so both
-// forms make a role a GPU role.
-var acceleratorExtendedResources = map[string]aiv1alpha1.AcceleratorVendor{
-	"nvidia.com/gpu":       aiv1alpha1.AcceleratorVendorNvidia,
-	"metax-tech.com/gpu":   aiv1alpha1.AcceleratorVendorMetax,
-	"metax-tech.com/sgpu":  aiv1alpha1.AcceleratorVendorMetax,
-	"alibabacloud.com/ppu": aiv1alpha1.AcceleratorVendorTHead,
-}
-
 // roleRequestsGPU reports whether the role requests GPUs: whole cards through
-// podTemplate.resources.gpuPerPod, or accelerator slices such as
+// podTemplate.resources.gpuPerPod, or an accelerator resource such as
 // metax-tech.com/sgpu through extendedResources. gpuPerPod is judged by field
 // presence, not its rendered value: the renderer already rejects a non-positive
 // count (design §4.2).
 func roleRequestsGPU(role *aiv1alpha1.Role) bool {
-	if role.PodTemplate.Resources == nil {
+	resources := role.PodTemplate.Resources
+	if resources == nil {
 		return false
 	}
-	if role.PodTemplate.Resources.GPUPerPod != nil {
-		return true
-	}
-	_, _, ok := roleAcceleratorExtendedResource(role)
-	return ok
-}
-
-// roleAcceleratorExtendedResource returns the accelerator extended resource a
-// role declares, if any. extendedResources also carries RDMA and similar
-// devices, so only names a GPU device plugin publishes count. A templated
-// declaration is not inspected: it cannot be classified before rendering.
-func roleAcceleratorExtendedResource(role *aiv1alpha1.Role) (string, aiv1alpha1.AcceleratorVendor, bool) {
-	if role.PodTemplate.Resources == nil {
-		return "", "", false
-	}
-	for pair := range strings.SplitSeq(role.PodTemplate.Resources.ExtendedResources, ",") {
-		name, _, found := strings.Cut(strings.TrimSpace(pair), "=")
-		if !found {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		if vendor, ok := acceleratorExtendedResources[name]; ok {
-			return name, vendor, true
-		}
-	}
-	return "", "", false
-}
-
-// acceleratorVendorMismatch reports why a role's declared accelerator resource
-// disagrees with the catalog entry its product type resolves to, or "".
-func acceleratorVendorMismatch(role *aiv1alpha1.Role, gpuType string, entry *gpuCatalogType) string {
-	resource, resourceVendor, ok := roleAcceleratorExtendedResource(role)
-	if !ok || entry.Vendor == string(resourceVendor) {
-		return ""
-	}
-	return fmt.Sprintf(
-		"role %q requests %q from vendor %s, but gpuTypes[%q] = %q resolves to vendor %s",
-		role.Name, resource, resourceVendor, role.Name, gpuType, entry.Vendor)
+	return resources.GPUPerPod != nil || resources.ExtendedResources != ""
 }
 
 // profileRequestsGPU reports whether any role of the profile requests GPUs.
@@ -149,19 +102,6 @@ func acceleratorVendorMismatch(role *aiv1alpha1.Role, gpuType string, entry *gpu
 func profileRequestsGPU(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 	for i := range profile.Spec.Roles {
 		if roleRequestsGPU(&profile.Spec.Roles[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-// profileDeclaresExtendedResources reports whether any role declares
-// extendedResources. Such a profile reads the catalog for its GPU resource
-// set even without a GPU role: a CPU-only role must not request a GPU through
-// extendedResources, which would bypass gpuPerPod's product-type pin.
-func profileDeclaresExtendedResources(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
-	for i := range profile.Spec.Roles {
-		if res := profile.Spec.Roles[i].PodTemplate.Resources; res != nil && res.ExtendedResources != "" {
 			return true
 		}
 	}
@@ -220,10 +160,10 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		}
 		return rr
 	}
-	// Every resource the catalog declares is a GPU device: the renderer rejects
-	// an extendedResources pair naming any of them, whichever role carries it,
-	// so a GPU request can only come from gpuPerPod. A catalog that does not
-	// cover the service's own types still contributes its resources here.
+	// Every resource the catalog declares is a GPU device: the renderer
+	// validates an extendedResources pair against this set, so a role can only
+	// request a GPU the catalog knows. A catalog that does not cover the
+	// service's own types still contributes its resources here.
 	rr.gpuResources = catalogGPUResources(catalog)
 
 	// Rule 5: resolve each GPU type to its catalog entry and report every miss.
@@ -234,15 +174,6 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		entry, msg := catalog.matchGPUType(gpuType)
 		if entry == nil {
 			rr.fail(reasonGPUTypeNotFound, msg)
-			unresolved = true
-			continue
-		}
-		// A role that names its accelerator resource in extendedResources must
-		// land on a catalog entry of the same vendor: the resource it actually
-		// requests is the profile's, so a mismatched product type would only
-		// resolve the wrong image.
-		if msg := acceleratorVendorMismatch(role, gpuType, entry); msg != "" {
-			rr.fail(reasonGPUTypeMismatch, msg)
 			unresolved = true
 			continue
 		}

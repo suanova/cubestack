@@ -171,7 +171,9 @@ assets:
 - 构建声明了该槽位时，source 用构建的映射，**覆盖** profile 的 `configMapRef`：目录对该槽位负责，脚本与镜像因此始终来自同一个构建。
 - 构建未声明该槽位时（目录不表态），用 profile 的 `configMapRef`（`custom` 引擎与"目录只提供镜像"的逃生口）；两者都没有 → `EntrypointNotFound`。
 
-本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），**或** `podTemplate.resources.extendedResources` 里声明了设备插件发布的 GPU 资源（如 `metax-tech.com/sgpu`，用于一张卡切成多片的 sGPU）。`gpuPerPod` 按字段存在判定而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。`extendedResources` 里的 GPU 资源按字面名判定（模板形式在 render 前无法分类）；这类 role 的 GPU 资源由 profile 自己声明，渲染器只写声明的资源，不注入 `gpuPerPod` 对应的整卡资源，目录负责 vendor、构建与镜像。`extendedResources` 里同时携带的 RDMA 等非 GPU 资源不影响该判定。
+本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），**或** `podTemplate.resources.extendedResources` 非空（如 sGPU profile 用 `metax-tech.com/sgpu=1,metax-tech.com/vcore=50` 请求切片的卡）。`gpuPerPod` 按字段存在判定而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。`extendedResources` 同样只按声明是否存在判定，不解析其中的资源名（模板形式在 render 前无法分类）；这类 role 的 GPU 资源由 profile 自己声明，渲染器只写声明的资源，不注入 `gpuPerPod` 对应的整卡资源，目录负责 vendor、构建与镜像。也因此 `extendedResources` 里携带其他设备（如 RDMA）的 role 同样按 GPU role 处理，必须出现在 `gpuTypes` 里。
+
+这类 role 与 `gpuPerPod` role 受同样的产品定位约束：渲染器把目录声明的 `productLabel` 固定为 `gpuTypes` 解析出的卡型，role 显式 selector 与该固定值冲突时报 `ModelSchedulingConflict`；多值 selector 覆盖该标签时仍保留固定值。`extendedResources` 与 `gpuPerPod` 声明同一个 GPU 资源名时报 `InvalidOverride`（`buildPodSpec` 后写声明的资源会覆盖 `gpuPerPod` 的计数）；没有解析出 GPU 类型的 CPU-only role 在 `extendedResources` 里声明 GPU 资源同样报 `InvalidOverride`（没有产品定位固定，等于绕过 `gpuPerPod` 的调度约束）。
 
 `podTemplate.image` 注入规则：
 
