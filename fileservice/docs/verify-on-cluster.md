@@ -265,7 +265,7 @@ Service；文件在空间里的落点由服务端决定，不需要落到本地�
 
 ```bash
 PF_PORT=18082
-kubectl -n cubestack-system port-forward svc/cubestack-file-api "$PF_PORT:80" \
+kubectl -n cubestack-system port-forward svc/cubestack-api "$PF_PORT:80" \
   >/tmp/verify-pf-write.out 2>&1 &
 PF_PID=$!
 LOCAL="http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/$NAME"
