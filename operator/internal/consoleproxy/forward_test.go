@@ -108,6 +108,45 @@ func TestSerialMapsToConsoleSubresource(t *testing.T) {
 	}
 }
 
+func TestWebsocketCrossOriginIsForbidden(t *testing.T) {
+	fake, api := newFakeAPI(t)
+	_, proxy := newTestProxy(t, api.URL, time.Time{})
+	token := validSession(t, time.Now())
+
+	conn, reader, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
+		"Origin": "https://evil.example",
+	})
+	_ = conn.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(reader)
+	if !strings.Contains(string(body), "forbidden") {
+		t.Errorf("body = %q", body)
+	}
+	if len(fake.snapshotSARs()) != 0 {
+		t.Errorf("cross-origin request issued %d access reviews", len(fake.snapshotSARs()))
+	}
+	if len(fake.snapshotPatch()) != 0 {
+		t.Errorf("cross-origin request recorded %d activity patches", len(fake.snapshotPatch()))
+	}
+}
+
+func TestWebsocketSameOriginIsAllowed(t *testing.T) {
+	_, api := newFakeAPI(t)
+	_, proxy := newTestProxy(t, api.URL, time.Time{})
+	token := validSession(t, time.Now())
+	host := strings.TrimPrefix(proxy.URL, "http://")
+
+	conn, _, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
+		"Origin": "http://" + host,
+	})
+	_ = conn.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+}
+
 func TestWebsocketUpstreamFailureReturns502(t *testing.T) {
 	fake, api := newFakeAPI(t)
 	srv, proxy := newTestProxy(t, api.URL, time.Time{})

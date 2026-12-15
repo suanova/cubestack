@@ -340,8 +340,9 @@ END {
 # repository/tag/pullPolicy as the manager), and its SESSION_SECRET secret
 # reference is the portal's session Secret. All four are values so an install
 # that renamed either the portal release's Secret or its key can point the
-# proxy at it; the replicas and pod scheduling follow the top-level values the
-# platform operator's HA switch writes, like the manager.
+# proxy at it; nodeSelector and tolerations come from the shared top-level
+# values, while replicas and affinity come from the consoleProxy block so the
+# manager's HA anti-affinity selector never lands on proxy pods.
 PROXY_TPL="${TEMPLATES}/deployment-cubestack-vm-console-proxy.yaml"
 [ -f "${PROXY_TPL}" ] \
   || { echo "console proxy Deployment template not generated at ${PROXY_TPL} — update section 2c of update-helm-resources.sh"; exit 1; }
@@ -361,7 +362,7 @@ awk '
   print "      tolerations:"
   print "        {{- toYaml . | nindent 8 }}"
   print "      {{- end }}"
-  print "      {{- with .Values.affinity }}"
+  print "      {{- with .Values.consoleProxy.affinity }}"
   print "      affinity:"
   print "        {{- toYaml . | nindent 8 }}"
   print "      {{- end }}"
@@ -560,6 +561,9 @@ expect_render replicas-set present '^  replicas: 2$' --set replicaCount=2 --name
 expect_render affinity-set present '^[[:space:]]*topologyKey: kubernetes\.io/hostname$' \
   --set-json 'affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}' \
   --namespace cubestack-system
+expect_render proxy-affinity-set present '^[[:space:]]*topologyKey: kubernetes\.io/hostname$' \
+  --set-json 'consoleProxy.affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"vm-console-proxy"}}}]}}' \
+  --namespace cubestack-system
 expect_render node-selector-set present '^[[:space:]]*disk: ssd$' \
   --set-json 'nodeSelector={"disk":"ssd"}' --namespace cubestack-system
 expect_render tolerations-set present '^[[:space:]]*key: dedicated$' \
@@ -569,8 +573,10 @@ expect_render tolerations-set present '^[[:space:]]*key: dedicated$' \
 # The console proxy Deployment is rendered from the same image values as the
 # manager, carries the console-proxy mode arg and runs as its own Deployment in
 # the release namespace. Its session secret references are values, and its
-# replicas and pod scheduling follow the top-level values just like the
-# manager's, so the assertions count two occurrences (manager + proxy).
+# replicas come from consoleProxy.replicaCount. nodeSelector/tolerations are
+# shared with the manager (two occurrences), while affinity is manager-only:
+# the top-level affinity selector (control-plane: controller-manager) must not
+# leak into the proxy pod spec.
 expect_render defaults present '^[[:space:]]*- --mode=console-proxy$' --namespace cubestack-system
 expect_render defaults present '^[[:space:]]*- --listen-addr=:8080$' --namespace cubestack-system
 expect_render defaults present '^[[:space:]]*name: cubestack-portal-session-secret$' --namespace cubestack-system
@@ -596,9 +602,13 @@ DEFAULT_RENDER="${RENDER_DIR}/defaults.yaml"
 # Both Deployments render the shared manager image line.
 [ "$(grep -c -- '^[[:space:]]*image: "harbor\.isuanova\.com/suanova/cubestack-controller-manager:' "${DEFAULT_RENDER}")" = "2" ] \
   || { echo "console proxy image check failed: shared image did not render on both Deployments"; exit 1; }
-# Pod scheduling is injected into the proxy pod spec too, not only the manager's.
-[ "$(grep -c -- 'topologyKey: kubernetes\.io/hostname' "${RENDER_DIR}/affinity-set.yaml")" = "2" ] \
-  || { echo "console proxy scheduling check failed: affinity did not render on both Deployments"; exit 1; }
+# Affinity is manager-only: the manager's selector must not be copied to the proxy.
+[ "$(grep -c -- 'topologyKey: kubernetes\.io/hostname' "${RENDER_DIR}/affinity-set.yaml")" = "1" ] \
+  || { echo "console proxy scheduling check failed: manager affinity must render exactly once"; exit 1; }
+[ "$(grep -c -- 'topologyKey: kubernetes\.io/hostname' "${RENDER_DIR}/proxy-affinity-set.yaml")" = "1" ] \
+  || { echo "console proxy scheduling check failed: proxy affinity must render exactly once"; exit 1; }
+[ "$(grep -c -- 'control-plane: vm-console-proxy' "${RENDER_DIR}/proxy-affinity-set.yaml")" -ge "1" ] \
+  || { echo "console proxy scheduling check failed: proxy affinity selector missing"; exit 1; }
 [ "$(grep -c -- 'disk: ssd' "${RENDER_DIR}/node-selector-set.yaml")" = "2" ] \
   || { echo "console proxy scheduling check failed: nodeSelector did not render on both Deployments"; exit 1; }
 [ "$(grep -c -- 'key: dedicated' "${RENDER_DIR}/tolerations-set.yaml")" = "2" ] \

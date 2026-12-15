@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"net/url"
+	"strings"
 )
 
 // kubevirtSubresourcePrefix is the apiserver path of the KubeVirt console
@@ -52,6 +54,10 @@ var keptWebsocketHeaders = func() map[string]struct{} {
 // handleConsole authenticates and authorizes one console websocket and then
 // forwards it to the KubeVirt subresource without interpreting frames.
 func (s *server) handleConsole(w http.ResponseWriter, r *http.Request, namespace, name, kind string) {
+	if !validWebsocketOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	user, ok := s.sessionUser(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -77,6 +83,22 @@ func (s *server) handleConsole(w http.ResponseWriter, r *http.Request, namespace
 	if connected {
 		s.markSession(namespace, name)
 	}
+}
+
+// validWebsocketOrigin rejects browser websocket handshakes from another
+// origin. SameSite=Lax does not stop a sibling subdomain from attaching the
+// session cookie, so an Origin header must name the host the request arrived
+// on. Non-browser clients that omit Origin are allowed.
+func validWebsocketOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
 }
 
 // consoleProxy builds the reverse proxy for one console request. The Connect

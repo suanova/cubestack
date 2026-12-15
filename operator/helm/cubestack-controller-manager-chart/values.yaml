@@ -148,6 +148,11 @@ consoleProxy:
   # Replicas of the proxy Deployment. The proxy keeps no state and is not
   # leader-elected, so replicas scale freely; 1 is a single point of failure.
   replicaCount: 1
+  # Pod anti-affinity for the proxy replicas, rendered only when set. When
+  # consoleProxy.replicaCount is above 1, set required hostname anti-affinity
+  # with the selector control-plane: vm-console-proxy so proxy pods land apart
+  # from each other (not the manager's control-plane: controller-manager).
+  affinity: {}
   # The portal's session signing secret: the proxy verifies the
   # cubestack-session cookie with the same key the portal signs it with. This
   # must name the Secret and key the portal chart installed (default: the
@@ -162,10 +167,12 @@ consoleProxy:
 # an HA control plane. The platform operator's spec.global.ha writes 2 here.
 replicaCount: 1
 
-# Pod scheduling for the manager and console proxy Deployments, rendered only
-# when non-empty. The platform operator fills nodeSelector/tolerations from
+# Pod scheduling, rendered only when non-empty. nodeSelector and tolerations
+# apply to both the manager and console proxy Deployments. affinity applies to
+# the manager only; the platform operator fills nodeSelector/tolerations from
 # spec.global and, when spec.global.ha is on, affinity with required hostname
-# anti-affinity so the replicas land on different nodes.
+# anti-affinity (selecting control-plane: controller-manager) so manager
+# replicas land on different nodes. Proxy replicas use consoleProxy.affinity.
 nodeSelector: {}
 tolerations: []
 affinity: {}

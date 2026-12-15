@@ -291,7 +291,10 @@ func vmConsolePath(env *aiv1alpha1.VMEnvironment) string {
 // the route lives in the console proxy's namespace, shared by every project, so
 // two environments of one name in different namespaces must not collide.
 func vmConsoleRouteName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Namespace+"-"+env.Name, "-vm-console")
+	// The namespace length makes the concatenation unambiguous: (a, b-c) and
+	// (a-b, c) otherwise both flatten to a-b-c.
+	identity := fmt.Sprintf("%d-%s-%s", len(env.Namespace), env.Namespace, env.Name)
+	return derivedName(identity, "-vm-console")
 }
 
 // reconcileConsoleRoute publishes the environment's console HTTPRoute in the

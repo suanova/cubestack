@@ -281,10 +281,12 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set replicaCount=2
 ```
 
-`nodeSelector`, `tolerations` and `affinity` are rendered into the manager pod
-spec when set, and omitted otherwise. `affinity` is how the platform's HA
-switch keeps replicas apart: it writes required hostname anti-affinity, which
-needs at least as many nodes as replicas or the extra pods stay `Pending`.
+`nodeSelector` and `tolerations` are rendered into both the manager and the
+console proxy pod specs when set, and omitted otherwise. `affinity` applies only
+to the manager pod spec; it is how the platform's HA switch keeps manager
+replicas apart, writing required hostname anti-affinity with the selector
+`control-plane: controller-manager`, which needs at least as many nodes as
+replicas or the extra pods stay `Pending`.
 
 ```bash
 helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
@@ -303,9 +305,17 @@ VMEnvironment's console route to it through `--console-proxy-namespace`, which
 the chart renders as the release namespace.
 
 `consoleProxy.replicaCount` scales the proxy independently of the manager's
-`replicaCount`; the proxy is not leader-elected and keeps no state. The
-top-level `nodeSelector`, `tolerations` and `affinity` apply to both
-Deployments, and the proxy uses the same `image.*` values as the manager.
+`replicaCount`; the proxy is not leader-elected and keeps no state.
+`nodeSelector` and `tolerations` apply to both Deployments, while
+`consoleProxy.affinity` applies only to the proxy pod spec; the proxy uses the
+same `image.*` values as the manager. When scaling the proxy above one replica,
+set required hostname anti-affinity selecting the proxy's own pods:
+
+```bash
+helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+  --create-namespace --set consoleProxy.replicaCount=2 \
+  --set-json 'consoleProxy.affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"vm-console-proxy"}}}]}}'
+```
 
 The proxy signs no cookies — it only verifies the ones the portal mints with
 `SESSION_SECRET`. `consoleProxy.sessionSecret.name` and

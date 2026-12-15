@@ -59,8 +59,8 @@ func TestDesiredVMConsoleRoute(t *testing.T) {
 	cfg := VMEnvironmentControllerConfig{}.defaulted()
 
 	route := desiredVMConsoleRoute(env, gw, cfg)
-	if route.Name != "team-a-vm-vm-console" {
-		t.Errorf("route name = %q, want team-a-vm-vm-console", route.Name)
+	if route.Name != "6-team-a-vm-vm-console" {
+		t.Errorf("route name = %q, want 6-team-a-vm-vm-console", route.Name)
 	}
 	if route.Namespace != "cubestack-system" {
 		t.Errorf("route namespace = %q, want cubestack-system", route.Namespace)
@@ -100,6 +100,18 @@ func TestDesiredVMConsoleRoute(t *testing.T) {
 	}
 }
 
+func TestVMConsoleRouteNameDisambiguatesNamespaceAndName(t *testing.T) {
+	first := vmConsoleRouteName(&aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-c", Namespace: "a"},
+	})
+	second := vmConsoleRouteName(&aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "a-b"},
+	})
+	if first == second {
+		t.Fatalf("distinct environments collapsed onto %q", first)
+	}
+}
+
 func TestVMConsoleRouteNameIsUniqueForLongNames(t *testing.T) {
 	makeEnv := func(name string) *aiv1alpha1.VMEnvironment {
 		return &aiv1alpha1.VMEnvironment{
@@ -122,6 +134,7 @@ func TestMirrorConsoleSessionAt(t *testing.T) {
 	later := metav1.NewTime(time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC))
 	earlier := metav1.NewTime(time.Date(2026, 2, 1, 11, 0, 0, 0, time.UTC))
 	mid := time.Date(2026, 2, 1, 11, 30, 0, 0, time.UTC)
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 
 	tests := []struct {
 		name       string
@@ -132,6 +145,7 @@ func TestMirrorConsoleSessionAt(t *testing.T) {
 		{name: "no annotation keeps status", existing: nil, want: nil},
 		{name: "valid stamp is mirrored in UTC", annotation: "2026-02-01T19:30:00+08:00", want: &mid},
 		{name: "invalid stamp is ignored", annotation: "not-a-time", existing: &later, want: &later.Time},
+		{name: "future stamp is ignored", annotation: future, existing: &earlier, want: &earlier.Time},
 		{name: "older stamp is ignored", annotation: "2026-02-01T11:00:00Z", existing: &later, want: &later.Time},
 		{name: "newer stamp advances status", annotation: "2026-02-01T11:30:00Z", existing: &earlier, want: &mid},
 	}

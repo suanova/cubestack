@@ -28,7 +28,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with .Values.consoleProxy.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}

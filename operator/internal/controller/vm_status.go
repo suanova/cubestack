@@ -84,6 +84,9 @@ const (
 	// KubeVirt's own virt-launcher container states, read as classification
 	// input and never copied into a reason verbatim.
 	launcherCrashLoopBackOff = "CrashLoopBackOff"
+	// consoleSessionClockSkew is how far ahead of the controller's clock a
+	// console-session-at annotation may be before it is rejected as forged.
+	consoleSessionClockSkew = time.Minute
 )
 
 // vmAssetBlocker is an asset the spec references that a pass could not use. Its
@@ -436,7 +439,7 @@ func mirrorConsoleSessionAt(env, desired *aiv1alpha1.VMEnvironment) {
 		return
 	}
 	at, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
+	if err != nil || at.After(time.Now().Add(consoleSessionClockSkew)) {
 		return
 	}
 	stamp := metav1.NewTime(at.UTC())

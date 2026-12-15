@@ -9,3 +9,6 @@
 # Re-include Go module files
 !go.mod
 !go.sum
+
+# Re-include the embedded console pages and vendored browser assets
+!internal/consoleproxy/static/**

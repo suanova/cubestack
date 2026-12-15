@@ -1024,8 +1024,8 @@ func stringMap(in map[string]string) map[string]any {
 }
 
 // newVMSSHService renders the Service the gateway and the guest's users reach
-// sshd through. Its selector is the label KubeVirt puts on the virt-launcher
-// pod for the VMI's domain.
+// sshd through. KubeVirt 1.10 labels virt-launcher pods with vm.kubevirt.io/name
+// rather than kubevirt.io/domain, so the selector follows that label.
 func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
