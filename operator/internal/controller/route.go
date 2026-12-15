@@ -754,6 +754,12 @@ func (r *InferenceServiceReconciler) getOpenAIPathsRoute(name aiv1alpha1.AIGatew
 // last applied family, so fall back to the existing shared-route override, then
 // to the catalog alias when no rule has been applied yet.
 func (r *InferenceServiceReconciler) peerModelName(ctx context.Context, svc *aiv1alpha1.InferenceService, previous string) (string, error) {
+	// A rule already applied for this peer keeps its override until the peer's
+	// own route reconciliation publishes a replacement after its workloads are
+	// applied: resolution can succeed before provisioning/apply fails.
+	if previous != "" {
+		return previous, nil
+	}
 	if svc.Status.Model != nil {
 		return svc.Status.Model.Name, nil
 	}

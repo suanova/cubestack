@@ -232,6 +232,42 @@ var _ = Describe("provisionModelCredentials", func() {
 		Eventually(recorder.Events, "5s").Should(Receive(ContainSubstring("SecretCopyFailed")))
 	})
 
+	It("keeps the previous ledger binding when provisioning a desired copy fails", func() {
+		srcA := createCredSource("cred-bind-src-a", "a")
+		isvc := createCredISVC("cred-bind")
+		legacyName := isvc.Name + "-model-main-credentials"
+		createOwnedCredCopy(isvc, legacyName, srcA.Name)
+
+		mvB := validS3ModelVersion("cred-bind-b", "cred-bind-missing-src")
+		r := &InferenceServiceReconciler{Client: k8sClient, Scheme: testScheme}
+		ledger := []aiv1alpha1.ModelCredentialsCopyStatus{{Name: legacyName, Source: srcA.Name}}
+		_, gotLedger, err := r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
+			testApplyDecodeRole: mvB,
+		}, ledger)
+		Expect(err).To(HaveOccurred())
+		Expect(gotLedger).To(Equal(ledger))
+
+		// A rotation of the preserved source still reaches the existing copy
+		// while the failed desired provisioning is retried.
+		Eventually(func() error {
+			got := &corev1.Secret{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(srcA), got); err != nil {
+				return err
+			}
+			got.Data = map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte("rotated-a")}
+			return k8sClient.Update(ctx, got)
+		}, "5s", "100ms").Should(Succeed())
+		_, gotLedger, err = r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
+			testApplyDecodeRole: mvB,
+		}, gotLedger)
+		Expect(err).To(HaveOccurred())
+		Expect(gotLedger).To(Equal(ledger))
+
+		got := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
+		Expect(got.Data).To(Equal(map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte("rotated-a")}))
+	})
+
 	It("enqueues a service whose credentials-copy ledger references a rotated source", func() {
 		isvc := createCredISVC("cred-watch")
 		sourceName := "cred-watch-retired-src"

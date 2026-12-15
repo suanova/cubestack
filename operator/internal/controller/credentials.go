@@ -89,13 +89,13 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(
 			continue
 		}
 		name := modelCredentialsSecretName(isvc.Name, model.Name, multi)
-		desired[name] = true
-		ledgerByCopy[name] = sourceName
 		status, err := r.provisionModelCredential(ctx, isvc, model, name)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("credentials copy %s: %w", name, err))
 			continue
 		}
+		desired[name] = true
+		ledgerByCopy[name] = sourceName
 		if status != nil {
 			echoes[model.Name] = status
 		}
@@ -148,7 +148,7 @@ func (r *InferenceServiceReconciler) reportRetiredCredentialSyncError(isvc *aiv1
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "SecretCopyFailed",
+	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "SecretCopyFailed", "SyncRetiredCredentials",
 		"retired credentials copy %s: %v", copyName, err)
 }
 

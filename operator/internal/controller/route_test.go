@@ -667,17 +667,32 @@ var _ = Describe("checkRoute", func() {
 			Reason: "ModelRefMismatch", Message: "rejected edit",
 		}}
 		r := routeReconciler()
-		name, err := r.peerModelName(ctx, peer, "previous-family")
+		name, err := r.peerModelName(ctx, peer, "")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("previous-family"))
+		Expect(name).To(BeEmpty())
 
 		// A spec newer than the status has not been resolved yet either.
 		peer.Status.Conditions = nil
 		peer.Generation = 2
 		peer.Status.ObservedGeneration = 1
-		name, err = r.peerModelName(ctx, peer, "previous-family")
+		name, err = r.peerModelName(ctx, peer, "")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("previous-family"))
+		Expect(name).To(BeEmpty())
+
+		// Once resolution is current, the family derives from the references.
+		peer.Status.Conditions = []metav1.Condition{{
+			Type: aiv1alpha1.ConditionResolved, Status: metav1.ConditionTrue,
+		}}
+		peer.Status.ObservedGeneration = 2
+		name, err = r.peerModelName(ctx, peer, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal(mvNew.Spec.Model))
+
+		// Until the peer's own route reconciliation publishes the replacement
+		// family, an existing applied override stays in place.
+		name, err = r.peerModelName(ctx, peer, "applied-family")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("applied-family"))
 	})
 
 	It("reports ModelNameConflict for the later service claiming the same model name", func() {
