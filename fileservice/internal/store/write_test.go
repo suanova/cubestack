@@ -550,9 +550,10 @@ func TestFinishFileRenameChecksBothNames(t *testing.T) {
 		if !errors.Is(err, ErrSourceReplaced) {
 			t.Fatalf("finishFileRename = %v, want ErrSourceReplaced", err)
 		}
-		// The link we added is taken back; the replacement at the old name stays.
-		if _, err := os.Lstat(filepath.Join(root, "b")); !os.IsNotExist(err) {
-			t.Error("the link we added was left behind")
+		// Nothing is unlinked: the destination stays as the linked file (a name
+		// left over), and the replacement at the old name stays too.
+		if body, err := os.ReadFile(filepath.Join(root, "b")); err != nil || string(body) != "X" {
+			t.Errorf("the destination = %q, %v, want X (left in place)", body, err)
 		}
 		if body, err := os.ReadFile(filepath.Join(root, "a")); err != nil || string(body) != "Y" {
 			t.Errorf("the replacement source = %q, %v, want Y (untouched)", body, err)

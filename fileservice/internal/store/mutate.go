@@ -117,9 +117,10 @@ func finishFileRename(fsys *vfs.FS, rel, target string, linked os.FileInfo) erro
 		}
 		return nil
 	case os.SameFile(linked, dst):
-		// The old name was replaced after the link: take back the name we added
-		// and leave the replacement where it is.
-		_ = fsys.Remove(target)
+		// The old name was replaced after the link. Do not unlink the destination
+		// even though it is still the linked file: a replacement could arrive
+		// between this check and the unlink, and a name left over is recoverable
+		// where a deleted replacement is not.
 		return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
 	case os.SameFile(linked, src):
 		// The new name was replaced by another file: leave it alone — it is
