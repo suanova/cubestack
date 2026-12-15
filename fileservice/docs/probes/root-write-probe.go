@@ -4,8 +4,12 @@
 // CephFS, through the Go API rather than through raw syscalls: os.Root and its
 // write methods, the fd-level chown/chmod, flock, and the link+unlink commit.
 //
-// Build:  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dsprobe .
+// Build:  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dsprobe root-write-probe.go
 // Run:    sudo ./dsprobe <path-inside-a-cephfs-mount>
+//
+// The build names this file rather than the directory: //go:build ignore keeps
+// the probe out of the package's own build (and its lint), so `go build .` here
+// would produce a binary without it.
 package main
 
 import (
@@ -76,22 +80,28 @@ func cephRootOrExit(path string) string {
 }
 
 func main() {
+	os.Exit(run())
+}
+
+// run owns the probe so the cleanup happens: os.Exit skips deferred calls, and
+// the directory this creates is on a tenant's space.
+func run() int {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: root-write-probe <dir-on-cephfs>")
-		os.Exit(2)
+		return 2
 	}
 	dir := cephRootOrExit(os.Args[1])
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open root %s: %v\n", dir, err)
-		os.Exit(1)
+		return 1
 	}
 	defer root.Close()
 
 	name := fmt.Sprintf("zj-goprobe-%d", time.Now().Unix())
 	if err := root.Mkdir(name, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "mkdir probe dir: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() { _ = root.RemoveAll(name) }()
 	fmt.Printf("probe root: %s/%s\n", dir, name)
@@ -105,7 +115,8 @@ func main() {
 	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	check("Root.OpenFile(tmp, O_CREATE|O_EXCL|O_WRONLY, 0600)", err == nil, fmt.Sprint(err))
 	if err != nil {
-		return
+		// Nothing left to probe, and the exit status has to say so.
+		return 1
 	}
 
 	// 2. flock on the temp file (design §8.1): exclusive, and a second open cannot take it
@@ -192,6 +203,7 @@ func main() {
 
 	fmt.Printf("\nRESULT: %d passed, %d failed\n", passed, failed)
 	if failed > 0 {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

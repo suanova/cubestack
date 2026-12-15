@@ -12,7 +12,7 @@ import errno
 import os
 import shutil
 import sys
-import time
+import tempfile
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
@@ -82,8 +82,9 @@ def ceph_root_or_die(path):
 
 root = ceph_root_or_die(sys.argv[1])
 print(f"CephFS probe root: {root}")
-d = os.path.join(root, f"zj-renameat2-probe-{int(time.time())}")
-os.makedirs(d, exist_ok=True)
+# mkdtemp, not a timestamped name: two runs in the same second would otherwise
+# share one directory, interfere with each other's files, and delete them.
+d = tempfile.mkdtemp(dir=root, prefix="zj-renameat2-probe-")
 
 
 def p(*parts):
@@ -139,6 +140,11 @@ try:
     os.makedirs(p(".tmp"), exist_ok=True)
     write(".tmp/tmp-abc", b"payload")
     check("commit a temp file into a free name", "ok", renameat2(p(".tmp/tmp-abc"), p("committed"), RENAME_NOREPLACE))
+    # The next check is about an existing target, so make sure one exists: when
+    # the commit above answered EINVAL it created nothing, and the check would
+    # silently measure a free target while its label says otherwise.
+    if not os.path.exists(p("committed")):
+        write("committed", b"payload")
     write(".tmp/tmp-def", b"payload")
     check("commit onto a name that appeared meanwhile", "EEXIST", renameat2(p(".tmp/tmp-def"), p("committed"), RENAME_NOREPLACE))
 

@@ -244,9 +244,17 @@ kubectl -n cubestack-system exec deploy/cubestack-portal -- \
 
 ### 4.1 写路径（上传 / 新建目录 / 改名 / 删除）
 
-写操作都要带 `X-PVC-UID`，并受空间类型约束：新内容的属主按 `ai.cubestack.io/data-space-type` 映射
-（container → `1000:1000`，vm → `107:107`），**类型缺失或非法就拒绝写入**。下面沿用 §4 设好的
-`$NS`、`$NAME`、`$PVC_UID`、`$P`、`$SVC`，命令仍在同一个 shell 里按顺序跑。
+写操作都要带 `X-PVC-UID`。**创建内容**的操作（上传、新建目录）还要受空间类型约束：新内容的属主按
+`ai.cubestack.io/data-space-type` 映射（container → `1000:1000`，vm → `107:107`），类型缺失或非法
+就拒绝。改名和删除不创建内容、也不查类型——无类型空间照样能改名和删除，所以拿"写失败"反推类型
+存在与否是不对的。下面沿用 §4 设好的 `$NS`、`$NAME`、`$PVC_UID`，命令仍在同一个
+shell 里按顺序跑（每一项都经工作站上的 port-forward 打到 Service）。
+
+**所有命令都用一个本次运行独有的目录名**，绝不复用空间里可能已经存在的名字：下面用 `$WORK`，并在
+第 6 步整目录递归删除。若拿 `notes` 这类常见名字，遇到一个本来就有 `notes` 的空间就会把租户数据删掉。
+
+拒绝类的命令不再把响应体丢掉：要核对的是体里的 `code`（`{code, message, partial?}`，§10.2），
+状态码只是外壳。`partial` 只在递归删除已经删掉一些之后失败时出现。
 
 **先复测提交原语**。这是设计要求的"禁止覆盖的原子提交须实测"那一步，结论与脚本见
 `docs/probes/README.md`：`renameat2(RENAME_NOREPLACE)` 在真正需要改名时返回 `EINVAL`，
@@ -266,13 +274,16 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
+# 本次运行独有的目录名。第 6 步会把它整个递归删掉，所以绝不能用空间里可能已经存在的名字。
+WORK="verify-$(date +%s)-$RANDOM"
+
 # 1) 新建目录：多层逐级调用；同名目录已存在也算成功（目录上传会复用它）
 curl -sS -o /dev/null -w "mkdir: %{http_code}\n" -X POST \
   --header="X-PVC-UID: $PVC_UID" --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes"}' "$LOCAL/directories"
+  --data-binary "{\"path\":\"$WORK\"}" "$LOCAL/directories"
 curl -sS -o /dev/null -w "mkdir again: %{http_code}\n" -X POST \
   --header="X-PVC-UID: $PVC_UID" --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes"}' "$LOCAL/directories"
+  --data-binary "{\"path\":\"$WORK\"}" "$LOCAL/directories"
 ```
 
 期望：两次都是 `204`。对**一个文件**调同一个接口则应 `409` `NOT_A_DIRECTORY`（拿列表里任一文件名试）。
@@ -281,14 +292,14 @@ curl -sS -o /dev/null -w "mkdir again: %{http_code}\n" -X POST \
 # 2) 上传：流式、≤1 GiB、同名拒绝
 printf 'hello from the write path\n' > /tmp/write-hello.txt
 curl -sS -X POST --header="X-PVC-UID: $PVC_UID" --data-binary @/tmp/write-hello.txt \
-  "$LOCAL/uploads?path=notes/hello.txt"; echo
-curl -sS -o /dev/null -w "same name: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
-  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=notes/hello.txt"
-curl -sS -o /dev/null -w "missing parent: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  "$LOCAL/uploads?path=$WORK/hello.txt"; echo
+curl -sS -w "\nsame name: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=$WORK/hello.txt"
+curl -sS -w "\nmissing parent: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=no-such-dir/hello.txt"
 ```
 
-期望：第一条 `201`，响应体形如 `{"path":"notes/hello.txt","size":26}`；同名第二条 `409`
+期望：第一条 `201`，响应体形如 `{"path":"$WORK/hello.txt","size":26}`；同名第二条 `409`
 `FILE_ALREADY_EXISTS`；父目录不存在 `404` `ENTRY_NOT_FOUND` —— 父目录是调用方的责任（目录上传逐级创建）。
 
 ```bash
@@ -299,10 +310,10 @@ SUB=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.subvolumePat
 REL=${SUB#/volumes/csi}
 kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
   --profile=general --custom=/tmp/fsapi-debug.json \
-  -- sh -c "ls -ln '/cephfs${REL:?}/notes'"
+  -- sh -c "ls -ln '/cephfs${REL:?}/$WORK'"
 ```
 
-期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `notes` 同样是
+期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `$WORK` 同样是
 `1000 1000`。**这一步同时验证容器拿到了 `CHOWN` 能力**：chart 里 `capabilities.drop: [ALL]` 只加回了
 `DAC_OVERRIDE` 和 `CHOWN`，缺后者时 chown 直接 `EPERM`、写入返回 500（实测过）。内网集群拉不到
 `busybox:1.36` 时换成节点上已有的镜像（例如 `docker.io/library/busybox:1.38.0`）。
@@ -310,7 +321,7 @@ kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
 ```bash
 # 4) 暂存目录对 API 不可见：列表里没有它，显式请求被拒
 curl -sS --header="X-PVC-UID: $PVC_UID" "$LOCAL/files?path=." ; echo
-curl -sS -o /dev/null -w "staging path: %{http_code}\n" --header="X-PVC-UID: $PVC_UID" \
+curl -sS -w "\nstaging path: %{http_code}\n" --header="X-PVC-UID: $PVC_UID" \
   "$LOCAL/files?path=.cubestack-tmp"
 ```
 
@@ -322,28 +333,28 @@ ephemeral container 里 `ls -ln '/cephfs${REL:?}/.cubestack-tmp'` 能看到暂�
 #    newName 是**同目录内的兄弟名**，不是空间根路径：先放一个兄弟文件，才有"目标已存在"可撞
 printf 'keep\n' > /tmp/write-keep.txt
 curl -sS -o /dev/null -w "upload keep: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
-  --data-binary @/tmp/write-keep.txt "$LOCAL/uploads?path=notes/keep.txt"
+  --data-binary @/tmp/write-keep.txt "$LOCAL/uploads?path=$WORK/keep.txt"
 curl -sS -o /dev/null -w "rename: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes/hello.txt","newName":"hello-v2.txt"}' "$LOCAL/rename"
-curl -sS -o /dev/null -w "onto a sibling: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary '{"path":"'"$WORK"'/hello.txt","newName":"hello-v2.txt"}' "$LOCAL/rename"
+curl -sS -w "\nonto a sibling: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes/hello-v2.txt","newName":"keep.txt"}' "$LOCAL/rename"
-curl -sS -o /dev/null -w "path in newName: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
+  --data-binary '{"path":"'"$WORK"'/hello-v2.txt","newName":"keep.txt"}' "$LOCAL/rename"
+curl -sS -w "\npath in newName: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --header="Content-Type: application/json" \
-  --data-binary '{"path":"notes/hello-v2.txt","newName":"sub/x.txt"}' "$LOCAL/rename"
+  --data-binary '{"path":"'"$WORK"'/hello-v2.txt","newName":"sub/x.txt"}' "$LOCAL/rename"
 ```
 
-期望：`204`；`409` `FILE_ALREADY_EXISTS`（撞的是 `notes/keep.txt`，且它未被替换）；`400` `INVALID_PATH`。
-把目标写成 `notes`（空间根视角的名字）不会撞到任何东西——那是同目录下一个新名字 `notes/notes`，
+期望：`204`；`409` `FILE_ALREADY_EXISTS`（撞的是 `$WORK/keep.txt`，且它未被替换）；`400` `INVALID_PATH`。
+把目标写成 `$WORK`（空间根视角的名字）不会撞到任何东西——那是同目录下一个新名字 `$WORK/$WORK`，
 所以这一条**不要**用它当反例。
 
 ```bash
 # 6) 删除：文件、非空目录（必须显式 recursive）、空间根
-curl -sS -o /dev/null -w "file: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes/hello-v2.txt"
-curl -sS -o /dev/null -w "non-empty: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes"
-curl -sS -o /dev/null -w "recursive: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=notes&recursive=true"
-curl -sS -o /dev/null -w "root: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=.&recursive=true"
+curl -sS -o /dev/null -w "file: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=$WORK/hello-v2.txt"
+curl -sS -w "\nnon-empty: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=$WORK"
+curl -sS -o /dev/null -w "recursive: %{http_code}\n" -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=$WORK&recursive=true"
+curl -sS -w "\nroot: %{http_code}\n"      -X DELETE --header="X-PVC-UID: $PVC_UID" "$LOCAL/entry?path=.&recursive=true"
 ```
 
 期望：`204`；目录非空时 `409` `DIRECTORY_NOT_EMPTY`（上一步留下的 `keep.txt` 还在，才看得到这一条）；
@@ -352,11 +363,17 @@ curl -sS -o /dev/null -w "root: %{http_code}\n"      -X DELETE --header="X-PVC-U
 ```bash
 # 7) 类型缺失就拒绝写入：拿一个可丢弃的 PVC 去掉 annotation，上传应 422 DATA_SPACE_TYPE_INVALID
 kubectl -n "$NS" annotate pvc <throwaway-pvc> ai.cubestack.io/data-space-type- 2>/dev/null || true
-curl -sS -o /dev/null -w "untyped: %{http_code}\n" -X POST --header="X-PVC-UID: <该 PVC 的 UID>" \
-  --data-binary @/tmp/write-hello.txt "$SVC/internal/v1/namespaces/$NS/pvcs/<throwaway-pvc>/uploads?path=x.txt"
+# 先确认注解真的没了：还在的话下面这次会上传成功，而那是"检查没生效"，不是"服务端放行"
+kubectl -n "$NS" get pvc <throwaway-pvc> \
+  -o jsonpath='{.metadata.annotations.ai\.cubestack\.io/data-space-type}{"\n"}'
+# 工作站到不了集群内 DNS，所以这条也走 port-forward（$SVC 在这里解析不了）
+curl -sS -w "\nuntyped: %{http_code}\n" -X POST --header="X-PVC-UID: <该 PVC 的 UID>" \
+  --data-binary @/tmp/write-hello.txt \
+  "http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/<throwaway-pvc>/uploads?path=x.txt"
 ```
 
-期望：`422` `DATA_SPACE_TYPE_INVALID`——服务端不从名字、现有文件属主或访问者推断类型。
+期望：`jsonpath` 输出一个空行（注解已去掉）；上传 `422` `DATA_SPACE_TYPE_INVALID`——服务端不从名字、
+现有文件属主或访问者推断类型。类型是每个请求从 PVC 现读的，去注解后不必等缓存过期。
 
 ```bash
 # 收掉本次转发

@@ -19,7 +19,7 @@ import errno
 import os
 import shutil
 import sys
-import time
+import tempfile
 
 results = []
 
@@ -67,8 +67,9 @@ def ceph_root_or_die(path):
 
 root = ceph_root_or_die(sys.argv[1])
 print(f"CephFS probe root: {root}")
-d = os.path.join(root, f"zj-link-probe-{int(time.time())}")
-os.makedirs(d)
+# mkdtemp, not a timestamped name: two runs in the same second would otherwise
+# collide on one directory and clean up each other's files.
+d = tempfile.mkdtemp(dir=root, prefix="zj-link-probe-")
 os.makedirs(os.path.join(d, ".tmp"))
 
 
