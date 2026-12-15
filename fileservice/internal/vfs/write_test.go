@@ -376,29 +376,6 @@ func TestRelRefusesANulPath(t *testing.T) {
 	}
 }
 
-// TestSameFileTellsALinkedNameFromAReplacement pins the check that keeps a
-// rename from unlinking a file that replaced its source while it was moved.
-func TestSameFileTellsALinkedNameFromAReplacement(t *testing.T) {
-	root := newTree(t)
-	f := opened(t, root)
-	mustWrite(t, filepath.Join(root, "a.txt"), "first")
-	if err := f.Link("a.txt", "b.txt"); err != nil {
-		t.Fatalf("Link: %v", err)
-	}
-	if same, err := f.SameFile("a.txt", "b.txt"); err != nil || !same {
-		t.Fatalf("SameFile(two names of one file) = %v, %v, want true, nil", same, err)
-	}
-
-	// A different file under the old name is not the one that was linked.
-	if err := f.Remove("a.txt"); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	mustWrite(t, filepath.Join(root, "a.txt"), "second")
-	if same, err := f.SameFile("a.txt", "b.txt"); err != nil || same {
-		t.Fatalf("SameFile(a replaced source) = %v, %v, want false, nil", same, err)
-	}
-}
-
 // TestRemoveTreeBudgetsTheDirectoryItRemoves: the directory is one of the
 // entries, so a budget of two over a directory with two files stops at two.
 func TestRemoveTreeBudgetsTheDirectoryItRemoves(t *testing.T) {
@@ -444,5 +421,43 @@ func TestRemoveTreeRemovesASymlinkWithoutFollowingIt(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "keep", "child")); err != nil {
 		t.Errorf("the link was followed: %v", err)
+	}
+}
+
+// TestRemoveTreeDoesNotFollowASwappedDirectoryName: a handle opens `tree`, the
+// tenant renames it away and puts a symlink to `keep` at the old name. Traversal
+// stays on the handle, so `keep`'s contents are not touched.
+func TestRemoveTreeDoesNotFollowASwappedDirectoryName(t *testing.T) {
+	root := newTree(t)
+	f := opened(t, root)
+	if err := os.Mkdir(filepath.Join(root, "tree"), 0o755); err != nil {
+		t.Fatalf("mkdir tree: %v", err)
+	}
+	mustWrite(t, filepath.Join(root, "tree", "child"), "original")
+	if err := os.Mkdir(filepath.Join(root, "keep"), 0o755); err != nil {
+		t.Fatalf("mkdir keep: %v", err)
+	}
+	mustWrite(t, filepath.Join(root, "keep", "child"), "keep")
+
+	f.afterOpenDir = func(rel string) {
+		if rel != "tree" {
+			return
+		}
+		if err := os.Rename(filepath.Join(root, "tree"), filepath.Join(root, "saved")); err != nil {
+			t.Errorf("rename tree away: %v", err)
+		}
+		if err := os.Symlink("keep", filepath.Join(root, "tree")); err != nil {
+			t.Errorf("symlink tree: %v", err)
+		}
+	}
+
+	// The delete may fail (the name it would remove is a symlink now, not the
+	// directory it walked); what matters is that it never walked into `keep`.
+	_, _ = f.RemoveTree(context.Background(), "tree", RemoveLimits{MaxDepth: 8, MaxEntries: 100})
+	if body, err := os.ReadFile(filepath.Join(root, "keep", "child")); err != nil || string(body) != "keep" {
+		t.Fatalf("the swapped name redirected the delete: %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "saved", "child")); !os.IsNotExist(err) {
+		t.Errorf("the child of the directory that was opened survived: %v", err)
 	}
 }

@@ -30,6 +30,9 @@ var (
 type FS struct {
 	root *os.Root
 	name string
+	// afterOpenDir, when set by a test, runs once a directory handle is open
+	// and before its entries are read: a seam for substituting a name mid-delete.
+	afterOpenDir func(rel string)
 }
 
 func Open(dir string) (*FS, error) {

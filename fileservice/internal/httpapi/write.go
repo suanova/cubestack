@@ -42,7 +42,10 @@ func (s *Server) ownerFor(w http.ResponseWriter, vol *resolve.Volume) (int, int,
 
 // decodeBody reads a small JSON body, bounded in bytes and in time: MaxBytesReader
 // caps the size, and the read deadline caps how long a client that stops
-// mid-body can hold a concurrency slot. The deadline covers the decode only.
+// mid-body can hold a concurrency slot. The deadline is left in force for the
+// rest of the request: net/http drains whatever the document did not consume
+// when the response is written, and that drain must be bounded too. On a
+// kept-alive connection the server sets its own deadline for the next request.
 func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bool {
 	controller := http.NewResponseController(w)
 	if err := controller.SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
@@ -50,21 +53,22 @@ func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bo
 		// saying so beats silently leaving the read unbounded.
 		s.log.Warn("json body read deadline unavailable", "err", err)
 	}
-	defer func() {
-		_ = controller.SetReadDeadline(time.Time{})
-	}()
 
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(into); err != nil {
-		writeError(w, http.StatusBadRequest, codeBadRequest, "the request body is not the expected JSON")
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(into)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, codeTimeout, "reading the request body timed out")
 		// A deadline that fired leaves the connection unusable, and net/http
 		// drops what is still buffered on one — so the reply has to go out now
 		// rather than when the handler returns.
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			_ = controller.Flush()
-		}
+		_ = controller.Flush()
+		return false
+	default:
+		writeError(w, http.StatusBadRequest, codeBadRequest, "the request body is not the expected JSON")
 		return false
 	}
-	return true
 }
 
 // upload writes one file into the space and commits it under :path. The

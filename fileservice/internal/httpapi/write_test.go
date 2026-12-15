@@ -544,8 +544,8 @@ func TestJSONBodyCutsOffAClientThatStopsSending(t *testing.T) {
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatalf("set the test read deadline: %v", err)
 	}
-	// Read the answer, not to EOF: the deadline is cleared once the body is
-	// decoded, so the connection stays healthy and the server does not close it.
+	// Read the answer, not to EOF: the reply is flushed as soon as the deadline
+	// fires, before the server gives up on the connection.
 	var answer []byte
 	buf := make([]byte, 512)
 	for !strings.Contains(string(answer), "\r\n\r\n") {
@@ -555,8 +555,8 @@ func TestJSONBodyCutsOffAClientThatStopsSending(t *testing.T) {
 			t.Fatalf("the stalled request was never answered: %v (got %q)", err, firstLine(answer))
 		}
 	}
-	if first := firstLine(answer); !strings.Contains(first, "400") {
-		t.Errorf("the stalled request was answered with %q, want a 400", first)
+	if first := firstLine(answer); !strings.Contains(first, "504") {
+		t.Errorf("the stalled request was answered with %q, want a 504 timeout", first)
 	}
 }
 
@@ -588,5 +588,38 @@ func TestRenameMayUseTheStagingNameInsideItsOwnDirectory(t *testing.T) {
 	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "b.txt", "newName": vfs.TempDirName}))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("rename to the root staging name = %d, want 400", rec.Code)
+	}
+}
+
+// TestJSONBodyDrainsUnderTheDeadline: a body that declares more bytes than the
+// JSON uses decodes successfully, and net/http then drains the rest when the
+// handler's response is written. That drain must be bounded by the same read
+// deadline: clearing it once Decode returns leaves the connection blocked with
+// no deadline until the client goes away.
+func TestJSONBodyDrainsUnderTheDeadline(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, func(c *Config) { c.OpTimeout = 300 * time.Millisecond })
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the test server: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Declares 40 bytes, sends 15: a complete JSON document inside a longer body.
+	body := `{"path":"newdir"}`
+	_, _ = fmt.Fprintf(conn, "POST %s/directories HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n%s", base, body)
+
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set the test read deadline: %v", err)
+	}
+	answer, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the connection was not released within the read deadline: %v (got %q)", err, firstLine(answer))
+	}
+	if !strings.Contains(string(answer), "204") && !strings.Contains(string(answer), "HTTP/1.1 2") {
+		t.Errorf("the request was answered with %q, want the handler's success", firstLine(answer))
 	}
 }

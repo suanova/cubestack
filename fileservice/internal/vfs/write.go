@@ -13,6 +13,8 @@ import (
 	"path"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -155,20 +157,6 @@ func (f *FS) Link(oldRel, newRel string) error {
 	return nil
 }
 
-// SameFile reports whether two space-relative paths name the same file, so a
-// caller can drop a name only while it still names the file it linked.
-func (f *FS) SameFile(a, b string) (bool, error) {
-	first, err := f.root.Stat(a)
-	if err != nil {
-		return false, err
-	}
-	second, err := f.root.Stat(b)
-	if err != nil {
-		return false, err
-	}
-	return os.SameFile(first, second), nil
-}
-
 // Rename moves one entry within the space, with no no-overwrite promise:
 // rename(2) replaces a target and nothing here can refuse atomically. A caller
 // that needs the promise moves files with Link+Remove, and must check first for
@@ -212,8 +200,9 @@ type RemoveLimits struct {
 }
 
 // RemoveTree deletes rel and everything under it, depth-first, and answers how
-// many entries it removed. It enumerates through the directory handle, not
-// ReadDir: a delete must not be blocked by an entry that is merely unserveable.
+// many entries it removed. Every step goes relative to an open directory
+// handle, so a name swapped for a symlink after it is listed cannot redirect
+// the delete into another directory.
 func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (int, error) {
 	if rel == "." {
 		return 0, fmt.Errorf("%w: the space root cannot be deleted", ErrBadPath)
@@ -221,57 +210,107 @@ func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	if err := f.checkParent(rel); err != nil {
 		return 0, err
 	}
-	return f.removeTree(ctx, rel, limits)
-}
-
-func (f *FS) removeTree(ctx context.Context, rel string, limits RemoveLimits) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
+	dir, base := path.Split(rel)
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		dir = "."
 	}
-	info, err := f.root.Lstat(rel)
+	parent, err := f.openDirAt(dir)
 	if err != nil {
 		return 0, err
 	}
-	removed := 0
-	if info.IsDir() {
-		if limits.MaxDepth <= 0 {
-			return 0, fmt.Errorf("%w: %s exceeds the depth limit", ErrTooManyEntries, rel)
+	defer func() { _ = parent.Close() }()
+	return f.removeAt(ctx, parent, base, rel, limits)
+}
+
+// openDirAt opens rel under the space root one component at a time, refusing a
+// symlink at every step: the per-component check can go stale before an
+// operation, whereas this walk opens each step from the last descriptor.
+func (f *FS) openDirAt(rel string) (*os.File, error) {
+	cur, err := f.root.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	prefix := ""
+	for _, comp := range strings.Split(rel, "/") {
+		if comp == "" || comp == "." {
+			continue
 		}
-		// O_NOFOLLOW: the Lstat above said directory, and if a tenant swapped the
-		// name for a symlink in between, following it would delete whatever it
-		// points at. Failing the open is the answer — the delete can be retried.
-		dir, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+		if prefix == "" {
+			prefix = comp
+		} else {
+			prefix = prefix + "/" + comp
+		}
+		fd, err := unix.Openat(int(cur.Fd()), comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return 0, err
-		}
-		for {
-			batch, err := dir.ReadDir(readdirBatch)
-			if errors.Is(err, io.EOF) {
-				break
+			_ = cur.Close()
+			if errors.Is(err, syscall.ELOOP) {
+				return nil, fmt.Errorf("%w: %s", ErrSymlink, prefix)
 			}
+			return nil, err
+		}
+		next := os.NewFile(uintptr(fd), comp)
+		_ = cur.Close()
+		cur = next
+	}
+	return cur, nil
+}
+
+// removeAt deletes name relative to the open directory parent. A directory is
+// opened with O_NOFOLLOW|O_DIRECTORY and descended through its own descriptor;
+// anything else is unlinked as a name, which never follows what it points at.
+func (f *FS) removeAt(ctx context.Context, parent *os.File, name, rel string, limits RemoveLimits) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	dirFD, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			// Not a directory: unlink the name itself (a symlink is deleted, not
+			// followed).
+			if err := unix.Unlinkat(int(parent.Fd()), name, 0); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
+		return 0, err
+	}
+	if limits.MaxDepth <= 0 {
+		_ = unix.Close(dirFD)
+		return 0, fmt.Errorf("%w: %s exceeds the depth limit", ErrTooManyEntries, rel)
+	}
+	dir := os.NewFile(uintptr(dirFD), rel)
+	if f.afterOpenDir != nil {
+		f.afterOpenDir(rel)
+	}
+	removed := 0
+	for {
+		batch, err := dir.ReadDir(readdirBatch)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = dir.Close()
+			return removed, err
+		}
+		for _, entry := range batch {
+			if removed >= limits.MaxEntries {
+				_ = dir.Close()
+				return removed, fmt.Errorf("%w: %s exceeds the entry limit of %d", ErrTooManyEntries, rel, limits.MaxEntries)
+			}
+			count, err := f.removeAt(ctx, dir, entry.Name(), join(rel, entry.Name()), RemoveLimits{
+				MaxDepth:   limits.MaxDepth - 1,
+				MaxEntries: limits.MaxEntries - removed,
+			})
+			removed += count
 			if err != nil {
 				_ = dir.Close()
 				return removed, err
 			}
-			for _, entry := range batch {
-				if removed >= limits.MaxEntries {
-					_ = dir.Close()
-					return removed, fmt.Errorf("%w: %s exceeds the entry limit of %d", ErrTooManyEntries, rel, limits.MaxEntries)
-				}
-				count, err := f.removeTree(ctx, join(rel, entry.Name()), RemoveLimits{
-					MaxDepth:   limits.MaxDepth - 1,
-					MaxEntries: limits.MaxEntries - removed,
-				})
-				removed += count
-				if err != nil {
-					_ = dir.Close()
-					return removed, err
-				}
-			}
 		}
-		if err := dir.Close(); err != nil {
-			return removed, err
-		}
+	}
+	if err := dir.Close(); err != nil {
+		return removed, err
 	}
 	if err := ctx.Err(); err != nil {
 		return removed, err
@@ -281,7 +320,7 @@ func (f *FS) removeTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	if removed >= limits.MaxEntries {
 		return removed, fmt.Errorf("%w: %s exceeds the entry limit of %d", ErrTooManyEntries, rel, limits.MaxEntries)
 	}
-	if err := f.root.Remove(rel); err != nil {
+	if err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err != nil {
 		if errors.Is(err, syscall.ENOTEMPTY) {
 			return removed, fmt.Errorf("%w: %s", ErrNotEmpty, rel)
 		}
