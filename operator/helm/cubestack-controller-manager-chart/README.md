@@ -333,6 +333,44 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --set consoleProxy.sessionSecret.key=session-secret
 ```
 
+The proxy authorizes each connection with a `SubjectAccessReview` for the
+session's `sub` (the htpasswd username) asking for `get` on the target
+`VMEnvironment`. Portal usernames therefore need that grant in the namespace
+that hosts the environment; the portal chart's ServiceAccount permissions do
+not apply to them. For example:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vm-console-viewer
+  namespace: <project>
+rules:
+- apiGroups: ["ai.cubestack.io"]
+  resources: ["vmenvironments"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: <user>-vm-console
+  namespace: <project>
+subjects:
+- kind: User
+  name: <user>
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: vm-console-viewer
+  apiGroup: rbac.authorization.k8s.io
+```
+
+Without a binding for the user, the proxy rejects the console with `403`
+even though the portal can display the environment. The chart also ships
+the `vmenvironments-console-proxy-ai-cubestack-io` ValidatingAdmissionPolicy,
+which restricts the proxy ServiceAccount's cluster-wide `patch` grant to the
+`ai.cubestack.io/console-session-at` annotation.
+
 If the proxy Deployment is missing or has no available replica, the manager
 reports `RouteReady=False` with reason `ConsoleProxyUnavailable` and a Warning
 event; running environments stay up and their SSH endpoints keep working.

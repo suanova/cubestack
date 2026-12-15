@@ -39,6 +39,16 @@ spec:
         # proxy verifies them with the same key. The secret is the portal
         # chart's <release-fullname>-session-secret; the helm chart renders
         # the references below from consoleProxy.sessionSecret.*.
+        # The kustomize base assumes the portal release is named
+        # cubestack-portal, as in the default install. For any other release
+        # name, patch this secretKeyRef with a kustomize overlay to the
+        # installed Secret name:
+        #   patches:
+        #   - target: {kind: Deployment, name: cubestack-vm-console-proxy}
+        #     patch: |-
+        #       - op: replace
+        #         path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/name
+        #         value: <portal-release>-session-secret
         - name: SESSION_SECRET
           valueFrom:
             secretKeyRef:

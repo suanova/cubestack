@@ -26,6 +26,8 @@ import (
 	"time"
 )
 
+const testHeaderOrigin = "Origin"
+
 func TestWebsocketForwarding(t *testing.T) {
 	fake, api := newFakeAPI(t)
 	fixedNow := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -128,7 +130,7 @@ func TestWebsocketCrossOriginIsForbidden(t *testing.T) {
 	token := validSession(t, time.Now())
 
 	conn, reader, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
-		"Origin": "https://evil.example",
+		testHeaderOrigin: "https://evil.example",
 	})
 	_ = conn.Close()
 	if resp.StatusCode != http.StatusForbidden {
@@ -153,7 +155,41 @@ func TestWebsocketSameOriginIsAllowed(t *testing.T) {
 	host := strings.TrimPrefix(proxy.URL, "http://")
 
 	conn, _, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
-		"Origin": "http://" + host,
+		testHeaderOrigin: "http://" + host,
+	})
+	_ = conn.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+}
+
+func TestWebsocketSchemeMismatchIsForbidden(t *testing.T) {
+	fake, api := newFakeAPI(t)
+	_, proxy := newTestProxy(t, api.URL, time.Time{})
+	token := validSession(t, time.Now())
+	host := strings.TrimPrefix(proxy.URL, "http://")
+
+	conn, _, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
+		testHeaderOrigin: "https://" + host,
+	})
+	_ = conn.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if len(fake.snapshotSARs()) != 0 {
+		t.Errorf("scheme-mismatched request issued %d access reviews", len(fake.snapshotSARs()))
+	}
+}
+
+func TestWebsocketForwardedHTTPSOriginIsAllowed(t *testing.T) {
+	_, api := newFakeAPI(t)
+	_, proxy := newTestProxy(t, api.URL, time.Time{})
+	token := validSession(t, time.Now())
+	host := strings.TrimPrefix(proxy.URL, "http://")
+
+	conn, _, resp := dialConsole(t, proxy.URL, testConsolePath+"vnc", token, map[string]string{
+		testHeaderOrigin:    "https://" + host,
+		"X-Forwarded-Proto": "https, http",
 	})
 	_ = conn.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {

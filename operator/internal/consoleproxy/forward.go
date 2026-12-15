@@ -91,8 +91,10 @@ func (s *server) handleConsole(w http.ResponseWriter, r *http.Request, namespace
 
 // validWebsocketOrigin rejects browser websocket handshakes from another
 // origin. SameSite=Lax does not stop a sibling subdomain from attaching the
-// session cookie, so an Origin header must name the host the request arrived
-// on. Non-browser clients that omit Origin are allowed.
+// session cookie, and a page loaded over HTTP on the same host could otherwise
+// open a WSS connection carrying the Secure cookie, so an Origin header must
+// match the externally visible scheme and host the request arrived on.
+// Non-browser clients that omit Origin are allowed.
 func validWebsocketOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -102,7 +104,23 @@ func validWebsocketOrigin(r *http.Request) bool {
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
+	return strings.EqualFold(parsed.Host, r.Host) &&
+		strings.EqualFold(parsed.Scheme, requestScheme(r))
+}
+
+// requestScheme resolves the scheme the browser used. The proxy sits behind
+// the Gateway, which terminates TLS and forwards X-Forwarded-Proto; a direct
+// HTTP or TLS connection falls back to the request itself.
+func requestScheme(r *http.Request) string {
+	if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded != "" {
+		if proto, _, _ := strings.Cut(forwarded, ","); strings.TrimSpace(proto) != "" {
+			return strings.ToLower(strings.TrimSpace(proto))
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 // consoleProxy builds the reverse proxy for one console request. The Connect

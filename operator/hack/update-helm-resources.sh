@@ -36,7 +36,8 @@ mkdir -p "${TEMPLATES}"
   for f in "${OP}"/config/vap/devenvironment_policy.yaml \
            "${OP}"/config/vap/inferenceruntimeprofile_policy.yaml \
            "${OP}"/config/vap/inferenceservice_policy.yaml \
-           "${OP}"/config/vap/vmenvironment_policy.yaml; do
+           "${OP}"/config/vap/vmenvironment_policy.yaml \
+           "${OP}"/config/vap/vmenvironment_console_proxy_policy.yaml; do
     printf -- '---\n'
     cat "${f}"
   done
