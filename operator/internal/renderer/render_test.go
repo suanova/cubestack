@@ -21,6 +21,7 @@ const (
 	overrideReplicaPlacement  = "replicaPlacement"
 	overrideNodeSelector      = "nodeSelector"
 	overrideExtendedResources = "extendedResources"
+	overrideScheduler         = "scheduler"
 	bootstrapAsset            = "bootstrap"
 	// extendedResourcesTemplate is the shipped declaration that forwards the
 	// override to the role's extended resources.
@@ -329,6 +330,29 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: "{{ model.name }}=2",
 		}
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
+	})
+
+	It("resolves a templated schedulerName from an override", func() {
+		p := renderProfile()
+		p.Spec.Overrides = append(p.Spec.Overrides, aiv1alpha1.Override{
+			Name:    overrideScheduler,
+			Type:    aiv1alpha1.OverrideTypeString,
+			Default: &apiextensionsv1.JSON{Raw: []byte(`"metax-gpu-scheduler"`)},
+		})
+		p.Spec.Roles[1].PodTemplate.SchedulerName = "{{ overrides.scheduler }}"
+		isvc := renderISVC()
+		isvc.Spec.Overrides[overrideScheduler] = apiextensionsv1.JSON{Raw: []byte(`"volcano"`)}
+		res := Render(isvc, p, renderModel(), nil, nil, nil)
+		Expect(res.Errors).To(BeEmpty())
+		Expect(res.Roles[1].PodTemplate.SchedulerName).To(Equal("volcano"))
+	})
+
+	It("rejects a variable outside overrides in schedulerName", func() {
+		p := renderProfile()
+		p.Spec.Roles[1].PodTemplate.SchedulerName = "{{ profile.vars.launcher }}"
 		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))

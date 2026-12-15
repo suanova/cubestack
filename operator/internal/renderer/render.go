@@ -866,7 +866,9 @@ func validateExtendedResourceName(name string) string {
 
 // renderPodTemplate renders the templated fields of a pod template: command,
 // args, env[].value, nodeSelector values, labels values and annotations
-// values (design §3.2: the full variable set is available in pod templates).
+// values (design §3.2: the full variable set is available in pod templates),
+// and schedulerName, which — like extendedResources — admits only overrides so
+// a service can choose its scheduler through spec.overrides.
 func renderPodTemplate(ctx *renderContext, pt aiv1alpha1.PodTemplate, errs []Error) (aiv1alpha1.PodTemplate, []Error) {
 	render := func(s string) string {
 		v, renderErrs := renderString(ctx, s, podTemplateAllowed)
@@ -887,6 +889,12 @@ func renderPodTemplate(ctx *renderContext, pt aiv1alpha1.PodTemplate, errs []Err
 	pt.NodeSelector = renderMap(pt.NodeSelector, render)
 	pt.Labels = renderMap(pt.Labels, render)
 	pt.Annotations = renderMap(pt.Annotations, render)
+	// schedulerName is a site fact like extendedResources: only overrides.* is
+	// allowed, and the CRD Pattern admits a literal or one whole-value
+	// placeholder.
+	renderedScheduler, renderErrs := renderString(ctx, pt.SchedulerName, workloadAllowed)
+	errs = append(errs, renderErrs...)
+	pt.SchedulerName = renderedScheduler
 
 	// gpuPerPod may be a template referencing overrides (e.g. the tensor-
 	// parallel size of a profile whose pod must be granted as many GPUs as the
