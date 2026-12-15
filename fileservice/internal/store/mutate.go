@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 
 	"github.com/suanova/cubestack/fileservice/internal/vfs"
@@ -79,28 +80,7 @@ func Rename(fsys *vfs.FS, rel, newName string) error {
 		if err := fsys.Link(rel, target); err != nil {
 			return err
 		}
-		// Dropping the old name is only safe while it still names the file that
-		// was linked: a concurrent delete-and-upload can replace it in between,
-		// and unlinking then would delete the new file. No filesystem here has
-		// an unlink-if-same-inode, so this narrows the window rather than closing
-		// it — the check is one stat away from the unlink.
-		same, err := fsys.SameFile(rel, target)
-		if err != nil {
-			return err
-		}
-		if !same {
-			// Take back the name we added: the rename is not happening, and the
-			// file that appeared at the old name is not ours to remove.
-			_ = fsys.Remove(target)
-			return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
-		}
-		if err := fsys.Remove(rel); err != nil {
-			// The new name is already the file's; failing to drop the old one
-			// leaves one file with two names. Worth reporting, not worth undoing
-			// (undoing could itself fail, and the client refreshes either way).
-			return err
-		}
-		return nil
+		return finishFileRename(fsys, rel, target, info)
 	}
 	switch _, err := fsys.Stat(target); {
 	case err == nil:
@@ -110,6 +90,44 @@ func Rename(fsys *vfs.FS, rel, newName string) error {
 		return err
 	}
 	return fsys.Rename(rel, target)
+}
+
+// finishFileRename is the second half of a file rename, after the link: both
+// names identify `linked` at that moment. Dropping the old name is safe only
+// while it is still `linked`, and taking back the new name is safe only while
+// it is too — a concurrent delete-and-upload can replace either name in
+// between. Each check is a stat before its unlink; no filesystem here has an
+// unlink-if-same-inode, so the window is narrowed, not closed.
+func finishFileRename(fsys *vfs.FS, rel, target string, linked os.FileInfo) error {
+	dst, err := fsys.Stat(target)
+	if err != nil {
+		return err
+	}
+	src, err := fsys.Stat(rel)
+	if err != nil {
+		return err
+	}
+	switch {
+	case os.SameFile(linked, src) && os.SameFile(linked, dst):
+		if err := fsys.Remove(rel); err != nil {
+			// The new name is already the file's; failing to drop the old one
+			// leaves one file with two names. Worth reporting, not worth undoing
+			// (undoing could itself fail, and the client refreshes either way).
+			return err
+		}
+		return nil
+	case os.SameFile(linked, dst):
+		// The old name was replaced after the link: take back the name we added
+		// and leave the replacement where it is.
+		_ = fsys.Remove(target)
+		return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
+	case os.SameFile(linked, src):
+		// The new name was replaced by another file: leave it alone — it is
+		// not ours to remove.
+		return fmt.Errorf("%w: %s", vfs.ErrExists, target)
+	default:
+		return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
+	}
 }
 
 // Delete removes one entry, or a whole subtree when the caller says so, and

@@ -482,3 +482,80 @@ func TestDeleteRules(t *testing.T) {
 		t.Errorf("Delete of the space root = %v, want ErrBadPath", err)
 	}
 }
+
+// TestFinishFileRenameChecksBothNames: after the link, either name can be
+// replaced by a concurrent delete-and-upload. Only the old name is dropped when
+// both still identify the linked file; a replaced source is rolled back by
+// taking back only a new name that is still the link; a replaced destination is
+// never touched.
+func TestFinishFileRenameChecksBothNames(t *testing.T) {
+	seed := func(t *testing.T, files map[string]string) (string, *vfs.FS) {
+		t.Helper()
+		root := t.TempDir()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+				t.Fatalf("seed %s: %v", name, err)
+			}
+		}
+		return root, spaceAt(t, root)
+	}
+
+	t.Run("both names are the linked file", func(t *testing.T) {
+		root, fsys := seed(t, map[string]string{"a": "X"})
+		if err := os.Link(filepath.Join(root, "a"), filepath.Join(root, "b")); err != nil {
+			t.Fatalf("link: %v", err)
+		}
+		linked, err := fsys.Stat("a")
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if err := finishFileRename(fsys, "a", "b", linked); err != nil {
+			t.Fatalf("finishFileRename: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "a")); !os.IsNotExist(err) {
+			t.Error("the old name is still there")
+		}
+		if body, err := os.ReadFile(filepath.Join(root, "b")); err != nil || string(body) != "X" {
+			t.Errorf("the new name = %q, %v, want X", body, err)
+		}
+	})
+
+	t.Run("the destination was replaced", func(t *testing.T) {
+		// a is the linked file X; b was deleted and replaced by Y.
+		root, fsys := seed(t, map[string]string{"a": "X", "b": "Y"})
+		linked, err := fsys.Stat("a")
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		err = finishFileRename(fsys, "a", "b", linked)
+		if !errors.Is(err, vfs.ErrExists) {
+			t.Fatalf("finishFileRename = %v, want ErrExists", err)
+		}
+		if body, err := os.ReadFile(filepath.Join(root, "b")); err != nil || string(body) != "Y" {
+			t.Errorf("the replacement destination = %q, %v, want Y (untouched)", body, err)
+		}
+		if body, err := os.ReadFile(filepath.Join(root, "a")); err != nil || string(body) != "X" {
+			t.Errorf("the source = %q, %v, want X", body, err)
+		}
+	})
+
+	t.Run("the source was replaced", func(t *testing.T) {
+		// b holds the linked file X (the link we just made); a was replaced by Y.
+		root, fsys := seed(t, map[string]string{"a": "Y", "b": "X"})
+		linked, err := fsys.Stat("b")
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		err = finishFileRename(fsys, "a", "b", linked)
+		if !errors.Is(err, ErrSourceReplaced) {
+			t.Fatalf("finishFileRename = %v, want ErrSourceReplaced", err)
+		}
+		// The link we added is taken back; the replacement at the old name stays.
+		if _, err := os.Lstat(filepath.Join(root, "b")); !os.IsNotExist(err) {
+			t.Error("the link we added was left behind")
+		}
+		if body, err := os.ReadFile(filepath.Join(root, "a")); err != nil || string(body) != "Y" {
+			t.Errorf("the replacement source = %q, %v, want Y (untouched)", body, err)
+		}
+	})
+}
