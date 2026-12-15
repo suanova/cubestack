@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -56,6 +57,7 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Conte
 	multi := len(distinct) > 1
 	echoes := make(map[string]*aiv1alpha1.ModelCredentialsStatus, len(distinct))
 	desired := make(map[string]bool, len(distinct))
+	trustedSources := make(map[string]bool, len(distinct))
 	for _, model := range distinct {
 		name := modelCredentialsSecretName(isvc.Name, model.Name, multi)
 		status, err := r.provisionModelCredential(ctx, isvc, model, name)
@@ -65,9 +67,10 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Conte
 		if status != nil {
 			echoes[model.Name] = status
 			desired[name] = true
+			trustedSources[model.Spec.Storage.S3.CredentialsRef.Name] = true
 		}
 	}
-	if err := r.syncLiveCredentialCopies(ctx, isvc, desired); err != nil {
+	if err := r.syncLiveCredentialCopies(ctx, isvc, desired, trustedSources); err != nil {
 		return nil, err
 	}
 	return echoes, nil
@@ -78,7 +81,7 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(ctx context.Conte
 // change can rename the copies (the distinct-model naming rule) before a
 // dependency-gated workload adopts its new template; until it retires, the
 // copy it mounts must keep receiving rotations (design §3.1).
-func (r *InferenceServiceReconciler) syncLiveCredentialCopies(ctx context.Context, isvc *aiv1alpha1.InferenceService, desired map[string]bool) error {
+func (r *InferenceServiceReconciler) syncLiveCredentialCopies(ctx context.Context, isvc *aiv1alpha1.InferenceService, desired, trustedSources map[string]bool) error {
 	names, err := r.liveCredentialSecretNames(ctx, isvc)
 	if err != nil {
 		return err
@@ -97,11 +100,56 @@ func (r *InferenceServiceReconciler) syncLiveCredentialCopies(ctx context.Contex
 		if owner := metav1.GetControllerOf(copy); owner == nil || owner.UID != isvc.UID {
 			continue
 		}
-		if err := r.syncLiveCredentialCopy(ctx, copy); err != nil {
+		sourceName, err := r.liveCredentialSource(ctx, isvc.Name, name, copy, trustedSources)
+		if err != nil {
+			return err
+		}
+		if sourceName == "" {
+			continue
+		}
+		if err := r.syncLiveCredentialCopy(ctx, copy, sourceName); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// liveCredentialSource resolves the source Secret name of a live credentials
+// copy from trusted platform objects; the copy's own annotations are mutable
+// in the user namespace and cannot be trusted on their own. A suffixed copy
+// names its ModelVersion, whose credentialsRef supplies the source. The
+// legacy single-model name carries no ModelVersion: it accepts its recorded
+// source only when that source belongs to one of the service's resolved
+// models.
+func (r *InferenceServiceReconciler) liveCredentialSource(ctx context.Context, isvcName, copyName string, copy *corev1.Secret, trustedSources map[string]bool) (string, error) {
+	if copyName == isvcName+"-model-main-credentials" {
+		source := copy.Annotations[credentialsSourceAnnotationKey]
+		if trustedSources[source] {
+			return source, nil
+		}
+		return "", nil
+	}
+	prefix := isvcName + "-model-main-"
+	const suffix = "-credentials"
+	if !strings.HasPrefix(copyName, prefix) || !strings.HasSuffix(copyName, suffix) {
+		return "", nil
+	}
+	mvName := strings.TrimSuffix(strings.TrimPrefix(copyName, prefix), suffix)
+	if mvName == "" {
+		return "", nil
+	}
+	mv := &aiv1alpha1.ModelVersion{}
+	if err := r.Get(ctx, client.ObjectKey{Name: mvName}, mv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if mv.Spec.Storage.Strategy != aiv1alpha1.StorageStrategyS3 ||
+		mv.Spec.Storage.S3 == nil || mv.Spec.Storage.S3.CredentialsRef == nil {
+		return "", nil
+	}
+	return mv.Spec.Storage.S3.CredentialsRef.Name, nil
 }
 
 // liveCredentialSecretNames returns the credentials Secret names mounted by
@@ -147,13 +195,8 @@ func (r *InferenceServiceReconciler) liveCredentialSecretNames(ctx context.Conte
 }
 
 // syncLiveCredentialCopy refreshes a live-workload credentials copy from the
-// source Secret its annotation names. A missing source or an unannotated copy
-// is left untouched: there is nothing left to rotate into it.
-func (r *InferenceServiceReconciler) syncLiveCredentialCopy(ctx context.Context, copy *corev1.Secret) error {
-	sourceName := copy.Annotations[credentialsSourceAnnotationKey]
-	if sourceName == "" {
-		return nil
-	}
+// validated source Secret.
+func (r *InferenceServiceReconciler) syncLiveCredentialCopy(ctx context.Context, copy *corev1.Secret, sourceName string) error {
 	source := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: systemNamespace, Name: sourceName}, source); err != nil {
 		if apierrors.IsNotFound(err) {
