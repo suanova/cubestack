@@ -45,7 +45,12 @@ func errIs(err error, want syscall.Errno) bool {
 // reads: an empty or mistyped argument would otherwise measure whatever
 // filesystem the current directory is on, and still print a full pass count.
 func cephRootOrExit(path string) string {
-	real, err := filepath.EvalSymlinks(path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to run: %q cannot be resolved (%v)\n", path, err)
+		os.Exit(2)
+	}
+	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "refusing to run: %q is not a path (%v)\n", path, err)
 		os.Exit(2)
@@ -193,6 +198,8 @@ func run() int {
 	if wf, err := root.OpenFile(path.Join(sub, "inner"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
 		_ = wf.Close()
 		check("Root.Remove on a NON-EMPTY dir is refused (ENOTEMPTY)", errIs(root.Remove(sub), syscall.ENOTEMPTY), "")
+	} else {
+		check("Root.Remove on a NON-EMPTY dir is refused (ENOTEMPTY)", false, fmt.Sprint(err))
 	}
 
 	// 7. rename: what the API can promise
@@ -204,6 +211,8 @@ func run() int {
 		_ = wf.Close()
 		rerr := root.Rename(src, moved)
 		fmt.Printf("  info  Root.Rename onto an EXISTING target = %v (rename(2) overwrites: this is why a rename onto an existing name needs a check)\n", rerr)
+	} else {
+		check("open the rename source file", false, fmt.Sprint(err))
 	}
 
 	// 8. root confinement still holds for the write path

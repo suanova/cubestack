@@ -79,9 +79,25 @@ func (f *FS) InitRoot(uid, gid int) error {
 	// Mode before owner: the service is root without CAP_FOWNER, so once the
 	// directory belongs to the space's user it may no longer chmod it.
 	if err := f.root.Chmod(".", ownRootMode); err != nil {
+		if f.rootHandedOver() {
+			return nil
+		}
 		return err
 	}
-	return f.root.Chown(".", uid, gid)
+	if err := f.root.Chown(".", uid, gid); err != nil {
+		if f.rootHandedOver() {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// rootHandedOver reports whether a concurrent first write has already given the
+// root to the space's owner: the losing chmod/chown is then a harmless race.
+func (f *FS) rootHandedOver() bool {
+	info, err := f.root.Stat(".")
+	return err == nil && !ownedByRoot(info)
 }
 
 // ownedByRoot reports whether a directory is still the root-owned one CSI

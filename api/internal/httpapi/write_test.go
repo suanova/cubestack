@@ -19,6 +19,7 @@ import (
 
 	"github.com/suanova/cubestack/api/internal/config"
 	"github.com/suanova/cubestack/api/internal/resolve"
+	"github.com/suanova/cubestack/api/internal/store"
 	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
@@ -696,5 +697,43 @@ func TestEarlyRejectionDoesNotHoldTheConnectionOnAnUnreadBody(t *testing.T) {
 	}
 	if first := firstLine(answer); !strings.Contains(first, "400") {
 		t.Errorf("the early refusal was answered with %q, want 400", first)
+	}
+}
+
+// TestBodylessDownloadIsNotCanceledByTheOperationDeadline: a long download is
+// bound by the connection, not by OpTimeout. A read deadline on a bodyless GET
+// expires into a background read and cancels r.Context(), which kills the
+// stream; the request deadline belongs only to requests that carry a body.
+func TestBodylessDownloadIsNotCanceledByTheOperationDeadline(t *testing.T) {
+	root := newSpace(t, map[string][]byte{"d/x": []byte("x")})
+	srv := writeServer(t, root, func(c *Config) { c.OpTimeout = 150 * time.Millisecond })
+	srv.zip = func(ctx context.Context, _ *vfs.FS, _ string, w io.Writer, _ store.Limits) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(400 * time.Millisecond):
+			_, err := w.Write([]byte("zipped"))
+			return err
+		}
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+base+"/download?path=d", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-PVC-UID", "uid-1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading the download: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "zipped" {
+		t.Errorf("download = %d %q, want 200 \"zipped\"", resp.StatusCode, body)
 	}
 }

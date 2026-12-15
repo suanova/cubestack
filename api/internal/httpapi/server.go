@@ -159,9 +159,13 @@ func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx c
 		return
 	}
 	// Bound the body read for the whole request: an early refusal still leaves
-	// net/http draining an unread body before it reuses the connection.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
-		s.log.Warn("request read deadline unavailable", "err", err)
+	// net/http draining an unread body before it reuses the connection. Only a
+	// request with a body: the deadline's expiry cancels r.Context(), which would
+	// cut off a bodyless download that runs longer than OpTimeout.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
+			s.log.Warn("request read deadline unavailable", "err", err)
+		}
 	}
 	// Bound the wait for a concurrency slot: a download holds its slot for the
 	// whole stream, so without a deadline a few long downloads would make every
