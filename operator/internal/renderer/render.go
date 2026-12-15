@@ -26,21 +26,6 @@ const (
 	roceResource = "rdma/roce_shared_devices"
 )
 
-// Vendor product labels, written by the vendor device plugin to every GPU
-// node and used as the fact source of the per-role GPU type scheduling
-// constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
-// nvidia nvidia.com/gpu.product=H200, and T-Head records board-type=ZW-M890P.
-//
-// T-Head's label is spelled unlike the other two: it carries the board type on
-// a label T-Head's own device plugin chooses, not a "<domain>/gpu.product"
-// model name, so it is a constant of its own rather than a third entry in a
-// shared spelling.
-const (
-	metaxProductLabel  = "metax-tech.com/gpu.product"
-	nvidiaProductLabel = "nvidia.com/gpu.product"
-	tHeadProductLabel  = "board-type"
-)
-
 // Result is the outcome of a full render: resolved overrides, per-role
 // workload structure and rendered pod templates, rendered asset data, and the
 // resolved source ConfigMap of every asset. Errors is empty when the render
@@ -105,10 +90,12 @@ type NodeAffinityRequirement struct {
 // resolves the overrides, resolves the workload structure (replicas, group
 // size), renders the pod template templated fields, and renders the asset
 // data in the service-level context. runtimes is the controller's resolved
-// per-role runtime (vendor, GPU type and effective image); assetSources is the
-// resolved source ConfigMap of every asset, echoed into Result for the
-// controller's hashing.
-func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
+// per-role runtime (vendor, GPU type and effective image); gpuResources is the
+// extended resource name of every GPU type the platform catalog declares, so
+// an extendedResources pair can never request a GPU outside gpuPerPod; and
+// assetSources is the resolved source ConfigMap of every asset, echoed into
+// Result for the controller's hashing.
+func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, gpuResources map[string]bool, assetSources map[string]string) Result {
 	res := Result{
 		Overrides:    map[string]string{},
 		Assets:       make(map[string]map[string]string),
@@ -188,7 +175,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		}
 		ctx.role = roleV
 		rr.PodTemplate, res.Errors = renderPodTemplate(ctx, rr.PodTemplate, res.Errors)
-		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, res.Errors)
+		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, gpuResources, res.Errors)
 		// RoCE reaches the host's RDMA device through the host network
 		// namespace, so a role that requests the RoCE resource gets host
 		// networking and the DNS policy that keeps cluster DNS working there.
@@ -211,7 +198,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		var roleSelector nodeSelection
 		roleSelector, res.Errors = resolveNodeSelector(ctx, role.Name, role.NodeSelector, res.Errors)
 		selector := mergeNodeSelections(serviceSelector, roleSelector)
-		res.Errors = injectModelSelector(&rr, rt.Vendor, rt.GPUType, selector, res.Errors)
+		res.Errors = injectModelSelector(&rr, rt.ProductLabel, rt.GPUType, selector, res.Errors)
 		// A multi-value selection replaces any podTemplate entry for the same
 		// key: keeping it would AND an equality with the In term, which no node
 		// can satisfy. The gpuType pin is the exception — it is what keeps the
@@ -220,7 +207,7 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		if rr.PodTemplate.Resources != nil &&
 			rr.PodTemplate.Resources.GPUPerPod != nil &&
 			rt.GPUType != "" {
-			modelPinLabel = productLabel(rt.Vendor)
+			modelPinLabel = rt.ProductLabel
 		}
 		for label, values := range selector {
 			if len(values) > 1 && label != modelPinLabel {
@@ -369,35 +356,17 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 	}
 }
 
-// productLabel is the node label the accelerator vendor's device plugin writes
-// the GPU model to (design §3.2); the resolved GPU type is injected through it.
-// Every vendor the API accepts is named and there is no default arm: a vendor
-// outside the enum labels no model, and the empty key it returns is not a valid
-// selector, so a role carrying it fails admission rather than being pinned onto
-// another vendor's label.
-func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
-	switch vendor {
-	case aiv1alpha1.AcceleratorVendorNvidia:
-		return nvidiaProductLabel
-	case aiv1alpha1.AcceleratorVendorMetax:
-		return metaxProductLabel
-	case aiv1alpha1.AcceleratorVendorTHead:
-		return tHeadProductLabel
-	}
-	return ""
-}
-
 // injectModelSelector pins the role's scheduling to its resolved GPU type
 // (design §3.2/§5.2: the gpuType is the single product value the catalog
-// resolved): it merges a nodeSelector entry on the vendor product label into
-// the pod template. A node selector pinning the vendor label to another value
-// is a ModelSchedulingConflict: the merge would render a pod that can never be
-// scheduled, and the immutable profile must fail at the Rendered stage. The
-// pin may be the role's own podTemplate.nodeSelector, the service-level or
-// role-level nodeSelector template (single value or a multi-value selection,
-// whose In term is AND-combined with the pin). A CPU-only role (no gpuPerPod or
-// no resolved GPU type) is left unconstrained.
-func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, gpuType string, sel nodeSelection, errs []Error) []Error {
+// resolved): it merges a nodeSelector entry on the catalog entry's product
+// label into the pod template. A node selector pinning that label to another
+// value is a ModelSchedulingConflict: the merge would render a pod that can
+// never be scheduled, and the immutable profile must fail at the Rendered
+// stage. The pin may be the role's own podTemplate.nodeSelector, the
+// service-level or role-level nodeSelector template (single value or a
+// multi-value selection, whose In term is AND-combined with the pin). A
+// CPU-only role (no gpuPerPod or no resolved GPU type) is left unconstrained.
+func injectModelSelector(rr *RenderedRole, productLabel, gpuType string, sel nodeSelection, errs []Error) []Error {
 	if gpuType == "" {
 		return errs
 	}
@@ -408,7 +377,7 @@ func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, 
 	if rr.PodTemplate.Resources == nil || rr.PodTemplate.Resources.GPUPerPod == nil {
 		return errs
 	}
-	label := productLabel(vendor)
+	label := productLabel
 
 	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok && pinned != gpuType {
 		return append(errs, Error{
@@ -787,11 +756,14 @@ func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Erro
 // one per entry. An empty resolved value adds no resource, and so does an
 // absent field. Each pair is checked after resolution: the name must be a
 // domain-qualified extended resource name that does not collide with cpu,
-// memory or either vendor's GPU resource, and the count must be a positive
-// integer. A bad pair fails the render with InvalidOverride, so a typo
-// surfaces on the Rendered condition instead of leaving every replica Pending
-// on a resource no node can satisfy.
-func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, errs []Error) (map[string]int64, []Error) {
+// memory, any catalog-declared GPU resource or the standard vendor GPU
+// resources, and the count must be a positive integer. A bad pair fails the
+// render with InvalidOverride, so a typo surfaces on the Rendered condition
+// instead of leaving every replica Pending on a resource no node can satisfy.
+// gpuResources is the extended resource name of every catalog GPU type: a role
+// must not request a GPU through extendedResources, whichever role it is —
+// gpuPerPod owns the GPU request and its scheduling constraint.
+func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, gpuResources map[string]bool, errs []Error) (map[string]int64, []Error) {
 	if resources == nil || resources.ExtendedResources == "" {
 		return nil, errs
 	}
@@ -815,7 +787,7 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 				Msg:    fmt.Sprintf("%s does not resolve to a name=count pair: %q", subject, item),
 			})
 		}
-		if msg := validateExtendedResourceName(name); msg != "" {
+		if msg := validateExtendedResourceName(name, gpuResources); msg != "" {
 			return nil, append(errs, Error{
 				Reason: ReasonInvalidOverride,
 				Msg:    fmt.Sprintf("%s name %q %s", subject, name, msg),
@@ -843,9 +815,20 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 // name, or "" when it can. The rules mirror the ones the VAP applied while the
 // field was a map: a qualified name (content.IsLabelKey, the function
 // pkg/util/validation re-exports as IsQualifiedName) with a domain prefix, not
-// a native resource, not a vendor's GPU resource (gpuPerPod owns those)
-// and not the reserved requests. prefix.
-func validateExtendedResourceName(name string) string {
+// a native resource, not a catalog-declared GPU resource (gpuPerPod owns
+// those) and not the reserved requests. prefix. gpuResources is the extended
+// resource name of every catalog GPU type, so the check covers any vendor's or
+// a site-defined name, not only the role's own: buildPodSpec writes the
+// additional resources after the gpuPerPod request, so a matching name would
+// silently replace the GPU count on a GPU role — and on a CPU-only role it
+// would grant a GPU the platform never pinned to a product type. The standard
+// vendor names stay rejected even when the catalog does not declare them,
+// because requesting a GPU through extendedResources would bypass gpuPerPod's
+// scheduling constraints.
+func validateExtendedResourceName(name string, gpuResources map[string]bool) string {
+	if gpuResources[name] {
+		return fmt.Sprintf("must not collide with the GPU resource %q the catalog declares", name)
+	}
 	switch name {
 	case "cpu", "memory":
 		return "must not collide with the native resource"
