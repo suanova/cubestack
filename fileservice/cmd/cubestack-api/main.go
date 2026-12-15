@@ -1,7 +1,6 @@
-// Command cubestack-api serves CubeStack internal APIs, starting with the
-// data-space file API. It holds no state beyond a per-replica directory cache
-// and owns no Kubernetes writes: every request is resolved from the PVC and PV
-// it names (design §7.4).
+// Command cubestack-api serves CubeStack internal APIs. It holds no state
+// beyond a per-replica directory cache and owns no Kubernetes writes: every
+// request is resolved from the PVC and PV it names (design §7.4).
 package main
 
 import (

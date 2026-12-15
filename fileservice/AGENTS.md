@@ -7,15 +7,15 @@ For platform-wide principles, see `../AGENTS.md`.
 ## Project Structure
 
 ```text
-cmd/cubestack-api/main.go            Process entry: config, resolver, HTTP server, drain
-internal/config/config.go       FILE_SERVICE_* env parsing (a zero value is rejected)
-internal/kube/client.go         Get-only PVC/PV reads
-internal/resolve/               PVC → PV → space directory, plus the per-replica cache
-internal/vfs/                   One space directory: path checks, listing, walk
-internal/store/                 Bytes served: list, preview, download, zip
-internal/httpapi/               Internal API: routes, limits, error codes
-helm/cubestack-api-chart/  Deployment, Service, RBAC, NetworkPolicy, static volume
-docs/verify-on-cluster.md       Real-cluster verification runbook
+cmd/cubestack-api/main.go        Process entry: config, resolver, HTTP server, drain
+internal/config/config.go        FILE_SERVICE_* env parsing (a zero value is rejected)
+internal/kube/client.go          Get-only PVC/PV reads
+internal/resolve/                PVC → PV → space directory, plus the per-replica cache
+internal/vfs/                    One space directory: path checks, listing, walk
+internal/store/                  Bytes served: list, preview, download, zip
+internal/httpapi/                Internal API: routes, limits, error codes
+helm/cubestack-api-chart/        Deployment, Service, RBAC, NetworkPolicy, static volume
+docs/verify-on-cluster.md        Real-cluster verification runbook
 ```
 
 ## Rules

@@ -26,7 +26,7 @@ jobs:
       pull-requests: read
     runs-on: ubuntu-latest
     outputs:
-      fileservice: ${{ steps.filter.outputs.fileservice }}
+      api: ${{ steps.filter.outputs.api }}
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -39,7 +39,7 @@ jobs:
         id: filter
         with:
           filters: |
-            fileservice:
+            api:
               - 'fileservice/**'
               - '.github/**'
 
@@ -51,7 +51,7 @@ jobs:
     # its own condition says. Not `always()`, which is true even for a cancelled
     # run. Quoted because YAML reads a leading `!` as a tag.
     needs: changes
-    if: "!cancelled() && (github.ref_type == 'tag' || needs.changes.outputs.fileservice == 'true')"
+    if: "!cancelled() && (github.ref_type == 'tag' || needs.changes.outputs.api == 'true')"
     permissions:
       contents: read
     runs-on: ubuntu-latest
