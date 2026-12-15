@@ -566,6 +566,41 @@ var _ = Describe("checkRoute", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(httpRoute), httpRoute))).To(BeTrue())
 	})
 
+	It("keeps a heterogeneous peer's served model name during shared-route rebuilds", func() {
+		ensureSharedCatalogRoute()
+		mvA := validModelVersion("route-hetero-a")
+		mvB := validModelVersion("route-hetero-b")
+		for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+			Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, mv) }()
+		}
+		peer := routeISVC("route-hetero", true)
+		peer.Spec.Route.ModelName = "hetero-alias"
+		peer.Spec.ModelRefs = map[string]string{
+			testApplyPrefillRole: mvA.Name,
+			testApplyDecodeRole:  mvB.Name,
+		}
+		Expect(k8sClient.Create(ctx, peer)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, peer) }()
+		persistCatalogObjects(peer.Name)
+
+		caller := routeISVC("route-caller", true)
+		caller.Spec.Route.ModelName = "caller-model"
+		Expect(k8sClient.Create(ctx, caller)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, caller) }()
+
+		r := routeReconciler()
+		_, err := r.checkRoute(ctx, mustGetISVC(ctx, caller.Name), routeProfile(caller.Name+"-prof"), readyEndpoint(caller.Name), testEngineModel)
+		Expect(err).NotTo(HaveOccurred())
+
+		route := sharedCatalogRoute()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(route), route)).To(Succeed())
+		idx := ruleIndexByRef(route.Spec.Rules, peer.Name+testOpenAISuffix)
+		Expect(idx).To(BeNumerically(">=", 0))
+		Expect(route.Spec.Rules[idx].BackendRefs[0].ModelNameOverride).To(Equal(mvA.Spec.Model))
+		Expect(route.Spec.Rules[idx].BackendRefs[0].ModelNameOverride).NotTo(Equal(peer.Spec.Route.ModelName))
+	})
+
 	It("reports ModelNameConflict for the later service claiming the same model name", func() {
 		ensureSharedCatalogRoute()
 		// The first-created service keeps the name; the later one — whichever

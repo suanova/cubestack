@@ -455,9 +455,9 @@ func (r *InferenceServiceReconciler) desiredSharedRuleSet(ctx context.Context, r
 				continue
 			}
 		}
-		modelName := ""
-		if svc.Status.Model != nil {
-			modelName = svc.Status.Model.Name
+		modelName, err := r.peerModelName(ctx, svc)
+		if err != nil {
+			return nil, err
 		}
 		if isCurrent && currentModelName != "" {
 			modelName = currentModelName
@@ -735,6 +735,31 @@ func (r *InferenceServiceReconciler) getCatalogRoute(name aiv1alpha1.AIGatewayRo
 // HTTPRoute paired with the named catalog route.
 func (r *InferenceServiceReconciler) getOpenAIPathsRoute(name aiv1alpha1.AIGatewayRouterName) *gatewayv1.HTTPRoute {
 	return &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: openAIPathsRouteName(name), Namespace: r.GatewayNamespace}}
+}
+
+// peerModelName returns the engine model name of a published service drawn
+// into the shared catalog rule set. A single distinct model echoes it in
+// status.model; a heterogeneous service leaves that echo empty by design
+// (§3.3), so read the model family from the ModelVersion one of its modelRefs
+// points at (every entry shares one spec.model by the L2 family rule). Empty
+// when no referenced ModelVersion can be read; the caller then falls back to
+// the catalog alias.
+func (r *InferenceServiceReconciler) peerModelName(ctx context.Context, svc *aiv1alpha1.InferenceService) (string, error) {
+	if svc.Status.Model != nil {
+		return svc.Status.Model.Name, nil
+	}
+	for _, ref := range sortedModelRefs(svc.Spec.ModelRefs) {
+		mv := &aiv1alpha1.ModelVersion{}
+		err := r.Get(ctx, client.ObjectKey{Name: ref}, mv)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return mv.Spec.Model, nil
+	}
+	return "", nil
 }
 
 // checkRoute applies the publish decision: an empty spec.route.aigatewayRouter
