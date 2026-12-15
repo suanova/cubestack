@@ -20,16 +20,7 @@ rules:
   - vmenvironments
   verbs:
   - get
-  - list
   - patch
-- apiGroups:
-  - kubevirt.io
-  resources:
-  - virtualmachines
-  - virtualmachineinstances
-  verbs:
-  - get
-  - list
 - apiGroups:
   - authorization.k8s.io
   resources:

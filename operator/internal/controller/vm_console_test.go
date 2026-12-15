@@ -170,9 +170,10 @@ func TestMirrorConsoleSessionAt(t *testing.T) {
 	}
 }
 
-// TestConsoleProxyRBACMatchesDesign pins the proxy's ClusterRole to design
-// §6.2.3: the whole permission list, so a verb added to the manifest without the
-// design (or the reverse) fails here.
+// TestConsoleProxyRBACMatchesDesign pins the proxy's ClusterRole to the
+// permissions it actually uses: design §6.2.3 narrowed to drop the unused
+// cluster-wide list and VirtualMachine/VirtualMachineInstance reads. The whole
+// rule list is pinned so an unnecessary grant fails here.
 func TestConsoleProxyRBACMatchesDesign(t *testing.T) {
 	role := readConsoleProxyClusterRole(t)
 	want := []rbacv1.PolicyRule{
@@ -184,12 +185,7 @@ func TestConsoleProxyRBACMatchesDesign(t *testing.T) {
 		{
 			APIGroups: []string{"ai.cubestack.io"},
 			Resources: []string{"vmenvironments"},
-			Verbs:     []string{testVerbGet, "list", "patch"},
-		},
-		{
-			APIGroups: []string{"kubevirt.io"},
-			Resources: []string{"virtualmachines", "virtualmachineinstances"},
-			Verbs:     []string{testVerbGet, "list"},
+			Verbs:     []string{testVerbGet, "patch"},
 		},
 		{
 			APIGroups: []string{"authorization.k8s.io"},
@@ -198,7 +194,7 @@ func TestConsoleProxyRBACMatchesDesign(t *testing.T) {
 		},
 	}
 	if !reflect.DeepEqual(role.Rules, want) {
-		t.Errorf("console proxy ClusterRole rules = %#v, want %#v (design §6.2.3)", role.Rules, want)
+		t.Errorf("console proxy ClusterRole rules = %#v, want %#v", role.Rules, want)
 	}
 }
 

@@ -54,6 +54,8 @@ var keptWebsocketHeaders = func() map[string]struct{} {
 // handleConsole authenticates and authorizes one console websocket and then
 // forwards it to the KubeVirt subresource without interpreting frames.
 func (s *server) handleConsole(w http.ResponseWriter, r *http.Request, namespace, name, kind string) {
+	s.work.Add(1)
+	defer s.work.Done()
 	if !validWebsocketOrigin(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -79,7 +81,9 @@ func (s *server) handleConsole(w http.ResponseWriter, r *http.Request, namespace
 		connected = true
 		s.markSession(namespace, name)
 	})
-	proxy.ServeHTTP(w, r)
+	tracked := &trackingResponseWriter{ResponseWriter: w, s: s}
+	defer tracked.release()
+	proxy.ServeHTTP(tracked, r)
 	if connected {
 		s.markSession(namespace, name)
 	}

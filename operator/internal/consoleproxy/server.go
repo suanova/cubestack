@@ -22,16 +22,19 @@ limitations under the License.
 package consoleproxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,8 +54,8 @@ const (
 	consoleKindVNC    = "vnc"
 	consoleKindSerial = "serial"
 
-	// shutdownGrace bounds how long in-flight HTTP requests get to finish on
-	// SIGTERM. Hijacked websocket connections are closed by the clients.
+	// shutdownGrace bounds how long in-flight requests, hijacked console
+	// sessions, and their activity writes get to finish on SIGTERM.
 	shutdownGrace = 10 * time.Second
 )
 
@@ -67,6 +70,15 @@ type server struct {
 	authz     authzclient.SubjectAccessReviewInterface
 	dyn       dynamic.Interface
 	now       func() time.Time
+
+	// work tracks active console handlers and their asynchronous activity
+	// writes so shutdown can drain them.
+	work sync.WaitGroup
+	// conns tracks hijacked websocket connections, which http.Server.Shutdown
+	// does not wait for; draining closes them so their handlers can return.
+	connsMu  sync.Mutex
+	conns    map[net.Conn]struct{}
+	draining bool
 }
 
 // Main runs the console proxy process with the arguments that follow the
@@ -102,15 +114,33 @@ func Main(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	serveErr := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+		serveErr <- httpServer.ListenAndServe()
 	}()
 
 	slog.Info("Starting console proxy", "addr", *listenAddr)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("Console proxy HTTP server did not shut down cleanly", "err", err)
+		_ = httpServer.Close()
+	}
+	srv.closeHijackedConnections()
+	if err := srv.waitWork(shutdownCtx); err != nil {
+		slog.Warn("Console sessions did not finish before shutdown", "err", err)
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
@@ -144,7 +174,91 @@ func newServer(cfg *rest.Config, secret []byte, cookieName string) (*server, err
 		authz:      sarClient,
 		dyn:        dyn,
 		now:        time.Now,
+		conns:      make(map[net.Conn]struct{}),
 	}, nil
+}
+
+// waitWork waits for active console handlers and activity writes until ctx
+// expires.
+func (s *server) waitWork(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.work.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *server) trackConn(conn net.Conn) {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.draining {
+		_ = conn.Close()
+		return
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+}
+
+func (s *server) untrackConn(conn net.Conn) {
+	s.connsMu.Lock()
+	delete(s.conns, conn)
+	s.connsMu.Unlock()
+}
+
+// closeHijackedConnections closes every active websocket connection and any
+// connection hijacked afterward, so handlers blocked on them return.
+func (s *server) closeHijackedConnections() {
+	s.connsMu.Lock()
+	s.draining = true
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.conns = make(map[net.Conn]struct{})
+	s.connsMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+// trackingResponseWriter records the connection ReverseProxy hijacks for a
+// console websocket so shutdown can close it and wait for the handler.
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	s    *server
+	conn net.Conn
+}
+
+func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *trackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("response writer %T does not support hijacking", w.ResponseWriter)
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	w.conn = conn
+	w.s.trackConn(conn)
+	return conn, rw, nil
+}
+
+func (w *trackingResponseWriter) release() {
+	if w.conn != nil {
+		w.s.untrackConn(w.conn)
+	}
 }
 
 func (s *server) handler() http.Handler {

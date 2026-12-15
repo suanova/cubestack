@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -72,20 +74,25 @@ type recordedPatch struct {
 type fakeAPI struct {
 	t *testing.T
 
-	mu             sync.Mutex
-	allowed        bool
-	sarStatus      int
-	consoleStatus  int
-	sarBodies      []authorizationv1.SubjectAccessReview
-	upstreamHeader http.Header
-	upstreamPath   string
-	patches        []recordedPatch
+	mu              sync.Mutex
+	allowed         bool
+	sarStatus       int
+	consoleStatus   int
+	sarBodies       []authorizationv1.SubjectAccessReview
+	upstreamHeader  http.Header
+	upstreamPath    string
+	patches         []recordedPatch
+	resourceVersion int
+	annotations     map[string]string
+	conflictOnce    bool
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == testSARPath:
 		f.handleSAR(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, testVMPatchPre):
+		f.handleGetVM(w, r)
 	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, testVMPatchPre):
 		f.handlePatch(w, r)
 	case strings.HasPrefix(r.URL.Path, testUpstreamPre):
@@ -124,10 +131,43 @@ func (f *fakeAPI) handleSAR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, response)
 }
 
+func (f *fakeAPI) vmEnvironmentResponseLocked() map[string]any {
+	annotations := make(map[string]string, len(f.annotations))
+	maps.Copy(annotations, f.annotations)
+	return map[string]any{
+		"apiVersion": "ai.cubestack.io/v1alpha1",
+		"kind":       "VMEnvironment",
+		"metadata": map[string]any{
+			"name":            testVMName,
+			"namespace":       testNamespace,
+			"resourceVersion": strconv.Itoa(f.resourceVersion),
+			"annotations":     annotations,
+		},
+	}
+}
+
+func (f *fakeAPI) handleGetVM(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	response := f.vmEnvironmentResponseLocked()
+	f.mu.Unlock()
+	writeJSON(w, response)
+}
+
 func (f *fakeAPI) handlePatch(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		f.t.Errorf("read patch body: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var patch struct {
+		Metadata struct {
+			ResourceVersion string            `json:"resourceVersion"`
+			Annotations     map[string]string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &patch); err != nil {
+		f.t.Errorf("decode patch body: %v (body %q)", err, body)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -137,15 +177,33 @@ func (f *fakeAPI) handlePatch(w http.ResponseWriter, r *http.Request) {
 		contentType: r.Header.Get("Content-Type"),
 		body:        string(body),
 	})
+	conflict := f.conflictOnce || (patch.Metadata.ResourceVersion != "" &&
+		patch.Metadata.ResourceVersion != strconv.Itoa(f.resourceVersion))
+	if f.conflictOnce {
+		f.conflictOnce = false
+	}
+	if conflict {
+		f.mu.Unlock()
+		status := metav1.Status{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+			Status:   "Failure",
+			Reason:   metav1.StatusReasonConflict,
+			Code:     http.StatusConflict,
+			Message:  "resourceVersion conflict",
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(status)
+		return
+	}
+	if f.annotations == nil {
+		f.annotations = make(map[string]string)
+	}
+	maps.Copy(f.annotations, patch.Metadata.Annotations)
+	f.resourceVersion++
+	response := f.vmEnvironmentResponseLocked()
 	f.mu.Unlock()
-	writeJSON(w, map[string]any{
-		"apiVersion": "ai.cubestack.io/v1alpha1",
-		"kind":       "VMEnvironment",
-		"metadata": map[string]any{
-			"name":      testVMName,
-			"namespace": testNamespace,
-		},
-	})
+	writeJSON(w, response)
 }
 
 func (f *fakeAPI) handleConsole(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +278,22 @@ func (f *fakeAPI) snapshotPatch() []recordedPatch {
 	return out
 }
 
+func (f *fakeAPI) sessionAnnotation() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.annotations[sessionAnnotation]
+}
+
+func (f *fakeAPI) seedAnnotation(key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.annotations == nil {
+		f.annotations = make(map[string]string)
+	}
+	f.annotations[key] = value
+	f.resourceVersion++
+}
+
 func (f *fakeAPI) snapshotUpstream() (string, http.Header) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -243,7 +317,7 @@ func (f *fakeAPI) waitPatches(t *testing.T, want int) []recordedPatch {
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *httptest.Server) {
 	t.Helper()
-	fake := &fakeAPI{t: t, allowed: true}
+	fake := &fakeAPI{t: t, allowed: true, resourceVersion: 1, annotations: map[string]string{}}
 	server := httptest.NewServer(fake)
 	t.Cleanup(server.Close)
 	return fake, server

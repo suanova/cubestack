@@ -14,8 +14,10 @@ rules:
   - virtualmachineinstances/console
   verbs:
   - get
-# Read environments and record console activity on the annotation only.
-# RBAC cannot scope patch to one annotation; the proxy only ever merge-patches
+# Read and record console activity on the annotation only. `get` reads the
+# current timestamp and resourceVersion for a conditional merge patch so a
+# delayed connect cannot overwrite a newer disconnect. RBAC cannot scope patch
+# to one annotation; the proxy only ever merge-patches
 # ai.cubestack.io/console-session-at.
 - apiGroups:
   - ai.cubestack.io
@@ -23,17 +25,7 @@ rules:
   - vmenvironments
   verbs:
   - get
-  - list
   - patch
-# Resolve the environment's VMI before opening a console. Read-only.
-- apiGroups:
-  - kubevirt.io
-  resources:
-  - virtualmachines
-  - virtualmachineinstances
-  verbs:
-  - get
-  - list
 # One SubjectAccessReview per console connection, on behalf of the signed-in
 # portal user.
 - apiGroups:

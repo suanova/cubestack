@@ -17,6 +17,7 @@ limitations under the License.
 package consoleproxy
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -60,7 +61,7 @@ func TestWebsocketForwarding(t *testing.T) {
 	_ = conn.Close()
 
 	patches := fake.waitPatches(t, 2)
-	wantPatch := `{"metadata":{"annotations":{"ai.cubestack.io/console-session-at":"2026-01-02T03:04:05Z"}}}`
+	wantStamp := "2026-01-02T03:04:05Z"
 	for i, patch := range patches {
 		if patch.path != testVMPatchPre+testVMName {
 			t.Errorf("patch %d path = %q", i, patch.path)
@@ -68,8 +69,21 @@ func TestWebsocketForwarding(t *testing.T) {
 		if patch.contentType != "application/merge-patch+json" {
 			t.Errorf("patch %d content type = %q", i, patch.contentType)
 		}
-		if patch.body != wantPatch {
-			t.Errorf("patch %d body = %q, want %q", i, patch.body, wantPatch)
+		var body struct {
+			Metadata struct {
+				ResourceVersion string            `json:"resourceVersion"`
+				Annotations     map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(patch.body), &body); err != nil {
+			t.Errorf("patch %d body = %q: %v", i, patch.body, err)
+			continue
+		}
+		if body.Metadata.ResourceVersion == "" {
+			t.Errorf("patch %d body = %q, want a resourceVersion precondition", i, patch.body)
+		}
+		if got := body.Metadata.Annotations[sessionAnnotation]; got != wantStamp {
+			t.Errorf("patch %d annotation = %q, want %q", i, got, wantStamp)
 		}
 	}
 
