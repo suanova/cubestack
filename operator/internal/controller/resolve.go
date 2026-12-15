@@ -241,11 +241,13 @@ func (r *InferenceServiceReconciler) resolve(ctx context.Context, isvc *aiv1alph
 		}
 	}
 
-	// The service-level model echo: only a service whose entries agree on one
-	// ModelVersion has one. Per-role consumption reads rr.models.
-	distinct := distinctModels(rr.models)
-	if len(distinct) == 1 {
-		rr.model = distinct[0]
+	// The service-level model echo: only a service whose spec.modelRefs entries
+	// agree on one distinct ModelVersion has one. Read the requested refs, not
+	// the resolved role map, so a heterogeneous spec with one entry missing
+	// does not publish the surviving model as the service echo (design §3.3).
+	// Per-role consumption reads rr.models.
+	if len(refs) == 1 {
+		rr.model = modelsByRef[refs[0]]
 	}
 
 	if rr.profile != nil {

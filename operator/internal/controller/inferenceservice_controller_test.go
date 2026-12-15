@@ -525,6 +525,46 @@ var _ = Describe("InferenceService controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 		})
 
+		It("keeps status.model empty when a heterogeneous entry is missing", func() {
+			irp := perRoleModelProfile("status-partial-model", testQuantizationW4A8, "w8a8")
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, irp) }()
+
+			mvA := modelVersionVariant("status-partial-model-a", "deepseek-v4-flash", testQuantizationW4A8)
+			mvB := modelVersionVariant("status-partial-model-b", "deepseek-v4-flash", "w8a8")
+			for _, mv := range []*aiv1alpha1.ModelVersion{mvA, mvB} {
+				Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+				defer func() { _ = k8sClient.Delete(ctx, mv) }()
+			}
+
+			isvc := validInferenceService("status-partial-model", mvA.Name)
+			isvc.Spec.ProfileRef = irp.Name
+			isvc.Spec.ModelRefs = map[string]string{testApplyPrefillRole: mvA.Name, testApplyDecodeRole: mvB.Name}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, isvc) }()
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+				g.Expect(got.Status.Model).To(BeNil())
+			}, "15s", "200ms").Should(Succeed())
+
+			Expect(k8sClient.Delete(ctx, mvB)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				got := &aiv1alpha1.InferenceService{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionResolved)
+				g.Expect(cond).ToNot(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("ModelNotFound"))
+				// The spec still names two distinct models: the surviving entry
+				// must not become the service-level echo.
+				g.Expect(got.Status.Model).To(BeNil())
+			}, "15s", "200ms").Should(Succeed())
+		})
+
 		It("echoes each role's synced credentials source for heterogeneous S3 services", func() {
 			irp := perRoleModelProfile("status-role-creds", testQuantizationW4A8, "w8a8")
 			irp.Spec.Roles[0].PodTemplate.Mounts = nil
