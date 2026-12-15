@@ -601,6 +601,54 @@ var _ = Describe("checkRoute", func() {
 		Expect(route.Spec.Rules[idx].BackendRefs[0].ModelNameOverride).NotTo(Equal(peer.Spec.Route.ModelName))
 	})
 
+	It("keeps a peer's last served model when its edited references fail resolution", func() {
+		ensureSharedCatalogRoute()
+		mvBad := modelVersionVariant("route-reject-bad", "qwen3", "w8a8")
+		mvGood := modelVersionVariant("route-reject-good", "deepseek-v4-flash", "w8a8")
+		for _, mv := range []*aiv1alpha1.ModelVersion{mvBad, mvGood} {
+			Expect(k8sClient.Create(ctx, mv)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, mv) }()
+		}
+		peer := routeISVC("route-reject-peer", true)
+		peer.Spec.Route.ModelName = "reject-alias"
+		peer.Spec.ModelRefs = map[string]string{
+			testApplyPrefillRole: mvGood.Name,
+			testApplyDecodeRole:  mvGood.Name,
+		}
+		Expect(k8sClient.Create(ctx, peer)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, peer) }()
+
+		r := routeReconciler()
+		_, err := r.checkRoute(ctx, mustGetISVC(ctx, peer.Name), routeProfile(peer.Name+"-prof"), readyEndpoint(peer.Name), mvGood.Spec.Model)
+		Expect(err).NotTo(HaveOccurred())
+
+		// The edited references span two families, so resolution rejects them
+		// and the retained workloads still serve the old family.
+		Eventually(func() error {
+			got := mustGetISVC(ctx, peer.Name)
+			got.Spec.ModelRefs = map[string]string{
+				testApplyPrefillRole: mvBad.Name,
+				testApplyDecodeRole:  mvGood.Name,
+			}
+			return k8sClient.Update(ctx, got)
+		}, "15s", "200ms").Should(Succeed())
+
+		caller := routeISVC("route-reject-caller", true)
+		caller.Spec.Route.ModelName = "caller-model"
+		Expect(k8sClient.Create(ctx, caller)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, caller) }()
+		_, err = r.checkRoute(ctx, mustGetISVC(ctx, caller.Name), routeProfile(caller.Name+"-prof"), readyEndpoint(caller.Name), testEngineModel)
+		Expect(err).NotTo(HaveOccurred())
+
+		route := sharedCatalogRoute()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(route), route)).To(Succeed())
+		for _, suffix := range []string{testOpenAISuffix, testAnthropicSuffix} {
+			idx := ruleIndexByRef(route.Spec.Rules, peer.Name+suffix)
+			Expect(idx).To(BeNumerically(">=", 0))
+			Expect(route.Spec.Rules[idx].BackendRefs[0].ModelNameOverride).To(Equal(mvGood.Spec.Model))
+		}
+	})
+
 	It("reports ModelNameConflict for the later service claiming the same model name", func() {
 		ensureSharedCatalogRoute()
 		// The first-created service keeps the name; the later one — whichever
