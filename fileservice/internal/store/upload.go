@@ -118,6 +118,11 @@ func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader,
 		return written, fmt.Errorf("set the file owner: %w", err)
 	}
 
+	// The path was checked at the start; check again at the commit, because the
+	// staging directory is on a volume the environment can also modify.
+	if err := sameFile(fsys, tempRel, file); err != nil {
+		return written, err
+	}
 	target := join(dir, name)
 	if err := fsys.Link(tempRel, target); err != nil {
 		return written, err

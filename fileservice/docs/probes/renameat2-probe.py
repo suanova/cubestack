@@ -16,7 +16,9 @@ import tempfile
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
-SYS_renameat2 = 316  # x86_64
+if os.uname().machine not in ("x86_64", "amd64"):
+    sys.exit(f"refusing to run: unsupported architecture for SYS_renameat2: {os.uname().machine}")
+SYS_renameat2 = 316  # x86_64 only; guarded above
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
@@ -155,3 +157,6 @@ try:
 finally:
     shutil.rmtree(d, ignore_errors=True)
     print(f"cleaned up {d}")
+
+if not all(results):
+    sys.exit(1)

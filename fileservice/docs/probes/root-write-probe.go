@@ -154,9 +154,13 @@ func run() int {
 	check("Root.Remove(tmp) after the link (commit completes)", root.Remove(tmp) == nil, "")
 	if st, err := root.Lstat(target); err == nil {
 		check("the committed file now has a link count of 1", st.Sys().(*syscall.Stat_t).Nlink == 1, "")
+	} else {
+		check("the committed file now has a link count of 1", false, fmt.Sprint(err))
 	}
 	if b, err := root.ReadFile(target); err == nil {
 		check("its content is the payload", string(b) == string(payload), string(b))
+	} else {
+		check("its content is the payload", false, fmt.Sprint(err))
 	}
 
 	// 5. the same commit against a name that already exists: refused, target untouched

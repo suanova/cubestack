@@ -100,7 +100,20 @@ func (f *FS) ChownNoFollow(rel string, uid, gid int) error {
 	if err := f.checkParent(rel); err != nil {
 		return err
 	}
-	return f.root.Lchown(rel, uid, gid)
+	dir, base := path.Split(rel)
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := f.openDirAt(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	if err := unix.Fchownat(int(parent.Fd()), base, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Mkdir creates one directory. Its parent must already exist: the API creates a

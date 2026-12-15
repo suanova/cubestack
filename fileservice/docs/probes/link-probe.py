@@ -121,3 +121,6 @@ try:
 finally:
     shutil.rmtree(d, ignore_errors=True)
     print(f"cleaned up {d}")
+
+if not all(results):
+    sys.exit(1)

@@ -40,8 +40,9 @@ func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) 
 	var result SweepResult
 	cutoff := now.Add(-opts.Retention)
 
+	scanned := 0
 	after := ""
-	for result.Removed+result.Failed < opts.MaxEntries {
+	for scanned < opts.MaxEntries {
 		page, err := fsys.ReadDir(ctx, vfs.TempDirName, after, sweepPage, opts.MaxEntries)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -50,12 +51,10 @@ func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) 
 			return result, err
 		}
 		for _, entry := range page.Entries {
-			// Explicit, though the budget is also the scan budget passed below and
-			// a page therefore cannot hold more names than it. The two are coupled
-			// by convention, not by type.
-			if result.Removed+result.Failed >= opts.MaxEntries {
+			if scanned >= opts.MaxEntries {
 				return result, nil
 			}
+			scanned++
 			if entry.IsDir || entry.ModTime.After(cutoff) {
 				continue
 			}
