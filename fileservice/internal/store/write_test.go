@@ -487,10 +487,8 @@ func TestDeleteRules(t *testing.T) {
 }
 
 // TestFinishFileRenameChecksBothNames: after the link, either name can be
-// replaced by a concurrent delete-and-upload. Only the old name is dropped when
-// both still identify the linked file; a replaced source is rolled back by
-// taking back only a new name that is still the link; a replaced destination is
-// never touched.
+// replaced. The old name is dropped only when both still match the linked
+// file; a replaced name is left alone, and a replaced source is an error.
 func TestFinishFileRenameChecksBothNames(t *testing.T) {
 	seed := func(t *testing.T, files map[string]string) (string, *vfs.FS) {
 		t.Helper()

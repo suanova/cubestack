@@ -35,7 +35,7 @@ func CreateDirectory(fsys *vfs.FS, rel string, uid, gid int) error {
 	case err == nil:
 		created, statErr := fsys.Stat(rel)
 		if statErr != nil {
-			_ = fsys.Remove(rel)
+			// Do not remove: the name no longer shows it is the directory we made.
 			return statErr
 		}
 		if err := fsys.ChownNoFollow(rel, uid, gid); err != nil {
