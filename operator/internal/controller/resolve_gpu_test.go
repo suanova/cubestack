@@ -50,6 +50,10 @@ const (
 	gpuResolveQuantization = "w8a8"
 	// gpuResolveGlobType is a catalog pattern, never a concrete product type.
 	gpuResolveGlobType = "MXC5*"
+	// gpuResolveAcmeResource is the extended resource name of a site-defined
+	// catalog entry: no hard-coded vendor list carries it, so only the catalog
+	// can supply it.
+	gpuResolveAcmeResource = "acme.example/gpu"
 )
 
 // gpuCatalogConfigMap is the platform GPU catalog ConfigMap.
@@ -59,6 +63,19 @@ func gpuCatalogConfigMap() *corev1.ConfigMap {
 		Data:       map[string]string{gpuCatalogKey: runtimeCatalogYAML},
 	}
 }
+
+// gpuResolveAcmeEntry declares a GPU type whose extended resource name no
+// hard-coded vendor list carries: only the catalog can name it, so specs
+// exercising the catalog-derived resource set must install it.
+const gpuResolveAcmeEntry = `- pattern: "ACME9000"
+  vendor: acme
+  resource: acme.example/gpu
+  productLabel: acme.example/gpu.product
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-0.5.14-maca
+`
 
 // gpuCatalogProfile is a GPU profile: a prefill role requesting 8 GPUs and a
 // CPU-only Deployment router. The prefill role declares no image: the runtime
@@ -424,6 +441,55 @@ var _ = Describe("GPU resolve", func() {
 		}, "15s", "200ms").Should(Succeed())
 	})
 
+	It("rejects extendedResources naming a catalog GPU resource on an all-CPU profile", func() {
+		// An all-CPU profile never resolves a GPU role, but its
+		// extendedResources can still name one: the resource set must come
+		// from the catalog regardless, or the CPU-only role would receive a
+		// GPU — the one request gpuPerPod alone may impose a product-type pin
+		// for — without any pin. The resource is acme.example/gpu, which no
+		// hard-coded vendor list names: only the catalog can supply it.
+		profile := validResolveProfile("gpu-resolve-cpu-ext-res-profile")
+		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: gpuResolveAcmeResource + "=1",
+		}
+		mv := validModelVersion("gpu-resolve-cpu-ext-res-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-ext-res", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		catalog := gpuCatalogConfigMap()
+		catalog.Data[gpuCatalogKey] = runtimeCatalogYAML + gpuResolveAcmeEntry
+		createGPUResolveResource(catalog)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionRendered)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(cond.Reason).To(Equal("InvalidOverride"))
+			g.Expect(cond.Message).To(ContainSubstring(gpuResolveAcmeResource))
+		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("resolves an all-CPU profile when no catalog exists", func() {
+		// The catalog is read for its resource set, but a missing ConfigMap
+		// must not fail an all-CPU profile: it contributes no GPU names, and
+		// an all-CPU profile with explicit images and sources needs nothing
+		// else from it (design §4.2).
+		profile := validResolveProfile("gpu-resolve-cpu-no-catalog-profile")
+		mv := validModelVersion("gpu-resolve-cpu-no-catalog-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-no-catalog", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
+	})
+
 	It("does not read the catalog for a profile without GPU roles", func() {
 		// A transient catalog read failure must not delay an all-CPU service
 		// that never consults the catalog (design §4.2).
@@ -445,6 +511,25 @@ var _ = Describe("GPU resolve", func() {
 		rr := &resolveResult{profile: profile}
 
 		Expect(r.resolveRuntime(ctx, gpuCatalogService("gpu-resolve-transient", profile.Name, "mv"), rr)).NotTo(Succeed())
+	})
+
+	It("propagates a transient catalog read error for an all-CPU profile that declares extendedResources", func() {
+		// The profile reads the catalog for its resource set even without a
+		// GPU role. Swallowing a transient read failure would resolve with
+		// an empty set and let the extendedResources pair request a catalog
+		// GPU without gpuPerPod's product-type pin — the bypass the resource
+		// set exists to close.
+		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		})
+		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: gpuResolveAcmeResource + "=1",
+		}
+		inner := fake.NewClientBuilder().WithScheme(testScheme).Build()
+		r := &InferenceServiceReconciler{Client: failCatalogGet{Client: inner}, Scheme: testScheme}
+		rr := &resolveResult{profile: profile}
+
+		Expect(r.resolveRuntime(ctx, runtimeTestISVC(nil), rr)).NotTo(Succeed())
 	})
 })
 
