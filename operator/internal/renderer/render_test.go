@@ -455,16 +455,16 @@ var _ = Describe("Render", func() {
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
 	})
 
-	It("accepts a whole-card GPU resource declared on a GPU role without gpuPerPod", func() {
+	It("rejects a whole-card GPU resource declared on a GPU role without gpuPerPod", func() {
 		p := renderProfile()
 		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{ExtendedResources: nvidiaResource + "=1"}
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {Resource: nvidiaResource, ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
 		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
-		Expect(res.Errors).To(BeEmpty())
-		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{nvidiaResource: 1}))
-		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{nvidiaProductLabel: nvidiaModelH200}))
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
+		Expect(res.Errors[0].Msg).To(ContainSubstring(nvidiaResource))
 	})
 
 	It("pins an extended-resource GPU role to its model", func() {

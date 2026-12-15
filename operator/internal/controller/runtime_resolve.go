@@ -160,31 +160,31 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		}
 		return rr
 	}
-	// Every resource the catalog declares is a GPU device: the renderer
-	// validates an extendedResources pair against this set, so a role can only
-	// request a GPU the catalog knows. A catalog that does not cover the
-	// service's own types still contributes its resources here.
+	// Every resource the catalog declares is a GPU device: the renderer rejects
+	// an extendedResources pair naming any of them, whichever role carries it,
+	// so a GPU request can only come from gpuPerPod. A catalog that does not
+	// cover the service's own types still contributes its resources here.
 	rr.gpuResources = catalogGPUResources(catalog)
 
 	// Rule 5: resolve each GPU type to its catalog entry and report every miss.
 	targets := make([]gpuRole, 0, len(gpuRoles))
-	unresolved := false
+	notFound := false
 	for _, role := range gpuRoles {
 		gpuType := isvc.Spec.GpuTypes[role.Name]
 		entry, msg := catalog.matchGPUType(gpuType)
 		if entry == nil {
 			rr.fail(reasonGPUTypeNotFound, msg)
-			unresolved = true
+			notFound = true
 			continue
 		}
 		targets = append(targets, gpuRole{role: role, gpuType: gpuType, entry: entry})
 	}
-	if unresolved {
+	if notFound {
 		return rr
 	}
 
 	if engine == customEngine {
-		resolveCustomRuntimes(isvc, profile, targets, catalog, &rr)
+		resolveCustomRuntimes(isvc, profile, targets, &rr)
 		return rr
 	}
 
@@ -256,27 +256,19 @@ func catalogGPUResources(catalog *gpuCatalog) map[string]bool {
 	return resources
 }
 
-// resolveCustomRuntimes resolves a custom-engine profile. The launcher scripts
-// are model-specific, so every asset must declare its own source. The image may
-// come from a catalog build when a GPU role leaves podTemplate.image empty; CPU
-// roles still need an explicit image because there is no GPU role to inherit a
-// build from. PD custom profiles stay unsupported in v1: their build line
-// cannot be verified.
-func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, catalog *gpuCatalog, rr *runtimeResolution) {
-	slots := profileAssetNames(profile)
-	engine := profile.Spec.Engine.Name
-	version := profile.Spec.Engine.Version
-
+// resolveCustomRuntimes validates a custom-engine profile: every role image and
+// every asset source must be explicit, and PD roles have no build reference in
+// v1. The catalog is used for the GPU vendor only.
+func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, rr *runtimeResolution) {
 	missingImages := make([]string, 0, len(profile.Spec.Roles))
 	for i := range profile.Spec.Roles {
-		role := &profile.Spec.Roles[i]
-		if role.PodTemplate.Image == "" && !roleRequestsGPU(role) {
-			missingImages = append(missingImages, role.Name)
+		if profile.Spec.Roles[i].PodTemplate.Image == "" {
+			missingImages = append(missingImages, profile.Spec.Roles[i].Name)
 		}
 	}
 	if len(missingImages) > 0 {
 		rr.fail(reasonEngineUnavailable, fmt.Sprintf(
-			"custom engine requires an explicit podTemplate.image on CPU roles; missing: %s", strings.Join(missingImages, ", ")))
+			"custom engine requires an explicit podTemplate.image on every role; missing: %s", strings.Join(missingImages, ", ")))
 	}
 
 	if profileHasPDRoles(profile) {
@@ -294,21 +286,6 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 		rr.fail(reasonEntrypointNotFound, fmt.Sprintf(
 			"custom engine requires an explicit configMapRef on every asset; missing: %s", strings.Join(missingSources, ", ")))
 	}
-
-	// Resolve a build for every GPU role that left its image to the catalog.
-	roleBuilds := make(map[string]roleBuild, len(targets))
-	for _, target := range targets {
-		role := target.role
-		if role.PodTemplate.Image != "" {
-			continue
-		}
-		id, build, reason, msg := catalog.resolveBuild(target.entry, engine, version, slots)
-		if reason != "" {
-			rr.fail(reason, fmt.Sprintf("role %q: %s", role.Name, msg))
-			continue
-		}
-		roleBuilds[role.Name] = roleBuild{id: id, build: build}
-	}
 	if len(rr.failures) > 0 {
 		return
 	}
@@ -322,11 +299,7 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 	}
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
-		image := role.PodTemplate.Image
-		if image == "" {
-			image = roleBuilds[role.Name].build.Image
-		}
-		roleRuntime := renderer.RoleRuntime{Image: image}
+		roleRuntime := renderer.RoleRuntime{Image: role.PodTemplate.Image}
 		if entry, ok := entries[role.Name]; ok {
 			roleRuntime.Resource = entry.Resource
 			roleRuntime.ProductLabel = entry.ProductLabel
@@ -334,7 +307,6 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 		}
 		rr.runtimes[role.Name] = roleRuntime
 	}
-	setAgreedBuild(targets, roleBuilds, rr)
 }
 
 // profileAssetNames returns the profile's asset slot names in declared order.

@@ -323,26 +323,6 @@ func testSGPURole() aiv1alpha1.Role {
 	}
 }
 
-// customCatalog carries one metax custom build, so a custom GPU role that
-// leaves its image empty can inherit it.
-func customCatalog() *gpuCatalog {
-	const version = "0.1.0"
-	return &gpuCatalog{
-		Builds: map[string]gpuCatalogBuild{
-			"custom-med-serve": {Engine: runtimeEngineCustom, Version: version, Image: runtimeCustomImage},
-		},
-		GPUTypes: []gpuCatalogType{{
-			Pattern:      runtimeGPUTypeMetax,
-			Vendor:       testVendorMetax,
-			Resource:     testResourceMetax,
-			ProductLabel: testProductLabelMetax,
-			Engines: map[string]gpuCatalogEngine{runtimeEngineCustom: {
-				Versions: map[string]string{version: "custom-med-serve"},
-			}},
-		}},
-	}
-}
-
 func testCPURole(name, image string) aiv1alpha1.Role {
 	return aiv1alpha1.Role{Name: name, PodTemplate: aiv1alpha1.PodTemplate{Image: image}}
 }
@@ -558,15 +538,6 @@ var _ = Describe("runtime resolution", func() {
 				catalog: runtimeCatalog,
 			},
 			reasonGPUTypeMismatch, "missing roles: "+runtimeWorkerRole),
-		Entry("custom sGPU role inherits a catalog build image",
-			runtimeCase{
-				isvc: runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}),
-				profile: runtimeTestProfile("custom-sgpu", runtimeEngineCustom, "", []aiv1alpha1.Asset{
-					testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
-				}, testSGPURole()),
-				catalog: customCatalog(),
-			},
-			"", ""),
 	)
 
 	It("resolves an sGPU role image from the catalog", func() {

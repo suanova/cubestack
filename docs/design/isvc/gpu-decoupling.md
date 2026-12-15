@@ -173,7 +173,7 @@ assets:
 
 本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），**或** `podTemplate.resources.extendedResources` 非空（如 sGPU profile 用 `metax-tech.com/sgpu=1,metax-tech.com/vcore=50` 请求切片的卡）。`gpuPerPod` 按字段存在判定而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。`extendedResources` 同样只按声明是否存在判定，不解析其中的资源名（模板形式在 render 前无法分类）；这类 role 的 GPU 资源由 profile 自己声明，渲染器只写声明的资源，不注入 `gpuPerPod` 对应的整卡资源，目录负责 vendor、构建与镜像。也因此 `extendedResources` 里携带其他设备（如 RDMA）的 role 同样按 GPU role 处理，必须出现在 `gpuTypes` 里。
 
-这类 role 与 `gpuPerPod` role 受同样的产品定位约束：渲染器把目录声明的 `productLabel` 固定为 `gpuTypes` 解析出的卡型，role 显式 selector 与该固定值冲突时报 `ModelSchedulingConflict`；多值 selector 覆盖该标签时仍保留固定值。`extendedResources` 与 `gpuPerPod` 声明同一个 GPU 资源名时报 `InvalidOverride`（`buildPodSpec` 后写声明的资源会覆盖 `gpuPerPod` 的计数）；没有解析出 GPU 类型的 CPU-only role 在 `extendedResources` 里声明 GPU 资源同样报 `InvalidOverride`（没有产品定位固定，等于绕过 `gpuPerPod` 的调度约束）。
+这类 role 与 `gpuPerPod` role 受同样的产品定位约束：渲染器把目录声明的 `productLabel` 固定为 `gpuTypes` 解析出的卡型，role 显式 selector 与该固定值冲突时报 `ModelSchedulingConflict`；多值 selector 覆盖该标签时仍保留固定值。`extendedResources` 里不得声明 GPU 资源名（目录 GPU type 声明的 `resource` 或厂商整卡资源），否则报 `InvalidOverride`；`metax-tech.com/sgpu` 这类切片资源不在禁止之列。
 
 `podTemplate.image` 注入规则：
 
@@ -185,7 +185,7 @@ assets:
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
 - 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
 - 全 CPU 的 profile：`gpuTypes` 必须为空，所有 role 的 image 与全部 asset source 必须显式声明，不查询目录。
-- `custom` 引擎：显式 source（脚本是模型级产物）；GPU role 的 image 可省略，由目录里该卡型的 `custom` 构建注入；CPU role 仍需显式 image（没有 GPU role 可继承构建）。目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎）；省略了 image 而目录没有对应构建时报 `EngineUnavailable`。
+- `custom` 引擎：显式 image + 显式 source；目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎），不触发 `EngineUnavailable`。
 
 ### 4.3 profile 的定位：模型族
 
