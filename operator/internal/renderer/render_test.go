@@ -357,7 +357,7 @@ var _ = Describe("Render", func() {
 		p.Spec.Roles[1].PodTemplate.SchedulerName = "{{ overrides.scheduler }}"
 		isvc := renderISVC()
 		isvc.Spec.Overrides[overrideScheduler] = apiextensionsv1.JSON{Raw: []byte(`"volcano"`)}
-		res := Render(isvc, p, renderModel(), nil, nil, nil)
+		res := Render(isvc, p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.SchedulerName).To(Equal("volcano"))
 	})
@@ -365,7 +365,7 @@ var _ = Describe("Render", func() {
 	It("rejects a variable outside overrides in schedulerName", func() {
 		p := renderProfile()
 		p.Spec.Roles[1].PodTemplate.SchedulerName = "{{ profile.vars.launcher }}"
-		res := Render(renderISVC(), p, renderModel(), nil, nil, nil)
+		res := Render(renderISVC(), p, renderModel(), nil, nil, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonPhaseViolation))
 	})

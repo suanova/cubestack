@@ -15,13 +15,13 @@ COPY go.sum go.sum
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-    go build -a -o file-api ./cmd/file-api
+    go build -a -o cubestack-api ./cmd/cubestack-api
 
 FROM ${DISTROLESS_BASE}
 WORKDIR /
-COPY --from=builder /workspace/file-api .
+COPY --from=builder /workspace/cubestack-api .
 # The service reads files owned by 1000:1000 and by 107:107 (the VM virtiofs
 # identity), so it runs as root. It is not privileged: the chart adds the single
 # DAC_OVERRIDE capability the service needs (see the chart for why).
 USER 0:0
-ENTRYPOINT ["/file-api"]
+ENTRYPOINT ["/cubestack-api"]

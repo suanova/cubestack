@@ -1,6 +1,6 @@
-// Command file-api serves the data-space file API. It holds no state beyond
-// a per-replica directory cache and owns no Kubernetes writes: every request is
-// resolved from the PVC and PV it names (design §7.4).
+// Command cubestack-api serves CubeStack internal APIs. It holds no state
+// beyond a per-replica directory cache and owns no Kubernetes writes: every
+// request is resolved from the PVC and PV it names (design §7.4).
 package main
 
 import (
@@ -21,7 +21,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("file service exited", "err", err)
+		slog.Error("cubestack-api exited", "err", err)
 		os.Exit(1)
 	}
 }
