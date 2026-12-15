@@ -454,6 +454,14 @@ helm-e2e-crds-sync: $(HELM_E2E_CODEGEN_TARGETS)
 # images (helm-e2e-images), and loads only once both exist — so under -j those two run
 # together and nothing loads into a cluster that is still being created.
 helm-e2e-install: helm-e2e-setup helm-e2e-images-load helm-e2e-crds-sync ## Install the operator via helm into the dedicated kind cluster
+	# The console proxy's Deployment mounts the portal's session Secret; this
+	# harness installs the operator chart alone, so seed the same Secret the
+	# portal chart would create or the proxy pod never leaves ContainerCreating.
+	@echo "Creating the throwaway portal session secret the console proxy reads..." ; \
+	$(HELM_E2E_KUBECTL) create namespace $(HELM_NAMESPACE) --dry-run=client -o yaml | $(HELM_E2E_KUBECTL) apply -f - >/dev/null && \
+	$(HELM_E2E_KUBECTL) create secret generic cubestack-portal-session-secret -n $(HELM_NAMESPACE) \
+		--from-literal=session-secret=$$(openssl rand -hex 32) \
+		--dry-run=client -o yaml | $(HELM_E2E_KUBECTL) apply -f - >/dev/null
 	$(HELM_E2E_HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
 		--namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(HELM_E2E_IMAGE_REPO) \
@@ -814,6 +822,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
+	cd config/consoleproxy && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
 
 ##@ Deployment
@@ -835,6 +844,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
+	cd config/consoleproxy && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
