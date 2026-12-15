@@ -136,5 +136,9 @@ staticVolume:
 networkPolicy:
   enabled: true
   # With no internal authentication in this phase (issue #597), the network
-  # policy is the boundary: only the Portal in this namespace may reach the API.
+  # policy is the boundary: only the Portal and the platform operator (its
+  # health probe) in this namespace may reach the API.
   portalName: cubestack-portal
+  # The operator pod's app.kubernetes.io/name label; its readiness probe reads
+  # /readyz from outside the API's own pods.
+  operatorName: cubestack-operator-chart
