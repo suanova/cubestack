@@ -252,9 +252,9 @@ func setVMCondition(conditions *[]metav1.Condition, conditionType aiv1alpha1.Con
 }
 
 // setVMReadyCondition aggregates the conditions the design requires for
-// Ready=True: the phase is Running and every prerequisite is satisfied. The
-// console condition is not part of this story; it joins the list with the
-// console proxy.
+// Ready=True: the phase is Running and every prerequisite is satisfied.
+// RouteReady covers the console wiring as well as the SSH route, so a console
+// proxy that is down keeps the environment out of Ready without stopping it.
 func setVMReadyCondition(status *aiv1alpha1.VMEnvironmentStatus, phase aiv1alpha1.VMPhaseName) {
 	if phase != aiv1alpha1.VMPhaseRunning {
 		reason, message := "NotRunning", "The guest is not running"
@@ -399,15 +399,51 @@ func newerPod(a, b *corev1.Pod) bool {
 
 // vmEndpoints publishes the environment's access addresses. A stopped
 // environment publishes none: an address is a promise that something answers.
-func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, address string, listenerPort int32) []aiv1alpha1.Endpoint {
-	if phase != aiv1alpha1.VMPhaseRunning || address == "" || !vmSSHEnabled(env) {
+// The SSH and console entries are independent: a console proxy that is down
+// withholds vnc and serial while SSH keeps its address.
+func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, route vmRouteState) []aiv1alpha1.Endpoint {
+	if phase != aiv1alpha1.VMPhaseRunning {
 		return nil
 	}
-	return []aiv1alpha1.Endpoint{{
-		Name:         sshPortName,
-		Address:      address,
-		ListenerPort: listenerPort,
-	}}
+	var endpoints []aiv1alpha1.Endpoint
+	if vmSSHEnabled(env) && route.address != "" {
+		endpoints = append(endpoints, aiv1alpha1.Endpoint{
+			Name:         sshPortName,
+			Address:      route.address,
+			ListenerPort: route.listenerPort,
+		})
+	}
+	if route.consoleHost != "" {
+		base := route.consoleHost + vmConsolePath(env)
+		endpoints = append(endpoints,
+			aiv1alpha1.Endpoint{Name: consoleVNCEndpointName, Address: "vnc://" + base + "/vnc"},
+			aiv1alpha1.Endpoint{Name: consoleSerialEndpointName, Address: "serial://" + base + "/serial"},
+		)
+	}
+	if len(endpoints) == 0 {
+		return nil
+	}
+	return endpoints
+}
+
+// mirrorConsoleSessionAt copies the console session annotation the proxy writes
+// into status.lastActivityTime. It only ever moves forward: an invalid stamp or
+// one older than the recorded activity is ignored, so a stale annotation cannot
+// rewind the status and a malformed one cannot fail the pass.
+func mirrorConsoleSessionAt(env, desired *aiv1alpha1.VMEnvironment) {
+	raw := env.Annotations[vmConsoleSessionAtAnnotationKey]
+	if raw == "" {
+		return
+	}
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return
+	}
+	stamp := metav1.NewTime(at.UTC())
+	if desired.Status.LastActivityTime != nil && !stamp.After(desired.Status.LastActivityTime.Time) {
+		return
+	}
+	desired.Status.LastActivityTime = &stamp
 }
 
 // vmiPhase is the VMI's status.phase, "" when it has not reported one yet.

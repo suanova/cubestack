@@ -220,6 +220,12 @@ awk '
   print ind "- --vm-cluster-cidrs={{ join \",\" .Values.vm.clusterCIDRs }}"
   next
 }
+/^[[:space:]]*- --console-proxy-namespace=cubestack-system$/ {
+  if (console_proxy_ns++) { print "duplicate --console-proxy-namespace line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --console-proxy-namespace={{ .Release.Namespace }}"
+  next
+}
 { print }
 END {
   # Fail loudly if the needles above matched nothing (e.g. the args in
@@ -244,6 +250,10 @@ END {
   }
   if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1) {
     print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
+    exit 1
+  }
+  if (console_proxy_ns != 1) {
+    print "console proxy namespace arg not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
 }
@@ -324,6 +334,73 @@ END {
   }
 }
 ' "${MANAGER_TPL}" > "${MANAGER_TPL}.new" && mv "${MANAGER_TPL}.new" "${MANAGER_TPL}"
+
+# --- 2c. Console proxy Deployment: replicas, session secret and scheduling from values ---
+# The proxy Deployment uses the second of the chart's two images (the same
+# repository/tag/pullPolicy as the manager), and its SESSION_SECRET secret
+# reference is the portal's session Secret. All four are values so an install
+# that renamed either the portal release's Secret or its key can point the
+# proxy at it; the replicas and pod scheduling follow the top-level values the
+# platform operator's HA switch writes, like the manager.
+PROXY_TPL="${TEMPLATES}/deployment-cubestack-vm-console-proxy.yaml"
+[ -f "${PROXY_TPL}" ] \
+  || { echo "console proxy Deployment template not generated at ${PROXY_TPL} — update section 2c of update-helm-resources.sh"; exit 1; }
+awk '
+/^  replicas: 1$/ {
+  print "  replicas: {{ .Values.consoleProxy.replicaCount }}"
+  replicas++
+  next
+}
+/^    spec:$/ {
+  print
+  print "      {{- with .Values.nodeSelector }}"
+  print "      nodeSelector:"
+  print "        {{- toYaml . | nindent 8 }}"
+  print "      {{- end }}"
+  print "      {{- with .Values.tolerations }}"
+  print "      tolerations:"
+  print "        {{- toYaml . | nindent 8 }}"
+  print "      {{- end }}"
+  print "      {{- with .Values.affinity }}"
+  print "      affinity:"
+  print "        {{- toYaml . | nindent 8 }}"
+  print "      {{- end }}"
+  podspec++
+  next
+}
+/^[[:space:]]*name: cubestack-portal-session-secret$/ {
+  match($0, /^[[:space:]]*/)
+  ind = substr($0, 1, RLENGTH)
+  print ind "name: {{ .Values.consoleProxy.sessionSecret.name }}"
+  secret_name++
+  next
+}
+/^[[:space:]]*key: session-secret$/ {
+  match($0, /^[[:space:]]*/)
+  ind = substr($0, 1, RLENGTH)
+  print ind "key: {{ .Values.consoleProxy.sessionSecret.key }}"
+  secret_key++
+  next
+}
+{ print }
+END {
+  # Fail loudly if the anchors moved: each is the only thing that makes its
+  # value reach the pod spec, and a silent no-op would leave the chart
+  # ignoring it while the drift gate stays green.
+  if (replicas != 1) {
+    print "console proxy spec.replicas not found in the kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
+    exit 1
+  }
+  if (podspec != 1) {
+    print "console proxy pod template spec not found in the kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
+    exit 1
+  }
+  if (secret_name != 1 || secret_key != 1) {
+    print "console proxy session secret reference not found in the kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
+    exit 1
+  }
+}
+' "${PROXY_TPL}" > "${PROXY_TPL}.new" && mv "${PROXY_TPL}.new" "${PROXY_TPL}"
 
 # --- 3. Validate the values-driven chart content (manager gateway args, absence of the platform's objects) ---
 # The manager's platform-Gateway args are injected into the deployment
@@ -488,5 +565,43 @@ expect_render node-selector-set present '^[[:space:]]*disk: ssd$' \
 expect_render tolerations-set present '^[[:space:]]*key: dedicated$' \
   --set-json 'tolerations=[{"key":"dedicated","operator":"Equal","value":"gpu","effect":"NoSchedule"}]' \
   --namespace cubestack-system
+
+# The console proxy Deployment is rendered from the same image values as the
+# manager, carries the console-proxy mode arg and runs as its own Deployment in
+# the release namespace. Its session secret references are values, and its
+# replicas and pod scheduling follow the top-level values just like the
+# manager's, so the assertions count two occurrences (manager + proxy).
+expect_render defaults present '^[[:space:]]*- --mode=console-proxy$' --namespace cubestack-system
+expect_render defaults present '^[[:space:]]*- --listen-addr=:8080$' --namespace cubestack-system
+expect_render defaults present '^[[:space:]]*name: cubestack-portal-session-secret$' --namespace cubestack-system
+expect_render defaults present '^[[:space:]]*key: session-secret$' --namespace cubestack-system
+expect_render secret-custom present '^[[:space:]]*name: own-session$' \
+  --set consoleProxy.sessionSecret.name=own-session --set consoleProxy.sessionSecret.key=signing-key --namespace cubestack-system
+expect_render secret-custom present '^[[:space:]]*key: signing-key$' \
+  --set consoleProxy.sessionSecret.name=own-session --set consoleProxy.sessionSecret.key=signing-key --namespace cubestack-system
+expect_render secret-custom absent '^[[:space:]]*name: cubestack-portal-session-secret$' \
+  --set consoleProxy.sessionSecret.name=own-session --set consoleProxy.sessionSecret.key=signing-key --namespace cubestack-system
+expect_render secret-custom absent '^[[:space:]]*key: session-secret$' \
+  --set consoleProxy.sessionSecret.name=own-session --set consoleProxy.sessionSecret.key=signing-key --namespace cubestack-system
+expect_render proxy-replicas-set present '^  replicas: 3$' --set consoleProxy.replicaCount=3 --namespace cubestack-system
+# The manager points its console HTTPRoutes at the proxy Namespace, which is the
+# release namespace the chart installed the proxy Service into.
+expect_render defaults present '^[[:space:]]*- --console-proxy-namespace=cubestack-system$' --namespace cubestack-system
+expect_render ns-release present '^[[:space:]]*- --console-proxy-namespace=cubestack-prod$' --namespace cubestack-prod
+# The metrics patch must target the manager Deployment by name only: a second
+# --metrics-bind-address arg on the proxy would fail its flag parser.
+DEFAULT_RENDER="${RENDER_DIR}/defaults.yaml"
+[ "$(grep -c -- '^[[:space:]]*- --metrics-bind-address=:8443$' "${DEFAULT_RENDER}")" = "1" ] \
+  || { echo "console proxy metrics check failed: --metrics-bind-address did not render exactly once"; exit 1; }
+# Both Deployments render the shared manager image line.
+[ "$(grep -c -- '^[[:space:]]*image: "harbor\.isuanova\.com/suanova/cubestack-controller-manager:' "${DEFAULT_RENDER}")" = "2" ] \
+  || { echo "console proxy image check failed: shared image did not render on both Deployments"; exit 1; }
+# Pod scheduling is injected into the proxy pod spec too, not only the manager's.
+[ "$(grep -c -- 'topologyKey: kubernetes\.io/hostname' "${RENDER_DIR}/affinity-set.yaml")" = "2" ] \
+  || { echo "console proxy scheduling check failed: affinity did not render on both Deployments"; exit 1; }
+[ "$(grep -c -- 'disk: ssd' "${RENDER_DIR}/node-selector-set.yaml")" = "2" ] \
+  || { echo "console proxy scheduling check failed: nodeSelector did not render on both Deployments"; exit 1; }
+[ "$(grep -c -- 'key: dedicated' "${RENDER_DIR}/tolerations-set.yaml")" = "2" ] \
+  || { echo "console proxy scheduling check failed: tolerations did not render on both Deployments"; exit 1; }
 
 echo "chart resources regenerated under ${CHART}"

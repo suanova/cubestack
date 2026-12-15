@@ -18,6 +18,7 @@ resources:
 - ../crd
 - ../rbac
 - ../manager
+- ../consoleproxy
 - ../vap
 # No gateway overlay: the platform supplies the Gateway and its
 # ClientTrafficPolicy. An install target that created them would own an object
@@ -47,6 +48,7 @@ patches:
 - path: manager_metrics_patch.yaml
   target:
     kind: Deployment
+    name: controller-manager
 
 # Uncomment the patches line if you enable Metrics and CertManager
 # [METRICS-WITH-CERTS] To enable metrics protected with certManager, uncomment the following line.

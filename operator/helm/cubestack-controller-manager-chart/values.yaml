@@ -137,16 +137,35 @@ vm:
     - 10.233.0.0/18
     - 10.233.64.0/18
 
+# VM console proxy. A stateless Deployment of the same image in
+# --mode=console-proxy: it validates the portal's session cookie, checks
+# project access with a SubjectAccessReview, serves the bundled VNC and serial
+# console pages, and forwards the console websockets to KubeVirt. The chart
+# publishes each VMEnvironment's console through an HTTPRoute in this release's
+# namespace that points at the proxy Service; the manager is told that
+# namespace through --console-proxy-namespace.
+consoleProxy:
+  # Replicas of the proxy Deployment. The proxy keeps no state and is not
+  # leader-elected, so replicas scale freely; 1 is a single point of failure.
+  replicaCount: 1
+  # The portal's session signing secret: the proxy verifies the
+  # cubestack-session cookie with the same key the portal signs it with. This
+  # must name the Secret and key the portal chart installed (default: the
+  # portal release's <fullname>-session-secret, key session-secret).
+  sessionSecret:
+    name: cubestack-portal-session-secret
+    key: session-secret
+
 # Replicas of the manager Deployment. The manager is leader-elected, so a
 # second replica is a hot standby: it serves nothing until the leader's lease
 # expires, then takes over. 1 is a single point of failure; use 2 or more for
 # an HA control plane. The platform operator's spec.global.ha writes 2 here.
 replicaCount: 1
 
-# Pod scheduling for the manager, rendered only when non-empty. The platform
-# operator fills nodeSelector/tolerations from spec.global and, when
-# spec.global.ha is on, affinity with required hostname anti-affinity so the
-# replicas land on different nodes.
+# Pod scheduling for the manager and console proxy Deployments, rendered only
+# when non-empty. The platform operator fills nodeSelector/tolerations from
+# spec.global and, when spec.global.ha is on, affinity with required hostname
+# anti-affinity so the replicas land on different nodes.
 nodeSelector: {}
 tolerations: []
 affinity: {}

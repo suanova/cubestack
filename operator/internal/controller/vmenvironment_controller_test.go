@@ -454,7 +454,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	It("renders the SSH Service on the guest's sshd port", func() {
 		svc := newVMSSHService(env)
 		Expect(svc.GetName()).To(Equal(vmSSHServiceName(env)))
-		Expect(svc.Spec.Selector).To(Equal(map[string]string{"kubevirt.io/domain": vmTestEnvName}))
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vm.kubevirt.io/name": vmTestEnvName}))
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
@@ -2191,13 +2191,24 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 		Eventually(func(g Gomega) {
 			// Stand in for the gateway controller: admit the listener, then the
-			// route attached to it.
+			// route attached to it, and the console HTTPRoute's parent.
 			stampListenerSet(g, vmListenerSetName(env), true, "", "")
 			routes := &gatewayv1.TCPRouteList{}
 			g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace),
 				client.MatchingLabels{vmEnvironmentLabelKey: vmLoopEnvName})).To(Succeed())
 			for i := range routes.Items {
 				route := &routes.Items[i]
+				wanted := gatewayRouteParents(route.Spec.ParentRefs[0], route.Generation, true, "", "")
+				if !routesEqual(route.Status.Parents, wanted) {
+					route.Status.Parents = wanted
+					g.Expect(k8sClient.Status().Update(ctx, route)).To(Succeed())
+				}
+			}
+			consoleRoutes := &gatewayv1.HTTPRouteList{}
+			g.Expect(k8sClient.List(ctx, consoleRoutes, client.InNamespace(testNamespace),
+				client.MatchingLabels{vmEnvironmentLabelKey: vmLoopEnvName})).To(Succeed())
+			for i := range consoleRoutes.Items {
+				route := &consoleRoutes.Items[i]
 				wanted := gatewayRouteParents(route.Spec.ParentRefs[0], route.Generation, true, "", "")
 				if !routesEqual(route.Status.Parents, wanted) {
 					route.Status.Parents = wanted
@@ -2224,10 +2235,17 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(got.Status.Node).To(Equal("test-node"))
 			g.Expect(got.Status.SystemDisk).NotTo(BeNil())
 			g.Expect(got.Status.SystemDisk.Phase).To(Equal(diskPhaseReady))
-			g.Expect(got.Status.Endpoints).To(HaveLen(1))
+			g.Expect(got.Status.Endpoints).To(HaveLen(3))
 			g.Expect(got.Status.Endpoints[0].Name).To(Equal(sshPortName))
 			g.Expect(strings.HasPrefix(got.Status.Endpoints[0].Address, "ssh://"+vmGuestUser+"@"+testGatewayIP+":")).To(BeTrue())
 			g.Expect(got.Status.Endpoints[0].ListenerPort).To(BeNumerically(">=", testL4PortRangeStart))
+			consoleBase := testGatewayIP + ":80/dev/" + testNamespace + "/" + vmLoopEnvName + "/console"
+			g.Expect(got.Status.Endpoints[1]).To(Equal(aiv1alpha1.Endpoint{
+				Name: "vnc", Address: "vnc://" + consoleBase + "/vnc",
+			}))
+			g.Expect(got.Status.Endpoints[2]).To(Equal(aiv1alpha1.Endpoint{
+				Name: "serial", Address: "serial://" + consoleBase + "/serial",
+			}))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 
 		// The minted keypair is recorded and its public half reached cloud-init.
@@ -3870,6 +3888,12 @@ func deleteVMEnvironment(name string) {
 			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &routes.Items[i]))).To(Succeed())
 		}
 
+		consoleRoutes := &gatewayv1.HTTPRouteList{}
+		g.Expect(k8sClient.List(ctx, consoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		for i := range consoleRoutes.Items {
+			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &consoleRoutes.Items[i]))).To(Succeed())
+		}
+
 		sets := &gatewayv1.ListenerSetList{}
 		g.Expect(k8sClient.List(ctx, sets, client.InNamespace(testNamespace), label)).To(Succeed())
 		for i := range sets.Items {
@@ -3907,6 +3931,9 @@ func deleteVMEnvironment(name string) {
 		leftRoutes := &gatewayv1.TCPRouteList{}
 		g.Expect(k8sClient.List(ctx, leftRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftRoutes.Items).To(BeEmpty())
+		leftConsoleRoutes := &gatewayv1.HTTPRouteList{}
+		g.Expect(k8sClient.List(ctx, leftConsoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		g.Expect(leftConsoleRoutes.Items).To(BeEmpty())
 		leftSets := &gatewayv1.ListenerSetList{}
 		g.Expect(k8sClient.List(ctx, leftSets, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftSets.Items).To(BeEmpty())

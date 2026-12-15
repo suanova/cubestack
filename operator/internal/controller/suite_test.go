@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -148,6 +149,31 @@ var _ = BeforeSuite(func() {
 	kubeVirt.Object[statusField] = map[string]any{"observedKubeVirtVersion": testKubeVirtVersion}
 	Expect(k8sClient.Status().Update(ctx, kubeVirt)).To(Succeed())
 
+	// The console proxy Deployment the VMEnvironment controller checks before it
+	// reports RouteReady=True. envtest runs no deployment controller, so the spec
+	// writes the status the controller reads. It lives in the test namespace,
+	// which is also where the suite points the console HTTPRoutes.
+	proxy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: defaultVMConsoleProxyName, Namespace: testNamespace},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testForeignLabelKey: "vm-console-proxy"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testForeignLabelKey: "vm-console-proxy"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "proxy", Image: "busybox"}}},
+			},
+		},
+	}
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, proxy))).To(Succeed())
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), proxy)).To(Succeed())
+	proxy.Status.Replicas = 1
+	proxy.Status.ReadyReplicas = 1
+	proxy.Status.AvailableReplicas = 1
+	proxy.Status.Conditions = []appsv1.DeploymentCondition{{
+		Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue,
+	}}
+	Expect(k8sClient.Status().Update(ctx, proxy)).To(Succeed())
+
 	testMgr, err = ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: testScheme,
 		// Disable the metrics server: its default bind address (:8080) is
@@ -213,6 +239,8 @@ var _ = BeforeSuite(func() {
 			ClusterCIDRsConfigured: true,
 			KubeVirtNamespace:      testKubeVirtNamespace,
 			KubeVirtName:           testKubeVirtName,
+			HTTPPort:               80,
+			ConsoleProxyNamespace:  testNamespace,
 		},
 	}).SetupWithManager(testMgr)
 	Expect(err).NotTo(HaveOccurred())

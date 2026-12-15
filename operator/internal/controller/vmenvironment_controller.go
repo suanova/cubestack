@@ -36,6 +36,7 @@ import (
 
 	"github.com/GehirnInc/crypt/sha512_crypt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -105,6 +106,16 @@ const (
 	// cluster was built with other ranges overrides.
 	defaultVMClusterServiceCIDR = "10.233.0.0/18"
 	defaultVMClusterPodCIDR     = "10.233.64.0/18"
+
+	// defaultVMHTTPPort is the Gateway's HTTP listener port console routes are
+	// served on, matching the DevEnvironment controller's default.
+	defaultVMHTTPPort int32 = 80
+
+	// defaultVMConsoleProxyNamespace and defaultVMConsoleProxyName locate the
+	// vm-console-proxy Deployment and Service. The chart installs them in the
+	// release namespace under the fixed name the kustomize namePrefix gives them.
+	defaultVMConsoleProxyNamespace = "cubestack-system"
+	defaultVMConsoleProxyName      = "cubestack-vm-console-proxy"
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
@@ -136,6 +147,12 @@ type VMEnvironmentControllerConfig struct {
 	ClusterCIDRsConfigured bool
 	KubeVirtNamespace      string
 	KubeVirtName           string
+	// HTTPPort is the Gateway listener port the console HTTPRoute is served on.
+	HTTPPort int32
+	// ConsoleProxyNamespace and ConsoleProxyName locate the console proxy's
+	// Deployment and Service, which the console HTTPRoute points at.
+	ConsoleProxyNamespace string
+	ConsoleProxyName      string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -173,6 +190,15 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.KubeVirtName == "" {
 		c.KubeVirtName = defaultKubeVirtName
+	}
+	if c.HTTPPort == 0 {
+		c.HTTPPort = defaultVMHTTPPort
+	}
+	if c.ConsoleProxyNamespace == "" {
+		c.ConsoleProxyNamespace = defaultVMConsoleProxyNamespace
+	}
+	if c.ConsoleProxyName == "" {
+		c.ConsoleProxyName = defaultVMConsoleProxyName
 	}
 	return c
 }
@@ -277,6 +303,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) (ctrl.Result, error) {
 	cfg := r.Config.defaulted()
 	now := time.Now()
+	mirrorConsoleSessionAt(env, desired)
 
 	// The derived objects are read once, here: the spec gate, the lifecycle and
 	// the status aggregation all decide on the same snapshot.
@@ -415,13 +442,8 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// Route publication. It runs for a stopped environment too: keeping the
 	// listener and route in place is what keeps the address the user was given
 	// stable across a stop (the endpoint list itself is withheld).
-	route := vmRouteState{ready: true, reason: "NotRequested", message: "No SSH route was requested"}
-	if vmSSHEnabled(env) {
-		route, err = r.reconcileSSHRoute(ctx, env, cfg)
-		if err != nil {
-			return r.recordVMStepFailure(desired, err)
-		}
-	} else if err := r.removeSSHRoute(ctx, env); err != nil {
+	route, err := r.reconcileVMRoutes(ctx, env, cfg)
+	if err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
@@ -555,7 +577,7 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable,
 		state.liveMigratable, state.liveMigratableReason, state.liveMigratableMessage)
 	setVMReadyCondition(&desired.Status, phase)
-	desired.Status.Endpoints = vmEndpoints(env, phase, route.address, route.listenerPort)
+	desired.Status.Endpoints = vmEndpoints(env, phase, route)
 
 	if state.resizing {
 		// No event announces the CSI finishing a volume expansion, so the pass
@@ -1318,6 +1340,13 @@ func (r *VMEnvironmentReconciler) emitVMConditionTransitions(env, desired *aiv1a
 		(guestBefore == nil || guestBefore.Status != metav1.ConditionTrue) {
 		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonGuestReady, reasonGuestReady,
 			"VMEnvironment %s/%s: the guest is ready", env.Namespace, env.Name)
+	}
+	routeNow := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	routeBefore := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	if routeNow != nil && routeNow.Status == metav1.ConditionFalse && routeNow.Reason == reasonConsoleProxyUnavailable &&
+		(routeBefore == nil || routeBefore.Reason != reasonConsoleProxyUnavailable) {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonConsoleProxyUnavailable, reasonConsoleProxyUnavailable,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, routeNow.Message)
 	}
 }
 
@@ -2904,7 +2933,8 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret)).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
-		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim))
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim)).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy))
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
@@ -2943,6 +2973,11 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		{tcpRouteKind, func() {
 			builder = builder.Owns(&gatewayv1.TCPRoute{}).
 				Watches(&gatewayv1.TCPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPortRelease))
+		}},
+		{httpRouteKind, func() {
+			// The console route lives in the proxy's namespace, so it cannot be an
+			// Owns watch; its labels carry the environment's identity instead.
+			builder.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleRoute))
 		}},
 	}
 	for _, watch := range watches {

@@ -47,6 +47,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+	"github.com/suanova/cubestack/internal/consoleproxy"
 	"github.com/suanova/cubestack/internal/controller"
 	ipam "github.com/suanova/cubestack/internal/controller/ipam"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -85,8 +86,30 @@ func splitList(value string) []string {
 	return out
 }
 
+// consoleProxyArgs reports whether args select the console proxy mode and
+// returns the arguments that remain once the mode selector is removed.
+func consoleProxyArgs(args []string) ([]string, bool) {
+	for i, arg := range args {
+		if arg != "--mode=console-proxy" {
+			continue
+		}
+		rest := make([]string, 0, len(args)-1)
+		rest = append(rest, args[:i]...)
+		rest = append(rest, args[i+1:]...)
+		return rest, true
+	}
+	return nil, false
+}
+
 // nolint:gocyclo
 func main() {
+	if args, ok := consoleProxyArgs(os.Args[1:]); ok {
+		if err := consoleproxy.Main(args); err != nil {
+			fmt.Fprintf(os.Stderr, "console-proxy: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -102,6 +125,7 @@ func main() {
 	var activityAgentImage, permissionInitImage string
 	var vmStopGrace, vmBootTimeout time.Duration
 	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
+	var consoleProxyNamespace string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&gatewayName, "gateway-name", "",
@@ -172,6 +196,10 @@ func main() {
 			"client through it would never be answered — and the DNS service the guest is given is in "+
 			"one of these ranges. Leave it to the cluster's own service and pod CIDRs; an explicitly "+
 			"empty value states that the guest needs no routes of its own.")
+	flag.StringVar(&consoleProxyNamespace, "console-proxy-namespace", "cubestack-system",
+		"Namespace of the vm-console-proxy Deployment and Service the VMEnvironment controller "+
+			"publishes console HTTPRoutes into and points them at. The helm chart renders it from "+
+			"the release namespace.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
@@ -429,6 +457,8 @@ func main() {
 			DNSServersConfigured:   true,
 			NTPServersConfigured:   true,
 			ClusterCIDRsConfigured: true,
+			HTTPPort:               80,
+			ConsoleProxyNamespace:  consoleProxyNamespace,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")

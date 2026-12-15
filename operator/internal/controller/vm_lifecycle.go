@@ -133,6 +133,16 @@ func (r *VMEnvironmentReconciler) releaseVMFinalizer(ctx context.Context, env *a
 	return r.Update(ctx, fresh)
 }
 
+// removeVMAccessRoutes withdraws both published routes: the SSH route and the
+// console HTTPRoute, which lives in the proxy namespace and therefore has no
+// owner reference to cascade from.
+func (r *VMEnvironmentReconciler) removeVMAccessRoutes(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	if err := r.removeSSHRoute(ctx, env); err != nil {
+		return err
+	}
+	return r.removeVMConsoleRoute(ctx, env)
+}
+
 // cleanupVM takes the environment's objects down in the design's order (§4.5)
 // and reports done once none of them is left. Every step that has to wait
 // returns a requeue instead of blocking the pass, so the same flow converges
@@ -170,8 +180,10 @@ func (r *VMEnvironmentReconciler) cleanupVM(ctx context.Context, env *aiv1alpha1
 	}
 
 	// The access surface next: the route and the ListenerSet are what hold the
-	// L4 port, so withdrawing them releases it.
-	if err := r.removeSSHRoute(ctx, env); err != nil {
+	// L4 port, so withdrawing them releases it. The console route lives in the
+	// proxy namespace and has no owner reference to cascade from, so it is
+	// deleted here too.
+	if err := r.removeVMAccessRoutes(ctx, env); err != nil {
 		return false, ctrl.Result{}, err
 	}
 

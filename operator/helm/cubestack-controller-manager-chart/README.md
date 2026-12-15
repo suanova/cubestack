@@ -292,6 +292,39 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --set-json 'affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}'
 ```
 
+### Console proxy
+
+The chart also installs `cubestack-vm-console-proxy`, a stateless Deployment of
+the same image running `--mode=console-proxy`. It verifies the portal's session
+cookie, checks project access with one `SubjectAccessReview`, serves the
+bundled noVNC and xterm.js pages at `/dev/<ns>/<name>/console/`, and forwards
+the VNC and serial console websockets to KubeVirt. The manager publishes each
+VMEnvironment's console route to it through `--console-proxy-namespace`, which
+the chart renders as the release namespace.
+
+`consoleProxy.replicaCount` scales the proxy independently of the manager's
+`replicaCount`; the proxy is not leader-elected and keeps no state. The
+top-level `nodeSelector`, `tolerations` and `affinity` apply to both
+Deployments, and the proxy uses the same `image.*` values as the manager.
+
+The proxy signs no cookies — it only verifies the ones the portal mints with
+`SESSION_SECRET`. `consoleProxy.sessionSecret.name` and
+`consoleProxy.sessionSecret.key` name the portal's Secret and the key inside
+it, defaulting to `cubestack-portal-session-secret` / `session-secret` (the
+Secret the portal chart installs for a release named `cubestack-portal` in
+the same namespace):
+
+```bash
+helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+  --create-namespace \
+  --set consoleProxy.sessionSecret.name=cubestack-portal-session-secret \
+  --set consoleProxy.sessionSecret.key=session-secret
+```
+
+If the proxy Deployment is missing or has no available replica, the manager
+reports `RouteReady=False` with reason `ConsoleProxyUnavailable` and a Warning
+event; running environments stay up and their SSH endpoints keep working.
+
 ### Upgrading an existing release
 
 Helm installs the CRDs in this chart's `crds/` directory once, on `helm install`,

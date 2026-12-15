@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vm-console-proxy
+  namespace: system
+  labels:
+    control-plane: vm-console-proxy
+    app.kubernetes.io/name: cubestack
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    matchLabels:
+      control-plane: vm-console-proxy
+      app.kubernetes.io/name: cubestack
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        control-plane: vm-console-proxy
+        app.kubernetes.io/name: cubestack
+    spec:
+      securityContext:
+        # The console proxy is stateless and runs under the "restricted" Pod
+        # Security Standards like the manager.
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - command:
+        - /manager
+        args:
+          - --mode=console-proxy
+          - --listen-addr=:8080
+        image: controller:latest
+        imagePullPolicy: IfNotPresent
+        name: vm-console-proxy
+        env:
+        # The portal signs cubestack-session cookies with SESSION_SECRET; the
+        # proxy verifies them with the same key. The secret is the portal
+        # chart's <release-fullname>-session-secret; the helm chart renders
+        # the references below from consoleProxy.sessionSecret.*.
+        - name: SESSION_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: cubestack-portal-session-secret
+              key: session-secret
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - "ALL"
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 500m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+        volumeMounts: []
+      volumes: []
+      serviceAccountName: vm-console-proxy
+      terminationGracePeriodSeconds: 10
