@@ -441,13 +441,10 @@ var _ = Describe("GPU resolve", func() {
 		}, "15s", "200ms").Should(Succeed())
 	})
 
-	It("rejects extendedResources naming a catalog GPU resource on an all-CPU profile", func() {
-		// An all-CPU profile never resolves a GPU role, but its
-		// extendedResources can still name one: the resource set must come
-		// from the catalog regardless, or the CPU-only role would receive a
-		// GPU — the one request gpuPerPod alone may impose a product-type pin
-		// for — without any pin. The resource is acme.example/gpu, which no
-		// hard-coded vendor list names: only the catalog can supply it.
+	It("treats a role declaring extendedResources as a GPU role", func() {
+		// Any extendedResources declaration makes the role a GPU role, so the
+		// service must name it in gpuTypes; without the key resolution fails
+		// before the renderer could reject the device request.
 		profile := validResolveProfile("gpu-resolve-cpu-ext-res-profile")
 		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
 			ExtendedResources: gpuResolveAcmeResource + "=1",
@@ -460,15 +457,7 @@ var _ = Describe("GPU resolve", func() {
 		createGPUResolveResource(catalog)
 		createGPUResolveFixture(mv, profile, isvc)
 
-		Eventually(func(g Gomega) {
-			got := &aiv1alpha1.InferenceService{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
-			cond := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionRendered)
-			g.Expect(cond).NotTo(BeNil())
-			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(cond.Reason).To(Equal("InvalidOverride"))
-			g.Expect(cond.Message).To(ContainSubstring(gpuResolveAcmeResource))
-		}, "15s", "200ms").Should(Succeed())
+		expectResolvedFalse(isvc.Name, reasonGPUTypeMismatch, "missing roles: "+profile.Spec.Roles[0].Name)
 	})
 
 	It("resolves an all-CPU profile when no catalog exists", func() {
@@ -511,25 +500,6 @@ var _ = Describe("GPU resolve", func() {
 		rr := &resolveResult{profile: profile}
 
 		Expect(r.resolveRuntime(ctx, gpuCatalogService("gpu-resolve-transient", profile.Name, "mv"), rr)).NotTo(Succeed())
-	})
-
-	It("propagates a transient catalog read error for an all-CPU profile that declares extendedResources", func() {
-		// The profile reads the catalog for its resource set even without a
-		// GPU role. Swallowing a transient read failure would resolve with
-		// an empty set and let the extendedResources pair request a catalog
-		// GPU without gpuPerPod's product-type pin — the bypass the resource
-		// set exists to close.
-		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
-			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
-		})
-		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
-			ExtendedResources: gpuResolveAcmeResource + "=1",
-		}
-		inner := fake.NewClientBuilder().WithScheme(testScheme).Build()
-		r := &InferenceServiceReconciler{Client: failCatalogGet{Client: inner}, Scheme: testScheme}
-		rr := &resolveResult{profile: profile}
-
-		Expect(r.resolveRuntime(ctx, runtimeTestISVC(nil), rr)).NotTo(Succeed())
 	})
 })
 

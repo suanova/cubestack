@@ -32,6 +32,13 @@ const (
 	// acmeResource is a GPU resource a site-defined catalog entry declares: a
 	// name the renderer does not hard-code, so only the catalog can supply it.
 	acmeResource = "acme.example/gpu"
+	// metaxResource and nvidiaResource are the whole-card GPU resources the
+	// vendor device plugins publish for gpuPerPod.
+	metaxResource  = "metax-tech.com/gpu"
+	nvidiaResource = "nvidia.com/gpu"
+	// sgpuResource is the MetaX shared-slice resource an sGPU profile declares
+	// through extendedResources instead of gpuPerPod.
+	sgpuResource = "metax-tech.com/sgpu"
 	// decodeRole is the second GPU role of a PD separation.
 	decodeRole = "decode"
 	// routerRole is the CPU-only endpoint role of a PD separation.
@@ -448,6 +455,46 @@ var _ = Describe("Render", func() {
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{rdmaResource: 2}))
 	})
 
+	It("rejects a whole-card GPU resource declared on a GPU role without gpuPerPod", func() {
+		p := renderProfile()
+		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{ExtendedResources: nvidiaResource + "=1"}
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: nvidiaResource, ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
+		}
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
+		Expect(res.Errors[0].Msg).To(ContainSubstring(nvidiaResource))
+	})
+
+	It("pins an extended-resource GPU role to its model", func() {
+		p := renderProfile()
+		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: sgpuResource + "=1,metax-tech.com/vcore=50",
+		}
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+		}
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		Expect(res.Errors).To(BeEmpty())
+		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{sgpuResource: 1, "metax-tech.com/vcore": 50}))
+		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
+		Expect(res.Roles[0].PodTemplate.NodeSelector).To(BeEmpty(), "the CPU-only router role is not constrained to GPU nodes")
+	})
+
+	It("reports ModelSchedulingConflict when an extended-resource GPU role pins another product type", func() {
+		p := renderProfile()
+		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{ExtendedResources: sgpuResource + "=1"}
+		p.Spec.Roles[1].PodTemplate.NodeSelector = map[string]string{metaxProductLabel: metaxModelC900}
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+		}
+		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		Expect(res.Errors).To(HaveLen(1))
+		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
+		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC900}))
+	})
+
 	It("injects the role's gpuType as the product-label nodeSelector on the GPU role only", func() {
 		p := renderProfile()
 		gpuPrefill(p)
@@ -754,6 +801,19 @@ var _ = Describe("Render", func() {
 		// Dropping the pin would let the role land on the other selected model.
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
 		Expect(res.Roles[1].NodeAffinityRequirements).To(Equal([]NodeAffinityRequirement{{Label: metaxProductLabel, Values: []string{metaxModelC500, metaxModelC550}}}))
+	})
+
+	It("keeps the gpuType pin on an extended-resource GPU role under a multi-value selection", func() {
+		p := renderProfile()
+		p.Spec.Roles[1].PodTemplate.Resources = &aiv1alpha1.PodResources{ExtendedResources: sgpuResource + "=1"}
+		isvc := renderISVC()
+		stringListNodeSelector(p, isvc, `["`+metaxProductLabel+`=`+metaxModelC500+`","`+metaxProductLabel+`=`+metaxModelC550+`"]`)
+		runtimes := map[string]RoleRuntime{
+			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
+		}
+		res := Render(isvc, p, renderModel(), nil, runtimes, nil, nil)
+		Expect(res.Errors).To(BeEmpty())
+		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
 	})
 
 	It("reports a multi-value product-label selection that excludes the gpuType", func() {
