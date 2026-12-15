@@ -1,4 +1,4 @@
-# cubestack-file-api
+# cubestack-api
 
 数据空间（DataSpace）的文件服务：常驻多副本，挂载批准的 CephFS 父目录，按
 `PVC → PV → subvolumePath` 解析各空间目录，向 Portal 的 BFF 提供内部文件 API。
@@ -34,7 +34,7 @@ make build
 make test
 
 # 手动跑二进制时才需要挂载点
-FILE_SERVICE_MOUNT_ROOT=/tmp/cephfs ./bin/file-api
+FILE_SERVICE_MOUNT_ROOT=/tmp/cephfs ./bin/cubestack-api
 ```
 
 单元测试用临时目录假装挂载点，不读 `FILE_SERVICE_MOUNT_ROOT`；真机验证见

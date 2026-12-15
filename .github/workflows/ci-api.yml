@@ -1,4 +1,4 @@
-name: CI File API
+name: CI API
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-fileservice-${{ github.ref }}
+  group: ci-api-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
             fileservice:
               - 'fileservice/**'
               - '.github/actions/**'
-              - '.github/workflows/ci-fileservice.yml'
+              - '.github/workflows/ci-api.yml'
 
   lint:
     needs: changes

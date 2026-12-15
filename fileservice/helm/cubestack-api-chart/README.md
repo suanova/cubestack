@@ -1,6 +1,6 @@
-# cubestack-file-api-chart
+# cubestack-api-chart
 
-数据空间文件服务的 chart。渲染 Deployment（常驻、默认 2 副本）、ClusterIP Service、
+CubeStack 内部 API 服务的 chart（当前承载数据空间文件 API）。渲染 Deployment（常驻、默认 2 副本）、ClusterIP Service、
 ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，以及**静态管理
 卷**（指向已批准的 CephFS 父目录）。
 
@@ -9,7 +9,7 @@ ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，
 列表）。`staticVolume.clusterID` 默认 `rook-ceph`，必须与那份配置的 key 同值。
 
 ```bash
-helm install cubestack-file-api fileservice/helm/cubestack-file-api-chart \
+helm install cubestack-api fileservice/helm/cubestack-api-chart \
   -n cubestack-system --create-namespace
 ```
 

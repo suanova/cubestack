@@ -1,7 +1,7 @@
-name: CI File API Image
+name: CI API Image
 
 # Push-only so the image job never appears in pull request checks. The lint and
-# build checks run in ci-fileservice.yml on the same push; docker build here also
+# build checks run in ci-api.yml on the same push; docker build here also
 # validates the service compiles before anything is pushed.
 #
 # Two triggers, two kinds of tag: a merge to main publishes this commit's rolling
@@ -14,7 +14,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-fileservice-image-${{ github.ref }}
+  group: ci-api-image-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -95,7 +95,7 @@ jobs:
           RELEASE_APP_VERSION: ${{ steps.release.outputs.app-version }}
         run: |
           set -euo pipefail
-          IMAGE=harbor.isuanova.com/suanova/cubestack-file-api
+          IMAGE=harbor.isuanova.com/suanova/cubestack-api
           if [ -n "${RELEASE_VERSION}" ]; then
             SHA_TAG="${GITHUB_SHA}"
           else
@@ -141,7 +141,7 @@ jobs:
           digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${SHA_TAG}" \
             | awk -F@ -v r="${IMAGE}" '$1==r {print $2; exit}')"
           [ -n "${digest}" ] || { echo "::error::cannot resolve digest for ${IMAGE}:${SHA_TAG}"; exit 1; }
-          jq -nc --arg n "cubestack-file-api" --arg r "${IMAGE}:${SHA_TAG}" --arg d "${digest}" \
+          jq -nc --arg n "cubestack-api" --arg r "${IMAGE}:${SHA_TAG}" --arg d "${digest}" \
             '{name:$n,ref:$r,digest:$d}' > "${RUNNER_TEMP}/images.json"
           echo "images_json=[$(cat "${RUNNER_TEMP}/images.json")]" >> "$GITHUB_OUTPUT"
 
@@ -172,7 +172,7 @@ jobs:
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg line "${{ needs.build-push-image.outputs.line }}" \
-            --arg component "cubestack-file-api" \
+            --arg component "cubestack-api" \
             --argjson images "${IMAGES_JSON}" \
             '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,line:$line,component:$component,images:$images}}')"
           for i in 1 2 3; do

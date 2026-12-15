@@ -15,7 +15,7 @@ shell 里按顺序**跑。后面的步骤靠前面赋值的变量（`$SVC`、`$P
 - **下载在工作站落盘**：Portal 的根文件系统只读（`readOnlyRootFilesystem: true`，也没有可写的
   `/tmp`），需要文件落盘的步骤改在工作站经 `kubectl port-forward` 转发到本地，由本地 `curl`
   写工作站 `/tmp`。
-- **文件系统在 file-api Pod 里看**：给服务 Pod 加一个临时的 ephemeral container，挂上它自己的
+- **文件系统在 cubestack-api Pod 里看**：给服务 Pod 加一个临时的 ephemeral container，挂上它自己的
   静态卷（chart 的 `cephfs-parent`），看到的就是服务进程的真实挂载。不能直接 `kubectl exec`
   进服务容器——镜像 `distroless/static` 只有二进制，没有 shell。
 
@@ -45,9 +45,9 @@ ephemeral container 也能做 API 检查（`localhost:8080` 与 Pod 共享网络
 先确认 chart 渲染无误，且接下来的修复（`terminationGracePeriodSeconds`）确实进了渲染结果：
 
 ```bash
-helm lint helm/cubestack-file-api-chart
+helm lint helm/cubestack-api-chart
 make helm-template >/dev/null && echo "render ok"
-helm template cubestack-file-api helm/cubestack-file-api-chart \
+helm template cubestack-api helm/cubestack-api-chart \
   | grep -B2 -A2 terminationGracePeriodSeconds
 ```
 
@@ -59,7 +59,7 @@ helm template cubestack-file-api helm/cubestack-file-api-chart \
 把 `KUBECONFIG` 指向目标集群（一套已经在跑 Rook CephFS 的集群）。同一个 shell，先设好入口：
 
 ```bash
-SVC=http://cubestack-file-api.cubestack-system.svc
+SVC=http://cubestack-api.cubestack-system.svc
 # 容器端口（chart 默认 8080，Service 对外 80 再转发到它）；port-forward 到 Pod 时用它
 PORT=8080
 ```
@@ -70,14 +70,14 @@ PORT=8080
 
 ```bash
 export IMAGE_REGISTRY=harbor.isuanova.com
-export IMAGE_REPOSITORY=suanova/cubestack-file-api
+export IMAGE_REPOSITORY=suanova/cubestack-api
 export IMAGE_TAG=sha-1a2b3c4
 ```
 
 下面这条 dry-run 渲染会打印 chart 实际解析出的镜像引用：
 
 ```bash
-helm template cubestack-file-api helm/cubestack-file-api-chart \
+helm template cubestack-api helm/cubestack-api-chart \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG" \
@@ -93,14 +93,14 @@ helm template cubestack-file-api helm/cubestack-file-api-chart \
 镜像沿用第 1 节 `export` 的三个变量：
 
 ```bash
-helm install cubestack-file-api helm/cubestack-file-api-chart \
+helm install cubestack-api helm/cubestack-api-chart \
   -n cubestack-system --create-namespace \
   --set image.registry="$IMAGE_REGISTRY" \
   --set image.repository="$IMAGE_REPOSITORY" \
   --set image.tag="$IMAGE_TAG"
 
-kubectl -n cubestack-system rollout status deploy/cubestack-file-api --timeout=180s
-kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-api
+kubectl -n cubestack-system rollout status deploy/cubestack-api --timeout=180s
+kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-api
 ```
 
 期望：
@@ -116,7 +116,7 @@ kubectl -n cubestack-system get pv,pvc -l app.kubernetes.io/name=cubestack-file-
 
 ## 3. 静态卷可读写
 
-文件系统检查跑在 file-api Pod 的 ephemeral container 里。先把 `--custom` 的片段存到本地：
+文件系统检查跑在 cubestack-api Pod 的 ephemeral container 里。先把 `--custom` 的片段存到本地：
 `kubectl` 接受的是**容器级** partial spec（不是 Pod spec），它会把这段合进生成的 debug 容器。
 `--image` 和 `-- sh` 分别给镜像和命令，`-i` 负责把输出带回来、并把远程退出码变成 kubectl 的
 退出码。
@@ -133,7 +133,7 @@ JSON
 tag 或 digest：
 
 ```bash
-FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
+FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-api \
   -o jsonpath='{.items[0].metadata.name}')
 ```
 
@@ -185,7 +185,7 @@ kubectl -n cubestack-system exec deploy/cubestack-portal -- \
 # （readOnlyRootFilesystem: true，也没有可写的 /tmp），落盘检查放到工作站：经 Service 转发到
 # 本地，由本地 curl 写工作站 /tmp 再量大小。
 PF_PORT=18080
-kubectl -n cubestack-system port-forward svc/cubestack-file-api "$PF_PORT:80" \
+kubectl -n cubestack-system port-forward svc/cubestack-api "$PF_PORT:80" \
   >/tmp/verify-pf-svc.out 2>&1 &
 PF_PID=$!
 LOCAL="http://127.0.0.1:$PF_PORT/internal/v1/namespaces/$NS/pvcs/$NAME"
@@ -301,7 +301,7 @@ kubectl -n cubestack-system exec deploy/cubestack-portal -- \
   wget -S -O- --header="X-PVC-UID: $PVC_UID" "$P/files?path=.&after=***"
 ```
 
-符号链接、超限文本、二进制文件需要先在空间里造出来（file-api Pod 的 ephemeral container 内）。
+符号链接、超限文本、二进制文件需要先在空间里造出来（cubestack-api Pod 的 ephemeral container 内）。
 任何一段是符号链接都会被拒，所以内指的链接也一样。**所有探针都写进本次运行专用的 `$DIR`，
 绝不在空间根写**：根目录里是租户自己的文件，按固定名字覆盖它们就是破坏数据。`$DIR` 用时间戳
 命名并由 `mkdir` 独占创建（同名已存在时 `mkdir` 直接失败，不会覆盖任何东西；失败即停止本次
@@ -398,7 +398,7 @@ kubectl -n default run probe --rm -it --image=busybox:1.36 --restart=Never -- \
 ```bash
 kubectl -n cubestack-system exec deploy/cubestack-portal -- \
   wget -qO- "$SVC/healthz"; echo
-kubectl -n cubestack-system get networkpolicy cubestack-file-api -o yaml
+kubectl -n cubestack-system get networkpolicy cubestack-api -o yaml
 ```
 
 ## 9. 优雅退出
@@ -414,7 +414,7 @@ kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" \
 
 # 明确选一个 Pod 并 port-forward 到它。chart 跑两个副本，Service 会把下载负载分到任意副本——
 # 若下载落在 A 而删的是 B，SIGTERM 就碰不到正在服务的进程。所以转发直接指向这个 Pod，删的也是它。
-POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
+POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-api \
   -o jsonpath='{.items[0].metadata.name}')
 PF_PORT=18081
 kubectl -n cubestack-system port-forward "pod/$POD" "$PF_PORT:$PORT" \
@@ -472,7 +472,7 @@ wc -c "$OUT"
 期望：日志出现 `"shutting down"`；后台下载在 ≤ 30s（shutdown deadline）内被切断（最终字节数
 远小于整文件 256 MiB）；`delete to pod gone` 的秒数应为正数且小于终止宽限期。
 
-**时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/file-api/main.go`），
+**时序约束**：二进制自己的 drain 已经由 `Shutdown` 的 30s context 封顶（`cmd/cubestack-api/main.go`），
 这就是 wait 的上界，不需要再加别的时间项。`ReadHeaderTimeout(10s)` 不算进这个上界，它只是给
 drain 留的余量。Kubernetes 默认的终止宽限期恰好也是 30s，SIGKILL 会在 drain 截止的同一刻到达，
 drain 来不及收尾——所以 chart 显式设成 `40s`（30s 上界 + 10s 余量）。若日后调大二进制里的
@@ -482,8 +482,8 @@ deadline，本值要同步调大。
 
 ```bash
 # §9 删掉了一个 Pod，先等 Deployment 把副本补回来，再重新取一个可调试的 Pod 名
-kubectl -n cubestack-system rollout status deploy/cubestack-file-api --timeout=180s
-FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-file-api \
+kubectl -n cubestack-system rollout status deploy/cubestack-api --timeout=180s
+FSAPI_POD=$(kubectl -n cubestack-system get pod -l app.kubernetes.io/name=cubestack-api \
   -o jsonpath='{.items[0].metadata.name}')
 
 # 先清掉本次运行在租户空间里留下的探针目录（整个 $DIR 一起删，绝不动空间根的其他文件）。
@@ -496,7 +496,7 @@ if [ "${DIR_CREATED:-}" = 1 ]; then
 else
   echo "跳过清理：$DIR 不是本次运行创建的"
 fi
-helm uninstall cubestack-file-api -n cubestack-system
+helm uninstall cubestack-api -n cubestack-system
 ```
 
 chart 没有给这两个对象加 `helm.sh/resource-policy: keep`，所以 `helm uninstall` 会连同它渲染出的
@@ -507,8 +507,8 @@ PV/PVC，空间照常可见，无需任何手工步骤。
 只有在上一次运行留下了对象、本次 `uninstall` 没带走时才需要手动清一次：
 
 ```bash
-kubectl -n cubestack-system delete pvc cubestack-file-api-cephfs --ignore-not-found
-kubectl delete pv cubestack-file-api-cephfs --ignore-not-found
+kubectl -n cubestack-system delete pvc cubestack-api-cephfs --ignore-not-found
+kubectl delete pv cubestack-api-cephfs --ignore-not-found
 ```
 
 探针文件（`big.bin`、`own-*.txt`、`big.txt`、`bin.dat`、`link-out`、`link-in`）都在 `$DIR` 下，
