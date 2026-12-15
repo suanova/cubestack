@@ -322,7 +322,9 @@ The proxy signs no cookies — it only verifies the ones the portal mints with
 `consoleProxy.sessionSecret.key` name the portal's Secret and the key inside
 it, defaulting to `cubestack-portal-session-secret` / `session-secret` (the
 Secret the portal chart installs for a release named `cubestack-portal` in
-the same namespace):
+the same namespace). On a cluster without that portal release, create the
+Secret (or point these values at an existing one) before installing the
+chart; otherwise the proxy pod stays in `ContainerCreating` waiting for it:
 
 ```bash
 helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
