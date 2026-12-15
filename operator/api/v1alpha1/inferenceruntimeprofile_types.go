@@ -296,7 +296,14 @@ type PodTemplate struct {
 	// answers to is not an error and leaves nothing to read: no scheduler looks
 	// at the pod at all, so the service stays Pending and only the
 	// PodScheduled condition says it was never placed.
+	//
+	// May be a template referencing overrides, e.g. '{{ overrides.scheduler }}',
+	// so a service can choose its scheduler through spec.overrides. Only
+	// overrides.* is allowed in this field: which scheduler a cluster runs is
+	// the site's fact, not the profile's. An empty resolved value leaves the
+	// cluster's default scheduler to place the pods.
 	// +optional
+	// +kubebuilder:validation:Pattern="^([^{}]*|[{]{2}[^{}]*[}]{2})$"
 	SchedulerName string `json:"schedulerName,omitempty"`
 
 	// Ports lists the container ports.

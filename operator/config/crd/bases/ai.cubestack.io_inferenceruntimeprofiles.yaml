@@ -756,6 +756,13 @@ spec:
                             answers to is not an error and leaves nothing to read: no scheduler looks
                             at the pod at all, so the service stays Pending and only the
                             PodScheduled condition says it was never placed.
+
+                            May be a template referencing overrides, e.g. '{{ overrides.scheduler }}',
+                            so a service can choose its scheduler through spec.overrides. Only
+                            overrides.* is allowed in this field: which scheduler a cluster runs is
+                            the site's fact, not the profile's. An empty resolved value leaves the
+                            cluster's default scheduler to place the pods.
+                          pattern: ^([^{}]*|[{]{2}[^{}]*[}]{2})$
                           type: string
                         securityContext:
                           description: SecurityContext is the supported Pod security
