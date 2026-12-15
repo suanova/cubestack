@@ -1,4 +1,4 @@
-module github.com/suanova/cubestack/fileservice
+module github.com/suanova/cubestack/api
 
 go 1.27.1
 

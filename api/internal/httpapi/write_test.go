@@ -17,9 +17,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/suanova/cubestack/fileservice/internal/config"
-	"github.com/suanova/cubestack/fileservice/internal/resolve"
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/config"
+	"github.com/suanova/cubestack/api/internal/resolve"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // requireOwnerChown skips a case this process cannot run.

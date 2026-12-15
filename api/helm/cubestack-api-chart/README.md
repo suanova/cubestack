@@ -9,7 +9,7 @@ ServiceAccount 与只读 ClusterRole（PVC/PV `get`）、入站 NetworkPolicy，
 列表）。`staticVolume.clusterID` 默认 `rook-ceph`，必须与那份配置的 key 同值。
 
 ```bash
-helm install cubestack-api fileservice/helm/cubestack-api-chart \
+helm install cubestack-api api/helm/cubestack-api-chart \
   -n cubestack-system --create-namespace
 ```
 

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 func TestDownloadStreamsFileBytes(t *testing.T) {

@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/suanova/cubestack/fileservice/internal/config"
-	"github.com/suanova/cubestack/fileservice/internal/httpapi"
-	"github.com/suanova/cubestack/fileservice/internal/kube"
-	"github.com/suanova/cubestack/fileservice/internal/resolve"
+	"github.com/suanova/cubestack/api/internal/config"
+	"github.com/suanova/cubestack/api/internal/httpapi"
+	"github.com/suanova/cubestack/api/internal/kube"
+	"github.com/suanova/cubestack/api/internal/resolve"
 )
 
 func main() {

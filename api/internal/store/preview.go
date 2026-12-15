@@ -8,7 +8,7 @@ import (
 	"math"
 	"unicode/utf8"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 var (

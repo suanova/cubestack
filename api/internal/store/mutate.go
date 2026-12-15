@@ -11,7 +11,7 @@ import (
 	"os"
 	"path"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // dirMode is what a directory the API creates gets; the owner comes from the

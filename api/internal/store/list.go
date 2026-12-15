@@ -5,7 +5,7 @@ package store
 import (
 	"context"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // List returns one page of a directory. Paging, name ordering, the bounded scan

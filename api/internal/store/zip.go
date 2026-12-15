@@ -10,7 +10,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // ErrArchiveTooLarge reports that the tree does not fit in Limits.MaxEntries.

@@ -21,9 +21,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/suanova/cubestack/fileservice/internal/resolve"
-	"github.com/suanova/cubestack/fileservice/internal/store"
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/resolve"
+	"github.com/suanova/cubestack/api/internal/store"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // maxBodyBytes bounds the JSON bodies these endpoints take. A path is a few

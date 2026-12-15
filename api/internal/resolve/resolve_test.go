@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/suanova/cubestack/fileservice/internal/config"
+	"github.com/suanova/cubestack/api/internal/config"
 )
 
 const (

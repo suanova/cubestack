@@ -14,7 +14,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // ErrStagingReplaced reports that the staging path no longer names the file the

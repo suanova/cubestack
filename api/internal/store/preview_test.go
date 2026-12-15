@@ -10,7 +10,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 func openSpace(t *testing.T, files map[string][]byte) *vfs.FS {

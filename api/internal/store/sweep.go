@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // The staging sweep (design §8.1): it scans only the staging directory, only

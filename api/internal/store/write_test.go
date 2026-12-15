@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 func spaceAt(t *testing.T, root string) *vfs.FS {

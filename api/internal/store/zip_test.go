@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/suanova/cubestack/fileservice/internal/vfs"
+	"github.com/suanova/cubestack/api/internal/vfs"
 )
 
 // testScanBudget is a value the walker will not hit for these small trees; the

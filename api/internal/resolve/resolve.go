@@ -21,8 +21,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/suanova/cubestack/fileservice/internal/config"
-	"github.com/suanova/cubestack/fileservice/internal/kube"
+	"github.com/suanova/cubestack/api/internal/config"
+	"github.com/suanova/cubestack/api/internal/kube"
 )
 
 var (

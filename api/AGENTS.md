@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file applies ONLY to the `fileservice/` directory.
+This file applies ONLY to the `api/` directory.
 
 For platform-wide principles, see `../AGENTS.md`.
 
