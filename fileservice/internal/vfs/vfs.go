@@ -55,6 +55,13 @@ func Rel(p string) (string, error) {
 	if strings.HasPrefix(p, "/") {
 		return "", fmt.Errorf("%w: %q is absolute", ErrBadPath, p)
 	}
+	// Refuse any ".." before cleaning: a/../b would otherwise be accepted as b,
+	// while the contract says a traversal is refused.
+	for _, part := range strings.Split(p, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("%w: %q escapes the space", ErrBadPath, p)
+		}
+	}
 	clean := path.Clean(p)
 	if clean == "." || clean == "/" {
 		return ".", nil
@@ -341,6 +348,11 @@ func (f *FS) OpenFile(rel string) (*os.File, error) {
 	// comes; a regular file ignores it.
 	file, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ENXIO) {
+			// A socket refuses the open before its type can be checked: the
+			// entry is not servable, not a server fault.
+			return nil, fmt.Errorf("%w: %s", ErrUnsupportedType, rel)
+		}
 		return nil, err
 	}
 	info, err := file.Stat()

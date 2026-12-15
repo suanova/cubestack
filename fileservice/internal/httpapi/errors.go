@@ -55,6 +55,7 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func writeErrorBody(w http.ResponseWriter, status int, body errorBody) {
+	noStore(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

@@ -59,9 +59,13 @@ func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader,
 	committed := false
 	defer func() {
 		if !committed {
-			// Best effort: a staging file this leaves behind is what the sweep
-			// exists for, and it cannot outlive the retention.
-			_ = fsys.Remove(tempRel)
+			// Remove the staging name only while it still names this file: a
+			// replacement is not ours, and the sweep exists for what is left.
+			if atPath, err := fsys.Stat(tempRel); err == nil {
+				if mine, err := file.Stat(); err == nil && os.SameFile(atPath, mine) {
+					_ = fsys.Remove(tempRel)
+				}
+			}
 		}
 		// Closing releases the lock. Nothing unlocks early: until here the lock
 		// has covered the write, the sync, the recheck and the commit.
@@ -98,6 +102,11 @@ func Upload(ctx context.Context, fsys *vfs.FS, dir, name string, body io.Reader,
 		if err := opts.Recheck(); err != nil {
 			return written, err
 		}
+	}
+	// A deadline that fired during Sync or the recheck must stop the commit,
+	// not leave a file behind that the client's retry then finds as 409.
+	if err := ctx.Err(); err != nil {
+		return written, err
 	}
 	// Mode before owner, and both before the commit. The order matters on the
 	// real deployment: the service is root without CAP_FOWNER, so once the file

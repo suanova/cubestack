@@ -112,6 +112,9 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		"zero retention":      {"FILE_SERVICE_TEMP_RETENTION": "0s"},
 		"zero sweep interval": {"FILE_SERVICE_SWEEP_INTERVAL": "0s"},
 		"empty csi driver":    {"FILE_SERVICE_CSI_DRIVER": ""},
+		"empty cache ttl":     {"FILE_SERVICE_CACHE_TTL": ""},
+		"empty dir scan":      {"FILE_SERVICE_MAX_DIR_SCAN": ""},
+		"empty upload bytes":  {"FILE_SERVICE_UPLOAD_MAX_BYTES": ""},
 		"unparseable ttl":     {"FILE_SERVICE_CACHE_TTL": "soon"},
 	}
 	for name, m := range cases {

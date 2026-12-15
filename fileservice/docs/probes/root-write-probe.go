@@ -139,10 +139,12 @@ func run() int {
 	check("fd.Chmod(0644)", f.Chmod(0o644) == nil, "")
 
 	// 4. the commit: link is atomic and refuses an existing target
-	check("Root.Link(tmp, target) — the commit", root.Link(tmp, target) == nil, "")
+	tempInfo, tempErr := root.Lstat(tmp)
+	err = root.Link(tmp, target)
+	check("Root.Link(tmp, target) — the commit", err == nil, fmt.Sprint(err))
 	if st, err := root.Lstat(target); err == nil {
 		sys := st.Sys().(*syscall.Stat_t)
-		check("the committed file carries the temp file's inode", true, "")
+		check("the committed file carries the temp file's inode", tempErr == nil && os.SameFile(tempInfo, st), "")
 		check("its owner is 1000:1000", sys.Uid == 1000 && sys.Gid == 1000, fmt.Sprintf("uid=%d gid=%d", sys.Uid, sys.Gid))
 		check("its mode is 0644", st.Mode().Perm() == 0o644, st.Mode().Perm().String())
 	} else {

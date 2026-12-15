@@ -65,6 +65,8 @@ def ceph_root_or_die(path):
     return real
 
 
+if len(sys.argv) < 2:
+    sys.exit("usage: link-probe.py <path-inside-a-cephfs-mount>")
 root = ceph_root_or_die(sys.argv[1])
 print(f"CephFS probe root: {root}")
 # mkdtemp, not a timestamped name: two runs in the same second would otherwise

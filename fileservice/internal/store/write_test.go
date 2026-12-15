@@ -438,6 +438,9 @@ func TestRenameRules(t *testing.T) {
 	if err := Rename(fsys, "nothing.txt", "any.txt"); !os.IsNotExist(err) {
 		t.Errorf("Rename of a missing entry = %v, want a not-exist error", err)
 	}
+	if err := Rename(fsys, "nothing.txt", "nothing.txt"); !os.IsNotExist(err) {
+		t.Errorf("Rename of a missing entry to its own name = %v, want a not-exist error", err)
+	}
 }
 
 func TestDeleteRules(t *testing.T) {
@@ -559,4 +562,28 @@ func TestFinishFileRenameChecksBothNames(t *testing.T) {
 			t.Errorf("the replacement source = %q, %v, want Y (untouched)", body, err)
 		}
 	})
+}
+
+// TestUploadDoesNotCommitWhenTheContextExpiresDuringRecheck: the deadline can
+// fire while Sync or the recheck is running; the commit must not follow.
+func TestUploadDoesNotCommitWhenTheContextExpiresDuringRecheck(t *testing.T) {
+	root := t.TempDir()
+	fsys := spaceAt(t, root)
+	uid, gid := mine()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, err := Upload(ctx, fsys, ".", "doc.txt", strings.NewReader("payload"), UploadOptions{
+		UID: uid, GID: gid, MaxBytes: 1 << 20,
+		Recheck: func() error { cancel(); return nil },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Upload after the context expired in Recheck = %v, want context.Canceled", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "doc.txt")); !os.IsNotExist(err) {
+		t.Error("a file was committed after the context expired")
+	}
+	if left := stagingFiles(t, root); len(left) != 0 {
+		t.Errorf("staging left behind: %v", left)
+	}
 }

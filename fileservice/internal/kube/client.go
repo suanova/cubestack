@@ -30,6 +30,10 @@ func NewInCluster() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("in-cluster config: %w", err)
 	}
+	// client-go's default (5 QPS, burst 10) throttles below MaxConcurrent and
+	// makes slot-holding requests queue in the client-side limiter.
+	cfg.QPS = 50
+	cfg.Burst = 100
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes client: %w", err)

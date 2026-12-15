@@ -184,9 +184,12 @@ func strSet(getenv lookup, key, def string) string {
 }
 
 func dur(getenv lookup, key string, def time.Duration) (time.Duration, error) {
-	raw, _ := getenv(key)
-	if raw == "" {
+	raw, ok := getenv(key)
+	if !ok {
 		return def, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("%s must not be empty", key)
 	}
 	v, err := time.ParseDuration(raw)
 	if err != nil {
@@ -196,9 +199,12 @@ func dur(getenv lookup, key string, def time.Duration) (time.Duration, error) {
 }
 
 func intVal(getenv lookup, key string, def int) (int, error) {
-	raw, _ := getenv(key)
-	if raw == "" {
+	raw, ok := getenv(key)
+	if !ok {
 		return def, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("%s must not be empty", key)
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil {
@@ -208,9 +214,12 @@ func intVal(getenv lookup, key string, def int) (int, error) {
 }
 
 func int64Val(getenv lookup, key string, def int64) (int64, error) {
-	raw, _ := getenv(key)
-	if raw == "" {
+	raw, ok := getenv(key)
+	if !ok {
 		return def, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("%s must not be empty", key)
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {

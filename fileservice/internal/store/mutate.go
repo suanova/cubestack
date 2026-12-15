@@ -33,10 +33,16 @@ func CreateDirectory(fsys *vfs.FS, rel string, uid, gid int) error {
 	err := fsys.Mkdir(rel, dirMode)
 	switch {
 	case err == nil:
-		if err := fsys.ChownNoFollow(rel, uid, gid); err != nil {
-			// A directory the space's user cannot write to is worse than none:
-			// take back the name we just created, as an upload does.
+		created, statErr := fsys.Stat(rel)
+		if statErr != nil {
 			_ = fsys.Remove(rel)
+			return statErr
+		}
+		if err := fsys.ChownNoFollow(rel, uid, gid); err != nil {
+			// Take back the name we created, but only while it still names it.
+			if now, err := fsys.Stat(rel); err == nil && os.SameFile(created, now) {
+				_ = fsys.Remove(rel)
+			}
 			return err
 		}
 		return nil
@@ -67,14 +73,15 @@ func Rename(fsys *vfs.FS, rel, newName string) error {
 		dir = "."
 	}
 	target := join(dir, newName)
-	if target == rel {
-		// The name asked for is the name it has: nothing to do, and not a
-		// conflict with itself.
-		return nil
-	}
 	info, err := fsys.Stat(rel)
 	if err != nil {
 		return err
+	}
+	if target == rel {
+		// The name asked for is the name it has: nothing to do, and not a
+		// conflict with itself — but a missing or unservable source is refused
+		// above rather than accepted as a no-op.
+		return nil
 	}
 	if !info.IsDir() {
 		if err := fsys.Link(rel, target); err != nil {
@@ -92,12 +99,8 @@ func Rename(fsys *vfs.FS, rel, newName string) error {
 	return fsys.Rename(rel, target)
 }
 
-// finishFileRename is the second half of a file rename, after the link: both
-// names identify `linked` at that moment. Dropping the old name is safe only
-// while it is still `linked`, and taking back the new name is safe only while
-// it is too — a concurrent delete-and-upload can replace either name in
-// between. Each check is a stat before its unlink; no filesystem here has an
-// unlink-if-same-inode, so the window is narrowed, not closed.
+// finishFileRename drops the old name after a link only while both names still
+// identify the linked file; a replaced name is left alone (no unlink-if-inode).
 func finishFileRename(fsys *vfs.FS, rel, target string, linked os.FileInfo) error {
 	dst, err := fsys.Stat(target)
 	if err != nil {
@@ -117,10 +120,8 @@ func finishFileRename(fsys *vfs.FS, rel, target string, linked os.FileInfo) erro
 		}
 		return nil
 	case os.SameFile(linked, dst):
-		// The old name was replaced after the link. Do not unlink the destination
-		// even though it is still the linked file: a replacement could arrive
-		// between this check and the unlink, and a name left over is recoverable
-		// where a deleted replacement is not.
+		// Old name replaced after the link. Leave the destination alone: a
+		// replacement could land before an unlink, and a leftover name is safer.
 		return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
 	case os.SameFile(linked, src):
 		// The new name was replaced by another file: leave it alone — it is

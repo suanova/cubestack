@@ -28,9 +28,8 @@ var (
 const TempDirName = ".cubestack-tmp"
 
 // Reserved reports whether a space-relative path names the staging directory or
-// something inside it. Every mutating and reading route refuses such a path, so
-// the directory stays invisible to the API even though a dev environment that
-// mounts the same volume can see and modify it.
+// something inside it: the API hides and refuses it, while a mounted dev
+// environment can still see it.
 func Reserved(rel string) bool {
 	return rel == TempDirName || strings.HasPrefix(rel, TempDirName+"/")
 }

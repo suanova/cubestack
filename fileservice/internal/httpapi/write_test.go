@@ -591,11 +591,9 @@ func TestRenameMayUseTheStagingNameInsideItsOwnDirectory(t *testing.T) {
 	}
 }
 
-// TestJSONBodyDrainsUnderTheDeadline: a body that declares more bytes than the
-// JSON uses decodes successfully, and net/http then drains the rest when the
-// handler's response is written. That drain must be bounded by the same read
-// deadline: clearing it once Decode returns leaves the connection blocked with
-// no deadline until the client goes away.
+// TestJSONBodyDrainsUnderTheDeadline: a body that declares more bytes than it
+// sends must not leave the connection blocked with no deadline. The trailing
+// check reads to the end under the same deadline and answers 504.
 func TestJSONBodyDrainsUnderTheDeadline(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := writeServer(t, root, func(c *Config) { c.OpTimeout = 300 * time.Millisecond })
@@ -619,7 +617,84 @@ func TestJSONBodyDrainsUnderTheDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the connection was not released within the read deadline: %v (got %q)", err, firstLine(answer))
 	}
-	if !strings.Contains(string(answer), "204") && !strings.Contains(string(answer), "HTTP/1.1 2") {
-		t.Errorf("the request was answered with %q, want the handler's success", firstLine(answer))
+	if first := firstLine(answer); !strings.Contains(first, "504") {
+		t.Errorf("the request was answered with %q, want a 504 timeout", first)
+	}
+}
+
+// TestRefusalsCarryNoStore: a refusal must not be cacheable either — a proxy
+// caching a transient 404 would keep serving it after the file appears.
+func TestRefusalsCarryNoStore(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, nil)
+
+	rec := doReq(t, srv, http.MethodPost, base+"/directories", strings.NewReader("{"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed body = %d, want 400", rec.Code)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("refusal Cache-Control = %q, want no-store", cc)
+	}
+
+	rec = doReq(t, srv, http.MethodGet, base+"/preview?path=missing.txt", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("preview of a missing file = %d, want 404", rec.Code)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("preview refusal Cache-Control = %q, want no-store", cc)
+	}
+}
+
+// TestJSONBodyRejectsTrailingData: the decoder stops at the end of the object,
+// so trailing bytes have to be refused explicitly.
+func TestJSONBodyRejectsTrailingData(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, nil)
+	for _, body := range []string{`{"path":"notes"}garbage`, `{"path":"notes"}{"path":"other"}`} {
+		rec := doReq(t, srv, http.MethodPost, base+"/directories", strings.NewReader(body))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("body %q = %d, want 400", body, rec.Code)
+		}
+	}
+}
+
+// TestHEADIsRefused: Go's ServeMux matches HEAD for a GET pattern; the file
+// handlers only produce bodies, so HEAD is answered 405 rather than streaming
+// a whole file or archive into a response nobody reads.
+func TestHEADIsRefused(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, nil)
+	rec := doReq(t, srv, http.MethodHead, base+"/files?path=.", nil)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("HEAD = %d, want 405", rec.Code)
+	}
+}
+
+// TestEarlyRejectionDoesNotHoldTheConnectionOnAnUnreadBody: a refusal that
+// happens before the upload handler installs its own deadline must still bound
+// the drain net/http performs on the unread body when the handler returns.
+func TestEarlyRejectionDoesNotHoldTheConnectionOnAnUnreadBody(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, func(c *Config) { c.OpTimeout = 300 * time.Millisecond })
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the test server: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// The reserved path is refused before the upload handler sets its deadline.
+	_, _ = fmt.Fprintf(conn, "POST %s/uploads?path=%s HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Length: 100000\r\n\r\nx", base, vfs.TempDirName)
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set the test read deadline: %v", err)
+	}
+	answer, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the connection was not released within the read deadline: %v (got %q)", err, firstLine(answer))
+	}
+	if first := firstLine(answer); !strings.Contains(first, "400") {
+		t.Errorf("the early refusal was answered with %q, want 400", first)
 	}
 }

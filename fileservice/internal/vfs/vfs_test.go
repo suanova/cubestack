@@ -63,7 +63,7 @@ func TestRel(t *testing.T) {
 			t.Errorf("Rel(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	bad := []string{"/etc/passwd", "../x", "a/../../b", "..", "dir/../../x"}
+	bad := []string{"/etc/passwd", "../x", "a/../../b", "..", "dir/../../x", "a/../b", "notes/../a.txt"}
 	for _, in := range bad {
 		if _, err := Rel(in); !errors.Is(err, ErrBadPath) {
 			t.Errorf("Rel(%q) err = %v, want ErrBadPath", in, err)

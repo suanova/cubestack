@@ -65,6 +65,9 @@ type Server struct {
 	zip          func(ctx context.Context, fsys *vfs.FS, rel string, w io.Writer, limits store.Limits) error
 	downloadFile func(file *os.File, size int64, w io.Writer) error
 	sem          chan struct{}
+	// sweepSem bounds how many staging sweeps run at once, apart from the
+	// request semaphore: sweeps are triggered by traffic but must not pile up.
+	sweepSem chan struct{}
 	// The staging sweep is rate-limited per space; tests move its clock.
 	swept *sweepTrigger
 	now   func() time.Time
@@ -73,6 +76,10 @@ type Server struct {
 // defaultAdmissionTimeout bounds a request's wait for a concurrency slot when the
 // caller leaves Config.AdmissionTimeout unset.
 const defaultAdmissionTimeout = 5 * time.Second
+
+// sweepConcurrency caps background sweeps at once; an access over the cap is
+// simply left for the next one, since a sweep is best-effort housekeeping.
+const sweepConcurrency = 2
 
 // The write path's own defaults, for a caller that builds a Config by hand (the
 // service itself always gets them from config.Load). A zero here would otherwise
@@ -105,6 +112,7 @@ func New(resolver Resolver, cfg Config, log *slog.Logger) *Server {
 		zip:          store.Zip,
 		downloadFile: store.DownloadFile,
 		sem:          make(chan struct{}, cfg.MaxConcurrent),
+		sweepSem:     make(chan struct{}, sweepConcurrency),
 		swept:        &sweepTrigger{},
 		now:          time.Now,
 	}
@@ -145,6 +153,16 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 // the OpTimeout deadline. Every file endpoint goes through here, so the identity
 // checks cannot be forgotten on one route.
 func (s *Server) withSpace(w http.ResponseWriter, r *http.Request, fn func(ctx context.Context, fsys *vfs.FS, vol *resolve.Volume)) {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Allow", "GET")
+		writeError(w, http.StatusMethodNotAllowed, codeBadRequest, "HEAD is not supported")
+		return
+	}
+	// Bound the body read for the whole request: an early refusal still leaves
+	// net/http draining an unread body before it reuses the connection.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
+		s.log.Warn("request read deadline unavailable", "err", err)
+	}
 	// Bound the wait for a concurrency slot: a download holds its slot for the
 	// whole stream, so without a deadline a few long downloads would make every
 	// later request queue forever. r.Context() stays in the select so a client
@@ -520,18 +538,22 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w}
+		// Deferred so an aborted transfer, which leaves by panicking with
+		// http.ErrAbortHandler, still produces its access-log line.
+		defer func() {
+			status := rec.status
+			if !rec.wrote {
+				status = clientClosedStatus
+			}
+			s.log.Info("request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"namespace", r.PathValue("namespace"),
+				"pvc", r.PathValue("pvcName"),
+				"status", status,
+				"duration", time.Since(start).String(),
+			)
+		}()
 		next.ServeHTTP(rec, r)
-		status := rec.status
-		if !rec.wrote {
-			status = clientClosedStatus
-		}
-		s.log.Info("request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"namespace", r.PathValue("namespace"),
-			"pvc", r.PathValue("pvcName"),
-			"status", status,
-			"duration", time.Since(start).String(),
-		)
 	})
 }

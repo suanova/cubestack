@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -40,12 +41,8 @@ func (s *Server) ownerFor(w http.ResponseWriter, vol *resolve.Volume) (int, int,
 	return uid, gid, true
 }
 
-// decodeBody reads a small JSON body, bounded in bytes and in time: MaxBytesReader
-// caps the size, and the read deadline caps how long a client that stops
-// mid-body can hold a concurrency slot. The deadline is left in force for the
-// rest of the request: net/http drains whatever the document did not consume
-// when the response is written, and that drain must be bounded too. On a
-// kept-alive connection the server sets its own deadline for the next request.
+// decodeBody reads a bounded JSON body under a read deadline that stays in
+// force through the response write: net/http drains unconsumed body bytes there.
 func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bool {
 	controller := http.NewResponseController(w)
 	if err := controller.SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
@@ -54,7 +51,19 @@ func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bo
 		s.log.Warn("json body read deadline unavailable", "err", err)
 	}
 
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(into)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	err := dec.Decode(into)
+	if err == nil {
+		// Trailing bytes after the document are a malformed body, not ignored;
+		// a timeout still reads as one.
+		var extra json.RawMessage
+		if terr := dec.Decode(&extra); terr != io.EOF {
+			err = terr
+			if !errors.Is(terr, os.ErrDeadlineExceeded) {
+				err = errors.New("trailing data after the JSON body")
+			}
+		}
+	}
 	switch {
 	case err == nil:
 		return true
@@ -354,10 +363,19 @@ func (s *Server) maybeSweep(vol *resolve.Volume) {
 	if s.cfg.SweepInterval <= 0 || s.cfg.TempRetention <= 0 {
 		return
 	}
-	if !s.swept.claim(vol.PVCUID, s.now(), s.cfg.SweepInterval) {
+	select {
+	case s.sweepSem <- struct{}{}:
+	default:
 		return
 	}
-	go s.sweepStaging(vol)
+	if !s.swept.claim(vol.PVCUID, s.now(), s.cfg.SweepInterval) {
+		<-s.sweepSem
+		return
+	}
+	go func() {
+		defer func() { <-s.sweepSem }()
+		s.sweepStaging(vol)
+	}()
 }
 
 func (s *Server) sweepStaging(vol *resolve.Volume) {
