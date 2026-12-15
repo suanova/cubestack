@@ -41,6 +41,7 @@ type resolveResult struct {
 	assets       map[string]map[string]string // asset name → source ConfigMap data
 	assetSources map[string]string            // asset name → source ConfigMap name
 	runtimes     map[string]renderer.RoleRuntime
+	gpuResources map[string]bool  // every gpuTypes[].resource the catalog declares
 	buildID      string           // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild // set only when every GPU role agrees on one build
 	// slotSourceMissing records that an asset source resolved from a catalog
@@ -213,24 +214,36 @@ func assetMissingOrigin(asset aiv1alpha1.Asset, source string) (origin string, p
 }
 
 // resolveRuntime merges the per-role runtime resolution into rr. The GPU
-// catalog is read only when the profile has a GPU role: an all-CPU profile with
-// explicit images and sources resolves without one (design §4.2), so a
-// transient catalog read failure must not delay it. For profiles that need the
-// catalog, a transient read failure is returned so Reconcile retries with
-// backoff; a missing or structurally invalid catalog is recorded by the
-// resolver as a Resolved failure (CatalogInvalid).
+// catalog is read when the profile has a GPU role or any role declares
+// extendedResources: an all-CPU profile with explicit images and sources and
+// no extended resource resolves without one (design §4.2). A profile that
+// declares extendedResources reads the catalog for its resource set alone — a
+// missing ConfigMap contributes no GPU names and does not fail the profile.
+// A transient read failure is returned for every profile that reads the
+// catalog, so Reconcile retries with backoff: proceeding with an empty
+// resource set would let an extendedResources pair name a catalog GPU without
+// gpuPerPod's product-type pin. A missing or structurally invalid catalog for
+// a GPU profile is recorded by the resolver as a Resolved failure
+// (CatalogInvalid).
 func (r *InferenceServiceReconciler) resolveRuntime(ctx context.Context, isvc *aiv1alpha1.InferenceService, rr *resolveResult) error {
 	var catalog *gpuCatalog
 	var catalogErr error
-	if profileRequestsGPU(rr.profile) {
+	gpuProfile := profileRequestsGPU(rr.profile)
+	if gpuProfile || profileDeclaresExtendedResources(rr.profile) {
 		catalog, catalogErr = r.loadGPUCatalog(ctx)
 		if catalogErr != nil && !isCatalogParseError(catalogErr) {
 			return catalogErr
+		}
+		if catalogErr != nil && !gpuProfile {
+			// An all-CPU profile: the unparsable catalog contributes no
+			// resource names, and nothing else in the resolution needs it.
+			catalog, catalogErr = nil, nil
 		}
 	}
 	resolved := resolveRuntimes(isvc, rr.profile, catalog, catalogErr)
 	rr.assetSources = resolved.assetSources
 	rr.runtimes = resolved.runtimes
+	rr.gpuResources = resolved.gpuResources
 	rr.buildID = resolved.buildID
 	rr.build = resolved.build
 	rr.failures = append(rr.failures, resolved.failures...)
