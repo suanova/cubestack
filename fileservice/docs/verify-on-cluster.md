@@ -90,8 +90,6 @@ helm template cubestack-api helm/cubestack-api-chart \
 
 ## 2. 安装
 
-如果集群里还装着改名前的手动验证 release（`cubestack-file-api`），先 `helm uninstall cubestack-file-api -n cubestack-system` 并删掉旧的 `cubestack-file-api-cephfs` PV/PVC：selector 标签和静态卷名都变了，旧对象不会被新 release 接管，`Retain` 的旧 PV 也会留在集群里。
-
 镜像沿用第 1 节 `export` 的三个变量：
 
 ```bash
