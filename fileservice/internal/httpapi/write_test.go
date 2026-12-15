@@ -523,3 +523,70 @@ func TestDeleteReportsAPartialDelete(t *testing.T) {
 		t.Error("partial is false after a delete that removed entries and then failed")
 	}
 }
+
+// TestJSONBodyCutsOffAClientThatStopsSending is the upload's property on the
+// endpoints whose bodies are small: MaxBytesReader caps the size, and only a
+// read deadline caps the time a half-sent body can hold a slot.
+func TestJSONBodyCutsOffAClientThatStopsSending(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, func(c *Config) { c.OpTimeout = 300 * time.Millisecond })
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the test server: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// A JSON body that stops in the middle and never finishes.
+	_, _ = fmt.Fprintf(conn, "POST %s/directories HTTP/1.1\r\nHost: test\r\nX-PVC-UID: uid-1\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"path\":", base)
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set the test read deadline: %v", err)
+	}
+	// Read the answer, not to EOF: the deadline is cleared once the body is
+	// decoded, so the connection stays healthy and the server does not close it.
+	var answer []byte
+	buf := make([]byte, 512)
+	for !strings.Contains(string(answer), "\r\n\r\n") {
+		n, err := conn.Read(buf)
+		answer = append(answer, buf[:n]...)
+		if err != nil {
+			t.Fatalf("the stalled request was never answered: %v (got %q)", err, firstLine(answer))
+		}
+	}
+	if first := firstLine(answer); !strings.Contains(first, "400") {
+		t.Errorf("the stalled request was answered with %q, want a 400", first)
+	}
+}
+
+// TestRenameMayUseTheStagingNameInsideItsOwnDirectory: only the space root's
+// .cubestack-tmp is the staging directory. A file may bear that name deeper,
+// and a rename to one must not be refused for it.
+func TestRenameMayUseTheStagingNameInsideItsOwnDirectory(t *testing.T) {
+	root := newSpace(t, nil)
+	srv := writeServer(t, root, nil)
+	if err := os.Mkdir(filepath.Join(root, "notes"), 0o755); err != nil {
+		t.Fatalf("mkdir notes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "notes", "a.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write notes/a.txt: %v", err)
+	}
+
+	rec := doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "notes/a.txt", "newName": vfs.TempDirName}))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("rename to a nested staging name = %d, want 204: %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "notes", vfs.TempDirName)); err != nil {
+		t.Errorf("the renamed entry is not there: %v", err)
+	}
+
+	// At the root the same name is the staging directory itself.
+	if err := os.WriteFile(filepath.Join(root, "b.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	rec = doReq(t, srv, http.MethodPost, base+"/rename", jsonBody(map[string]string{"path": "b.txt", "newName": vfs.TempDirName}))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("rename to the root staging name = %d, want 400", rec.Code)
+	}
+}

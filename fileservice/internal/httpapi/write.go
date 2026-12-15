@@ -40,11 +40,28 @@ func (s *Server) ownerFor(w http.ResponseWriter, vol *resolve.Volume) (int, int,
 	return uid, gid, true
 }
 
-// decodeBody reads a small JSON body, bounded so a request cannot make the
-// service parse an unbounded stream.
+// decodeBody reads a small JSON body, bounded in bytes and in time: MaxBytesReader
+// caps the size, and the read deadline caps how long a client that stops
+// mid-body can hold a concurrency slot. The deadline covers the decode only.
 func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, into any) bool {
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(s.cfg.OpTimeout)); err != nil {
+		// Not every response writer can carry a deadline (HTTP/2 cannot), and
+		// saying so beats silently leaving the read unbounded.
+		s.log.Warn("json body read deadline unavailable", "err", err)
+	}
+	defer func() {
+		_ = controller.SetReadDeadline(time.Time{})
+	}()
+
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(into); err != nil {
 		writeError(w, http.StatusBadRequest, codeBadRequest, "the request body is not the expected JSON")
+		// A deadline that fired leaves the connection unusable, and net/http
+		// drops what is still buffered on one — so the reply has to go out now
+		// rather than when the handler returns.
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			_ = controller.Flush()
+		}
 		return false
 	}
 	return true
@@ -180,7 +197,15 @@ func (s *Server) rename(w http.ResponseWriter, r *http.Request) {
 			s.writePathError(w, err)
 			return
 		}
-		if vfs.Reserved(rel) || vfs.Reserved(body.NewName) {
+		// The destination is the source's own directory plus the new name, so the
+		// check is on the path the rename would leave behind: a file may be
+		// called .cubestack-tmp inside a subdirectory, and only the space root's
+		// one is the staging directory.
+		dest := body.NewName
+		if dir := path.Dir(rel); dir != "." {
+			dest = path.Join(dir, body.NewName)
+		}
+		if vfs.Reserved(rel) || vfs.Reserved(dest) {
 			writeError(w, http.StatusBadRequest, codeBadPath, "the staging directory is not reachable through the API")
 			return
 		}
@@ -272,6 +297,10 @@ func mutationError(err error) (int, string, string) {
 		return http.StatusNotFound, codeEntryMissing, err.Error()
 	case errors.Is(err, resolve.ErrTypeInvalid):
 		return http.StatusUnprocessableEntity, codeTypeInvalid, err.Error()
+	case errors.Is(err, store.ErrSourceReplaced):
+		// The entry the caller meant to rename is gone: something replaced it
+		// between the link and the unlink, and nothing was renamed.
+		return http.StatusNotFound, codeEntryMissing, err.Error()
 	case errors.Is(err, store.ErrStagingReplaced):
 		// Nothing the caller did: the staging path stopped naming the file the
 		// lock was taken on. It must be visible, not folded into the 400s.

@@ -155,6 +155,20 @@ func (f *FS) Link(oldRel, newRel string) error {
 	return nil
 }
 
+// SameFile reports whether two space-relative paths name the same file, so a
+// caller can drop a name only while it still names the file it linked.
+func (f *FS) SameFile(a, b string) (bool, error) {
+	first, err := f.root.Stat(a)
+	if err != nil {
+		return false, err
+	}
+	second, err := f.root.Stat(b)
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(first, second), nil
+}
+
 // Rename moves one entry within the space, with no no-overwrite promise:
 // rename(2) replaces a target and nothing here can refuse atomically. A caller
 // that needs the promise moves files with Link+Remove, and must check first for
@@ -223,7 +237,10 @@ func (f *FS) removeTree(ctx context.Context, rel string, limits RemoveLimits) (i
 		if limits.MaxDepth <= 0 {
 			return 0, fmt.Errorf("%w: %s exceeds the depth limit", ErrTooManyEntries, rel)
 		}
-		dir, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		// O_NOFOLLOW: the Lstat above said directory, and if a tenant swapped the
+		// name for a symlink in between, following it would delete whatever it
+		// points at. Failing the open is the answer — the delete can be retried.
+		dir, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 		if err != nil {
 			return 0, err
 		}
@@ -258,6 +275,11 @@ func (f *FS) removeTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	}
 	if err := ctx.Err(); err != nil {
 		return removed, err
+	}
+	// The entry itself comes out of the same budget as the children, or a tree
+	// of n directories spends n more removals than the caller allowed.
+	if removed >= limits.MaxEntries {
+		return removed, fmt.Errorf("%w: %s exceeds the entry limit of %d", ErrTooManyEntries, rel, limits.MaxEntries)
 	}
 	if err := f.root.Remove(rel); err != nil {
 		if errors.Is(err, syscall.ENOTEMPTY) {

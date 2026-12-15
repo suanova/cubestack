@@ -129,7 +129,12 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, name string, uid type
 		return nil, fmt.Errorf("%w: pvc %s/%s has no bound volume", ErrConfig, namespace, name)
 	}
 	if v, ok := r.lookup(pvc.UID, pvName); ok {
-		return v, nil
+		// The type is the claim's annotation, and the claim was just read: take
+		// it from this read rather than from the one the entry was built with,
+		// or an edited annotation would not be seen until the entry expires.
+		hit := *v
+		hit.Type = pvc.Annotations[config.DataSpaceTypeAnnotation]
+		return &hit, nil
 	}
 
 	pv, err := r.kube.PV(ctx, pvName)

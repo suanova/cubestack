@@ -259,6 +259,11 @@ func TestRemoveTreeStopsAtItsLimitsAndReportsWhatItRemoved(t *testing.T) {
 }
 
 func TestInitRootLeavesARootThatIsAlreadyOwned(t *testing.T) {
+	// As root the fixture root is root-owned, which is the branch InitRoot is
+	// meant to act on: the test would be asserting the opposite of its name.
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: the fixture root belongs to the other branch")
+	}
 	root := newTree(t)
 	f := opened(t, root)
 
@@ -368,5 +373,76 @@ func TestRelRefusesANulPath(t *testing.T) {
 		if _, err := Rel(p); !errors.Is(err, ErrBadPath) {
 			t.Errorf("Rel(%q) = %v, want ErrBadPath", p, err)
 		}
+	}
+}
+
+// TestSameFileTellsALinkedNameFromAReplacement pins the check that keeps a
+// rename from unlinking a file that replaced its source while it was moved.
+func TestSameFileTellsALinkedNameFromAReplacement(t *testing.T) {
+	root := newTree(t)
+	f := opened(t, root)
+	mustWrite(t, filepath.Join(root, "a.txt"), "first")
+	if err := f.Link("a.txt", "b.txt"); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	if same, err := f.SameFile("a.txt", "b.txt"); err != nil || !same {
+		t.Fatalf("SameFile(two names of one file) = %v, %v, want true, nil", same, err)
+	}
+
+	// A different file under the old name is not the one that was linked.
+	if err := f.Remove("a.txt"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	mustWrite(t, filepath.Join(root, "a.txt"), "second")
+	if same, err := f.SameFile("a.txt", "b.txt"); err != nil || same {
+		t.Fatalf("SameFile(a replaced source) = %v, %v, want false, nil", same, err)
+	}
+}
+
+// TestRemoveTreeBudgetsTheDirectoryItRemoves: the directory is one of the
+// entries, so a budget of two over a directory with two files stops at two.
+func TestRemoveTreeBudgetsTheDirectoryItRemoves(t *testing.T) {
+	root := newTree(t)
+	f := opened(t, root)
+	if err := f.Mkdir("tree", 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	mustWrite(t, filepath.Join(root, "tree", "a"), "1")
+	mustWrite(t, filepath.Join(root, "tree", "b"), "2")
+
+	removed, err := f.RemoveTree(context.Background(), "tree", RemoveLimits{MaxDepth: 8, MaxEntries: 2})
+	if !errors.Is(err, ErrTooManyEntries) {
+		t.Fatalf("RemoveTree over the budget = %v, want ErrTooManyEntries", err)
+	}
+	if removed != 2 {
+		t.Errorf("removed = %d, want 2: the directory itself is the third entry", removed)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "tree")); err != nil {
+		t.Errorf("the directory was removed past the budget: %v", err)
+	}
+}
+
+// TestRemoveTreeRemovesASymlinkWithoutFollowingIt: a link is an entry like any
+// other, and what it points at is not this delete's to remove.
+func TestRemoveTreeRemovesASymlinkWithoutFollowingIt(t *testing.T) {
+	root := newTree(t)
+	f := opened(t, root)
+	if err := os.Mkdir(filepath.Join(root, "keep"), 0o755); err != nil {
+		t.Fatalf("mkdir keep: %v", err)
+	}
+	mustWrite(t, filepath.Join(root, "keep", "child"), "mine")
+	if err := os.Symlink("keep", filepath.Join(root, "tree")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	removed, err := f.RemoveTree(context.Background(), "tree", RemoveLimits{MaxDepth: 8, MaxEntries: 100})
+	if err != nil {
+		t.Fatalf("RemoveTree: %v", err)
+	}
+	if removed != 1 {
+		t.Errorf("removed = %d, want 1 (the link)", removed)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep", "child")); err != nil {
+		t.Errorf("the link was followed: %v", err)
 	}
 }

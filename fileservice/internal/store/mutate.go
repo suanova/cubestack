@@ -21,6 +21,10 @@ const dirMode = 0o755
 // a directory — a conflict the caller answers as one, not an internal fault.
 var ErrNotADirectory = errors.New("not a directory")
 
+// ErrSourceReplaced reports a rename whose source stopped being the file that
+// was linked: the rename did not happen, and the caller should re-read.
+var ErrSourceReplaced = errors.New("the source was replaced during the rename")
+
 // CreateDirectory makes one directory and gives it to the space's owner: one
 // level per call, as a directory upload walks down a tree, with an existing
 // directory reused and anything else at that name a conflict (§8.2).
@@ -74,6 +78,21 @@ func Rename(fsys *vfs.FS, rel, newName string) error {
 	if !info.IsDir() {
 		if err := fsys.Link(rel, target); err != nil {
 			return err
+		}
+		// Dropping the old name is only safe while it still names the file that
+		// was linked: a concurrent delete-and-upload can replace it in between,
+		// and unlinking then would delete the new file. No filesystem here has
+		// an unlink-if-same-inode, so this narrows the window rather than closing
+		// it — the check is one stat away from the unlink.
+		same, err := fsys.SameFile(rel, target)
+		if err != nil {
+			return err
+		}
+		if !same {
+			// Take back the name we added: the rename is not happening, and the
+			// file that appeared at the old name is not ours to remove.
+			_ = fsys.Remove(target)
+			return fmt.Errorf("%w: %s", ErrSourceReplaced, rel)
 		}
 		if err := fsys.Remove(rel); err != nil {
 			// The new name is already the file's; failing to drop the old one

@@ -310,3 +310,28 @@ func TestOwnerMapsTheTwoTypesAndNothingElse(t *testing.T) {
 		}
 	}
 }
+
+// TestResolveReadsTheTypeOnEveryRequest: the type is the claim's annotation, so
+// an edit to it must be seen on the next request rather than when the cached
+// entry expires — the cache is for the path, and a write's owner is per request.
+func TestResolveReadsTheTypeOnEveryRequest(t *testing.T) {
+	reader := &fakeReader{pvc: managedPVC(), pv: cephFSPV()}
+	r := New(reader, testConfig(), nil)
+
+	first, err := r.Resolve(context.Background(), ns, pvcName, pvcUID)
+	if err != nil {
+		t.Fatalf("first Resolve: %v", err)
+	}
+	if first.Type != config.DataSpaceTypeContainer {
+		t.Fatalf("Type = %q, want %q", first.Type, config.DataSpaceTypeContainer)
+	}
+
+	reader.pvc.Annotations[config.DataSpaceTypeAnnotation] = config.DataSpaceTypeVM
+	second, err := r.Resolve(context.Background(), ns, pvcName, pvcUID)
+	if err != nil {
+		t.Fatalf("second Resolve: %v", err)
+	}
+	if second.Type != config.DataSpaceTypeVM {
+		t.Errorf("Type after the annotation changed = %q, want %q", second.Type, config.DataSpaceTypeVM)
+	}
+}
