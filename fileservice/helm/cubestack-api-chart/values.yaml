@@ -1,15 +1,15 @@
-# Default values for cubestack-file-api-chart.
+# Default values for cubestack-api-chart.
 
 # Override the base name used for Kubernetes labels (app.kubernetes.io/name):
-# the chart name is cubestack-file-api-chart, the component is
-# cubestack-file-api.
-nameOverride: cubestack-file-api
+# the chart name is cubestack-api-chart, the component is
+# cubestack-api.
+nameOverride: cubestack-api
 
 image:
   # Registry host the platform publishes under. Pinned so spec.global.imageRegistry
   # has a registry to replace (the operator cannot read this file).
   registry: harbor.isuanova.com
-  repository: suanova/cubestack-file-api
+  repository: suanova/cubestack-api
   # Empty means the chart's appVersion, which a bare install follows as `latest`.
   # A release pins the immutable tag it locked, and the operator injects that tag.
   tag: ""
@@ -107,7 +107,7 @@ storage:
 # is never provisioned or deleted with a business claim (design §7.2).
 staticVolume:
   enabled: true
-  name: cubestack-file-api-cephfs
+  name: cubestack-api-cephfs
   capacity: 1Gi
   clusterID: rook-ceph
   # CephX identity the CSI node plugin mounts the parent directory with. This is

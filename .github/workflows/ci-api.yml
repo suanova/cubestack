@@ -1,4 +1,4 @@
-name: CI File API
+name: CI API
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-fileservice-${{ github.ref }}
+  group: ci-api-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,7 +20,7 @@ jobs:
       pull-requests: read
     runs-on: ubuntu-latest
     outputs:
-      fileservice: ${{ steps.filter.outputs.fileservice }}
+      api: ${{ steps.filter.outputs.api }}
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -33,14 +33,14 @@ jobs:
         id: filter
         with:
           filters: |
-            fileservice:
+            api:
               - 'fileservice/**'
               - '.github/actions/**'
-              - '.github/workflows/ci-fileservice.yml'
+              - '.github/workflows/ci-api.yml'
 
   lint:
     needs: changes
-    if: needs.changes.outputs.fileservice == 'true'
+    if: needs.changes.outputs.api == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -58,7 +58,7 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.fileservice == 'true'
+    if: needs.changes.outputs.api == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-latest
