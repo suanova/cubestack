@@ -296,7 +296,7 @@ curl -sS -X POST --header="X-PVC-UID: $PVC_UID" --data-binary @/tmp/write-hello.
 curl -sS -w "\nsame name: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
   --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=$WORK/hello.txt"
 curl -sS -w "\nmissing parent: %{http_code}\n" -X POST --header="X-PVC-UID: $PVC_UID" \
-  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=no-such-dir/hello.txt"
+  --data-binary @/tmp/write-hello.txt "$LOCAL/uploads?path=$WORK/no-such-dir/hello.txt"
 ```
 
 期望：第一条 `201`，响应体形如 `{"path":"$WORK/hello.txt","size":26}`；同名第二条 `409`
@@ -310,7 +310,7 @@ SUB=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.subvolumePat
 REL=${SUB#/volumes/csi}
 kubectl -n cubestack-system debug -i "pod/$FSAPI_POD" --image=busybox:1.36 \
   --profile=general --custom=/tmp/fsapi-debug.json \
-  -- sh -c "ls -ln '/cephfs${REL:?}/$WORK'"
+  -- sh -c "ls -ldn '/cephfs${REL:?}/$WORK' '/cephfs${REL:?}/$WORK/hello.txt'"
 ```
 
 期望：`hello.txt` 的属主是 `1000 1000`（container 类型）、权限 `-rw-r--r--`；目录 `$WORK` 同样是
