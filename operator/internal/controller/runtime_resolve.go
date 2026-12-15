@@ -86,11 +86,17 @@ type roleBuild struct {
 	build *gpuCatalogBuild
 }
 
-// roleRequestsGPU reports whether the role requests GPUs. The set is defined by
-// the presence of podTemplate.resources.gpuPerPod, not its rendered value: the
-// renderer already rejects a non-positive count (design §4.2).
+// roleRequestsGPU reports whether the role requests GPUs: whole cards through
+// podTemplate.resources.gpuPerPod, or an accelerator resource such as
+// metax-tech.com/sgpu through extendedResources. gpuPerPod is judged by field
+// presence, not its rendered value: the renderer already rejects a non-positive
+// count (design §4.2).
 func roleRequestsGPU(role *aiv1alpha1.Role) bool {
-	return role.PodTemplate.Resources != nil && role.PodTemplate.Resources.GPUPerPod != nil
+	resources := role.PodTemplate.Resources
+	if resources == nil {
+		return false
+	}
+	return resources.GPUPerPod != nil || resources.ExtendedResources != ""
 }
 
 // profileRequestsGPU reports whether any role of the profile requests GPUs.
@@ -99,19 +105,6 @@ func roleRequestsGPU(role *aiv1alpha1.Role) bool {
 func profileRequestsGPU(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 	for i := range profile.Spec.Roles {
 		if roleRequestsGPU(&profile.Spec.Roles[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-// profileDeclaresExtendedResources reports whether any role declares
-// extendedResources. Such a profile reads the catalog for its GPU resource
-// set even without a GPU role: a CPU-only role must not request a GPU through
-// extendedResources, which would bypass gpuPerPod's product-type pin.
-func profileDeclaresExtendedResources(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
-	for i := range profile.Spec.Roles {
-		if res := profile.Spec.Roles[i].PodTemplate.Resources; res != nil && res.ExtendedResources != "" {
 			return true
 		}
 	}

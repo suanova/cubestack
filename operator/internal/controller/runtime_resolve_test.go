@@ -340,6 +340,19 @@ func testGPURole(name, image string) aiv1alpha1.Role {
 	}
 }
 
+// testSGPURole requests a shared slice of one card through extendedResources
+// instead of gpuPerPod.
+func testSGPURole() aiv1alpha1.Role {
+	return aiv1alpha1.Role{
+		Name: runtimeWorkerRole,
+		PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{
+				ExtendedResources: "metax-tech.com/sgpu=1,metax-tech.com/vcore=50,metax-tech.com/vmemory=24",
+			},
+		},
+	}
+}
+
 func testCPURole(name, image string) aiv1alpha1.Role {
 	return aiv1alpha1.Role{Name: name, PodTemplate: aiv1alpha1.PodTemplate{Image: image}}
 }
@@ -553,7 +566,42 @@ var _ = Describe("runtime resolution", func() {
 				catalog: vendorOnlyCatalog(),
 			},
 			"", ""),
+		Entry("missing an sGPU role key",
+			runtimeCase{
+				isvc: runtimeTestISVC(map[string]string{}),
+				profile: runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+					testSlotAsset(runtimeEntrypointSlot),
+				}, testSGPURole()),
+				catalog: runtimeCatalog,
+			},
+			reasonGPUTypeMismatch, "missing roles: "+runtimeWorkerRole),
 	)
+
+	It("resolves an sGPU role image from the catalog", func() {
+		profile := runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
+		}, testSGPURole())
+
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}), profile, runtimeCatalog, nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeMetax))
+	})
+
+	It("treats a whole-card GPU resource declared in extendedResources as a GPU role", func() {
+		role := aiv1alpha1.Role{Name: runtimeWorkerRole, PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{ExtendedResources: "nvidia.com/gpu=1"},
+		}}
+		profile := runtimeTestProfile("vllm-nvidia-ext", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
+		}, role)
+
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeNvidia}), profile, runtimeCatalog, nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeNvidiaImage))
+		Expect(rr.runtimes[runtimeWorkerRole].Resource).To(Equal("nvidia.com/gpu"))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeNvidia))
+	})
 
 	It("resolves an all-CPU fully explicit profile without a catalog", func() {
 		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
