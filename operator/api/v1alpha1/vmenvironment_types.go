@@ -43,6 +43,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="(has(self.ssh) && has(self.ssh.passwordAuth)) == (has(oldSelf.ssh) && has(oldSelf.ssh.passwordAuth))",message="spec.ssh.passwordAuth is fixed at creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.passwordAuth) || !has(oldSelf.ssh) || !has(oldSelf.ssh.passwordAuth) || (!has(self.ssh.passwordAuth.passwordSecret) && !has(oldSelf.ssh.passwordAuth.passwordSecret)) || (has(self.ssh.passwordAuth.passwordSecret) && has(oldSelf.ssh.passwordAuth.passwordSecret) && self.ssh.passwordAuth.passwordSecret.name == oldSelf.ssh.passwordAuth.passwordSecret.name && self.ssh.passwordAuth.passwordSecret.key == oldSelf.ssh.passwordAuth.passwordSecret.key)",message="spec.ssh.passwordAuth is fixed at creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.dataDisks) || !has(oldSelf.dataDisks) || self.dataDisks.all(d, !oldSelf.dataDisks.exists(o, o.name == d.name && o.retain != d.retain))",message="dataDisks[].retain is fixed at creation"
+// +kubebuilder:validation:XValidation:rule="(has(self.network) && has(self.network.underlay)) == (has(oldSelf.network) && has(oldSelf.network.underlay))",message="spec.network.underlay is fixed at creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.network.underlay) || !has(oldSelf.network) || !has(oldSelf.network.underlay) || self.network.underlay.pool == oldSelf.network.underlay.pool",message="spec.network.underlay is fixed at creation"
 type VMEnvironmentSpec struct {
 	// Image is the name of a VMImage in the platform catalogue. Only
 	// catalogued images are accepted: this is not a container image reference,
@@ -213,6 +215,11 @@ type VMNetworkSpec struct {
 
 	// Underlay attaches the guest to a layer-2 project network. Absent means
 	// pod network only.
+	//
+	// The attachment is fixed at creation: the network the guest joins, and
+	// whether it joins one, are decided when the environment is created —
+	// attaching it later, detaching it, or pointing it at another pool is
+	// refused rather than silently ignored.
 	// +optional
 	Underlay *VMUnderlaySpec `json:"underlay,omitempty"`
 }

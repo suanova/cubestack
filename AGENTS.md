@@ -9,6 +9,7 @@ This is a multi-project monorepo for the CubeStack.
 |------|-----------|-------------|----------------|
 | `operator/` | Go / Kubebuilder | K8s operator for platform resources | See `operator/AGENTS.md` |
 | `web/` | TypeScript / React (example) | Platform Web Portal | See `web/AGENTS.md` |
+| `fileservice/` | Go / Helm | Data-space file service (file API) | See `fileservice/AGENTS.md` |
 
 > **Rule:** Each sub-project MUST have its own `AGENTS.md` with tech-stack-specific rules.
 > The root `AGENTS.md` only contains cross-cutting concerns.

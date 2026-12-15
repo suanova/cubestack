@@ -214,6 +214,12 @@ awk '
   print ind "- --vm-ntp-servers={{ join \",\" .Values.vm.ntpServers }}"
   next
 }
+/^[[:space:]]*- --vm-cluster-cidrs=10\.233\.0\.0\/18,10\.233\.64\.0\/18$/ {
+  if (vm_cluster_cidrs++) { print "duplicate --vm-cluster-cidrs line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-cluster-cidrs={{ join \",\" .Values.vm.clusterCIDRs }}"
+  next
+}
 { print }
 END {
   # Fail loudly if the needles above matched nothing (e.g. the args in
@@ -236,7 +242,7 @@ END {
     print "rdma resource args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
-  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1) {
+  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1) {
     print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }

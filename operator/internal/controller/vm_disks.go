@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -67,10 +65,6 @@ const (
 	vmDiskKindBlock      = "block"
 	vmDiskKindFilesystem = "filesystem"
 
-	// vmObjectNameMaxLength is the DNS-1123 subdomain limit a
-	// PersistentVolumeClaim name must satisfy.
-	vmObjectNameMaxLength = 253
-
 	// persistentVolumeClaimKind is the kind a claim conflict or probe reports.
 	persistentVolumeClaimKind = "PersistentVolumeClaim"
 )
@@ -110,20 +104,13 @@ type vmDataDiskAttachment struct {
 }
 
 // vmDataDiskPVCName is the claim a platform-owned data disk is created under.
-// An environment name may use the full 253 characters and a disk name 32 more,
-// so a name that would overflow is shortened the way ::ipam.DefaultNADName does
-// it: the environment prefix is truncated and a digest of the environment name
-// appended, so two environments sharing a prefix still get distinct claims.
+// The disk name may take 32 characters and the environment's own 63 (design
+// §A.1), so the pair is bounded the way every derived name is
+// (::derivedName): shortened with a digest of the environment name when the
+// two do not fit as one label, so two environments sharing a prefix still get
+// distinct claims.
 func vmDataDiskPVCName(env *aiv1alpha1.VMEnvironment, disk string) string {
-	suffix := vmDataDiskInfix + disk
-	if len(env.Name)+len(suffix) <= vmObjectNameMaxLength {
-		return env.Name + suffix
-	}
-	sum := sha256.Sum256([]byte(env.Name))
-	digest := hex.EncodeToString(sum[:4])
-	keep := vmObjectNameMaxLength - len(suffix) - 1 - len(digest)
-	prefix := strings.TrimRight(env.Name[:keep], "-.")
-	return prefix + "-" + digest + suffix
+	return derivedName(env.Name, vmDataDiskInfix+disk)
 }
 
 // vmStorageState aggregates the system disk and the data disks into the

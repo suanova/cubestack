@@ -47,11 +47,13 @@ const (
 const customEngine = "custom"
 
 // runtimeResolution is the outcome of resolving isvc.spec.gpuTypes through the
-// GPU catalog: the per-role runtime facts, the source ConfigMap of every
-// asset, and the failures to report on the Resolved condition. BuildID and
-// Build are set only when every GPU role resolved to the same build.
+// GPU catalog: the per-role runtime facts, the extended resource name of every
+// catalog GPU type, the source ConfigMap of every asset, and the failures to
+// report on the Resolved condition. BuildID and Build are set only when every
+// GPU role resolved to the same build.
 type runtimeResolution struct {
 	runtimes     map[string]renderer.RoleRuntime
+	gpuResources map[string]bool   // every gpuTypes[].resource the catalog declares
 	assetSources map[string]string // asset name -> source ConfigMap name
 	buildID      string            // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild
@@ -94,6 +96,19 @@ func roleRequestsGPU(role *aiv1alpha1.Role) bool {
 func profileRequestsGPU(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 	for i := range profile.Spec.Roles {
 		if roleRequestsGPU(&profile.Spec.Roles[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// profileDeclaresExtendedResources reports whether any role declares
+// extendedResources. Such a profile reads the catalog for its GPU resource
+// set even without a GPU role: a CPU-only role must not request a GPU through
+// extendedResources, which would bypass gpuPerPod's product-type pin.
+func profileDeclaresExtendedResources(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
+	for i := range profile.Spec.Roles {
+		if res := profile.Spec.Roles[i].PodTemplate.Resources; res != nil && res.ExtendedResources != "" {
 			return true
 		}
 	}
@@ -152,6 +167,11 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		}
 		return rr
 	}
+	// Every resource the catalog declares is a GPU device: the renderer rejects
+	// an extendedResources pair naming any of them, whichever role carries it,
+	// so a GPU request can only come from gpuPerPod. A catalog that does not
+	// cover the service's own types still contributes its resources here.
+	rr.gpuResources = catalogGPUResources(catalog)
 
 	// Rule 5: resolve each GPU type to its catalog entry and report every miss.
 	targets := make([]gpuRole, 0, len(gpuRoles))
@@ -230,6 +250,19 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	return rr
 }
 
+// catalogGPUResources returns the extended resource name of every GPU type the
+// catalog declares, or nil when the catalog was not read (an all-CPU profile).
+func catalogGPUResources(catalog *gpuCatalog) map[string]bool {
+	if catalog == nil {
+		return nil
+	}
+	resources := make(map[string]bool, len(catalog.GPUTypes))
+	for _, gpuType := range catalog.GPUTypes {
+		resources[gpuType.Resource] = true
+	}
+	return resources
+}
+
 // resolveCustomRuntimes validates a custom-engine profile: every role image and
 // every asset source must be explicit, and PD roles have no build reference in
 // v1. The catalog is used for the GPU vendor only.
@@ -267,15 +300,16 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 	for _, asset := range profile.Spec.Assets {
 		rr.assetSources[asset.Name] = asset.ConfigMapRef.Name
 	}
-	vendors := make(map[string]aiv1alpha1.AcceleratorVendor, len(targets))
+	entries := make(map[string]*gpuCatalogType, len(targets))
 	for _, target := range targets {
-		vendors[target.role.Name] = target.entry.Vendor
+		entries[target.role.Name] = target.entry
 	}
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
 		roleRuntime := renderer.RoleRuntime{Image: role.PodTemplate.Image}
-		if vendor, ok := vendors[role.Name]; ok {
-			roleRuntime.Vendor = vendor
+		if entry, ok := entries[role.Name]; ok {
+			roleRuntime.Resource = entry.Resource
+			roleRuntime.ProductLabel = entry.ProductLabel
 			roleRuntime.GPUType = isvc.Spec.GpuTypes[role.Name]
 		}
 		rr.runtimes[role.Name] = roleRuntime
@@ -362,7 +396,7 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		if image == "" && hasBuild {
 			image = rb.build.Image
 		}
-		rr.runtimes[role.Name] = renderer.RoleRuntime{Vendor: target.entry.Vendor, GPUType: target.gpuType, Image: image}
+		rr.runtimes[role.Name] = renderer.RoleRuntime{Resource: target.entry.Resource, ProductLabel: target.entry.ProductLabel, GPUType: target.gpuType, Image: image}
 	}
 
 	for i := range profile.Spec.Roles {
@@ -414,7 +448,7 @@ func validatePDRuntimes(targets []gpuRole, roleBuilds map[string]roleBuild, buil
 			"PD roles resolved different engine version lines: %s", strings.Join(versionPairs, ", ")))
 	}
 
-	vendors := map[aiv1alpha1.AcceleratorVendor]bool{}
+	vendors := map[string]bool{}
 	groups := map[string]bool{}
 	groupPairs := make([]string, 0, len(targets))
 	for _, target := range targets {

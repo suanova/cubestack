@@ -398,7 +398,7 @@ func (r *InferenceServiceReconciler) applyWorkload(ctx context.Context, isvc *ai
 // desiredWorkload builds the role's Deployment or LeaderWorkerSet with the
 // template-hash annotations (design §5.1). The pod spec's GPU resource name
 // comes from the role's resolved runtime vendor; runtimes carries no GPU facts
-// for a CPU-only role, whose vendor is then the zero value. The role's model
+// for a CPU-only role, whose resource is then the zero value. The role's model
 // volume binds the claim of the role's own spec.modelRefs entry.
 func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) client.Object {
 	roleModel := models[role.Name]
@@ -406,7 +406,7 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 	if roleModel != nil {
 		claimName = modelClaimName(isvc.Name, roleModel.Name, multiModel)
 	}
-	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, roleModel, claimName, runtimes[role.Name].Vendor, rr.ExtendedResources)
+	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, roleModel, claimName, runtimes[role.Name].Resource, rr.ExtendedResources)
 	// Roles that referenced {{ model.credentialsPath }} get the S3 credentials
 	// Secret volume injected (design §4.5).
 	if rr.UsesCredentials {

@@ -283,6 +283,24 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 			}
 		})
 
+		It("accepts literal and templated schedulerName and round-trips them", func() {
+			for _, value := range []string{
+				"metax-gpu-scheduler",
+				"{{ overrides.scheduler }}",
+			} {
+				irp := validInferenceRuntimeProfile("irp-scheduler-name")
+				irp.Spec.Roles[1].PodTemplate.SchedulerName = value
+
+				Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+
+				got := &InferenceRuntimeProfile{}
+				Expect(k8sClient.Get(ctx, client.ObjectKey{Name: irp.Name}, got)).To(Succeed())
+				Expect(got.Spec.Roles[1].PodTemplate.SchedulerName).To(Equal(value))
+
+				Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+			}
+		})
+
 		It("decodes a legacy map-shaped extendedResources into the canonical string", func() {
 			// Profiles stored before the field became a string carry a map. The
 			// spec is immutable, so they are only ever read back; decoding the map
@@ -566,6 +584,18 @@ var _ = Describe("InferenceRuntimeProfile", func() {
 					s.Roles[1].PodTemplate.Resources.ExtendedResources = "{{ overrides.extendedResources }} {{ overrides.other }}"
 				},
 				"spec.roles[1].podTemplate.resources.extendedResources"),
+			Entry("schedulerName mixing a literal and a placeholder",
+				"irp-invalid-schedulername-mixed",
+				func(s *InferenceRuntimeProfileSpec) {
+					s.Roles[1].PodTemplate.SchedulerName = "sched-{{ overrides.scheduler }}"
+				},
+				"spec.roles[1].podTemplate.schedulerName"),
+			Entry("schedulerName with more than one placeholder",
+				"irp-invalid-schedulername-template",
+				func(s *InferenceRuntimeProfileSpec) {
+					s.Roles[1].PodTemplate.SchedulerName = "{{ overrides.scheduler }} {{ overrides.other }}"
+				},
+				"spec.roles[1].podTemplate.schedulerName"),
 			Entry("probe without httpGet or tcpSocket",
 				"irp-invalid-probe-no-action",
 				func(s *InferenceRuntimeProfileSpec) {
