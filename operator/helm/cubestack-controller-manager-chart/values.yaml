@@ -139,9 +139,9 @@ vm:
 
 # VM console proxy. A stateless Deployment of the same image in
 # --mode=console-proxy: it validates the portal's session cookie, checks
-# project access with a SubjectAccessReview, serves the bundled VNC and serial
-# console pages, and forwards the console websockets to KubeVirt. The chart
-# publishes each VMEnvironment's console through an HTTPRoute in this release's
+# project access with a SubjectAccessReview, and forwards the VNC and serial
+# console websockets to KubeVirt. The chart publishes each VMEnvironment's
+# console through an HTTPRoute in this release's
 # namespace that points at the proxy Service; the manager is told that
 # namespace through --console-proxy-namespace.
 consoleProxy:

@@ -16,9 +16,9 @@ limitations under the License.
 
 // Package consoleproxy implements the platform's vm-console-proxy. It accepts
 // browser websocket connections carrying the portal session cookie, checks
-// project membership with one SubjectAccessReview, and forwards the KubeVirt
-// VNC and serial consoles transparently. It also serves the static console
-// pages and records console activity on the VMEnvironment.
+// project membership with one SubjectAccessReview, forwards the KubeVirt VNC
+// and serial consoles transparently, and records console activity on the
+// VMEnvironment.
 package consoleproxy
 
 import (
@@ -160,29 +160,24 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("ok"))
 }
 
-// handleDev routes /dev/<namespace>/<name>/console/... to either the console
-// websocket or the embedded static pages.
+// handleDev routes /dev/<namespace>/<name>/console/{vnc,serial} to the
+// console websocket forwarder and rejects every other path.
 func (s *server) handleDev(w http.ResponseWriter, r *http.Request) {
 	segments := strings.Split(strings.TrimPrefix(r.URL.Path, "/dev/"), "/")
-	if len(segments) < 3 || segments[2] != consoleSegment {
+	if len(segments) != 4 || segments[2] != consoleSegment ||
+		(segments[3] != consoleKindVNC && segments[3] != consoleKindSerial) {
 		http.NotFound(w, r)
 		return
 	}
-	namespace, name := segments[0], segments[1]
+	namespace, name, kind := segments[0], segments[1], segments[3]
 	if len(validation.IsDNS1123Label(namespace)) > 0 || len(validation.IsDNS1123Subdomain(name)) > 0 {
 		http.NotFound(w, r)
 		return
 	}
-	switch {
-	case len(segments) == 3:
-		// Relative asset and websocket URLs need the trailing slash.
-		http.Redirect(w, r, r.URL.Path+"/", http.StatusPermanentRedirect)
-	case r.Method != http.MethodGet:
+	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	case len(segments) == 4 && (segments[3] == consoleKindVNC || segments[3] == consoleKindSerial):
-		s.handleConsole(w, r, namespace, name, segments[3])
-	default:
-		s.handleStatic(w, r, strings.Join(segments[3:], "/"))
+		return
 	}
+	s.handleConsole(w, r, namespace, name, kind)
 }

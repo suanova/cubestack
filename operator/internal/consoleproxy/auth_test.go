@@ -17,9 +17,7 @@ limitations under the License.
 package consoleproxy
 
 import (
-	"io"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,7 +43,7 @@ func TestSessionCookieVerification(t *testing.T) {
 		setCookie bool
 		wantCode  int
 	}{
-		{name: "valid", token: validSession(t, now), setCookie: true, wantCode: http.StatusOK},
+		{name: "valid", token: validSession(t, now), setCookie: true, wantCode: http.StatusForbidden},
 		{
 			name: "fractional iat and exp",
 			token: signed(jwt.SigningMethodHS256, secret, jwt.MapClaims{
@@ -54,7 +52,7 @@ func TestSessionCookieVerification(t *testing.T) {
 				testClaimExp: float64(now.Add(time.Hour).Unix()) + 0.75,
 			}),
 			setCookie: true,
-			wantCode:  http.StatusOK,
+			wantCode:  http.StatusForbidden,
 		},
 		{name: "missing cookie", wantCode: http.StatusUnauthorized},
 		{name: "empty cookie", token: "", setCookie: true, wantCode: http.StatusUnauthorized},
@@ -130,10 +128,11 @@ func TestSessionCookieVerification(t *testing.T) {
 	}
 
 	fake, api := newFakeAPI(t)
+	fake.allowed = false
 	_, proxy := newTestProxy(t, api.URL, time.Time{})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := consoleRequest(t, proxy.URL+testConsolePath+"index.html", "", nil)
+			req := consoleRequest(t, proxy.URL+testConsolePath+"vnc", "", nil)
 			if tc.setCookie {
 				req.AddCookie(&http.Cookie{Name: defaultSessionCookieName, Value: tc.token})
 			}
@@ -143,19 +142,12 @@ func TestSessionCookieVerification(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode != tc.wantCode {
-				body, _ := io.ReadAll(resp.Body)
-				t.Fatalf("status = %d, want %d (body %q)", resp.StatusCode, tc.wantCode, body)
-			}
-			if tc.wantCode == http.StatusOK {
-				body, _ := io.ReadAll(resp.Body)
-				if !strings.Contains(string(body), "Virtual machine console") {
-					t.Errorf("unexpected page body: %q", body)
-				}
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantCode)
 			}
 		})
 	}
-	if reviews := fake.snapshotSARs(); len(reviews) != 0 {
-		t.Errorf("static requests created %d SubjectAccessReviews, want 0", len(reviews))
+	if reviews := fake.snapshotSARs(); len(reviews) != 2 {
+		t.Errorf("valid session requests created %d SubjectAccessReviews, want 2", len(reviews))
 	}
 }
 

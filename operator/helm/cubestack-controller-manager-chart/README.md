@@ -298,11 +298,11 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
 
 The chart also installs `cubestack-vm-console-proxy`, a stateless Deployment of
 the same image running `--mode=console-proxy`. It verifies the portal's session
-cookie, checks project access with one `SubjectAccessReview`, serves the
-bundled noVNC and xterm.js pages at `/dev/<ns>/<name>/console/`, and forwards
-the VNC and serial console websockets to KubeVirt. The manager publishes each
-VMEnvironment's console route to it through `--console-proxy-namespace`, which
-the chart renders as the release namespace.
+cookie, checks project access with one `SubjectAccessReview`, and forwards the
+VNC and serial console websockets at `/dev/<ns>/<name>/console/{vnc,serial}` to
+KubeVirt. The portal console supplies the browser client for those endpoints.
+The manager publishes each VMEnvironment's console route to it through
+`--console-proxy-namespace`, which the chart renders as the release namespace.
 
 `consoleProxy.replicaCount` scales the proxy independently of the manager's
 `replicaCount`; the proxy is not leader-elected and keeps no state.
