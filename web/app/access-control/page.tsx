@@ -121,12 +121,18 @@ export default function AccessControlPage() {
   useEffect(() => {
     const sync = () => {
       const next = window.location.hash.replace(/^#/, "") as Section;
-      if (SECTION_HASHES.includes(next)) setSection(next);
+      if (!SECTION_HASHES.includes(next)) return;
+      // Only touch state when the URL really points at another section: a
+      // redundant update can land while the router is mid-render.
+      setSection((current) => (current === next ? current : next));
     };
-    sync();
+    // Defer the first read: it runs on mount, which may coincide with the
+    // router rendering the new route.
+    const initial = window.setTimeout(sync, 0);
     window.addEventListener("hashchange", sync);
     window.addEventListener("popstate", sync);
     return () => {
+      window.clearTimeout(initial);
       window.removeEventListener("hashchange", sync);
       window.removeEventListener("popstate", sync);
     };
