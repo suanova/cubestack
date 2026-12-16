@@ -45,6 +45,10 @@ func errIs(err error, want syscall.Errno) bool {
 // reads: an empty or mistyped argument would otherwise measure whatever
 // filesystem the current directory is on, and still print a full pass count.
 func cephRootOrExit(path string) string {
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "refusing to run: no directory given")
+		os.Exit(2)
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "refusing to run: %q cannot be resolved (%v)\n", path, err)
