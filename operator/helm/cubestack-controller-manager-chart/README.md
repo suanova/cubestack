@@ -788,17 +788,20 @@ in P3). Before such an environment can start, an administrator must provision:
 - An IPPool labelled `ai.cubestack.io/roce-pool: "true"` whose
   `spec.namespaces` lists the project namespace — exactly one such pool per
   namespace. Its range supplies the guest's RoCE address, which cloud-init hands
-  to the in-guest `roce-up` script.
+  to the in-guest `roce-up` script. A pool without `nadTemplate.subnet` gives
+  guests a `/24` prefix, so its range must lie inside one `/24`; a wider range
+  needs a `nadTemplate.subnet` (or a pool split per `/24`).
 
-A missing RoCE pool, shared NAD, advertised resource or free VF leaves the
-environment `Pending` with `PlatformReady=False`, reason `RdmaUnavailable`, and
-a message naming what to fix; it is not a spec error. Common guest problems:
-`ibv_devinfo` reports no device when the image lacks `mlx5_ib` — the `roce-up`
-script installs `linux-modules-extra` for the running kernel and runs
-`modprobe mlx5_ib`, which needs the guest to reach a package mirror; and a
-mismatched resource name leaves the request unmatched (`No node advertises the
-extended resource ...`) until `vm.roceResource` and the NAD's `resourceName`
-annotation agree with the node policy.
+A missing RoCE pool, shared NAD, advertised resource, free VF, or a NAD whose
+`k8s.v1.cni.cncf.io/resourceName` annotation is missing or names a different
+resource leaves the environment `Pending` with `PlatformReady=False`, reason
+`RdmaUnavailable`, and a message naming what to fix; it is not a spec error.
+Common guest problems: `ibv_devinfo` reports no device when the image lacks
+`mlx5_ib` — the `roce-up` script installs `linux-modules-extra` for the running
+kernel and runs `modprobe mlx5_ib`, which needs the guest to reach a package
+mirror; and a resource name that the nodes do not advertise leaves the request
+unmatched (`No node advertises the extended resource ...`) until
+`vm.roceResource`, the NAD's `resourceName` annotation and the node policy agree.
 
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the

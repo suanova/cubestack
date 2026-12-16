@@ -213,7 +213,7 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 		// mint again, and status.ip mirrors what the claim holds. ready stays false,
 		// which is what keeps the render gate closed.
 		message := vmUnderlayMessage(&claim, ready)
-		message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+		message, err = r.reportDuplicateAddress(ctx, env, &claim, message, vmDuplicateAddressAnnotation)
 		if err != nil {
 			return vmUnderlayState{requested: true}, err
 		}
@@ -236,7 +236,7 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 	// The address is the environment's and works; what IPAM found is a second
 	// holder of it outside the platform's allocation, which the message carries
 	// and the event points at (§12.2).
-	message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+	message, err = r.reportDuplicateAddress(ctx, env, &claim, message, vmDuplicateAddressAnnotation)
 	if err != nil {
 		return vmUnderlayState{requested: true}, err
 	}
@@ -253,22 +253,23 @@ func (r *VMEnvironmentReconciler) reconcileUnderlay(ctx context.Context, env *ai
 // does not report the claim (the platform's, a storage gate's, a step failure)
 // replaces it, and a finding read back out of the message would then look like a
 // new one when the claim is next reported. It is cleared when IPAM clears its
-// finding, so a finding that comes back is announced again.
+// finding, so a finding that comes back is announced again. Each claim has its
+// own annotation so one claim's clear cannot erase the other's record.
 func (r *VMEnvironmentReconciler) reportDuplicateAddress(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	claim *ipamv1alpha1.IPClaim, message string,
+	claim *ipamv1alpha1.IPClaim, message, annotation string,
 ) (string, error) {
 	duplicate := meta.FindStatusCondition(claim.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
-	recorded := env.Annotations[vmDuplicateAddressAnnotation]
+	recorded := env.Annotations[annotation]
 	if duplicate == nil || duplicate.Status != metav1.ConditionTrue {
 		if recorded == "" {
 			return message, nil
 		}
-		return message, r.recordVMDuplicateAddress(ctx, env, "")
+		return message, r.recordVMDuplicateAddress(ctx, env, annotation, "")
 	}
 	if recorded != duplicate.Message {
 		// The record goes down before the warning is raised: an announcement whose
 		// record failed would be raised again on the retry.
-		if err := r.recordVMDuplicateAddress(ctx, env, duplicate.Message); err != nil {
+		if err := r.recordVMDuplicateAddress(ctx, env, annotation, duplicate.Message); err != nil {
 			return "", err
 		}
 		r.announceVMDuplicateAddress(env, duplicate.Message)
@@ -277,22 +278,29 @@ func (r *VMEnvironmentReconciler) reportDuplicateAddress(ctx context.Context, en
 }
 
 // vmDuplicateAddressAnnotation records the duplicate-address finding IPAM last
-// reported for the environment, so one finding raises one warning. Its value is
-// the finding's own message, and an absent key means no warning stands.
+// reported for the environment's underlay claim, so one finding raises one
+// warning. Its value is the finding's own message, and an absent key means no
+// warning stands.
 const vmDuplicateAddressAnnotation = "ai.cubestack.io/duplicate-address-warned"
 
+// vmRoCEDuplicateAddressAnnotation records the duplicate-address finding IPAM
+// last reported for the environment's RoCE claim, kept apart from the
+// underlay's record so one claim's clear cannot make the other announce again.
+const vmRoCEDuplicateAddressAnnotation = "ai.cubestack.io/roce-duplicate-address-warned"
+
 // recordVMDuplicateAddress writes the finding the environment has been warned
-// about, or clears it when message is empty. A null value deletes the key in a
-// merge patch, so the same shape serves both directions, and the patch carries
-// nothing but this annotation: the status write at the end of the pass is a
-// separate one, and a merge patch on the whole object would race it.
-func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(ctx context.Context, env *aiv1alpha1.VMEnvironment, message string) error {
+// about under annotation, or clears it when message is empty. A null value
+// deletes the key in a merge patch, so the same shape serves both directions,
+// and the patch carries nothing but this annotation: the status write at the end
+// of the pass is a separate one, and a merge patch on the whole object would
+// race it.
+func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(ctx context.Context, env *aiv1alpha1.VMEnvironment, annotation, message string) error {
 	var value any
 	if message != "" {
 		value = message
 	}
 	body, err := json.Marshal(map[string]any{metadataField: map[string]any{
-		annotationsField: map[string]any{vmDuplicateAddressAnnotation: value},
+		annotationsField: map[string]any{annotation: value},
 	}})
 	if err != nil {
 		return fmt.Errorf("building the duplicate-address record patch: %w", err)
@@ -310,9 +318,9 @@ func (r *VMEnvironmentReconciler) recordVMDuplicateAddress(ctx context.Context, 
 		env.Annotations = map[string]string{}
 	}
 	if message == "" {
-		delete(env.Annotations, vmDuplicateAddressAnnotation)
+		delete(env.Annotations, annotation)
 	} else {
-		env.Annotations[vmDuplicateAddressAnnotation] = message
+		env.Annotations[annotation] = message
 	}
 	return nil
 }

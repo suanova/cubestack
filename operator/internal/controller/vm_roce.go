@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -72,6 +73,10 @@ const (
 	// platform's SR-IOV policy backs. The NAD must carry the
 	// k8s.v1.cni.cncf.io/resourceName annotation matching the resource above.
 	defaultVMRoCENetwork = "cubestack-system/vm-roce-network"
+
+	// vmRoCENADResourceAnnotation is the Multus/SR-IOV annotation on the shared
+	// NAD naming the extended resource whose allocation the CNI plugin consumes.
+	vmRoCENADResourceAnnotation = "k8s.v1.cni.cncf.io/resourceName"
 
 	// vmReasonRoCEUnavailable is written on PlatformReady when the environment
 	// asked for RoCE but the platform cannot give it a VF or an address. It is a
@@ -189,7 +194,7 @@ func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1al
 		return vmRoCEState{requested: true, reason: vmReasonRoCEUnavailable, message: problem}, nil
 	}
 
-	problem, err = r.vmRoCENADCheck(ctx, cfg.RoCENetwork)
+	problem, err = r.vmRoCENADCheck(ctx, cfg.RoCENetwork, cfg.RoCEResource)
 	if err != nil {
 		return vmRoCEState{requested: true}, err
 	}
@@ -248,7 +253,7 @@ func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1al
 			reason = vmReasonRoCEUnavailable
 		}
 		message := vmUnderlayMessage(&claim, ready)
-		message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+		message, err = r.reportDuplicateAddress(ctx, env, &claim, message, vmRoCEDuplicateAddressAnnotation)
 		if err != nil {
 			return vmRoCEState{requested: true}, err
 		}
@@ -258,7 +263,7 @@ func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1al
 	prefixLength := vmRoCEPrefixLength(pool)
 	message := fmt.Sprintf("The virtualization platform is ready; the RoCE address is %s/%d from pool %q",
 		claim.Status.AssignedIP, prefixLength, pool.Name)
-	message, err = r.reportDuplicateAddress(ctx, env, &claim, message)
+	message, err = r.reportDuplicateAddress(ctx, env, &claim, message, vmRoCEDuplicateAddressAnnotation)
 	if err != nil {
 		return vmRoCEState{requested: true}, err
 	}
@@ -305,13 +310,45 @@ func (r *VMEnvironmentReconciler) vmRoCEPool(ctx context.Context, env *aiv1alpha
 		return nil, fmt.Sprintf("Multiple IPPools labelled %s=%s allow namespace %q (%s); exactly one RoCE pool may serve a namespace",
 			vmRoCEPoolLabelKey, vmRoCEPoolLabelValue, env.Namespace, strings.Join(names, ", ")), nil
 	}
+	if problem := vmRoCEAddressOnlyPrefixProblem(found); problem != "" {
+		return nil, problem, nil
+	}
 	return found, "", nil
 }
 
+// vmRoCEAddressOnlyPrefixProblem rejects an address-only RoCE pool whose range
+// crosses a /24 boundary. With no nadTemplate.subnet there is no fabric prefix
+// to read, so the guest gets vmRoCEDefaultPrefixLength; a range spanning two
+// /24s would put guests on different connected subnets.
+func vmRoCEAddressOnlyPrefixProblem(pool *ipamv1alpha1.IPPool) string {
+	if pool == nil || pool.Spec.NADTemplate != nil {
+		return ""
+	}
+	start, err := netip.ParseAddr(pool.Spec.Range.Start)
+	if err != nil {
+		return ""
+	}
+	end, err := netip.ParseAddr(pool.Spec.Range.End)
+	if err != nil || !start.Is4() || !end.Is4() {
+		return ""
+	}
+	startPrefix, err := start.Prefix(24)
+	if err != nil {
+		return ""
+	}
+	endPrefix, err := end.Prefix(24)
+	if err != nil || startPrefix == endPrefix {
+		return ""
+	}
+	return fmt.Sprintf("RoCE pool %q has no nadTemplate.subnet and its range %s-%s spans more than one /24, so guests would receive different connected subnets under the /24 default; use a range inside one /24 or set nadTemplate.subnet",
+		pool.Name, pool.Spec.Range.Start, pool.Spec.Range.End)
+}
+
 // vmRoCENADCheck reports why the shared RoCE NAD is unusable, or "" when it
-// exists. The NAD is cluster-administrator configuration the platform only
-// reads; its absence is RdmaUnavailable, not a failed environment.
-func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network string) (string, error) {
+// exists and names resource. The NAD is cluster-administrator configuration the
+// platform only reads; its absence or resource mismatch is RdmaUnavailable, not
+// a failed environment.
+func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network, resource string) (string, error) {
 	if !networkAttachmentDefinitionKindServed(r.RESTMapper) {
 		return "The cluster does not serve Multus NetworkAttachmentDefinitions; install Multus/SR-IOV to attach environments to RoCE", nil
 	}
@@ -326,6 +363,15 @@ func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network st
 		return "The cluster does not serve Multus NetworkAttachmentDefinitions; install Multus/SR-IOV to attach environments to RoCE", nil
 	case err != nil:
 		return "", err
+	}
+	annotated := nad.GetAnnotations()[vmRoCENADResourceAnnotation]
+	switch {
+	case annotated == "":
+		return fmt.Sprintf("NetworkAttachmentDefinition %s has no %s annotation; an administrator must set it to %q to match --vm-roce-resource",
+			network, vmRoCENADResourceAnnotation, resource), nil
+	case annotated != resource:
+		return fmt.Sprintf("NetworkAttachmentDefinition %s is annotated %s=%q, which does not match the manager's --vm-roce-resource %q; an administrator must align them",
+			network, vmRoCENADResourceAnnotation, annotated, resource), nil
 	}
 	return "", nil
 }
@@ -364,13 +410,17 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 }
 
 // vmRoCERequests sums the resource requested by pods that can still hold a
-// device: completed pods no longer occupy one, and the environment's own pods
-// are excluded so a guest that already holds its VF still sees capacity.
+// device: completed pods no longer occupy one, a pod the scheduler has not bound
+// to a node holds none, and the environment's own pods are excluded so a guest
+// that already holds its VF still sees capacity.
 func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string) int64 {
 	var used int64
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if pod.Spec.NodeName == "" {
 			continue
 		}
 		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {

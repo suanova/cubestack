@@ -320,6 +320,53 @@ var _ = Describe("VMEnvironment underlay", func() {
 		Expect(stored.Annotations).NotTo(HaveKey(vmDuplicateAddressAnnotation))
 	})
 
+	It("keeps separate duplicate-address records for the underlay and RoCE claims", func() {
+		underlayFinding := "10.66.3.6 answers from a MAC the platform does not allocate"
+		roceFinding := "10.57.128.21 answers from a MAC the platform does not allocate"
+		env := underlayEnvironment()
+		env.Spec.Network.RDMAEnabled = true
+		env.Spec.Network.RDMAType = aiv1alpha1.RDMATypeRoCE
+		underlayC := underlayClaim(env, vmTestUnderlayPool)
+		meta.SetStatusCondition(&underlayC.Status.Conditions, metav1.Condition{
+			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
+			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: underlayFinding,
+		})
+		roceC := roceTestClaim(env)
+		meta.SetStatusCondition(&roceC.Status.Conditions, metav1.Condition{
+			Type: ipamv1alpha1.ConditionDuplicateAddress, Status: metav1.ConditionTrue,
+			Reason: ipamv1alpha1.ReasonDuplicateAddress, Message: roceFinding,
+		})
+		r, c, emitted := underlayReconciler(env)
+
+		_, err := r.reportDuplicateAddress(ctx, env, underlayC, "underlay ready", vmDuplicateAddressAnnotation)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(emitted).Should(Receive(ContainSubstring(underlayFinding)))
+
+		_, err = r.reportDuplicateAddress(ctx, env, roceC, "roce ready", vmRoCEDuplicateAddressAnnotation)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(emitted).Should(Receive(ContainSubstring(roceFinding)))
+
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmDuplicateAddressAnnotation, underlayFinding))
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRoCEDuplicateAddressAnnotation, roceFinding))
+
+		// Re-reporting both unchanged findings raises no further warning.
+		_, err = r.reportDuplicateAddress(ctx, env, underlayC, "underlay ready", vmDuplicateAddressAnnotation)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.reportDuplicateAddress(ctx, env, roceC, "roce ready", vmRoCEDuplicateAddressAnnotation)
+		Expect(err).NotTo(HaveOccurred())
+		Consistently(emitted).ShouldNot(Receive())
+
+		// Clearing the underlay finding leaves the RoCE finding and its record.
+		meta.RemoveStatusCondition(&underlayC.Status.Conditions, ipamv1alpha1.ConditionDuplicateAddress)
+		_, err = r.reportDuplicateAddress(ctx, env, underlayC, "underlay ready", vmDuplicateAddressAnnotation)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).NotTo(HaveKey(vmDuplicateAddressAnnotation))
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmRoCEDuplicateAddressAnnotation, roceFinding))
+	})
+
 	It("finishes a stop whose address step cannot read the claim", func() {
 		cause := errors.New("the claim could not be read")
 		env := underlayEnvironment()
