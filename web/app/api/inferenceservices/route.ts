@@ -133,7 +133,11 @@ interface RoleStatus {
   gpuType?: string;
 }
 interface IsvcSpec {
+  // Legacy single-model field kept for reading objects written before
+  // spec.modelRefs; new objects carry modelRefs.
   modelRef?: string;
+  // Per-role ModelVersion references written by the operator CRD contract.
+  modelRefs?: Record<string, string>;
   profileRef?: string;
   overrides?: Record<string, unknown>;
   env?: EnvVar[];
@@ -428,7 +432,7 @@ function project(
     name: isvc.metadata?.name ?? "?",
     namespace: isvc.metadata?.namespace ?? "",
     profileRef: spec.profileRef ?? "—",
-    modelRef: spec.modelRef ?? "—",
+    modelRef: modelRefSummary(spec),
     published: (spec.route?.aigatewayRouter ?? "") !== "",
     aigatewayRouter: spec.route?.aigatewayRouter ?? null,
     routeModelName: spec.route?.modelName ?? null,
@@ -539,6 +543,22 @@ export const GET = withAuth(async () => {
     return Response.json({ error: "Failed to load inference services" }, { status: 500 });
   }
 });
+
+/**
+ * The page shows one model reference per service. New CRs carry per-role
+ * spec.modelRefs: a homogeneous service summarizes to its single distinct
+ * ModelVersion, and a heterogeneous one joins the distinct values with " / "
+ * (the console creates homogeneous services, but lists every service).
+ * Legacy objects with spec.modelRef still read as before.
+ */
+function modelRefSummary(spec: IsvcSpec | undefined): string {
+  const refs = spec?.modelRefs;
+  if (refs && typeof refs === "object" && !Array.isArray(refs)) {
+    const distinct = [...new Set(Object.values(refs).filter((v): v is string => typeof v === "string" && v !== ""))].sort();
+    if (distinct.length > 0) return distinct.join(" / ");
+  }
+  return spec?.modelRef ?? "—";
+}
 
 /** The profile's declared role names, for spec.env validation. */
 function profileRoleNames(profile: Profile | undefined): string[] {
@@ -807,7 +827,9 @@ export const POST = withAuth(async (req) => {
       kind: "InferenceService",
       metadata: { name: body.name, namespace: body.namespace },
       spec: {
-        modelRef: body.modelRef,
+        // The console picks one model for the whole service; the CRD contract
+        // is per-role, so every profile role receives the chosen ModelVersion.
+        modelRefs: Object.fromEntries(profileRoleNames(profile).map((role) => [role, body.modelRef])),
         profileRef: body.profileRef,
         overrides: body.overrides ?? {},
         ...(body.env?.length ? { env: body.env } : {}),
