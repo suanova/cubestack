@@ -11,11 +11,11 @@
 
 test: ## Run tests for all sub-projects
 	$(MAKE) -C operator test
-	$(MAKE) -C fileservice test
+	$(MAKE) -C api test
 
 lint: ## Run linters for all sub-projects
 	$(MAKE) -C operator lint
-	$(MAKE) -C fileservice lint
+	$(MAKE) -C api lint
 
 lint-config: ## Verify linter configuration for all sub-projects
 	$(MAKE) -C operator lint-config
@@ -40,7 +40,7 @@ helm-e2e-cleanup: ## Delete the dedicated helm e2e kind cluster
 
 build: ## Build all sub-projects
 	$(MAKE) -C operator build
-	$(MAKE) -C fileservice build
+	$(MAKE) -C api build
 
 # ============================================================
 # Help
