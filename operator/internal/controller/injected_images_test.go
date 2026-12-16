@@ -59,3 +59,39 @@ func TestSetInjectedImages(t *testing.T) {
 		}
 	})
 }
+
+// SetInjectedRouterImage has no compiled-in default: the manager only learns a
+// router image when the platform chart renders the flag, and a chart that
+// renders none must leave the CPU router role resolving the way it always did
+// (inheriting the engine build image). So an empty argument must not touch the
+// current value and the zero value stays empty.
+func TestSetInjectedRouterImage(t *testing.T) {
+	orig := routerImage
+	t.Cleanup(func() { routerImage = orig })
+
+	const routerRef = "registry.example:5000/mirrors/docker.io/lmsysorg/sgl-router:v0.1.0"
+
+	t.Run("default is empty", func(t *testing.T) {
+		routerImage = ""
+		SetInjectedRouterImage("")
+		if routerImage != "" {
+			t.Errorf("routerImage = %q, want empty", routerImage)
+		}
+	})
+
+	t.Run("non-empty overrides", func(t *testing.T) {
+		routerImage = ""
+		SetInjectedRouterImage(routerRef)
+		if routerImage != routerRef {
+			t.Errorf("routerImage = %q, want %q", routerImage, routerRef)
+		}
+	})
+
+	t.Run("empty keeps the current value", func(t *testing.T) {
+		routerImage = routerRef
+		SetInjectedRouterImage("")
+		if routerImage != routerRef {
+			t.Errorf("routerImage = %q, want %q", routerImage, routerRef)
+		}
+	})
+}

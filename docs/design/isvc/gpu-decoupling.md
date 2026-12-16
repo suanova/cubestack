@@ -184,6 +184,7 @@ assets:
   - 不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
 - 空 + CPU-only role → 服务内 GPU role 解析出的唯一构建镜像（即使这些 GPU role 的 image/source 都显式，也为 CPU role 解析一次）；多个构建 → CPU role 必须显式声明 image（否则 `Resolved=False, reason=ImageAmbiguous`），避免 router 静默跑在错误厂商的镜像上。
+- 上一条的例外仅限 PD 的 CPU role `router`：router 是独立镜像（sgl-router），不属于任何引擎构建，管理器可用平台注入的 `--router-image`（chart `router.image`）覆盖它的构建镜像。只在 profile 有 GPU role 时生效；未注入、GPU role 为空或 profile 全 CPU 时仍按上面的继承/显式规则，显式 `podTemplate.image` 始终优先。GPU 目录继续只声明引擎构建，router 镜像由平台侧（chart values / installer）按集群 registry 提供。
 - 全 CPU 的 profile：`gpuTypes` 必须为空，所有 role 的 image 与全部 asset source 必须显式声明，不查询目录。
 - `custom` 引擎：显式 image + 显式 source；目录只需为该卡型提供 `vendor`（`engines` 可缺省该引擎），不触发 `EngineUnavailable`。
 

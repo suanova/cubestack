@@ -239,6 +239,32 @@ func SetInjectedImages(activityAgent, permissionInit string) {
 	}
 }
 
+// routerImage is the image the CPU router role of a PD InferenceRuntimeProfile
+// runs: sgl-router, published as its own image and therefore not part of any
+// engine build the GPU catalog resolves. A profile declares no image on that
+// role, so the engine build image would otherwise be inherited; this reference
+// replaces it for the role named router.
+//
+// Empty — the default — keeps the inherited build image. A build that names
+// nothing (local make docker-build, the e2e) must not change how a profile
+// without an explicit router image resolves, so unlike the two references above
+// there is no compiled-in default here: the manager is only told what to use
+// when the platform chart sets router.image. The chart renders it from values
+// so an offline install points it at the cluster registry.
+var routerImage string
+
+// SetInjectedRouterImage overrides ::routerImage. Empty keeps the current
+// value, which is what a chart that renders no flag relies on.
+//
+// Called once at startup, before any controller runs, so the values read here
+// are the ones every service resolved afterwards carries. Tests assign the
+// variable directly.
+func SetInjectedRouterImage(image string) {
+	if image != "" {
+		routerImage = image
+	}
+}
+
 // permissionInitScript establishes the workspace claim's root ownership: the
 // account the environment runs as has to own the directory it works in.
 //

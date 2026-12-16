@@ -10,14 +10,16 @@ image:
   # picked up without deleting the pod.
   pullPolicy: IfNotPresent
 
-# Images the manager names for the pods it creates. Both default to "" so the
-# chart renders no flag and the manager keeps the reference compiled into it —
-# right for online installs, where the sidecar and the mirrored busybox live in
-# the platform registry the binary already names.
+# Images the manager names for the pods it creates. Each repository defaults to
+# "" so the chart renders no flag and the manager keeps the reference compiled
+# into it — right for online installs, where the sidecar and the mirrored
+# busybox live in the platform registry the binary already names. The router's
+# reference has no compiled-in default: an install that sets it names the image
+# explicitly.
 #
-# An offline install sets them: its cluster cannot reach that registry, and both
+# An offline install sets them: its cluster cannot reach that registry, and the
 # images are already in the cluster's own one. The platform operator's
-# spec.global.imageRegistry rewrites the repository part on these same two value
+# spec.global.imageRegistry rewrites the repository part on these same value
 # paths, so pointing a value at the cluster registry there is enough.
 #
 # repository without a tag takes .Chart.AppVersion, the tag the release names.
@@ -33,6 +35,16 @@ permissionInit:
   image:
     repository: ""
     tag: 1.38.0
+# The CPU router role of a PD InferenceRuntimeProfile runs its own image —
+# sgl-router, which is not part of any engine build the GPU catalog resolves.
+# Empty repository keeps the manager's own behavior (the router inherits the
+# engine build image), so a build that names nothing is unaffected; an install
+# that sets it gets sgl-router for the role named router. The tag is not
+# .Chart.AppVersion — sgl-router is not an artifact of this repository.
+router:
+  image:
+    repository: ""
+    tag: v0.1.0
 
 # Platform Gateway the operator publishes InferenceService catalog entries to
 # (services with a non-empty spec.route.aigatewayRouter), and that

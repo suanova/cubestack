@@ -61,6 +61,9 @@ spec:
         {{- with .Values.permissionInit.image.repository }}
         - --permission-init-image={{ . }}:{{ $.Values.permissionInit.image.tag | default $.Chart.AppVersion }}
         {{- end }}
+        {{- with .Values.router.image.repository }}
+        - --router-image={{ . }}:{{ $.Values.router.image.tag | default $.Chart.AppVersion }}
+        {{- end }}
         - --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}
         - --vm-stop-grace={{ .Values.vm.stopGrace }}
         - --vm-boot-timeout={{ .Values.vm.bootTimeout }}

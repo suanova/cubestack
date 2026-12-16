@@ -681,6 +681,63 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.gpuResources).To(Equal(map[string]bool{testResourceMetax: true, testResourceNvidia: true}))
 	})
 
+	It("uses the injected router image for the CPU router role of a PD profile", func() {
+		orig := routerImage
+		DeferCleanup(func() { routerImage = orig })
+		routerImage = runtimeRouterImage
+
+		profile := testPDProfile(testPDAssets(), "")
+		isvc := runtimeTestISVC(map[string]string{
+			runtimePrefillRole: runtimeGPUTypeMetax,
+			runtimeDecodeRole:  runtimeGPUTypeMetax,
+		})
+
+		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
+			Image: runtimeRouterImage,
+		}))
+		Expect(rr.runtimes).To(HaveKeyWithValue(runtimePrefillRole, renderer.RoleRuntime{
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetax,
+			Image:        runtimeMainImage,
+		}))
+	})
+
+	It("prefers an explicit router image to the injected one", func() {
+		orig := routerImage
+		DeferCleanup(func() { routerImage = orig })
+		routerImage = runtimeRouterImage
+
+		profile := testPDProfile(testPDAssets(), "registry.example/router:explicit")
+		isvc := runtimeTestISVC(map[string]string{
+			runtimePrefillRole: runtimeGPUTypeMetax,
+			runtimeDecodeRole:  runtimeGPUTypeMetax,
+		})
+
+		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
+			Image: "registry.example/router:explicit",
+		}))
+	})
+
+	It("keeps an all-CPU router role explicit even when a router image is injected", func() {
+		orig := routerImage
+		DeferCleanup(func() { routerImage = orig })
+		routerImage = runtimeRouterImage
+
+		profile := runtimeTestProfile("router-only", runtimeEngine, "", nil, testCPURole(runtimeRouterRole, ""))
+
+		rr := resolveRuntimes(runtimeTestISVC(nil), profile, nil, nil)
+
+		Expect(rr.reason).To(Equal(reasonImageAmbiguous))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
+	})
+
 	It("reports ImageAmbiguous when the CPU role faces several builds", func() {
 		profile := testPDProfile(testPDAssets(), "")
 		isvc := runtimeTestISVC(map[string]string{

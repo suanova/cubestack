@@ -123,6 +123,7 @@ func main() {
 	var hostPortRangeStart, hostPortRangeEnd int
 	var rdmaIBResource, rdmaRoCEResource string
 	var activityAgentImage, permissionInitImage string
+	var routerImage string
 	var vmStopGrace, vmBootTimeout time.Duration
 	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
 	var vmRoCEResource, vmRoCENetwork string
@@ -174,6 +175,11 @@ func main() {
 		"Image reference for the init containers that set the workspace claim's ownership, as "+
 			"repository:tag (or repository@digest). Empty keeps the reference baked into this "+
 			"binary. The operator chart renders it from permissionInit.image.")
+	flag.StringVar(&routerImage, "router-image", "",
+		"Image reference for the CPU router role of a PD InferenceRuntimeProfile, as "+
+			"repository:tag (or repository@digest): the standalone sgl-router image, which no "+
+			"GPU catalog build provides. Empty keeps the inherited engine build image. The "+
+			"operator chart renders it from router.image.")
 	flag.DurationVar(&vmStopGrace, "vm-stop-grace", 120*time.Second,
 		"How long a VMEnvironment's graceful stop waits for the guest to shut down before the "+
 			"instance is killed. The ACPI shutdown request is the first step; this bounds it.")
@@ -288,6 +294,12 @@ func main() {
 		controller.SetInjectedImages(activityAgentImage, permissionInitImage)
 		setupLog.Info("image references overridden by flags",
 			"activity-agent", activityAgentImage, "permission-init", permissionInitImage)
+	}
+	// The router image is read while an InferenceService's runtimes resolve,
+	// so it must be in place before the controller starts too.
+	if routerImage != "" {
+		controller.SetInjectedRouterImage(routerImage)
+		setupLog.Info("router image overridden by flag", "router", routerImage)
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
