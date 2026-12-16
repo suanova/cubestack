@@ -17,11 +17,16 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // derivedNameLimit is the length a shortened derivation is held to. The
@@ -52,11 +57,13 @@ const derivedNameLimit = 63
 // Service label may not carry before hashing, which changes what the digest
 // covers.
 //
-// A pair that shortens is a rename, and nothing is migrated from the old name:
-// every lookup asks for the derived name, so an object the previous naming made
-// under the long one is not found again. For a key or token Secret that is an
-// identity the user already holds — a pinned host key, a downloaded private
-// key, a saved token — and for a disk it is the claim the guest's data is in.
+// A pair that shortens is a rename only for objects created after this rule.
+// Objects that carry data or identity — a system DataVolume and its claim, a
+// data-disk claim, a key or token Secret — are resolved through
+// ::lookupDerivedName, which adopts the object still under the unbounded name
+// rather than deriving a new name past it. Both names are legal Kubernetes
+// object names at that length, and metadata.name cannot change in place, so
+// keeping the legacy name is how those objects keep their data or identity.
 //
 // How long a resource name has to be to reach the shortening is the suffix's
 // business, and the suffixes differ: 49 characters for a DevEnvironment's
@@ -104,4 +111,41 @@ func isResolvableName(name string) bool {
 		}
 	}
 	return true
+}
+
+// lookupDerivedName returns the name an already-existing derived object has for
+// the pair (name, suffix). The bounded ::derivedName is preferred when an object
+// exists under it; otherwise the unbounded legacy name (name+suffix) is adopted
+// when it exists; when neither exists it returns the bounded name, which is
+// where the caller creates. newObjs supplies one empty instance per kind that
+// shares the name (a system disk's DataVolume and its claim), and every kind is
+// checked under the bounded name before any is checked under the legacy one. A
+// kind the cluster does not serve counts as absent.
+//
+// The lookup is only needed when the two names differ; when they agree the
+// bounded name is returned without a read, so every name that never shortened
+// keeps its existing read path and API traffic.
+func lookupDerivedName(ctx context.Context, reader client.Reader, namespace, name, suffix string,
+	newObjs ...func() client.Object,
+) (string, error) {
+	bounded := derivedName(name, suffix)
+	legacy := name + suffix
+	if bounded == legacy {
+		return bounded, nil
+	}
+	for _, candidate := range []string{bounded, legacy} {
+		for _, newObj := range newObjs {
+			obj := newObj()
+			err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: candidate}, obj)
+			switch {
+			case err == nil:
+				return candidate, nil
+			case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+				continue
+			case err != nil:
+				return "", err
+			}
+		}
+	}
+	return bounded, nil
 }
