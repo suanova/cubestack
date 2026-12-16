@@ -99,13 +99,16 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(
 		}
 	}
 
-	newLedger := make([]aiv1alpha1.ModelCredentialsCopyStatus, 0, len(ledgerByCopy))
-	for name, source := range ledgerByCopy {
-		newLedger = append(newLedger, aiv1alpha1.ModelCredentialsCopyStatus{Name: name, Source: source})
+	var newLedger []aiv1alpha1.ModelCredentialsCopyStatus
+	if len(ledgerByCopy) > 0 {
+		newLedger = make([]aiv1alpha1.ModelCredentialsCopyStatus, 0, len(ledgerByCopy))
+		for name, source := range ledgerByCopy {
+			newLedger = append(newLedger, aiv1alpha1.ModelCredentialsCopyStatus{Name: name, Source: source})
+		}
+		slices.SortFunc(newLedger, func(a, b aiv1alpha1.ModelCredentialsCopyStatus) int {
+			return strings.Compare(a.Name, b.Name)
+		})
 	}
-	slices.SortFunc(newLedger, func(a, b aiv1alpha1.ModelCredentialsCopyStatus) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 	return echoes, newLedger, errors.Join(errs...)
 }
 

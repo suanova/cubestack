@@ -255,7 +255,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
-
 		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes)
 		if err != nil {
 			var svcErr serviceApplyErr
@@ -345,6 +344,16 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return res, writeStatus()
 }
 
+// persistCredentialsLedger writes status when provisioning changed the
+// credentials ledger, before workloads can mount the new copies: a post-apply
+// error return must not lose the binding.
+func persistCredentialsLedger(isvc, desired *aiv1alpha1.InferenceService, writeStatus func() error) error {
+	if apiequality.Semantic.DeepEqual(isvc.Status.CredentialsCopies, desired.Status.CredentialsCopies) {
+		return nil
+	}
+	return writeStatus()
+}
+
 // provisionRendered provisions the rendered asset ConfigMaps, the model PVCs
 // of every distinct model and the S3 credentials copies. On failure it records
 // the Provisioned condition reason, writes the status through writeStatus and
@@ -378,6 +387,9 @@ func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc
 		if statusErr := writeStatus(); statusErr != nil {
 			return nil, nil, statusErr
 		}
+		return nil, nil, err
+	}
+	if err := persistCredentialsLedger(isvc, desired, writeStatus); err != nil {
 		return nil, nil, err
 	}
 	return assetStatuses, credEchoes, nil

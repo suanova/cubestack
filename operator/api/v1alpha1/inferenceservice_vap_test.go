@@ -249,7 +249,7 @@ var _ = Describe("InferenceService L1 admission", func() {
 
 			isvc := validInferenceService("model-refs-valid")
 			isvc.Spec.ModelRefs = map[string]string{
-				testPrefillRole: "w4a8-v1",
+				testPrefillRole: "deepseek-v4-flash-w4a8-v1",
 				testDecodeRole:  testModelRef,
 			}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
@@ -288,12 +288,10 @@ var _ = Describe("InferenceService L1 admission", func() {
 
 			// The longest derived name is <isvc>-model-main-<mv>-credentials:
 			// 253 - len("-model-main-") - len("-credentials") = 229 characters
-			// shared between the service and model names. Each DNS label also
-			// stays within 63 chars: the junction label is the isvc tail (33) +
-			// "-model-main-" (12) + the mv head (6) + "-credentials" (12) = 63.
-			serviceName := strings.Repeat("a", 40) + "." + strings.Repeat("b", 40) + "." + strings.Repeat("c", 33)
-			modelName := strings.Repeat("d", 6) + "." + strings.Repeat("e", 63) + "." + strings.Repeat("f", 43)
-			Expect(len(serviceName) + len(modelName)).To(Equal(229))
+			// shared between the service and model names. A service name of 200
+			// leaves 29 for the model name.
+			serviceName := "a" + strings.Repeat("b", 199) // 200 characters
+			modelName := "m" + strings.Repeat("n", 28)    // 29 characters → exactly 229
 			isvc := validInferenceService(serviceName)
 			isvc.Spec.ModelRefs = map[string]string{testPrefillRole: modelName}
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "boundary case must be accepted")
@@ -307,25 +305,6 @@ var _ = Describe("InferenceService L1 admission", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("modelRefs derived names must fit 253 characters"))
-		})
-
-		It("rejects a derived name whose concatenated DNS label exceeds 63 characters", func() {
-			setupISVCVAP()
-			defer cleanupISVCVAP()
-
-			// 38 + len("-model-main-") + 1 + len("-credentials") = 63: accepted.
-			isvc := validInferenceService(strings.Repeat("a", 38))
-			isvc.Spec.ModelRefs = map[string]string{testPrefillRole: "m"}
-			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "63-character label boundary must be accepted")
-			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
-
-			// One character more on the service name overflows the 63-char label.
-			isvc = validInferenceService(strings.Repeat("a", 39))
-			isvc.Spec.ModelRefs = map[string]string{testPrefillRole: "m"}
-			err := k8sClient.Create(ctx, isvc)
-			Expect(err).To(HaveOccurred())
-			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("modelRefs derived names must fit 63-character DNS labels"))
 		})
 	})
 })

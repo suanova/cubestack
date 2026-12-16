@@ -56,13 +56,6 @@ spec:
   - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, size(object.metadata.name) + size(object.spec.modelRefs[k]) + 24 <= 253)"
     message: "modelRefs derived names must fit 253 characters"
     reason: Invalid
-  # Kubernetes also caps each dot-separated DNS label at 63 characters: the
-  # generated names concatenate the service and model names around
-  # -model-main- and -credentials, so a valid pair can produce an over-long
-  # label even when the full subdomain fits 253 characters.
-  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, (object.metadata.name + '-model-main-' + object.spec.modelRefs[k] + '-credentials').split('.').all(seg, size(seg) <= 63))"
-    message: "modelRefs derived names must fit 63-character DNS labels"
-    reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

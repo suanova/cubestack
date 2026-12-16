@@ -34,7 +34,7 @@ const (
 	testPrefillRole  = "prefill"
 	testDecodeRole   = "decode"
 	testNamespace    = "default"
-	testModelRef     = "mv"
+	testModelRef     = "deepseek-v4-flash-w8a8-v1"
 	testProfileRef   = "sglang-dsv4-pd"
 )
 
