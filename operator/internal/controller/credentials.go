@@ -76,7 +76,6 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(
 	distinct := distinctModels(models)
 	multi := len(distinct) > 1
 	echoes := make(map[string]*aiv1alpha1.ModelCredentialsStatus, len(distinct))
-	desired := make(map[string]bool, len(distinct))
 	ledgerByCopy := make(map[string]string, len(ledger)+len(distinct))
 	for _, entry := range ledger {
 		ledgerByCopy[entry.Name] = entry.Source
@@ -94,7 +93,6 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(
 			errs = append(errs, fmt.Errorf("credentials copy %s: %w", name, err))
 			continue
 		}
-		desired[name] = true
 		ledgerByCopy[name] = sourceName
 		if status != nil {
 			echoes[model.Name] = status
@@ -108,25 +106,29 @@ func (r *InferenceServiceReconciler) provisionModelCredentials(
 	slices.SortFunc(newLedger, func(a, b aiv1alpha1.ModelCredentialsCopyStatus) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-
-	for _, entry := range newLedger {
-		if desired[entry.Name] {
-			continue
-		}
-		if err := r.syncRetiredCredentialCopy(ctx, isvc, entry); err != nil {
-			r.reportRetiredCredentialSyncError(isvc, entry.Name, err)
-		}
-	}
-
 	return echoes, newLedger, errors.Join(errs...)
 }
 
-// syncRetiredCredentialCopy refreshes a credentials copy from the ledger that
-// is no longer in the desired set but may still be mounted by a retiring
-// workload or running Pod (design §3.1 S3). The source comes only from the
-// controller-written ledger, never from the copy's name, annotations or owner
-// references.
-func (r *InferenceServiceReconciler) syncRetiredCredentialCopy(ctx context.Context, isvc *aiv1alpha1.InferenceService, entry aiv1alpha1.ModelCredentialsCopyStatus) error {
+// syncLedgerCredentialCopies syncs every credentials copy recorded in the
+// controller's status ledger from its trusted source. It runs independently of
+// resolution, rendering and desired provisioning so retired copies keep
+// rotating when an earlier stage fails; per-copy failures emit Warning Events
+// and are returned so the reconcile retries without blocking the pass.
+func (r *InferenceServiceReconciler) syncLedgerCredentialCopies(ctx context.Context, isvc *aiv1alpha1.InferenceService) error {
+	var errs []error
+	for _, entry := range isvc.Status.CredentialsCopies {
+		if err := r.syncLedgerCredentialCopy(ctx, isvc, entry); err != nil {
+			r.reportLedgerCredentialSyncError(isvc, entry.Name, err)
+			errs = append(errs, fmt.Errorf("credentials copy %s: %w", entry.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// syncLedgerCredentialCopy refreshes a credentials copy from the
+// controller-written ledger (design §3.1 S3). The source comes only from the
+// ledger, never from the copy's name, annotations or owner references.
+func (r *InferenceServiceReconciler) syncLedgerCredentialCopy(ctx context.Context, isvc *aiv1alpha1.InferenceService, entry aiv1alpha1.ModelCredentialsCopyStatus) error {
 	copy := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Name: entry.Name, Namespace: isvc.Namespace}, copy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -140,16 +142,15 @@ func (r *InferenceServiceReconciler) syncRetiredCredentialCopy(ctx context.Conte
 	return r.syncCredentialCopy(ctx, copy, entry.Source)
 }
 
-// reportRetiredCredentialSyncError surfaces a retired-copy sync failure as a
-// Warning Event without failing the reconcile: the desired copies provisioned,
-// and the replacement templates must still apply so the workloads mounting
-// the retired copy can retire.
-func (r *InferenceServiceReconciler) reportRetiredCredentialSyncError(isvc *aiv1alpha1.InferenceService, copyName string, err error) {
+// reportLedgerCredentialSyncError surfaces a ledger-copy sync failure as a
+// Warning Event. The reconcile still applies desired changes and requeues for
+// a retry, so a stuck copy cannot block the workloads that retire it.
+func (r *InferenceServiceReconciler) reportLedgerCredentialSyncError(isvc *aiv1alpha1.InferenceService, copyName string, err error) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "SecretCopyFailed", "SyncRetiredCredentials",
-		"retired credentials copy %s: %v", copyName, err)
+	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "SecretCopyFailed", "SyncCredentialsCopies",
+		"credentials copy %s: %v", copyName, err)
 }
 
 // syncCredentialCopy refreshes a credentials copy from a validated source

@@ -172,6 +172,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.ensureCatalogFinalizer(ctx, &isvc); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Credentials copies recorded in the ledger rotate independently of the
+	// rest of the pipeline: a temporarily unresolved or failing service must
+	// still keep the copies its retiring workloads mount in sync.
+	credSyncErr := r.syncLedgerCredentialCopies(ctx, &isvc)
 
 	resolved, err := r.resolve(ctx, &isvc)
 	if err != nil {
@@ -217,7 +221,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
 		// Nothing is being applied: a stale True/Rollout must not linger.
 		setProgressingCondition(&desired.Status.Conditions, nil, "")
-		return unresolvedRequeue(resolved), writeStatus()
+		result := unresolvedRequeue(resolved)
+		if credSyncErr != nil && result.RequeueAfter == 0 {
+			result.RequeueAfter = credentialsCopyRetryInterval
+		}
+		return result, writeStatus()
 	}
 
 	rendered := renderer.Render(&isvc, resolved.profile, resolved.models, resolved.assets, resolved.runtimes, resolved.gpuResources, resolved.assetSources)
@@ -331,6 +339,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		markRenderFailed(desired, resolved.profile, &res)
 	}
 
+	if credSyncErr != nil && res.RequeueAfter == 0 {
+		res.RequeueAfter = credentialsCopyRetryInterval
+	}
 	return res, writeStatus()
 }
 

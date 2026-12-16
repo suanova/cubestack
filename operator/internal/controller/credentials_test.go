@@ -114,16 +114,19 @@ var _ = Describe("provisionModelCredentials", func() {
 		mvC := validS3ModelVersion("cred-ledger-c", srcB.Name)
 		r := &InferenceServiceReconciler{Client: k8sClient, Scheme: testScheme}
 		ledger := []aiv1alpha1.ModelCredentialsCopyStatus{{Name: legacyName, Source: srcA.Name}}
-		_, gotLedger, err := r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
-			testApplyPrefillRole: mvB,
-			testApplyDecodeRole:  mvC,
-		}, ledger)
-		Expect(err).NotTo(HaveOccurred())
+		isvc.Status.CredentialsCopies = ledger
+		Expect(r.syncLedgerCredentialCopies(ctx, isvc)).To(Succeed())
 
 		got := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
 		Expect(got.Data).To(Equal(srcA.Data))
 		Expect(got.Annotations[credentialsVersionAnnotationKey]).To(Equal(srcA.ResourceVersion))
+
+		_, gotLedger, err := r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
+			testApplyPrefillRole: mvB,
+			testApplyDecodeRole:  mvC,
+		}, ledger)
+		Expect(err).NotTo(HaveOccurred())
 		Expect(gotLedger).To(ContainElements(
 			aiv1alpha1.ModelCredentialsCopyStatus{Name: legacyName, Source: srcA.Name},
 			aiv1alpha1.ModelCredentialsCopyStatus{Name: modelCredentialsSecretName(isvc.Name, mvB.Name, true), Source: srcB.Name},
@@ -133,7 +136,6 @@ var _ = Describe("provisionModelCredentials", func() {
 
 	It("ignores copies the ledger does not authorize", func() {
 		srcForeign := createCredSource("cred-unauth-src-foreign", credTestForeign)
-		srcLegit := createCredSource("cred-unauth-src-legit", credTestLegit)
 		mvOther := validS3ModelVersion("cred-unauth-other", srcForeign.Name)
 		Expect(k8sClient.Create(ctx, mvOther)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, mvOther) })
@@ -143,12 +145,8 @@ var _ = Describe("provisionModelCredentials", func() {
 		createOwnedCredCopy(isvc, copyName, srcForeign.Name)
 		createCredWorkload(isvc, copyName)
 
-		mvNow := validS3ModelVersion("cred-unauth-now", srcLegit.Name)
 		r := &InferenceServiceReconciler{Client: k8sClient, Scheme: testScheme}
-		_, _, err := r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
-			testApplyDecodeRole: mvNow,
-		}, nil)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(r.syncLedgerCredentialCopies(ctx, isvc)).To(Succeed())
 
 		got := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: copyName, Namespace: testNamespace}, got)).To(Succeed())
@@ -163,13 +161,9 @@ var _ = Describe("provisionModelCredentials", func() {
 		copyName := modelCredentialsSecretName(isvc.Name, mvOld.Name, true)
 		createOwnedCredCopy(isvc, copyName, srcForeign.Name)
 
-		mvNow := validS3ModelVersion("cred-tamper-now", srcLegit.Name)
 		r := &InferenceServiceReconciler{Client: k8sClient, Scheme: testScheme}
-		ledger := []aiv1alpha1.ModelCredentialsCopyStatus{{Name: copyName, Source: srcLegit.Name}}
-		_, _, err := r.provisionModelCredentials(ctx, isvc, map[string]*aiv1alpha1.ModelVersion{
-			testApplyDecodeRole: mvNow,
-		}, ledger)
-		Expect(err).NotTo(HaveOccurred())
+		isvc.Status.CredentialsCopies = []aiv1alpha1.ModelCredentialsCopyStatus{{Name: copyName, Source: srcLegit.Name}}
+		Expect(r.syncLedgerCredentialCopies(ctx, isvc)).To(Succeed())
 
 		got := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: copyName, Namespace: testNamespace}, got)).To(Succeed())
@@ -220,16 +214,18 @@ var _ = Describe("provisionModelCredentials", func() {
 			testApplyDecodeRole:  mvC,
 		}, ledger)
 		Expect(err).NotTo(HaveOccurred())
-
-		got := &corev1.Secret{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
-		Expect(got.Data).To(Equal(map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte(credTestStale)}))
 		Expect(gotLedger).To(ContainElement(aiv1alpha1.ModelCredentialsCopyStatus{Name: legacyName, Source: badSource.Name}))
 
 		desired := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: modelCredentialsSecretName(isvc.Name, mvB.Name, true), Namespace: testNamespace}, desired)).To(Succeed())
 		Expect(desired.Data).To(Equal(srcGood.Data))
+
+		isvc.Status.CredentialsCopies = gotLedger
+		Expect(r.syncLedgerCredentialCopies(ctx, isvc)).To(MatchError(ContainSubstring("must contain data key")))
 		Eventually(recorder.Events, "5s").Should(Receive(ContainSubstring("SecretCopyFailed")))
+		got := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
+		Expect(got.Data).To(Equal(map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte(credTestStale)}))
 	})
 
 	It("keeps the previous ledger binding when provisioning a desired copy fails", func() {
@@ -263,9 +259,55 @@ var _ = Describe("provisionModelCredentials", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(gotLedger).To(Equal(ledger))
 
+		isvc.Status.CredentialsCopies = gotLedger
+		Expect(r.syncLedgerCredentialCopies(ctx, isvc)).To(Succeed())
 		got := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
 		Expect(got.Data).To(Equal(map[string][]byte{aiv1alpha1.ModelCredentialsKey: []byte("rotated-a")}))
+	})
+
+	It("syncs ledger copies during an unresolved reconcile and requeues on failure", func() {
+		src := createCredSource("cred-early-src", "fresh")
+		isvc := validInferenceService("cred-early", testModelRef)
+		isvc.Spec.ProfileRef = "cred-early-missing-profile"
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, isvc) })
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(isvc), isvc)).To(Succeed())
+		legacyName := isvc.Name + "-model-main-credentials"
+		createOwnedCredCopy(isvc, legacyName, src.Name)
+
+		Eventually(func() error {
+			got := &aiv1alpha1.InferenceService{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(isvc), got); err != nil {
+				return err
+			}
+			got.Status.CredentialsCopies = []aiv1alpha1.ModelCredentialsCopyStatus{{Name: legacyName, Source: src.Name}}
+			return k8sClient.Status().Update(ctx, got)
+		}, "5s", "100ms").Should(Succeed())
+
+		_, err := reconcileISVC(ctx, isvc.Name)
+		Expect(err).NotTo(HaveOccurred())
+		got := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: legacyName, Namespace: testNamespace}, got)).To(Succeed())
+		Expect(got.Data).To(Equal(src.Data))
+
+		badSource := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-early-bad-src", Namespace: systemNamespace},
+			Data:       map[string][]byte{testForeignDataKey: []byte("x")},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, badSource))).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, badSource) })
+		Eventually(func() error {
+			got := &aiv1alpha1.InferenceService{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(isvc), got); err != nil {
+				return err
+			}
+			got.Status.CredentialsCopies = []aiv1alpha1.ModelCredentialsCopyStatus{{Name: legacyName, Source: badSource.Name}}
+			return k8sClient.Status().Update(ctx, got)
+		}, "5s", "100ms").Should(Succeed())
+		res, err := reconcileISVC(ctx, isvc.Name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(credentialsCopyRetryInterval))
 	})
 
 	It("enqueues a service whose credentials-copy ledger references a rotated source", func() {
