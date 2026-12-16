@@ -48,7 +48,7 @@ func validModelVersion(name string) *ModelVersion {
 		Spec: ModelVersionSpec{
 			Model:        testModelName,
 			Version:      "w8a8-v1",
-			Architecture: "deepseek_v4",
+			Architecture: testModelArchitecture,
 			Quantization: "w8a8",
 			Meta:         map[string]string{testLauncherSpecKey: testModelName},
 			Storage: ModelStorage{
@@ -317,7 +317,7 @@ var _ = Describe("ModelVersion", func() {
 					"spec": map[string]any{
 						"model":        testModelName,
 						"version":      "w8a8-v1",
-						"architecture": "deepseek_v4",
+						"architecture": testModelArchitecture,
 						"quantization": "w8a8",
 						"storage": map[string]any{
 							"strategy": "Dynamic",

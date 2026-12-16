@@ -44,6 +44,9 @@ const (
 	// ConfigMap maps to no service and no watch announces the recovery; a poll
 	// can.
 	slotSourceRetryInterval = 30 * time.Second
+	// credentialsCopyRetryInterval is how often a pass retries when a
+	// credentials copy recorded in the status ledger failed to sync.
+	credentialsCopyRetryInterval = 30 * time.Second
 	// eventReasonPodNotStarting is the reason of the Warning Event emitted on
 	// a service whose workload Pod cannot start.
 	eventReasonPodNotStarting = "PodNotStarting"

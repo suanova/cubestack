@@ -191,6 +191,8 @@ spec:
 # - spec.env must not repeat a variable name for the same role
 # - spec.gpuTypes must map role names to non-empty concrete product types
 #   (no wildcards)
+# - spec.modelRefs maps role names to ModelVersion names
+# - spec.modelRefs derived resource names must fit the 253-character limit
 #
 # Reference existence (modelRef/profileRef), override values and modelName
 # uniqueness are validated by the controller at L2 (Resolved/Rendered/RouteReady).
@@ -225,6 +227,21 @@ spec:
   # admit a value like "   " that can never match a catalog entry.
   - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.matches('.*[^[:space:]].*') && object.spec.gpuTypes[k].matches('.*[^[:space:]].*') && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
     message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
+    reason: Invalid
+  # modelRefs values are ModelVersion names (object names). The role-set and
+  # model-family checks are L2: the VAP cannot resolve profileRef.
+  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, k.matches('.*[^[:space:]].*') && object.spec.modelRefs[k].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))"
+    message: "modelRefs must map role names to ModelVersion names"
+    reason: Invalid
+  # Derived model resource names (design §4.3): the longest is
+  # <isvc>-model-main-<mv>-credentials — 12 characters of "-model-main-" and
+  # 12 of "-credentials" around the service and model names. Checked for every
+  # entry (the heterogeneous form), so adding a second distinct model later —
+  # modelRefs is mutable — cannot produce an un-creatable name. The single
+  # distinct-model form <isvc>-model-main-credentials is len(isvc)+25 and is
+  # covered by the same bound because a ModelVersion name is never empty.
+  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, size(object.metadata.name) + size(object.spec.modelRefs[k]) + 24 <= 253)"
+    message: "modelRefs derived names must fit 253 characters"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

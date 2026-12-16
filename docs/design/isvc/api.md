@@ -172,7 +172,7 @@ VAP 校验无法防止 DELETE+CREATE 组合操作，平台允许该组合操作�
 - **`credentialsRef` 与轮换**：凭据 Secret 由平台在 `cubestack-system` 持有并按 `uri` 前缀授予只读 scope。轮换 = 原地更新 Secret 内容，引用名不变，不触发任何滚动；更换引用（换 bucket/凭据集）= 存储变更 = 新建 `ModelVersion`。因此该引用虽位于不可变的 `spec` 中，不与不可变约束冲突。
 - **`StorageResolved`（S3）**：每次 reconcile 校验——`uri` 前缀可列举且**非空**（数据已就位；前缀不存在或为空对象均为 `DataNotFound`）；`credentialsRef` 设置时其 Secret 存在（否则 `CredentialNotFound`）；S3 不可达为 `S3Unavailable`（退避重试）。
 - **渲染契约**：不生成模型 volume/volumeMount，`{{ model.path }}` 解析为 `spec.storage.s3.uri`（见 §4.5）。`credentialsRef` 设置时，controller 在服务 namespace 创建凭据 Secret 副本 `<isvc>-model-main[-<mv>]-credentials`（ownerRef → isvc，命名对齐模型 PVC；内容原样复制，平台不解释内容格式，约定单键 `credentials` 以便挂载为单文件），并注入引用 `{{ model.credentialsPath }}` 的 role（readOnly 挂载到平台固定路径）。声明 `mounts[]` 的 Profile 与 `S3` 策略的 ModelVersion 不兼容，在 `Resolved` 阶段拒绝（`ModelStorageIncompatible`）。
-- **副本生命周期与同步**：controller 监听 `credentialsRef` 指向的源 Secret，内容变化时重新同步副本（副本 annotation 记录源名称与源 resourceVersion，并回显到 InferenceService 的 `status.model.credentials`，见 §3.3）；同步失败置 `Provisioned=False, reason=SecretCopyFailed`。凭据副本内容不参与 template-hash（轮换不触发滚动，见 §5.1）；与模型 PVC 一样不参与残留资源清理，保留至 isvc 删除时由 GC 回收。轮换对运行中 Pod 不即时生效：副本随源更新，但引擎通常在启动时读取凭据，运行中 Pod 保持旧凭据直至下次重启/重建；凭据被撤销时运行中 Pod 不感知，重启后才生效。删除 `ModelVersion` 不影响源 Secret 与桶内数据。
+- **副本生命周期与同步**：controller 监听 `credentialsRef` 指向的源 Secret，内容变化时重新同步副本（副本 annotation 记录源名称与源 resourceVersion，并回显到 InferenceService 的 `status.model.credentials`，见 §3.3）；同步失败置 `Provisioned=False, reason=SecretCopyFailed`。凭据副本内容不参与 template-hash（轮换不触发滚动，见 §5.1）；与模型 PVC 一样不参与残留资源清理，保留至 isvc 删除时由 GC 回收。轮换对运行中 Pod 不即时生效：副本随源更新，但引擎通常在启动时读取凭据，运行中 Pod 保持旧凭据直至下次重启/重建；凭据被撤销时运行中 Pod 不感知，重启后才生效。删除 `ModelVersion` 不影响源 Secret 与桶内数据。副本与源 Secret 的绑定记录在 `InferenceService.status.credentialsCopies` 账本中：模型退出 `spec.modelRefs` 后，仍存在的副本按账本继续接收轮换，直到服务删除时由 GC 一并回收。
 
 #### Status
 
@@ -613,6 +613,9 @@ status:
     credentials:      # 仅 S3 策略：凭据副本已同步到的源版本（审计链，无内容 hash）
       source: s3-model-registry-ro
       resourceVersion: "123456"
+  credentialsCopies:  # 凭据副本账本：controller 写入的副本名 → 可信源 Secret 绑定
+  - name: dsv4-flash-pd-model-main-credentials
+    source: s3-model-registry-ro
   conditions:
   - type: Resolved
     status: "True"
@@ -675,7 +678,7 @@ status:
     hash: sha256:9f2c...
 ```
 
-**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion（仅单一 distinct 模型）；`roles[].credentials` 是逐 role 的同一回显，异构服务的每一份凭据副本都可在对应 role 上审计，无需读 Secret annotation。源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值），`roles[].model` 是该 role 解析出的 ModelVersion 名。`status.model` 只在服务所有条目指向同一个 distinct 模型时回显，异构时留空，以 `roles[].model` 为准。
+**observedGeneration**: 表示 Controller 已处理到的 InferenceService generation；若该值小于 `metadata.generation`，则当前 status 可能仍对应旧 spec。`roles[].replicas` 表示期望实例组数量（Deployment 时为 Pod 数量），`roles[].readyReplicas` 表示当前就绪的实例组数量；`ready` 是该 role 是否已就绪的汇总结果。`groupSize` 仅 `kind: LeaderWorkerSet` 的 role 出现，Deployment 的 role 没有该字段。`S3` 策略下 `status.model.credentials` 回显凭据副本已同步到的源 Secret 名称与 resourceVersion（仅单一 distinct 模型）；`roles[].credentials` 是逐 role 的同一回显，异构服务的每一份凭据副本都可在对应 role 上审计，无需读 Secret annotation。源 Secret 轮换后 controller 重新同步副本并更新该回显，同步失败由 `Provisioned=False, reason=SecretCopyFailed` 反映。`status.runtime` 回显 GPU 目录解析结果：`engine` 在 Profile 解析成功时填写；`build`/`image` 仅当服务内全部 GPU role 解析到同一构建时填写，异构（多个构建）时留空，以 `roles[].image` 为准。`roles[].gpuType` 是该 role 解析出的卡型（CPU-only role 为空），`roles[].image` 是该 role 的实际镜像（显式 image 或构建注入值），`roles[].model` 是该 role 解析出的 ModelVersion 名。`status.model` 只在服务所有条目指向同一个 distinct 模型时回显，异构时留空，以 `roles[].model` 为准。`status.credentialsCopies` 是 controller 写入的 S3 凭据副本账本（副本名 → 可信源 Secret）：源 Secret 轮换时，controller 按账本继续同步所有仍存在的副本，包括模型已退出 `spec.modelRefs`、但被旧工作负载或运行中 Pod 仍挂载的副本；副本自身的 annotation、名称与 ownerReference 不作为授权依据，命名空间内伪造的副本/工作负载不会被同步。账本副本的同步独立于引用解析与期望副本的 provisioning，在服务暂时 unresolved 或后续阶段失败时也会执行；同步失败不改写 `Provisioned`，以 Warning Event 上报并安排重试，不阻断新模板 apply。
 
 下表中 `Resolved`、`Rendered`、`EndpointReady`、`RouteReady` 即 §2.1 中的 L2 校验点；`Provisioned` 和 `WorkloadsApplied` 标记生成步骤（§4.1 步骤 4–5）的应用结果：
 

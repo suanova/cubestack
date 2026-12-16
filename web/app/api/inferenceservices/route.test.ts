@@ -65,7 +65,11 @@ function stubCluster() {
               creationTimestamp: "2026-09-01T06:12:00Z",
             },
             spec: {
-              modelRef: "deepseek-v4-flash-w8a8-v1",
+              modelRefs: {
+                router: "deepseek-v4-flash-w8a8-v1",
+                prefill: "deepseek-v4-flash-w8a8-v1",
+                decode: "deepseek-v4-flash-w8a8-v1",
+              },
               profileRef: "metax-sglang-dsv4-pd",
               overrides: { decodeReplicas: 2, prefillReplicas: 1, maxModelLen: 131072 },
               gpuTypes: { prefill: "MXC500", decode: "MXC500" },
@@ -81,7 +85,11 @@ function stubCluster() {
               creationTimestamp: "2026-09-01T07:55:53Z",
             },
             spec: {
-              modelRef: "deepseek-v4-pro-w8a8-v1",
+              modelRefs: {
+                router: "deepseek-v4-pro-w8a8-v1",
+                prefill: "deepseek-v4-pro-w8a8-v1",
+                decode: "deepseek-v4-pro-w8a8-v1",
+              },
               profileRef: "metax-sglang-dsv4-pd",
               overrides: { decodeReplicas: 2, prefillReplicas: 1, maxModelLen: 131072 },
               gpuTypes: { prefill: "MXC500", decode: "MXC500" },
@@ -255,6 +263,35 @@ describe("inference services route", () => {
     // Sort only; both services share the profile.
     expect(body.items).toHaveLength(2);
     expect(pro.name).toBe("dsv4-pro-pd");
+  });
+
+  it("summarizes per-role modelRefs for the single-model page column", async () => {
+    listClusterCustomObject.mockImplementation(({ plural }: { plural: string }) => {
+      if (plural === "inferenceservices") {
+        return Promise.resolve({
+          items: [
+            {
+              metadata: { name: "hetero", namespace: "project-a" },
+              spec: {
+                modelRefs: { prefill: "model-w4a8", decode: "model-w8a8" },
+                profileRef: "metax-sglang-dsv4-pd",
+              },
+            },
+            {
+              metadata: { name: "legacy", namespace: "project-a" },
+              spec: { modelRef: "model-old", profileRef: "metax-sglang-dsv4-pd" },
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+
+    const { GET } = await importRoute();
+    const body = await (await GET(await authedGet(), undefined)).json();
+    const byName = new Map(body.items.map((i: { name: string; modelRef: string }) => [i.name, i.modelRef]));
+    expect(byName.get("hetero")).toBe("model-w4a8 / model-w8a8");
+    expect(byName.get("legacy")).toBe("model-old");
   });
 
   it("projects each GPU role's selected type and card count", async () => {
@@ -1005,11 +1042,16 @@ describe("inference services create (POST)", () => {
       kind: "InferenceService",
       metadata: { name: "new-serve", namespace: "project-a" },
       spec: {
-        modelRef: "deepseek-v4-flash-w8a8-v1",
+        modelRefs: {
+          router: "deepseek-v4-flash-w8a8-v1",
+          prefill: "deepseek-v4-flash-w8a8-v1",
+          decode: "deepseek-v4-flash-w8a8-v1",
+        },
         profileRef: "metax-sglang-dsv4-pd",
         overrides: { decodeReplicas: 4, prefillReplicas: 2, groupSize: 2 },
       },
     });
+    expect(call.body.spec).not.toHaveProperty("modelRef");
     // An unpublished service omits route entirely so the CRD defaults apply.
     expect(call.body.spec).not.toHaveProperty("route");
   });

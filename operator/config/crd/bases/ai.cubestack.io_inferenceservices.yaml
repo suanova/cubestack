@@ -21,7 +21,7 @@ spec:
     - jsonPath: .status.phase.reason
       name: Reason
       type: string
-    - jsonPath: .spec.modelRef
+    - jsonPath: .status.model.name
       name: Model
       type: string
     - jsonPath: .spec.profileRef
@@ -103,13 +103,19 @@ spec:
                   patterns, and must resolve through the platform GPU catalog.
                 maxProperties: 16
                 type: object
-              modelRef:
+              modelRefs:
+                additionalProperties:
+                  type: string
                 description: |-
-                  ModelRef references the ModelVersion to serve. The ModelVersion spec is
-                  immutable, so changing this field switches the model version for
-                  upgrade or rollback.
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
+                  ModelRefs maps a role name to the ModelVersion that role serves. Keys
+                  must name roles of the resolved profile, every entry must reference an
+                  existing ModelVersion of one model family (same spec.model), and every
+                  role that mounts the model must have an entry; there is no default and
+                  no fallback, so a heterogeneous service cannot silently serve another
+                  role's weights. At least one entry is required.
+                maxProperties: 16
+                minProperties: 1
+                type: object
               overrides:
                 additionalProperties:
                   x-kubernetes-preserve-unknown-fields: true
@@ -188,7 +194,7 @@ spec:
                     type: integer
                 type: object
             required:
-            - modelRef
+            - modelRefs
             - profileRef
             type: object
           status:
@@ -293,6 +299,35 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              credentialsCopies:
+                description: |-
+                  CredentialsCopies records every S3 credentials copy this service has
+                  provisioned and its trusted source Secret. The controller keeps each
+                  remaining copy synced on source rotation, including copies whose models
+                  left spec.modelRefs but are still mounted by retiring workloads
+                  (design §3.3).
+                items:
+                  description: |-
+                    ModelCredentialsCopyStatus records one S3 credentials copy the controller
+                    has provisioned for this service and the source credentials Secret it syncs
+                    from. The ledger is controller-written status so a retired copy still mounted
+                    by an old workload or running Pod can keep rotating after its model leaves
+                    spec.modelRefs, while a namespaced Secret or workload cannot select an
+                    arbitrary source (design §3.3).
+                  properties:
+                    name:
+                      description: Name is the credentials copy Secret name in the
+                        service namespace.
+                      type: string
+                    source:
+                      description: Source is the source credentials Secret name in
+                        cubestack-system.
+                      type: string
+                  required:
+                  - name
+                  - source
+                  type: object
+                type: array
               endpoint:
                 description: Endpoint reports the service endpoints.
                 properties:
@@ -394,6 +429,26 @@ spec:
                   description: RoleStatus reports the resolved topology of one role,
                     for billing and quota.
                   properties:
+                    credentials:
+                      description: |-
+                        Credentials echoes the synced S3 credentials copy source of the role's
+                        model; only present when that model is S3 with credentialsRef set. The
+                        service-level status.model.credentials covers single-model services;
+                        this per-role echo is the audit trail for heterogeneous ones, where
+                        status.model is empty (design §3.3).
+                      properties:
+                        resourceVersion:
+                          description: ResourceVersion is the source Secret resourceVersion
+                            the copy was synced from.
+                          type: string
+                        source:
+                          description: Source is the source credentials Secret name
+                            in cubestack-system.
+                          type: string
+                      required:
+                      - resourceVersion
+                      - source
+                      type: object
                     gpuType:
                       description: GPUType is the resolved GPU product type of the
                         role; empty for CPU-only roles.
@@ -412,6 +467,10 @@ spec:
                       enum:
                       - LeaderWorkerSet
                       - Deployment
+                      type: string
+                    model:
+                      description: Model is the name of the ModelVersion the role
+                        resolves to.
                       type: string
                     name:
                       description: Name is the role name.

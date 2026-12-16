@@ -172,6 +172,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.ensureCatalogFinalizer(ctx, &isvc); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Credentials copies recorded in the ledger rotate independently of the
+	// rest of the pipeline: a temporarily unresolved or failing service must
+	// still keep the copies its retiring workloads mount in sync.
+	credSyncErr := r.syncLedgerCredentialCopies(ctx, &isvc)
 
 	resolved, err := r.resolve(ctx, &isvc)
 	if err != nil {
@@ -217,10 +221,14 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
 		// Nothing is being applied: a stale True/Rollout must not linger.
 		setProgressingCondition(&desired.Status.Conditions, nil, "")
-		return unresolvedRequeue(resolved), writeStatus()
+		result := unresolvedRequeue(resolved)
+		if credSyncErr != nil && result.RequeueAfter == 0 {
+			result.RequeueAfter = credentialsCopyRetryInterval
+		}
+		return result, writeStatus()
 	}
 
-	rendered := renderer.Render(&isvc, resolved.profile, resolved.model, resolved.assets, resolved.runtimes, resolved.gpuResources, resolved.assetSources)
+	rendered := renderer.Render(&isvc, resolved.profile, resolved.models, resolved.assets, resolved.runtimes, resolved.gpuResources, resolved.assetSources)
 	setRenderedCondition(&desired.Status.Conditions, &rendered)
 
 	rev := revisionHash(resolved.profile, resolved.assets)
@@ -232,52 +240,22 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// asset ConfigMaps.
 	res := ctrl.Result{}
 	if len(rendered.Errors) == 0 {
-		assetStatuses, err := r.provisionAssets(ctx, &isvc, resolved.profile, &rendered, resolved.assetSources)
+		assetStatuses, credEchoes, err := r.provisionRendered(ctx, &isvc, resolved, &rendered, desired, writeStatus)
 		if err != nil {
-			setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
-			return ctrl.Result{}, err
-		}
-		if err := r.provisionModelPVC(ctx, &isvc, resolved.model); err != nil {
-			reason := "PVCCreateFailed"
-			var idErr *storageIdentityErr
-			if errors.As(err, &idErr) {
-				reason = "StorageIdentityChanged"
-			}
-			setProvisionedCondition(&desired.Status.Conditions, reason, err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
-			return ctrl.Result{}, err
-		}
-		credStatus, err := r.provisionModelCredentials(ctx, &isvc, resolved.model)
-		if err != nil {
-			setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			// Return the provision error so the reconcile is requeued; the
-			// status write must not swallow it.
 			return ctrl.Result{}, err
 		}
 		desired.Status.Assets = assetStatuses
-		// The credentials echo is only filled on a fully provisioned state; on
-		// any earlier path desired.Status.Model.Credentials stays nil.
-		if credStatus != nil && desired.Status.Model != nil {
-			desired.Status.Model.Credentials = credStatus
+		// The service-level credentials echo describes the single distinct
+		// model; a heterogeneous service reports each role's copy in
+		// status.roles[].credentials instead (design §3.3). Filled only on a
+		// fully provisioned state: on any earlier path it stays nil.
+		if len(credEchoes) == 1 && desired.Status.Model != nil {
+			for _, echo := range credEchoes {
+				desired.Status.Model.Credentials = echo
+			}
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
-
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.model, resolved.runtimes)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes)
 		if err != nil {
 			var svcErr serviceApplyErr
 			if errors.As(err, &svcErr) {
@@ -331,7 +309,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		setEndpointReadyCondition(&desired.Status.Conditions, endpoint, problems[endpoint.Role])
 		desired.Status.Endpoint = &aiv1alpha1.EndpointStatus{Internal: endpoint.Internal}
 
-		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, resolved.model.Spec.Model)
+		// The catalog rule rewrites the client-facing name to the engine's
+		// served model name. A heterogeneous service has no single model echo,
+		// but its entries share one spec.model (the family rule), so any
+		// distinct model names the served family.
+		servedModel := ""
+		if distinct := distinctModels(resolved.models); len(distinct) > 0 {
+			servedModel = distinct[0].Spec.Model
+		}
+		route, err := r.checkRoute(ctx, desired, resolved.profile, endpoint, servedModel)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -352,7 +338,61 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		markRenderFailed(desired, resolved.profile, &res)
 	}
 
+	if credSyncErr != nil && res.RequeueAfter == 0 {
+		res.RequeueAfter = credentialsCopyRetryInterval
+	}
 	return res, writeStatus()
+}
+
+// persistCredentialsLedger writes status when provisioning changed the
+// credentials ledger, before workloads can mount the new copies: a post-apply
+// error return must not lose the binding.
+func persistCredentialsLedger(isvc, desired *aiv1alpha1.InferenceService, writeStatus func() error) error {
+	if apiequality.Semantic.DeepEqual(isvc.Status.CredentialsCopies, desired.Status.CredentialsCopies) {
+		return nil
+	}
+	return writeStatus()
+}
+
+// provisionRendered provisions the rendered asset ConfigMaps, the model PVCs
+// of every distinct model and the S3 credentials copies. On failure it records
+// the Provisioned condition reason, writes the status through writeStatus and
+// returns the error so the reconcile is requeued — the status write must not
+// swallow it. The returned credentials echoes are keyed by ModelVersion name.
+func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, desired *aiv1alpha1.InferenceService, writeStatus func() error) ([]aiv1alpha1.AssetStatus, map[string]*aiv1alpha1.ModelCredentialsStatus, error) {
+	assetStatuses, err := r.provisionAssets(ctx, isvc, resolved.profile, rendered, resolved.assetSources)
+	if err != nil {
+		setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	if err := r.provisionModelPVCs(ctx, isvc, resolved.models); err != nil {
+		reason := "PVCCreateFailed"
+		var idErr *storageIdentityErr
+		if errors.As(err, &idErr) {
+			reason = "StorageIdentityChanged"
+		}
+		setProvisionedCondition(&desired.Status.Conditions, reason, err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	credEchoes, ledger, err := r.provisionModelCredentials(ctx, isvc, resolved.models, desired.Status.CredentialsCopies)
+	desired.Status.CredentialsCopies = ledger
+	if err != nil {
+		setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
+		if statusErr := writeStatus(); statusErr != nil {
+			return nil, nil, statusErr
+		}
+		return nil, nil, err
+	}
+	if err := persistCredentialsLedger(isvc, desired, writeStatus); err != nil {
+		return nil, nil, err
+	}
+	return assetStatuses, credEchoes, nil
 }
 
 // markRenderFailed records a pass whose render failed: the applied-result
@@ -595,7 +635,7 @@ func (r *InferenceServiceReconciler) enqueueReferencingServices(ctx context.Cont
 	var ref, indexKey string
 	switch o := obj.(type) {
 	case *aiv1alpha1.ModelVersion:
-		ref, indexKey = o.Name, modelRefIndexKey
+		ref, indexKey = o.Name, modelRefsIndexKey
 	case *aiv1alpha1.InferenceRuntimeProfile:
 		ref, indexKey = o.Name, profileRefIndexKey
 	default:
@@ -718,23 +758,35 @@ func (r *InferenceServiceReconciler) enqueueForSourceConfigMap(ctx context.Conte
 }
 
 // enqueueForSourceCredentialsSecret maps a Secret in cubestack-system to the
-// services whose ModelVersion references it via storage.s3.credentialsRef:
-// rotating the source Secret re-syncs the credentials copies (design §3.1).
+// services whose credentials copies reference it: rotating the source Secret
+// re-syncs the credentials copies (design §3.1). The ledger index reaches
+// services whose copy is retired (its model left spec.modelRefs), and the
+// ModelVersion/modelRefs path covers services whose ledger has not landed yet.
 // Unrelated Secrets short-circuit cheaply.
 func (r *InferenceServiceReconciler) enqueueForSourceCredentialsSecret(ctx context.Context, obj client.Object) []reconcile.Request {
 	secret := obj.(*corev1.Secret)
 	if secret.Namespace != systemNamespace {
 		return nil
 	}
+	reqs := r.referencingServices(ctx, credentialsCopySourceIndexKey, secret.Name)
+	seen := make(map[types.NamespacedName]bool, len(reqs))
+	for _, req := range reqs {
+		seen[req.NamespacedName] = true
+	}
 	mvList := &aiv1alpha1.ModelVersionList{}
 	if err := r.List(ctx, mvList, client.MatchingFields{credentialsRefIndexKey: secret.Name}); err != nil {
-		// A failed index lookup drops the event; the copy is still re-synced on
-		// the next service reconcile.
-		return nil
+		// A failed ModelVersion index lookup drops that path; the ledger path
+		// above may still have matched.
+		return reqs
 	}
-	var reqs []reconcile.Request
 	for _, mv := range mvList.Items {
-		reqs = append(reqs, r.referencingServices(ctx, modelRefIndexKey, mv.Name)...)
+		for _, req := range r.referencingServices(ctx, modelRefsIndexKey, mv.Name) {
+			if seen[req.NamespacedName] {
+				continue
+			}
+			seen[req.NamespacedName] = true
+			reqs = append(reqs, req)
+		}
 	}
 	return reqs
 }
