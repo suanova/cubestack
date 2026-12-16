@@ -11,6 +11,8 @@ spec:
     kind: Dataset
     listKind: DatasetList
     plural: datasets
+    shortNames:
+    - ds
     singular: dataset
   scope: Cluster
   versions:

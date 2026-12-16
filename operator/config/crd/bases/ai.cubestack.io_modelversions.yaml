@@ -11,6 +11,8 @@ spec:
     kind: ModelVersion
     listKind: ModelVersionList
     plural: modelversions
+    shortNames:
+    - mv
     singular: modelversion
   scope: Cluster
   versions:

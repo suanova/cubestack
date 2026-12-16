@@ -456,7 +456,7 @@ type InferenceServiceStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced
+// +kubebuilder:resource:scope=Namespaced,shortName=is;isvc
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase.name"
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.phase.reason"
 // +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".status.model.name"
