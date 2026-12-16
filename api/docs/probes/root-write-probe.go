@@ -49,14 +49,16 @@ func cephRootOrExit(path string) string {
 		fmt.Fprintln(os.Stderr, "refusing to run: no directory given")
 		os.Exit(2)
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "refusing to run: %q cannot be resolved (%v)\n", path, err)
-		os.Exit(2)
-	}
-	real, err := filepath.EvalSymlinks(abs)
+	// Resolve symlinks before Abs: Abs cleans ".." first, which would resolve
+	// link/.. lexically instead of through the link's target.
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "refusing to run: %q is not a path (%v)\n", path, err)
+		os.Exit(2)
+	}
+	real, err := filepath.Abs(resolved)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to run: %q cannot be resolved (%v)\n", path, err)
 		os.Exit(2)
 	}
 	if info, err := os.Stat(real); err != nil || !info.IsDir() {
