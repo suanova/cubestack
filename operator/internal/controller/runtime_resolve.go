@@ -292,7 +292,6 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 		customEngine, strings.Join(missingImages, ", "))
 	missingRecorded := false
 	roleBuilds := make(map[string]roleBuild, len(profile.Spec.Roles))
-	slots := profileAssetNames(profile)
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
 		if role.PodTemplate.Image != "" {
@@ -306,7 +305,9 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 			}
 			continue
 		}
-		id, build, reason, msg := catalog.resolveBuild(entry, customEngine, profile.Spec.Engine.Version, slots)
+		// A custom build's entrypoints are never consulted, so pass no slots:
+		// only an explicit version, a single line, or the default picks one.
+		id, build, reason, msg := catalog.resolveBuild(entry, customEngine, profile.Spec.Engine.Version, nil)
 		if reason != "" {
 			rr.fail(reason, fmt.Sprintf("role %q: %s", role.Name, msg))
 			continue

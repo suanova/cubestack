@@ -994,6 +994,46 @@ gpuTypes:
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeWorkerRole))
 	})
 
+	It("does not select a custom version line by entrypoint slots", func() {
+		catalog := &gpuCatalog{
+			Builds: map[string]gpuCatalogBuild{
+				"custom-0.1.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.1.0",
+					Image:   runtimeCustomImage,
+					Entrypoints: map[string]string{
+						runtimeEntrypointSlot: runtimeCustomSource,
+					},
+				},
+				"custom-0.2.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.2.0",
+					Image:   "registry.example/custom:2",
+				},
+			},
+			GPUTypes: []gpuCatalogType{{
+				Pattern:      runtimeGPUTypeMetaxPL,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
+				Engines: map[string]gpuCatalogEngine{
+					runtimeEngineCustom: {
+						Versions: map[string]string{
+							"0.1.0": "custom-0.1.0",
+							"0.2.0": "custom-0.2.0",
+						},
+					},
+				},
+			}},
+		}
+		profile := testCustomProfile("")
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineVersionRequired))
+	})
+
 	It("records a missing CPU image before a later GPU role's build failure", func() {
 		profile := runtimeTestProfile("sglang-custom", runtimeEngineCustom, runtimeVersion, []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
