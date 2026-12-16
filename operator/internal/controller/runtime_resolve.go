@@ -271,18 +271,39 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 	}
 
 	// Rule 6 for the custom engine: a missing image resolves the custom-engine
-	// build of the role's GPU type, so the profile stays GPU-unaware.
-	roleBuilds := make(map[string]roleBuild, len(profile.Spec.Roles))
+	// build of the role's GPU type, so the profile stays GPU-unaware. Roles
+	// with no catalog entry (CPU roles included) cannot resolve a build; find
+	// them first so their failure keeps the message aggregated while still
+	// being recorded when the first such role is visited.
+	missing := make(map[string]bool, len(profile.Spec.Roles))
 	missingImages := make([]string, 0, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if role.PodTemplate.Image != "" {
+			continue
+		}
+		if _, ok := entries[role.Name]; !ok || catalog == nil {
+			missing[role.Name] = true
+			missingImages = append(missingImages, role.Name)
+		}
+	}
+	missingMsg := fmt.Sprintf(
+		"custom engine requires podTemplate.image on every role whose GPU type resolves no %q build in the GPU catalog; missing: %s",
+		customEngine, strings.Join(missingImages, ", "))
+	missingRecorded := false
+	roleBuilds := make(map[string]roleBuild, len(profile.Spec.Roles))
 	slots := profileAssetNames(profile)
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
 		if role.PodTemplate.Image != "" {
 			continue
 		}
-		entry, ok := entries[role.Name]
-		if !ok || catalog == nil {
-			missingImages = append(missingImages, role.Name)
+		entry := entries[role.Name]
+		if missing[role.Name] {
+			if !missingRecorded {
+				rr.fail(reasonEngineUnavailable, missingMsg)
+				missingRecorded = true
+			}
 			continue
 		}
 		id, build, reason, msg := catalog.resolveBuild(entry, customEngine, profile.Spec.Engine.Version, slots)
@@ -291,11 +312,6 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 			continue
 		}
 		roleBuilds[role.Name] = roleBuild{id: id, build: build}
-	}
-	if len(missingImages) > 0 {
-		rr.fail(reasonEngineUnavailable, fmt.Sprintf(
-			"custom engine requires podTemplate.image on every role whose GPU type resolves no %q build in the GPU catalog; missing: %s",
-			customEngine, strings.Join(missingImages, ", ")))
 	}
 
 	if profileHasPDRoles(profile) {

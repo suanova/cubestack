@@ -994,6 +994,22 @@ gpuTypes:
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeWorkerRole))
 	})
 
+	It("records a missing CPU image before a later GPU role's build failure", func() {
+		profile := runtimeTestProfile("sglang-custom", runtimeEngineCustom, runtimeVersion, []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		},
+			testCPURole(runtimeRouterRole, ""),
+			testGPURole(runtimeWorkerRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineUnavailable))
+		Expect(rr.failures).To(HaveLen(2))
+		Expect(rr.failures[0]).To(ContainSubstring(runtimeRouterRole))
+		Expect(rr.failures[1]).To(ContainSubstring(runtimeWorkerRole))
+	})
+
 	It("resolves a custom engine GPU role from its explicit image", func() {
 		profile := testCustomProfile(runtimeCustomImage)
 		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
