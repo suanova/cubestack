@@ -249,7 +249,7 @@ type RolloutStatus struct {
 }
 ```
 
-写入点：`appliedEngineVersion` 在 apply 成功（`WorkloadsApplied=True`）且当前不在 line-change 序列内时写入当前解析出的构建线——首次 apply 即播种，不等全部 Ready（否则"已在服务但未收敛"的 PD 服务切版本线会走普通滚动、混线）。**空值不等于没有工作负载**：存量 PD 服务（升级前创建、字段尚未写入）可能已有运行中的 prefill/decode；此时不能把当前目标线当成基线播种——先看现存 GPU workload：不存在才算首次创建；存在则必须检查实际在服务的 Pod（含 terminating）：Pod 镜像（role Service 上已有 `ai.cubestack.io/engine-version` 标签时优先取该标签）与 workload 的 Pod 模板镜像各自按目录解析构建线，只有所有 running/serving Pod 与模板都落在同一条线时才把该线当作基线；若任意 serving Pod 与模板不同线（存量服务正处于滚动中）或 live 线无法解析，不得接受匹配基线，必须按 §7.1 进入 line-change（Drain）后再升级。`status.rollout` 只由编排状态机写入与清空（§7.1），跨 reconcile 持久化。
+写入点：`appliedEngineVersion` 在 apply 成功（`WorkloadsApplied=True`）且当前不在 line-change 序列内时写入当前解析出的构建线——首次 apply 即播种，不等全部 Ready（否则"已在服务但未收敛"的 PD 服务切版本线会走普通滚动、混线）。**空值不等于没有工作负载**：存量 PD 服务（升级前创建、字段尚未写入）可能已有运行中的 prefill/decode；此时不能把当前目标线当成基线播种——先同时检查现存 GPU workload 与匹配本服务 GPU role Service 的 Pod：只有两者都不存在才算首次创建；存在 workload 或仍有 serving/terminating Pod（workload 对象可能先于其 Pod 被垃圾回收），就必须检查实际在服务的 Pod（含 terminating）镜像与（若仍存在的）workload Pod 模板镜像（role Service 上已有 `ai.cubestack.io/engine-version` 标签时优先取该标签）并按目录解析构建线：只有在服务的 Pod 与模板全部落在同一条线且该线等于目标线时才按普通 apply 并补写字段；若任意 serving Pod 与模板不同线（存量服务正处于滚动中）、workload 已不存在但仍有其他线的 Pod、或 live 线无法解析，不得接受匹配基线，必须按 §7.1 进入 line-change（Drain）后再升级。`status.rollout` 只由编排状态机写入与清空（§7.1），跨 reconcile 持久化。
 
 ### 5.7 PD 阶段的识别
 
@@ -346,7 +346,7 @@ env:
 
 目标：PD 服务在构建线变化时**从不服务跨线配对**。由 operator 编排，顺序固定：
 
-1. **检测**：resolve 出的构建 `version`（构建线）与当前运行线不同，且 profile 是 PD（§5.7）→ 进入 line-change 模式，而不是普通滚动。当前运行线以 `status.appliedEngineVersion` 为准；该字段为空时不能直接当作首次创建：先检查现存 GPU workload——不存在（首次创建）→ 不触发，apply 成功后播种当前线；已存在（存量服务首次升级到该逻辑）→ 同时检查 workload 的 Pod 模板镜像与正在服务的 Pod 镜像（含 terminating，role Service 已有 `ai.cubestack.io/engine-version` 标签时优先取它）按目录解析当前构建线；只有模板与全部 serving Pod 都解析为同一条线、且该线等于目标线时才按普通 apply 并补写字段；若任意 serving Pod 在另一条线（例如存量服务正在滚动，模板已是 B 线而 A 线 Pod 仍在服务）或 live 线无法解析，则按本节进入 line-change（先 Drain 再升级）。PD profile 建议显式写 `engine.version`，让线变化总是显式且可预测。
+1. **检测**：resolve 出的构建 `version`（构建线）与当前运行线不同，且 profile 是 PD（§5.7）→ 进入 line-change 模式，而不是普通滚动。当前运行线以 `status.appliedEngineVersion` 为准；该字段为空时不能直接当作首次创建：先检查现存 GPU workload 与匹配本服务 GPU role Service 的 Pod——两者都不存在（首次创建）→ 不触发，apply 成功后播种当前线；存在 workload 或仍有 serving/terminating Pod（workload 可先于 Pod 被回收）→ 同时检查 workload 的 Pod 模板镜像与正在服务的 Pod 镜像（含 terminating，role Service 已有 `ai.cubestack.io/engine-version` 标签时优先取它）按目录解析当前构建线；只有模板（若 workload 存在）与全部 serving Pod 都解析为同一条线、且该线等于目标线时才按普通 apply 并补写字段；若任意 serving Pod 在另一条线（例如存量服务正在滚动，模板已是 B 线而 A 线 Pod 仍在服务）、workload 已不存在但仍有其他线的 Pod、或 live 线无法解析，则按本节进入 line-change（先 Drain 再升级）。PD profile 建议显式写 `engine.version`，让线变化总是显式且可预测。
 2. **Drain**：**endpoint role（PD profile 的 router）**的期望副本临时置 0；等待 router Pod 全部退出（尊重 drain / grace）；副本数归零不等于 Pod 已退出，必须等包括 terminating 在内的 router Pod 对象全部消失（或进入 Succeeded/Failed 终态）后才进入 Upgrading。网关 route 仍指向服务，此窗口请求返回 503，即设计约定的停流窗口。
 3. **Upgrade**：按新渲染结果更新 prefill/decode 的 workload；等待两侧全部副本 Ready 且旧 generation 退出。
 4. **Restore**：router 副本恢复为渲染值；等待 Ready；清空 `status.rollout`，更新 `status.appliedEngineVersion`。
@@ -355,7 +355,7 @@ env:
 
 - `status.rollout: {phase, targetLine, startedAt}` 跨 reconcile 持久化，controller 重启后从当前 phase 继续。
 - **失败判定是就绪门 + 持续重试，没有超时**：阶段不因时间流逝失败。Draining 等 router 副本归零且所有 router Pod（含 terminating）退出；Upgrading 等 prefill/decode 全部 Ready 且旧 generation 退出；Restoring 等 router Ready。阶段内 apply 出错或 role 持续报 Pod 问题（Pending / ImagePull / CrashLoop，沿用现有 pod problems 汇总）时置 `Ready=False, reason=PDLineChangeFailed` 作为可见性，但不冻结状态机——问题消失后自动继续推进。GPU 排队长不会误报死锁。
-- **router 在 drain 之后、prefill/decode 全部 Ready 之前绝不恢复**，这是"从不服务跨线配对"的不变量。用户回滚 profileRef 后，`targetLine` 跟随当前解析结果，同一序列把两侧带回旧线后再恢复 router；若目标线在 Restoring 阶段变化，必须先回到 Draining（router 重新缩 0），不能在 router 仍服务时直接更新 prefill/decode。
+- **router 在 drain 之后、prefill/decode 全部 Ready 之前绝不恢复**，这是"从不服务跨线配对"的不变量。用户回滚 profileRef 后，`targetLine` 跟随当前解析结果，同一序列把两侧带回旧线后再恢复 router；若目标线在 Restoring 阶段变化，必须先回到 Draining（router 重新缩 0），不能在 router 仍服务时直接更新 prefill/decode。**PD 判定变化不得中途清空进行中的序列**：若 Draining/Upgrading 期间 profile 不再被判定为 PD（例如移除了多池角色的 stage 标签且角色名不是字面 `prefill`/`decode`），`status.rollout` 必须保留，endpoint 继续按 gate 保持 0，直到 prefill/decode 采纳目标模板并就绪、序列完成 Restore 后才清空。
 - 非 PD 服务、或同一条线内的镜像 / entrypoint 变化：仍走普通滚动，不进入该序列。
 - vLLM 同样适用：proxy 也是 router role，drain / restore 相同；区别只是不依赖版本分组标签。
 
