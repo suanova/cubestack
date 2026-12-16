@@ -45,14 +45,25 @@ const (
 	testGPUModelMXC500 = "MXC500"
 	testGPUModelMXC550 = "MXC550"
 	testGPUModelH200   = "H200"
+	testGPUModelM890P  = "ZW-M890P"
 
-	// The node labels the two device plugins write a model to, written out here
-	// rather than read from vendorProductLabel: what these assertions are about
-	// is the label being the plugin's own, and a mapping compared with itself
-	// would prove nothing. goconst counts a package's literals across its test
-	// files too, which is why they are named rather than repeated.
+	// The node labels the vendors' device plugins write a model to, written out
+	// here rather than read from vendorProductLabel: what these assertions are
+	// about is the label being the plugin's own, and a mapping compared with
+	// itself would prove nothing. goconst counts a package's literals across its
+	// test files too, which is why they are named rather than repeated.
+	//
+	// T-Head's label is spelled unlike the other two: it carries the board type
+	// on a label T-Head names itself, not a "<domain>/gpu.product" model name.
 	testProductLabelNvidia = "nvidia.com/gpu.product"
 	testProductLabelMetax  = "metax-tech.com/gpu.product"
+	testProductLabelTHead  = "board-type"
+
+	// The catalog device contract of the MetaX entries: the vendor identity
+	// string and the extended resource name a GPU pod requests.
+	testVendorMetax    = "metax"
+	testResourceMetax  = "metax-tech.com/gpu"
+	testResourceNvidia = "nvidia.com/gpu"
 
 	// A node label that is not about the accelerator, which is what a selector
 	// is usually for. A model pin and a user's selector never write the same key
@@ -67,6 +78,16 @@ const (
 // testExecProbeCommand is the command line of the exec-probe specs: the
 // renderer only copies it into the container, it never runs here.
 var testExecProbeCommand = []string{"/bin/bash", "-c", "curl -sf http://127.0.0.1:8000/health"}
+
+// roleModelsFor maps every role of the profile to mv: the single-model test
+// fixture.
+func roleModelsFor(p *aiv1alpha1.InferenceRuntimeProfile, mv *aiv1alpha1.ModelVersion) map[string]*aiv1alpha1.ModelVersion {
+	models := make(map[string]*aiv1alpha1.ModelVersion, len(p.Spec.Roles))
+	for _, role := range p.Spec.Roles {
+		models[role.Name] = mv
+	}
+	return models
+}
 
 var _ = Describe("buildPodSpec", func() {
 	modelHostPath := func() *aiv1alpha1.ModelVersion {
@@ -88,7 +109,7 @@ var _ = Describe("buildPodSpec", func() {
 				GPUPerPod: ptrTo(intstr.FromInt32(2)),
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Cpu().String()).To(Equal("8"))
 		Expect(c.Resources.Requests.Memory().String()).To(Equal("64Gi"))
@@ -101,33 +122,44 @@ var _ = Describe("buildPodSpec", func() {
 			Image:     testEngineImage,
 			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorNvidia, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "nvidia.com/gpu", nil)
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
 		Expect(c.Resources.Limits.Name("nvidia.com/gpu", resource.DecimalSI).String()).To(Equal("1"))
 	})
 
+	It("maps a T-Head vendor to alibabacloud.com/ppu, a whole card", func() {
+		pt := aiv1alpha1.PodTemplate{
+			Image:     testEngineImage,
+			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
+		}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "alibabacloud.com/ppu", nil)
+		c := spec.Containers[0]
+		Expect(c.Resources.Requests.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
+		Expect(c.Resources.Limits.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
+	})
+
 	It("passes the declared scheduler name through to the pod spec", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage, SchedulerName: testSchedulerName}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.SchedulerName).To(Equal(testSchedulerName))
 	})
 
 	It("leaves the scheduler name empty when the profile declares none", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.SchedulerName).To(BeEmpty())
 	})
 
 	It("passes the declared service account through to the pod spec", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage, ServiceAccountName: "router-sa"}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.ServiceAccountName).To(Equal("router-sa"))
 	})
 
 	It("leaves the service account empty when the profile declares none", func() {
 		pt := aiv1alpha1.PodTemplate{Image: testEngineImage}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.ServiceAccountName).To(BeEmpty())
 	})
 
@@ -140,7 +172,7 @@ var _ = Describe("buildPodSpec", func() {
 				FailureThreshold: ptrTo(int32(30)),
 			}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		c := spec.Containers[0]
 		Expect(c.ReadinessProbe.Exec).To(Equal(&corev1.ExecAction{Command: testExecProbeCommand}))
 		Expect(c.ReadinessProbe.PeriodSeconds).To(Equal(int32(10)))
@@ -231,7 +263,7 @@ var _ = Describe("buildPodSpec", func() {
 		deps := make([]*appsv1.Deployment, 0, len(profile.Spec.Roles))
 		for _, role := range profile.Spec.Roles {
 			rr := &renderer.RenderedRole{Name: role.Name, Replicas: 1, PodTemplate: aiv1alpha1.PodTemplate{Image: testEngineImage}}
-			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, modelHostPath(), nil)
+			obj := r.desiredWorkload(isvc, profile, &role, rr, rendered, roleModelsFor(profile, modelHostPath()), false, nil)
 			deps = append(deps, obj.(*appsv1.Deployment))
 		}
 		return deps
@@ -298,15 +330,15 @@ var _ = Describe("buildPodSpec", func() {
 			}}
 		}
 		runtimes := map[string]renderer.RoleRuntime{
-			testApplyPrefillRole: {Vendor: aiv1alpha1.AcceleratorVendorNvidia},
-			testApplyDecodeRole:  {Vendor: aiv1alpha1.AcceleratorVendorMetax},
+			testApplyPrefillRole: {Resource: testResourceNvidia},
+			testApplyDecodeRole:  {Resource: testResourceMetax},
 		}
 
-		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor(testApplyPrefillRole), &renderer.Result{}, modelHostPath(), runtimes)
+		prefill := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[0], rrFor(testApplyPrefillRole), &renderer.Result{}, roleModelsFor(profile, modelHostPath()), false, runtimes)
 		requests := prefill.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("nvidia.com/gpu")))
 
-		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor(testApplyDecodeRole), &renderer.Result{}, modelHostPath(), runtimes)
+		decode := r.desiredWorkload(isvc, profile, &profile.Spec.Roles[1], rrFor(testApplyDecodeRole), &renderer.Result{}, roleModelsFor(profile, modelHostPath()), false, runtimes)
 		requests = decode.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Resources.Requests
 		Expect(requests).To(HaveKey(corev1.ResourceName("metax-tech.com/gpu")))
 	})
@@ -322,7 +354,7 @@ var _ = Describe("buildPodSpec", func() {
 				{Name: testShmVolName, At: testShmMountPath, EmptyDir: &aiv1alpha1.EmptyDirVolume{Medium: testMemoryMedium}},
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Volumes).To(HaveLen(2))
 		Expect(spec.Containers[0].VolumeMounts).To(Equal([]corev1.VolumeMount{
 			{Name: testShmVolName, MountPath: testShmMountPath},
@@ -336,7 +368,7 @@ var _ = Describe("buildPodSpec", func() {
 				GPUPerPod: ptrTo(intstr.FromInt32(2)),
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax,
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu",
 			map[string]int64{"rdma/ib_shared_devices": 2})
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("rdma/ib_shared_devices", resource.DecimalSI).String()).To(Equal("2"))
@@ -349,7 +381,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Volumes).To(HaveLen(1))
 		Expect(spec.Volumes[0].Name).To(Equal("model-main"))
 		Expect(spec.Volumes[0].HostPath.Path).To(Equal("/models/m"))
@@ -374,7 +406,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "other", mv, aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", mv, "other-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ClaimName).To(Equal("other-model-main"))
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ReadOnly).To(BeTrue())
 		Expect(spec.Containers[0].VolumeMounts[0].SubPath).To(Equal("m/v1"))
@@ -395,7 +427,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:  testEngineImage,
 			Mounts: []aiv1alpha1.ModelMount{{Model: modelKeyMain, At: testModelPath, ReadOnly: true}},
 		}
-		spec := buildPodSpec(pt, "other", mv, aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", mv, "other-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ClaimName).To(Equal("other-model-main"))
 		Expect(spec.Volumes[0].PersistentVolumeClaim.ReadOnly).To(BeTrue())
 		Expect(spec.Containers[0].VolumeMounts[0].SubPath).To(BeEmpty())
@@ -403,7 +435,7 @@ var _ = Describe("buildPodSpec", func() {
 
 	It("injects the S3 credentials volume as a single read-only file", func() {
 		spec := &corev1.PodSpec{Containers: []corev1.Container{{Name: mainContainerName}}}
-		addCredentialsVolume(spec, "svc-a")
+		addCredentialsVolume(spec, "svc-a-model-main-credentials")
 
 		Expect(spec.Volumes).To(HaveLen(1))
 		vol := spec.Volumes[0]
@@ -449,7 +481,7 @@ var _ = Describe("buildPodSpec", func() {
 			Image:         testEngineImage,
 			EnvFromAssets: []string{testRuntimeConfig, "bootstrap"},
 		}
-		spec := buildPodSpec(pt, "other", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "other", modelHostPath(), "other-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Containers[0].EnvFrom).To(Equal([]corev1.EnvFromSource{
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "other-runtime-config"}}},
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "other-bootstrap"}}},
@@ -464,7 +496,7 @@ var _ = Describe("buildPodSpec", func() {
 				{Name: "HOST_IP", FieldRef: &aiv1alpha1.ObjectFieldSelector{FieldPath: "status.hostIP"}},
 			},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Containers[0].Env).To(Equal([]corev1.EnvVar{
 			{Name: "STATIC", Value: "v"},
 			{Name: "HOST_IP", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"}}},
@@ -477,7 +509,7 @@ var _ = Describe("buildPodSpec", func() {
 			HostNetwork: ptrTo(true),
 			Ports:       []aiv1alpha1.ContainerPort{{Name: DefaultEndpointPortName, ContainerPort: 8001}},
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.HostNetwork).To(BeTrue())
 		Expect(spec.Containers[0].Ports[0].HostPort).To(Equal(int32(8001)))
 	})
@@ -500,7 +532,7 @@ var _ = Describe("buildPodSpec", func() {
 			NodeSelector: map[string]string{"pool": "gpu"},
 			DNSPolicy:    corev1.DNSClusterFirstWithHostNet,
 		}
-		spec := buildPodSpec(pt, "svc", modelHostPath(), aiv1alpha1.AcceleratorVendorMetax, nil)
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", "metax-tech.com/gpu", nil)
 		Expect(spec.Volumes).To(HaveLen(2))
 		Expect(spec.Volumes[0].EmptyDir).To(Equal(&corev1.EmptyDirVolumeSource{
 			Medium:    corev1.StorageMediumMemory,
@@ -533,11 +565,26 @@ var _ = Describe("vendorProductLabel", func() {
 		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorMetax)).To(Equal(testProductLabelMetax))
 	})
 
-	// The mapping is total like vendorResource's, and defaults the same way: an
-	// unrecognised vendor has to land on one of the two labels rather than on
-	// none, or a half-filled spec would be pinned to a label no plugin writes.
-	It("resolves an unrecognised vendor to the metax label", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendor("amd"))).To(Equal(testProductLabelMetax))
-		Expect(vendorProductLabel("")).To(Equal(testProductLabelMetax))
+	It("maps T-Head to the board-type label its device plugin writes", func() {
+		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorTHead)).To(Equal(testProductLabelTHead))
+	})
+
+	// There is no default arm: a vendor the API does not accept labels no
+	// model, and an empty selector key is not a valid label, so a model pinned
+	// against it fails admission instead of matching another vendor's nodes.
+	It("resolves no label for a vendor outside the enum", func() {
+		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
+		Expect(vendorProductLabel("")).To(BeEmpty())
+	})
+})
+
+var _ = Describe("vendorResource", func() {
+	// The same contract as vendorProductLabel's, and the reason it is not left
+	// to a default arm: an unrecognised vendor must not be handed another
+	// vendor's resource, so it resolves to the empty name — which is not a
+	// valid Kubernetes resource name, and the pod carrying it fails admission.
+	It("resolves no resource for a vendor outside the enum", func() {
+		Expect(vendorResource(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
+		Expect(vendorResource("")).To(BeEmpty())
 	})
 })

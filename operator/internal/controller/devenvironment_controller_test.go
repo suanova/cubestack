@@ -75,8 +75,15 @@ const (
 	// repository name — which the rule accepts, since it reads the whole
 	// reference. Kept to pin that: the gate answers "does the name say its
 	// vendor", not "is this a real platform image".
-	testMacaInPathImage   = "harbor.local/maca-images/minimal:latest"
+	testMacaInPathImage = "harbor.local/maca-images/minimal:latest"
+	// testTHeadImage is the platform's own T-Head family image: the `ppu` token
+	// in the name is what the T-Head brand rule reads.
+	testTHeadImage = "harbor.isuanova.com/suanova/ppu-pytorch:sdk2.2.1"
+	// testGPUResource is the whole card under the "<vendor>/gpu" name the two
+	// vendors that use one advertise; T-Head advertises a card under its own
+	// resource name, spelled out beside it.
 	testGPUResource       = "nvidia.com/gpu"
+	testTHeadGPUResource  = "alibabacloud.com/ppu"
 	testDevEnvGatewayName = "test-gw"
 	testStorageSize       = "10Gi"
 	// testGatewayDataplaneNamespace is where the test Gateway's proxy pods run.
@@ -177,15 +184,19 @@ func sshKeyPairMatches(privPEM, pubOpenSSH []byte) bool {
 	return bytes.Contains(block.Bytes, blob[len(blob)-ed25519.PublicKeySize:])
 }
 
-// nvidiaGPU and metaxGPU build the requested-accelerator block the way a spec
-// would carry it, so the cases below read as the request rather than as struct
-// literals. Every case asks for one.
+// nvidiaGPU, metaxGPU and tHeadGPU build the requested-accelerator block the way
+// a spec would carry it, so the cases below read as the request rather than as
+// struct literals. Every case asks for one.
 func nvidiaGPU() *aiv1alpha1.GPUSpec {
 	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorNvidia, Count: ptrTo(int32(1))}
 }
 
 func metaxGPU() *aiv1alpha1.GPUSpec {
 	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorMetax, Count: ptrTo(int32(1))}
+}
+
+func tHeadGPU() *aiv1alpha1.GPUSpec {
+	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorTHead, Count: ptrTo(int32(1))}
 }
 
 // validDevEnvironment mirrors the API package fixture (minus the SSH config,
@@ -1460,6 +1471,17 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			Expect(got.Requests).NotTo(HaveKey(corev1.ResourceName(testGPUResource)))
 		})
 
+		It("maps a T-Head vendor to the whole-card alibabacloud.com/ppu resource", func() {
+			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
+				GPU: &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorTHead, Count: ptrTo(int32(1))},
+			}}}
+			got := desiredResources(env, "")
+			key := corev1.ResourceName(testTHeadGPUResource)
+			Expect(got.Requests).To(HaveKey(key))
+			Expect(got.Limits).To(HaveKey(key))
+			Expect(got.Requests).NotTo(HaveKey(corev1.ResourceName(testGPUResource)))
+		})
+
 		It("maps optional cpu and memory to limits only", func() {
 			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
 				GPU: &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorNvidia, Count: ptrTo(int32(1))}, CPU: "16", Memory: "32Gi",
@@ -1510,6 +1532,20 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			}}}
 			got := desiredResources(env, "")
 			Expect(got.Requests).To(HaveKey(corev1.ResourceName(testGPUResource)))
+		})
+
+		// The vendor travels back exactly as the spec declared it. Reducing it
+		// to one of two arms is what used to schedule a third vendor as NVIDIA
+		// while the brand gate read it as Metax; this pins that the value is no
+		// longer coerced to either.
+		It("hands back the declared vendor, a third one included", func() {
+			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
+				GPU: &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorTHead, Count: ptrTo(int32(2))},
+			}}}
+			vendor, count, ok := desiredGPU(env)
+			Expect(ok).To(BeTrue())
+			Expect(vendor).To(Equal(aiv1alpha1.AcceleratorVendorTHead))
+			Expect(count).To(Equal(int32(2)))
 		})
 
 		// Minimum=1 means the API can never produce a count of zero; only a
@@ -1582,6 +1618,12 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			Expect(gpuModelNodeSelector(envWith(&aiv1alpha1.GPUSpec{
 				Vendor: aiv1alpha1.AcceleratorVendorNvidia, Model: testGPUModelH200,
 			}))).To(Equal(map[string]string{testProductLabelNvidia: testGPUModelH200}))
+
+			// T-Head's model is the board type, on a label T-Head names itself
+			// rather than on a "<domain>/gpu.product".
+			Expect(gpuModelNodeSelector(envWith(&aiv1alpha1.GPUSpec{
+				Vendor: aiv1alpha1.AcceleratorVendorTHead, Model: testGPUModelM890P,
+			}))).To(Equal(map[string]string{testProductLabelTHead: testGPUModelM890P}))
 		})
 
 		// No GPU block and a block with no model both leave the placement open.
@@ -1792,17 +1834,18 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			// and no vendor left over to contradict it.
 			Entry("an absent block exempts a non-brand image", testCPUImage, nil, true),
 			Entry("an absent block exempts a mismatched image", testBaseMacaImage, nil, true),
-			// desiredGPU resolves the vendor before the comparison, and it
-			// recognises metax as the only alternative to its nvidia default — so
-			// a value the API can never store lands on the nvidia rule rather
-			// than falling out of the switch and disabling the gate. The first
-			// entry holds because base-maca carries the metax token, which the
-			// nvidia rule does not accept; the second pins the resolution itself,
-			// since that image satisfies the metax rule but not this one.
-			Entry("an unrecognised vendor is still gated",
+			// desiredGPU hands the gate the vendor the spec declared, verbatim,
+			// and the rule refuses a vendor it has no token for — so a value the
+			// enum does not accept is mismatched whatever the image carries.
+			// Both entries hold, including the cuda one, which the rule used to
+			// pass because the value landed on nvidia.
+			Entry("an unrecognised vendor mismatches a cuda image",
+				testDevImage, &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendor("amd"), Count: ptrTo(int32(1))}, false),
+			Entry("an unrecognised vendor mismatches a maca image",
 				testBaseMacaImage, &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendor("amd"), Count: ptrTo(int32(1))}, false),
-			Entry("an unrecognised vendor follows the nvidia rule",
-				testDevImage, &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendor("amd"), Count: ptrTo(int32(1))}, true),
+			Entry("thead with a ppu-pytorch image matches", testTHeadImage, tHeadGPU(), true),
+			Entry("thead with a cuda-pytorch image mismatches", testCUDAPytorchImage, tHeadGPU(), false),
+			Entry("thead with a base-maca image mismatches", testBaseMacaImage, tHeadGPU(), false),
 		)
 
 		It("names the CPU-only escape in the mismatch message", func() {

@@ -39,7 +39,7 @@ func describeStack(open func() *devenv.Environment, img devenv.Image, identity d
 		Label(devenv.TierP1, devenv.LabelFamily("F")), func(ctx SpecContext) {
 			env := open()
 			if img.Key != "cpu-pytorch-jupyter" {
-				Skip("the launcher is one program shared by all three families; the CPU image is its representative")
+				Skip("the launcher is one program shared by every family; the CPU image is its representative")
 			}
 			if identity != devenv.NonRoot {
 				Skip("a root environment's group is the platform's, which C1 asserts")

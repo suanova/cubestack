@@ -48,6 +48,8 @@ const (
 	runtimeNvidiaImage    = "registry.example/sglang:0.5.14-nvidia"
 	runtimeCustomImage    = "registry.example/custom:1"
 	runtimeCustomSource   = "custom-entrypoint"
+	runtimeCustomVersion  = "0.1.0"
+	runtimeCustomBuildID  = "custom-med-serve-0.1.0"
 	runtimeRouterImage    = "registry.example/router:stable"
 	runtimeEngineVLLM     = "vllm"
 	runtimeEntrypointSlot = "entrypoint"
@@ -99,6 +101,8 @@ builds:
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.14"
@@ -107,12 +111,16 @@ gpuTypes:
         "0.5.12-h3-patch": sglang-0.5.12-maca
 - pattern: "MXC550-PL"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
         "0.5.14": sglang-0.5.14-maca
 - pattern: "H200"
   vendor: nvidia
+  resource: nvidia.com/gpu
+  productLabel: nvidia.com/gpu.product
   engines:
     sglang:
       versions:
@@ -130,12 +138,68 @@ func mustGPUCatalog(raw string) *gpuCatalog {
 var runtimeCatalog = mustGPUCatalog(runtimeCatalogYAML)
 
 // vendorOnlyCatalog carries a vendor but no engine builds: a fully explicit
-// role or a custom engine must resolve against it without an engine lookup.
+// role, or a custom role that carries its own image, must resolve against it
+// without an engine lookup.
 func vendorOnlyCatalog() *gpuCatalog {
 	return &gpuCatalog{GPUTypes: []gpuCatalogType{{
-		Pattern: runtimeGPUTypeMetaxPL,
-		Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+		Pattern:      runtimeGPUTypeMetaxPL,
+		Vendor:       testVendorMetax,
+		Resource:     testResourceMetax,
+		ProductLabel: testProductLabelMetax,
 	}}}
+}
+
+// customBuildCatalog carries the custom engine's single build line: a custom
+// profile that omits podTemplate.image inherits its image, while its own
+// configMapRef keeps supplying the asset, because the build declares no slots.
+func customBuildCatalog() *gpuCatalog {
+	return &gpuCatalog{
+		Builds: map[string]gpuCatalogBuild{
+			runtimeCustomBuildID: {
+				Engine:  runtimeEngineCustom,
+				Version: runtimeCustomVersion,
+				Image:   runtimeCustomImage,
+			},
+		},
+		GPUTypes: []gpuCatalogType{{
+			Pattern:      runtimeGPUTypeMetaxPL,
+			Vendor:       testVendorMetax,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			Engines: map[string]gpuCatalogEngine{
+				runtimeEngineCustom: {
+					Default:  runtimeCustomVersion,
+					Versions: map[string]string{runtimeCustomVersion: runtimeCustomBuildID},
+				},
+			},
+		}},
+	}
+}
+
+// noSlotCatalog has one build that declares no entrypoint slots: the profile
+// must supply an explicit source for every asset.
+func noSlotCatalog() *gpuCatalog {
+	typeEntry := func(pattern string) gpuCatalogType {
+		return gpuCatalogType{
+			Pattern:      pattern,
+			Vendor:       testVendorMetax,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			Engines: map[string]gpuCatalogEngine{runtimeEngine: {
+				Versions: map[string]string{runtimeVersion: "build-no-slots"},
+			}},
+		}
+	}
+	return &gpuCatalog{
+		Builds: map[string]gpuCatalogBuild{
+			"build-no-slots": {
+				Engine:  runtimeEngine,
+				Version: runtimeVersion,
+				Image:   runtimeMainImage,
+			},
+		},
+		GPUTypes: []gpuCatalogType{typeEntry(runtimeGPUTypeMetax), typeEntry(runtimeGPUTypeMetaxPL)},
+	}
 }
 
 // interopCatalog is a cross-vendor catalog whose two builds share the same
@@ -162,15 +226,19 @@ func interopCatalog(kvInteropGroup string) *gpuCatalog {
 		},
 		GPUTypes: []gpuCatalogType{
 			{
-				Pattern: runtimeGPUTypeMetax,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeMetax,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{runtimeVersion: "sglang-metax"},
 				}},
 			},
 			{
-				Pattern: runtimeGPUTypeNvidia,
-				Vendor:  aiv1alpha1.AcceleratorVendorNvidia,
+				Pattern:      runtimeGPUTypeNvidia,
+				Vendor:       "nvidia",
+				Resource:     "nvidia.com/gpu",
+				ProductLabel: "nvidia.com/gpu.product",
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{runtimeVersion: "sglang-nvidia"},
 				}},
@@ -208,15 +276,19 @@ func dualBuildCatalog(secondVersion string) *gpuCatalog {
 		},
 		GPUTypes: []gpuCatalogType{
 			{
-				Pattern: runtimeGPUTypeMetax,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeMetax,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{runtimeVersion: "build-a"},
 				}},
 			},
 			{
-				Pattern: runtimeGPUTypeAlt,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      runtimeGPUTypeAlt,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 					Versions: map[string]string{secondVersion: "build-b"},
 				}},
@@ -229,8 +301,10 @@ func danglingBuildCatalog() *gpuCatalog {
 	return &gpuCatalog{
 		Builds: map[string]gpuCatalogBuild{},
 		GPUTypes: []gpuCatalogType{{
-			Pattern: runtimeGPUTypeMetaxPL,
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+			Pattern:      runtimeGPUTypeMetaxPL,
+			Vendor:       testVendorMetax,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
 			Engines: map[string]gpuCatalogEngine{runtimeEngine: {
 				Versions: map[string]string{runtimeVersion: "sglang-missing"},
 			}},
@@ -263,6 +337,19 @@ func testGPURole(name, image string) aiv1alpha1.Role {
 		PodTemplate: aiv1alpha1.PodTemplate{
 			Image:     image,
 			Resources: &aiv1alpha1.PodResources{GPUPerPod: &perPod},
+		},
+	}
+}
+
+// testSGPURole requests a shared slice of one card through extendedResources
+// instead of gpuPerPod.
+func testSGPURole() aiv1alpha1.Role {
+	return aiv1alpha1.Role{
+		Name: runtimeWorkerRole,
+		PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{
+				ExtendedResources: "metax-tech.com/sgpu=1,metax-tech.com/vcore=50,metax-tech.com/vmemory=24",
+			},
 		},
 	}
 }
@@ -459,13 +546,20 @@ var _ = Describe("runtime resolution", func() {
 				catalog: danglingBuildCatalog(),
 			},
 			reasonCatalogInvalid, "sglang-missing"),
-		Entry("custom engine without image",
+		Entry("custom engine without image and without a catalog custom build",
 			runtimeCase{
 				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
 				profile: testCustomProfile(""),
 				catalog: vendorOnlyCatalog(),
 			},
 			reasonEngineUnavailable, runtimeEngineCustom),
+		Entry("custom engine without image resolving the catalog custom build",
+			runtimeCase{
+				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
+				profile: testCustomProfile(""),
+				catalog: customBuildCatalog(),
+			},
+			"", ""),
 		Entry("custom engine with explicit image and sources",
 			runtimeCase{
 				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
@@ -473,7 +567,42 @@ var _ = Describe("runtime resolution", func() {
 				catalog: vendorOnlyCatalog(),
 			},
 			"", ""),
+		Entry("missing an sGPU role key",
+			runtimeCase{
+				isvc: runtimeTestISVC(map[string]string{}),
+				profile: runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+					testSlotAsset(runtimeEntrypointSlot),
+				}, testSGPURole()),
+				catalog: runtimeCatalog,
+			},
+			reasonGPUTypeMismatch, "missing roles: "+runtimeWorkerRole),
 	)
+
+	It("resolves an sGPU role image from the catalog", func() {
+		profile := runtimeTestProfile("vllm-sgpu", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
+		}, testSGPURole())
+
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}), profile, runtimeCatalog, nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeMetax))
+	})
+
+	It("treats a whole-card GPU resource declared in extendedResources as a GPU role", func() {
+		role := aiv1alpha1.Role{Name: runtimeWorkerRole, PodTemplate: aiv1alpha1.PodTemplate{
+			Resources: &aiv1alpha1.PodResources{ExtendedResources: "nvidia.com/gpu=1"},
+		}}
+		profile := runtimeTestProfile("vllm-nvidia-ext", runtimeEngine, "", []aiv1alpha1.Asset{
+			testSlotAsset(runtimeEntrypointSlot),
+		}, role)
+
+		rr := resolveRuntimes(runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeNvidia}), profile, runtimeCatalog, nil)
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeNvidiaImage))
+		Expect(rr.runtimes[runtimeWorkerRole].Resource).To(Equal("nvidia.com/gpu"))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal(runtimeGPUTypeNvidia))
+	})
 
 	It("resolves an all-CPU fully explicit profile without a catalog", func() {
 		profile := testCPUProfile("registry.example/cpu:1", []aiv1alpha1.Asset{
@@ -525,14 +654,16 @@ var _ = Describe("runtime resolution", func() {
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimePrefillRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetax,
-			Image:   runtimeMainImage,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetax,
+			Image:        runtimeMainImage,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeDecodeRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetax,
-			Image:   runtimeMainImage,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetax,
+			Image:        runtimeMainImage,
 		}))
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeRouterRole, renderer.RoleRuntime{
 			Image: runtimeMainImage,
@@ -546,6 +677,9 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.buildID).To(Equal(runtimeMainBuildID))
 		Expect(rr.build).NotTo(BeNil())
 		Expect(rr.build.Image).To(Equal(runtimeMainImage))
+		// Every catalog GPU resource is reserved for gpuPerPod, whichever role
+		// a profile would list it on.
+		Expect(rr.gpuResources).To(Equal(map[string]bool{testResourceMetax: true, testResourceNvidia: true}))
 	})
 
 	It("reports ImageAmbiguous when the CPU role faces several builds", func() {
@@ -607,7 +741,7 @@ var _ = Describe("runtime resolution", func() {
 		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomImage))
 	})
 
-	It("reports EntrypointBuildMismatch for an injected image against an explicit slot", func() {
+	It("lets a build that declares a slot override the profile's explicit source", func() {
 		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
 		})
@@ -615,11 +749,37 @@ var _ = Describe("runtime resolution", func() {
 
 		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
 
-		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.reason).To(BeEmpty())
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeEntrypointCM))
 	})
 
-	It("reports EntrypointBuildMismatch when a CPU role inherits a build its explicit slots do not belong to", func() {
+	It("accepts an explicit slot source the injected build does not declare", func() {
+		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		})
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, noSlotCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+	})
+
+	It("lets the inherited build override a CPU role's explicit slot source", func() {
+		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, testGPURole(runtimeWorkerRole, runtimeMainImage), testCPURole(runtimeRouterRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeEntrypointCM))
+	})
+
+	It("rejects an explicit image the build's overriding source does not belong to", func() {
 		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
 			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
 		}, testGPURole(runtimeWorkerRole, runtimeCustomImage), testCPURole(runtimeRouterRole, ""))
@@ -628,8 +788,94 @@ var _ = Describe("runtime resolution", func() {
 		rr := resolveRuntimes(isvc, profile, runtimeCatalog, nil)
 
 		Expect(rr.reason).To(Equal(reasonEntrypointBuildMismatch))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeRouterRole))
-		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomSource))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeCustomImage))
+	})
+
+	It("polls only for a source the profile does not name", func() {
+		ref := testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource)
+
+		origin, poll := assetMissingOrigin(ref, runtimeCustomSource)
+		Expect(origin).To(ContainSubstring("configMapRef"))
+		Expect(poll).To(BeFalse())
+
+		origin, poll = assetMissingOrigin(ref, runtimeEntrypointCM)
+		Expect(origin).To(ContainSubstring("catalog entrypoint"))
+		Expect(poll).To(BeTrue())
+
+		origin, poll = assetMissingOrigin(testSlotAsset(runtimeEntrypointSlot), runtimeEntrypointCM)
+		Expect(origin).To(ContainSubstring("catalog entrypoint"))
+		Expect(poll).To(BeTrue())
+	})
+
+	It("accepts an explicit slot source the inherited build does not declare", func() {
+		profile := runtimeTestProfile("sglang-cpu-inherit", runtimeEngine, "", []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		}, testGPURole(runtimeWorkerRole, ""), testCPURole(runtimeRouterRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, noSlotCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeRouterRole].Image).To(Equal(runtimeMainImage))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+	})
+
+	It("picks the build line whose entrypoints declare the profile's slots when there is no default", func() {
+		catalog := mustGPUCatalog(`
+builds:
+  sglang-qwen:
+    engine: sglang
+    version: "0.5.14"
+    image: registry.example/sglang:qwen
+    entrypoints:
+      qwen38-entrypoint: sglang-qwen38-entrypoint
+  sglang-tp8:
+    engine: sglang
+    version: "0.5.21"
+    image: registry.example/sglang:tp8
+    entrypoints:
+      tp8-entrypoint: sglang-tp8-entrypoint
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-qwen
+        "0.5.21": sglang-tp8
+`)
+		profile := testSingleGPUProfile("", []aiv1alpha1.Asset{testSlotAsset("tp8-entrypoint")})
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal("registry.example/sglang:tp8"))
+		Expect(rr.assetSources).To(HaveKeyWithValue("tp8-entrypoint", "sglang-tp8-entrypoint"))
+	})
+
+	It("carries an arbitrary vendor's device contract into the role runtime", func() {
+		catalog := mustGPUCatalog(runtimeCatalogYAML + `
+- pattern: "M890P*"
+  vendor: acme
+  resource: acme.example/gpu
+  productLabel: acme-board
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-0.5.14-maca
+`)
+		profile := testSingleGPUProfile("", nil)
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: "M890P"})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Resource).To(Equal("acme.example/gpu"))
+		Expect(rr.runtimes[runtimeWorkerRole].ProductLabel).To(Equal("acme-board"))
+		Expect(rr.runtimes[runtimeWorkerRole].GPUType).To(Equal("M890P"))
 	})
 
 	It("trusts a fully explicit non-PD GPU role", func() {
@@ -642,9 +888,10 @@ var _ = Describe("runtime resolution", func() {
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetaxPL,
-			Image:   runtimeCustomImage,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
 		}))
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 		Expect(rr.buildID).To(BeEmpty())
@@ -661,9 +908,11 @@ var _ = Describe("runtime resolution", func() {
 		rr := resolveRuntimes(isvc, profile, interopCatalog("interop-v1"), nil)
 
 		Expect(rr.failures).To(BeEmpty())
-		Expect(rr.runtimes[runtimePrefillRole].Vendor).To(Equal(aiv1alpha1.AcceleratorVendorMetax))
+		Expect(rr.runtimes[runtimePrefillRole].Resource).To(Equal("metax-tech.com/gpu"))
+		Expect(rr.runtimes[runtimePrefillRole].ProductLabel).To(Equal("metax-tech.com/gpu.product"))
 		Expect(rr.runtimes[runtimePrefillRole].Image).To(Equal("registry.example/sglang:metax"))
-		Expect(rr.runtimes[runtimeDecodeRole].Vendor).To(Equal(aiv1alpha1.AcceleratorVendorNvidia))
+		Expect(rr.runtimes[runtimeDecodeRole].Resource).To(Equal("nvidia.com/gpu"))
+		Expect(rr.runtimes[runtimeDecodeRole].ProductLabel).To(Equal("nvidia.com/gpu.product"))
 		Expect(rr.runtimes[runtimeDecodeRole].Image).To(Equal(runtimeNvidiaImage))
 		Expect(rr.runtimes[runtimeRouterRole].Image).To(Equal(runtimeRouterImage))
 		Expect(rr.buildID).To(BeEmpty())
@@ -717,7 +966,92 @@ var _ = Describe("runtime resolution", func() {
 		Expect(rr.buildID).To(Equal(runtimeMainBuildID))
 	})
 
-	It("resolves a custom engine GPU role using the catalog only for its vendor", func() {
+	It("resolves a custom engine GPU role image from the catalog build", func() {
+		profile := testCustomProfile("")
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
+		}))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+		Expect(rr.buildID).To(Equal(runtimeCustomBuildID))
+		Expect(rr.build).NotTo(BeNil())
+	})
+
+	It("sets engine.version to pin the custom build line", func() {
+		profile := testCustomProfile("")
+		profile.Spec.Engine.Version = runtimeVersion
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineVersionUnavailable))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeWorkerRole))
+	})
+
+	It("does not select a custom version line by entrypoint slots", func() {
+		catalog := &gpuCatalog{
+			Builds: map[string]gpuCatalogBuild{
+				"custom-0.1.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.1.0",
+					Image:   runtimeCustomImage,
+					Entrypoints: map[string]string{
+						runtimeEntrypointSlot: runtimeCustomSource,
+					},
+				},
+				"custom-0.2.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.2.0",
+					Image:   "registry.example/custom:2",
+				},
+			},
+			GPUTypes: []gpuCatalogType{{
+				Pattern:      runtimeGPUTypeMetaxPL,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
+				Engines: map[string]gpuCatalogEngine{
+					runtimeEngineCustom: {
+						Versions: map[string]string{
+							"0.1.0": "custom-0.1.0",
+							"0.2.0": "custom-0.2.0",
+						},
+					},
+				},
+			}},
+		}
+		profile := testCustomProfile("")
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineVersionRequired))
+	})
+
+	It("records a missing CPU image before a later GPU role's build failure", func() {
+		profile := runtimeTestProfile("sglang-custom", runtimeEngineCustom, runtimeVersion, []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		},
+			testCPURole(runtimeRouterRole, ""),
+			testGPURole(runtimeWorkerRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineUnavailable))
+		Expect(rr.failures).To(HaveLen(2))
+		Expect(rr.failures[0]).To(ContainSubstring(runtimeRouterRole))
+		Expect(rr.failures[1]).To(ContainSubstring(runtimeWorkerRole))
+	})
+
+	It("resolves a custom engine GPU role from its explicit image", func() {
 		profile := testCustomProfile(runtimeCustomImage)
 		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
 
@@ -725,9 +1059,10 @@ var _ = Describe("runtime resolution", func() {
 
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
-			Vendor:  aiv1alpha1.AcceleratorVendorMetax,
-			GPUType: runtimeGPUTypeMetaxPL,
-			Image:   runtimeCustomImage,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
 		}))
 		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
 		Expect(rr.buildID).To(BeEmpty())
@@ -850,12 +1185,12 @@ var _ = Describe("PD stage identification", func() {
 	It("does not treat a profile without a decode stage as PD", func() {
 		// The decode role carries neither the stage label nor the literal name,
 		// so the two prefill pools' different lines are not cross-checked.
-		profile := multiPoolProfile("decode-worker", false)
+		profile := multiPoolProfile(testDecodeWorkerRole, false)
 		rr := resolveRuntimes(
 			runtimeTestISVC(map[string]string{
 				testPrefillShortRole: runtimeGPUTypeMetax,
 				testPrefillLongRole:  runtimeGPUTypeAlt,
-				"decode-worker":      runtimeGPUTypeMetax,
+				testDecodeWorkerRole: runtimeGPUTypeMetax,
 			}),
 			profile, dualBuildCatalog("0.5.12-h3-patch"), nil)
 		Expect(rr.reason).To(BeEmpty())

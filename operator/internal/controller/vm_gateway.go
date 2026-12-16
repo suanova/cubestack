@@ -22,6 +22,7 @@ import (
 	"net"
 	"strconv"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +37,30 @@ import (
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
+const (
+	// vmConsoleSessionAtAnnotationKey is written by vm-console-proxy when a
+	// console websocket opens and closes. The controller mirrors it forward-only
+	// into status.lastActivityTime.
+	vmConsoleSessionAtAnnotationKey = "ai.cubestack.io/console-session-at"
+
+	// vmEnvironmentNamespaceLabelKey and vmEnvironmentUIDAnnotationKey carry the
+	// environment's identity onto its console HTTPRoute, which lives in the
+	// console proxy's namespace rather than the environment's. Gateway API forbids
+	// a cross-namespace owner reference, so ownership is these two plus the
+	// environment label the other derived objects carry.
+	vmEnvironmentNamespaceLabelKey = "ai.cubestack.io/vm-environment-namespace"
+	vmEnvironmentUIDAnnotationKey  = "ai.cubestack.io/vm-environment-uid"
+
+	// reasonConsoleProxyUnavailable is the RouteReady reason when the console
+	// proxy Deployment is missing or not available. The guest stays Running and
+	// SSH keeps working.
+	reasonConsoleProxyUnavailable = "ConsoleProxyUnavailable"
+
+	// Console endpoint names (design §6.5).
+	consoleVNCEndpointName    = "vnc"
+	consoleSerialEndpointName = "serial"
+)
+
 // vmRouteState is what the gateway publication did for this pass.
 type vmRouteState struct {
 	ready   bool
@@ -46,6 +71,35 @@ type vmRouteState struct {
 	// port the environment holds, which stays stable across passes.
 	address      string
 	listenerPort int32
+	// consoleHost is the gateway's HTTP listener as host:port when both the
+	// console route and the proxy are ready. Empty withholds the console
+	// endpoints while leaving SSH published.
+	consoleHost string
+}
+
+// reconcileVMRoutes publishes the environment's access surface: the SSH
+// listener and route, and the console HTTPRoute. RouteReady is the conjunction
+// of both, reported under whichever half failed.
+func (r *VMEnvironmentReconciler) reconcileVMRoutes(ctx context.Context, env *aiv1alpha1.VMEnvironment, cfg VMEnvironmentControllerConfig) (vmRouteState, error) {
+	console, err := r.reconcileConsoleRoute(ctx, env, cfg)
+	if err != nil {
+		return vmRouteState{}, err
+	}
+	if !vmSSHEnabled(env) {
+		if err := r.removeSSHRoute(ctx, env); err != nil {
+			return vmRouteState{}, err
+		}
+		return console, nil
+	}
+	ssh, err := r.reconcileSSHRoute(ctx, env, cfg)
+	if err != nil {
+		return vmRouteState{}, err
+	}
+	ssh.consoleHost = console.consoleHost
+	if ssh.ready && !console.ready {
+		ssh.ready, ssh.reason, ssh.message = false, console.reason, console.message
+	}
+	return ssh, nil
 }
 
 // vmListenerSetName is the environment's own ListenerSet, which carries the
@@ -54,7 +108,7 @@ type vmRouteState struct {
 // "-vm-listeners", so the two forms can share a namespace and a name without
 // fighting over one object.
 func vmListenerSetName(env *aiv1alpha1.VMEnvironment) string {
-	return env.Name + vmListenerSetSuffix
+	return derivedName(env.Name, vmListenerSetSuffix)
 }
 
 // vmTCPRouteName embeds the allocated port, as the container form's routes do:
@@ -226,6 +280,203 @@ func (r *VMEnvironmentReconciler) removeSSHRoute(ctx context.Context, env *aiv1a
 	return nil
 }
 
+// vmConsolePath is the path prefix under which the environment's console is
+// published (design §6.1). It is longer than a DevEnvironment's /dev/<ns>/<name>/
+// prefix, so Gateway API's longest-match precedence sends console requests here.
+func vmConsolePath(env *aiv1alpha1.VMEnvironment) string {
+	return fmt.Sprintf("/dev/%s/%s/console", env.Namespace, env.Name)
+}
+
+// vmConsoleRouteName embeds the environment's namespace as well as its name:
+// the route lives in the console proxy's namespace, shared by every project, so
+// two environments of one name in different namespaces must not collide.
+func vmConsoleRouteName(env *aiv1alpha1.VMEnvironment) string {
+	// The namespace length makes the concatenation unambiguous: (a, b-c) and
+	// (a-b, c) otherwise both flatten to a-b-c.
+	identity := fmt.Sprintf("%d-%s-%s", len(env.Namespace), env.Namespace, env.Name)
+	return derivedName(identity, "-vm-console")
+}
+
+// reconcileConsoleRoute publishes the environment's console HTTPRoute in the
+// console proxy's namespace and reports whether both the route and the proxy
+// are ready. The route is applied even while the proxy is down so it is ready
+// the moment the proxy returns.
+func (r *VMEnvironmentReconciler) reconcileConsoleRoute(ctx context.Context, env *aiv1alpha1.VMEnvironment, cfg VMEnvironmentControllerConfig) (vmRouteState, error) {
+	gw := &gatewayv1.Gateway{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: cfg.GatewayNamespace, Name: cfg.GatewayName}, gw)
+	switch {
+	case meta.IsNoMatchError(err):
+		return vmRouteState{reason: reasonGatewayAPINotInstalled, message: "Gateway API CRDs are not installed"}, nil
+	case apierrors.IsNotFound(err):
+		return vmRouteState{reason: reasonGatewayNotFound,
+			message: fmt.Sprintf("Gateway %s/%s not found", cfg.GatewayNamespace, cfg.GatewayName)}, nil
+	case err != nil:
+		return vmRouteState{}, err
+	}
+
+	route, err := r.applyVMConsoleRoute(ctx, env, gw, cfg)
+	if err != nil {
+		reason := reasonRouteCreateFailed
+		if meta.IsNoMatchError(err) {
+			reason = reasonGatewayAPINotInstalled
+		}
+		return vmRouteState{reason: reason, message: err.Error()}, nil
+	}
+	published := publishedRoute{
+		kind: httpRouteKind, name: route.Name, generation: route.Generation, parents: route.Status.Parents,
+		parentKind: gatewayKind, parentName: gw.Name, parentNamespace: gw.Namespace,
+	}
+	if rejection := published.rejection(); rejection != "" {
+		return vmRouteState{reason: reasonGatewayNotAccepted, message: rejection}, nil
+	}
+	gwIP := vmGatewayIP(gw, cfg.GatewayIP)
+	if gwIP == "" {
+		return vmRouteState{reason: reasonGatewayNotReady, message: "Gateway has no assigned address"}, nil
+	}
+	external, err := r.ports.externalPorts(ctx, r.APIReader, cfg.portPool(), gw,
+		map[int32]corev1.Protocol{cfg.HTTPPort: corev1.ProtocolTCP})
+	if err != nil {
+		return vmRouteState{reason: reasonGatewayNotReady, message: err.Error()}, nil
+	}
+	problem, err := r.vmConsoleProxyProblem(ctx, cfg)
+	if err != nil {
+		return vmRouteState{}, err
+	}
+	if problem != "" {
+		return vmRouteState{reason: reasonConsoleProxyUnavailable, message: problem}, nil
+	}
+	return vmRouteState{
+		ready:       true,
+		reason:      reasonPublished,
+		message:     "The console route is published on the gateway",
+		consoleHost: net.JoinHostPort(gwIP, strconv.Itoa(int(external[cfg.HTTPPort]))),
+	}, nil
+}
+
+// vmConsoleProxyProblem reports why the console proxy Deployment is not serving,
+// or "" when it is available. It reads the Deployment the chart installs beside
+// the manager.
+func (r *VMEnvironmentReconciler) vmConsoleProxyProblem(ctx context.Context, cfg VMEnvironmentControllerConfig) (string, error) {
+	proxy := &appsv1.Deployment{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: cfg.ConsoleProxyNamespace, Name: cfg.ConsoleProxyName}, proxy)
+	if apierrors.IsNotFound(err) {
+		return fmt.Sprintf("Console proxy %s/%s not found", cfg.ConsoleProxyNamespace, cfg.ConsoleProxyName), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	// A Deployment scaled to zero keeps Available=True, so the condition alone
+	// cannot tell whether any proxy replica is serving.
+	if proxy.Spec.Replicas != nil && *proxy.Spec.Replicas == 0 {
+		return fmt.Sprintf("Console proxy %s/%s is scaled to zero", cfg.ConsoleProxyNamespace, cfg.ConsoleProxyName), nil
+	}
+	condition := vmDeploymentCondition(proxy, appsv1.DeploymentAvailable)
+	if condition == nil || condition.Status != corev1.ConditionTrue || proxy.Status.AvailableReplicas < 1 {
+		return fmt.Sprintf("Console proxy %s/%s is not available", cfg.ConsoleProxyNamespace, cfg.ConsoleProxyName), nil
+	}
+	return "", nil
+}
+
+// vmDeploymentCondition finds one condition on a Deployment status.
+func vmDeploymentCondition(deployment *appsv1.Deployment, conditionType appsv1.DeploymentConditionType) *appsv1.DeploymentCondition {
+	for i := range deployment.Status.Conditions {
+		if deployment.Status.Conditions[i].Type == conditionType {
+			return &deployment.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
+// desiredVMConsoleRoute renders the HTTPRoute that carries the environment's
+// console path to the console proxy Service. It lives in the proxy's namespace,
+// so the backend needs no ReferenceGrant; the rule disables the Gateway's
+// request timeouts because a console websocket lives as long as the user's view.
+func desiredVMConsoleRoute(env *aiv1alpha1.VMEnvironment, gw *gatewayv1.Gateway, cfg VMEnvironmentControllerConfig) *gatewayv1.HTTPRoute {
+	labels := vmLabels(env.Name)
+	labels[vmEnvironmentNamespaceLabelKey] = env.Namespace
+	zero := ptr(gatewayv1.Duration("0s"))
+	return &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      vmConsoleRouteName(env),
+			Namespace: cfg.ConsoleProxyNamespace,
+			Labels:    labels,
+			Annotations: map[string]string{
+				vmEnvironmentUIDAnnotationKey: string(env.UID),
+			},
+		},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{gatewayParentRef(gw, "")},
+			},
+			Rules: []gatewayv1.HTTPRouteRule{{
+				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{
+					Type:  ptr(gatewayv1.PathMatchPathPrefix),
+					Value: ptr(vmConsolePath(env)),
+				}}},
+				BackendRefs: []gatewayv1.HTTPBackendRef{{
+					BackendRef: serviceBackendRef(cfg.ConsoleProxyName, cfg.HTTPPort),
+				}},
+				Timeouts: &gatewayv1.HTTPRouteTimeouts{Request: zero, BackendRequest: zero},
+			}},
+		},
+	}
+}
+
+// applyVMConsoleRoute creates or updates the console HTTPRoute, returning the
+// stored object so its acceptance can be read. Ownership is label/annotation
+// rather than an owner reference: a cross-namespace owner reference is invalid.
+func (r *VMEnvironmentReconciler) applyVMConsoleRoute(ctx context.Context, env *aiv1alpha1.VMEnvironment, gw *gatewayv1.Gateway, cfg VMEnvironmentControllerConfig) (*gatewayv1.HTTPRoute, error) {
+	desired := desiredVMConsoleRoute(env, gw, cfg)
+	existing := &gatewayv1.HTTPRoute{}
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if apierrors.IsNotFound(err) {
+		return desired, r.Create(ctx, desired)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !vmConsoleRouteOwnedBy(existing, env) {
+		return nil, fmt.Errorf("HTTPRoute %s/%s already exists and is not controlled by this environment", desired.Namespace, desired.Name)
+	}
+	if apiequality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
+		return existing, nil
+	}
+	desired.ResourceVersion = existing.ResourceVersion
+	return desired, r.Update(ctx, desired)
+}
+
+// vmConsoleRouteOwnedBy reports whether the route carries the environment's
+// identity. The UID keeps a recreated environment from adopting a route an
+// earlier incarnation left behind.
+func vmConsoleRouteOwnedBy(route client.Object, env *aiv1alpha1.VMEnvironment) bool {
+	labels := route.GetLabels()
+	if labels[vmEnvironmentLabelKey] != env.Name || labels[vmEnvironmentNamespaceLabelKey] != env.Namespace {
+		return false
+	}
+	return route.GetAnnotations()[vmEnvironmentUIDAnnotationKey] == string(env.UID)
+}
+
+// removeVMConsoleRoute withdraws the console HTTPRoute the environment owns. A
+// route that is not this environment's is left alone.
+func (r *VMEnvironmentReconciler) removeVMConsoleRoute(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	cfg := r.Config.defaulted()
+	route := &gatewayv1.HTTPRoute{}
+	route.Name, route.Namespace = vmConsoleRouteName(env), cfg.ConsoleProxyNamespace
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(route), route)
+	switch {
+	case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+		return nil
+	case err != nil:
+		return err
+	case !vmConsoleRouteOwnedBy(route, env):
+		return nil
+	}
+	if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
 // desiredVMListenerSet renders the one TCP listener the SSHRoute needs. The API
 // server's defaults are written explicitly so the stored spec compares equal
 // across reconciles.
@@ -383,6 +634,34 @@ func (r *VMEnvironmentReconciler) enqueueForVMPortRelease(ctx context.Context, o
 		return nil
 	}
 	return r.enqueueAllVMEnvironments(ctx, obj)
+}
+
+// enqueueForVMConsoleProxy maps a change to the console proxy Deployment's
+// availability to every VM environment: its RouteReady carries the proxy's
+// state, so the environments recover as soon as the proxy does.
+func (r *VMEnvironmentReconciler) enqueueForVMConsoleProxy(ctx context.Context, obj client.Object) []reconcile.Request {
+	cfg := r.Config.defaulted()
+	if obj.GetNamespace() != cfg.ConsoleProxyNamespace || obj.GetName() != cfg.ConsoleProxyName {
+		return nil
+	}
+	return r.enqueueAllVMEnvironments(ctx, obj)
+}
+
+// enqueueForVMConsoleRoute maps a change to a console HTTPRoute back to the
+// environment named by its labels. The route lives in the console proxy's
+// namespace, so the environment's own namespace is carried on the label too.
+func (r *VMEnvironmentReconciler) enqueueForVMConsoleRoute(_ context.Context, obj client.Object) []reconcile.Request {
+	cfg := r.Config.defaulted()
+	if obj.GetNamespace() != cfg.ConsoleProxyNamespace {
+		return nil
+	}
+	envName := obj.GetLabels()[vmEnvironmentLabelKey]
+	envNamespace := obj.GetLabels()[vmEnvironmentNamespaceLabelKey]
+	if envName == "" || envNamespace == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{
+		Namespace: envNamespace, Name: envName}}}
 }
 
 // vmEnqueueForInstance maps the VMI KubeVirt creates back to its environment

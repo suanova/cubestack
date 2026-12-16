@@ -44,6 +44,8 @@ data:
     gpuTypes:
     - pattern: "MXC5*"          # glob, matched against the product label value
       vendor: metax
+      resource: metax-tech.com/gpu                    # extended resource a GPU pod requests
+      productLabel: metax-tech.com/gpu.product        # node label carrying the GPU model
       engines:
         sglang:
           default: "0.5.14"          # used when engine.version is omitted
@@ -55,7 +57,17 @@ data:
             "0.27.0": vllm-0.27.0-maca-3.8.2.302
     - pattern: "MXC550-PL"      # exact entries win over globs
       vendor: metax
+      resource: metax-tech.com/gpu
+      productLabel: metax-tech.com/gpu.product
       engines:
         sglang:
           versions:
             "0.5.14": sglang-0.5.14-maca-3.8.2.122
+    - pattern: "ZW-M890*"       # T-Head board-type value, e.g. ZW-M890P
+      vendor: thead             # identity only; resource/productLabel are the contract
+      resource: alibabacloud.com/ppu
+      productLabel: board-type
+      engines:
+        sglang:
+          versions:
+            "0.5.14": sglang-0.5.14-ppu   # placeholder: the real build is installer-provided

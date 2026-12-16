@@ -21,8 +21,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+)
 
-	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+const (
+	// Slots the selector specs below share.
+	catalogTP8Slot    = "tp8-entrypoint"
+	catalogSharedSlot = "shared"
 )
 
 // gpuCatalogExample is the runtime catalog from design §4.4: three engine
@@ -57,6 +61,8 @@ builds:
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.14"
@@ -68,6 +74,8 @@ gpuTypes:
         "0.27.0": vllm-0.27.0-maca-3.8.2.302
 - pattern: "MXC550-PL"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -90,7 +98,7 @@ var _ = Describe("GPU catalog", func() {
 		Expect(msg).To(BeEmpty())
 		Expect(entry).NotTo(BeNil())
 		Expect(entry.Pattern).To(Equal("MXC550-PL"))
-		Expect(entry.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorMetax))
+		Expect(entry.Vendor).To(Equal("metax"))
 	})
 
 	It("matches a glob and reports the longest match", func() {
@@ -105,8 +113,12 @@ var _ = Describe("GPU catalog", func() {
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC55*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `)
 
 		entry, msg = catalog.matchGPUType("MXC550")
@@ -120,8 +132,12 @@ gpuTypes:
 gpuTypes:
 - pattern: "MXC5?0"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC55*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `)
 
 		entry, msg := catalog.matchGPUType("MXC550")
@@ -129,6 +145,24 @@ gpuTypes:
 		Expect(entry).To(BeNil())
 		Expect(msg).To(ContainSubstring("MXC5?0"))
 		Expect(msg).To(ContainSubstring("MXC55*"))
+	})
+
+	It("accepts an arbitrary vendor with an explicit device contract", func() {
+		catalog := parse(`
+gpuTypes:
+- pattern: "M890P*"
+  vendor: thead
+  resource: alibabacloud.com/ppu
+  productLabel: board-type
+`)
+
+		entry, msg := catalog.matchGPUType("M890P")
+
+		Expect(msg).To(BeEmpty())
+		Expect(entry).NotTo(BeNil())
+		Expect(entry.Vendor).To(Equal("thead"))
+		Expect(entry.Resource).To(Equal("alibabacloud.com/ppu"))
+		Expect(entry.ProductLabel).To(Equal("board-type"))
 	})
 
 	It("rejects a wildcard input", func() {
@@ -146,7 +180,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "0.5.12-h3-patch")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "0.5.12-h3-patch", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.12-h3-maca-3.8.2.7"))
@@ -156,7 +190,7 @@ gpuTypes:
 		Expect(build.Image).To(ContainSubstring("h3-patch"))
 		Expect(build.Entrypoints).To(HaveKeyWithValue("entrypoint", "sglang-0.5.12-h3-tp-entrypoint"))
 
-		buildID, build, reason, msg = catalog.resolveBuild(entry, testLauncher, "0.5.14")
+		buildID, build, reason, msg = catalog.resolveBuild(entry, testLauncher, "0.5.14", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.14-maca-3.8.2.122"))
@@ -169,7 +203,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "9.9.9")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "9.9.9", nil)
 
 		Expect(reason).To(Equal("EngineVersionUnavailable"))
 		Expect(buildID).To(BeEmpty())
@@ -183,7 +217,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550-PL")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -196,7 +230,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -204,7 +238,7 @@ gpuTypes:
 		Expect(buildID).To(Equal("sglang-0.5.14-maca-3.8.2.122"))
 	})
 
-	It("requires a version without a default", func() {
+	It("requires a version when no build declares a profile slot", func() {
 		catalog := parse(`
 builds:
   sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0}
@@ -212,6 +246,8 @@ builds:
 gpuTypes:
 - pattern: "MXC900"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -221,7 +257,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
 
 		Expect(reason).To(Equal("EngineVersionRequired"))
 		Expect(buildID).To(BeEmpty())
@@ -229,6 +265,97 @@ gpuTypes:
 		Expect(msg).To(ContainSubstring("1.0"))
 		Expect(msg).To(ContainSubstring("1.1"))
 		Expect(msg).To(ContainSubstring("default"))
+		Expect(msg).To(ContainSubstring(catalogTP8Slot))
+	})
+
+	It("picks the line whose build declares a profile slot when there is no default", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0:
+    engine: sglang
+    version: "1.0"
+    image: registry/sglang:1.0
+    entrypoints:
+      qwen38-entrypoint: sglang-qwen38-entrypoint
+  sglang-1.1:
+    engine: sglang
+    version: "1.1"
+    image: registry/sglang:1.1
+    entrypoints:
+      tp8-entrypoint: sglang-tp8-entrypoint
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+  engines:
+    sglang:
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
+
+		Expect(reason).To(BeEmpty())
+		Expect(msg).To(BeEmpty())
+		Expect(buildID).To(Equal("sglang-1.1"))
+		Expect(build.Version).To(Equal("1.1"))
+	})
+
+	It("refuses to pick between lines that both declare a profile slot", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0, entrypoints: {shared: cm-a}}
+  sglang-1.1: {engine: sglang, version: "1.1", image: registry/sglang:1.1, entrypoints: {shared: cm-b}}
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+  engines:
+    sglang:
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogSharedSlot})
+
+		Expect(reason).To(Equal("EngineVersionRequired"))
+		Expect(buildID).To(BeEmpty())
+		Expect(build).To(BeNil())
+		Expect(msg).To(ContainSubstring("1.0, 1.1"))
+	})
+
+	It("prefers the default over a slot match", func() {
+		catalog := parse(`
+builds:
+  sglang-1.0: {engine: sglang, version: "1.0", image: registry/sglang:1.0}
+  sglang-1.1: {engine: sglang, version: "1.1", image: registry/sglang:1.1, entrypoints: {tp8-entrypoint: cm}}
+gpuTypes:
+- pattern: "MXC900"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+  engines:
+    sglang:
+      default: "1.0"
+      versions:
+        "1.0": sglang-1.0
+        "1.1": sglang-1.1
+`)
+		entry, msg := catalog.matchGPUType("MXC900")
+		Expect(msg).To(BeEmpty())
+
+		buildID, _, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
+		Expect(reason).To(BeEmpty())
+		Expect(msg).To(BeEmpty())
+		Expect(buildID).To(Equal("sglang-1.0"))
 	})
 
 	It("reports a missing engine", func() {
@@ -236,7 +363,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550-PL")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "vllm", "")
+		buildID, build, reason, msg := catalog.resolveBuild(entry, "vllm", "", nil)
 
 		Expect(reason).To(Equal("EngineUnavailable"))
 		Expect(buildID).To(BeEmpty())
@@ -248,15 +375,17 @@ gpuTypes:
 		catalog := &gpuCatalog{
 			Builds: map[string]gpuCatalogBuild{},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: "MXC550",
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      "MXC550",
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					testLauncher: {Versions: map[string]string{"0.5.14": "sglang-missing"}},
 				},
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], testLauncher, "0.5.14")
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], testLauncher, "0.5.14", nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
@@ -270,15 +399,17 @@ gpuTypes:
 				"vllm-0.27.0": {Engine: runtimeEngineVLLM, Version: "0.27.0", Image: "registry/vllm:0.27.0"},
 			},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: testGPUModelMXC550,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      testGPUModelMXC550,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "vllm-0.27.0"}},
 				},
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion, nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
@@ -292,15 +423,17 @@ gpuTypes:
 				"sglang-old": {Engine: runtimeEngine, Version: "0.5.12-h3-patch", Image: "registry/sglang:0.5.12"},
 			},
 			GPUTypes: []gpuCatalogType{{
-				Pattern: testGPUModelMXC550,
-				Vendor:  aiv1alpha1.AcceleratorVendorMetax,
+				Pattern:      testGPUModelMXC550,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
 					runtimeEngine: {Versions: map[string]string{runtimeVersion: "sglang-old"}},
 				},
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion)
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], runtimeEngine, runtimeVersion, nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
@@ -328,16 +461,68 @@ gpuTypes:
 gpuTypes:
 - pattern: ""
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `}, "empty pattern"),
-		Entry("an unknown vendor", map[string]string{gpuCatalogKey: `
+		Entry("an empty vendor", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC5*"
-  vendor: amd
-`}, `unknown vendor "amd"`),
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "empty vendor"),
+		Entry("a missing resource", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource without a domain prefix", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource in the reserved requests. namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: requests.example.com/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource in the native kubernetes.io/ namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: kubernetes.io/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a resource containing the native kubernetes.io/ namespace", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: vendor.kubernetes.io/gpu
+  productLabel: metax-tech.com/gpu.product
+`}, "resource"),
+		Entry("a missing productLabel", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+`}, "productLabel"),
+		Entry("an invalid productLabel", map[string]string{gpuCatalogKey: `
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: "not a label"
+`}, "productLabel"),
 		Entry("a default that is not a version", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC5*"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       default: "0.5.9"
@@ -348,13 +533,19 @@ gpuTypes:
 gpuTypes:
 - pattern: "MXC550"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 - pattern: "MXC550"
   vendor: nvidia
+  resource: nvidia.com/gpu
+  productLabel: nvidia.com/gpu.product
 `}, `share the pattern "MXC550"`),
 		Entry("a malformed glob", map[string]string{gpuCatalogKey: `
 gpuTypes:
 - pattern: "MXC[5"
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
 `}, "not a valid glob"),
 		Entry("a build without an image", map[string]string{gpuCatalogKey: `
 builds:

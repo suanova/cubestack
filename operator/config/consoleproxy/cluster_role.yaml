@@ -1,0 +1,36 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: cubestack
+    app.kubernetes.io/managed-by: kustomize
+  name: vm-console-proxy-role
+rules:
+# The console websocket subresources on every environment's VMI.
+- apiGroups:
+  - subresources.kubevirt.io
+  resources:
+  - virtualmachineinstances/vnc
+  - virtualmachineinstances/console
+  verbs:
+  - get
+# Read and record console activity on the annotation only. `get` reads the
+# current timestamp and resourceVersion for a conditional merge patch so a
+# delayed connect cannot overwrite a newer disconnect. RBAC cannot scope patch
+# to one annotation; the proxy only ever merge-patches
+# ai.cubestack.io/console-session-at.
+- apiGroups:
+  - ai.cubestack.io
+  resources:
+  - vmenvironments
+  verbs:
+  - get
+  - patch
+# One SubjectAccessReview per console connection, on behalf of the signed-in
+# portal user.
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create

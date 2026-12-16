@@ -36,7 +36,7 @@ const (
 	envTag      = "DEVENV_E2E_TAG"
 )
 
-// The image's own account, shared by all three family images. Having one name
+// The image's own account, shared by every family image. Having one name
 // for it is also the assertion: each family is a different base, and they still
 // serve the same login, the same uid and gid and the same home — a divergence
 // would be a deliberate change.
@@ -102,6 +102,31 @@ type Stack struct {
 // claim is the same one on each family — that image's torch, on that image's
 // interpreter.
 const torchProbe = `python3 -c 'import torch; print(torch.__version__)'`
+
+// sailProbe is the Stack command for the T-Head family: the vendor's own SAIL
+// build of torch, reached through the session's PATH.
+//
+// It reads the wheel's metadata rather than torch.__version__, which prints the
+// plain 2.13.0 an upstream wheel of the same release would — what identifies the
+// vendor's build is the local version its metadata carries
+// (2.13.0+v0.2.0.sail2.2.1). That is the same marker the image's own build smoke
+// asserts (images/hack/smoke.sh), so an environment and the image it was built
+// from are read the same way.
+//
+// The check rides in the command rather than in an expectation beside it, because
+// a Stack command's whole outcome is its exit status: printing a version nobody
+// compares would pass on any torch at all.
+//
+// A heredoc rather than `-c`, so that the assertion reads as one line per step —
+// the same shape the GPU family's device probe uses.
+const sailProbe = `python3 - <<'PY'
+import torch
+from importlib.metadata import version
+
+v = version("torch")
+assert "sail" in v, v
+print(v)
+PY`
 
 // Ref is the image reference to pull: <registry>/<repo>:<tag>, with the registry
 // and tag overridable through the environment.
@@ -219,6 +244,36 @@ var Images = []Image{
 		Stack: Stack{
 			Name:    "CUDA torch",
 			Command: `python3 -c 'import torch; print(torch.version.cuda)'`,
+		},
+	},
+	{
+		Key:     "ppu-pytorch-jupyter",
+		Repo:    "suanova/ppu-pytorch",
+		Type:    aiv1alpha1.DevEnvironmentTypeJupyter,
+		Account: ubuntuAccount,
+		UID:     1000,
+		GID:     1000,
+		Home:    ubuntuHome,
+		// One interpreter, the vendor's own: the base compiles its python into
+		// /usr/local and its PATH leads there, so unlike the MACA base there is no
+		// second interpreter for the probe to tell apart — what it reads is which
+		// build of torch that interpreter carries.
+		Stack: Stack{
+			Name:    "T-Head SAIL torch",
+			Command: sailProbe,
+		},
+	},
+	{
+		Key:     "ppu-pytorch-ssh",
+		Repo:    "suanova/ppu-pytorch",
+		Type:    aiv1alpha1.DevEnvironmentTypeSSH,
+		Account: ubuntuAccount,
+		UID:     1000,
+		GID:     1000,
+		Home:    ubuntuHome,
+		Stack: Stack{
+			Name:    "T-Head SAIL torch",
+			Command: sailProbe,
 		},
 	},
 }

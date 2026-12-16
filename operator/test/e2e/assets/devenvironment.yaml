@@ -15,7 +15,7 @@
 # this manifest into demo/e2e-devenv, and then poll the name it asked for until it timed out.
 #
 # The runtime setting is not decoration, it is the documented contract for every
-# family image (images/README.md): 'ubuntu' is the account all three create,
+# family image (images/README.md): 'ubuntu' is the account every family image creates,
 # uid/gid 1000, which is what derives the /home/ubuntu workspace mount and what
 # the platform's default security context already states — so no runAsGroup is
 # needed here.

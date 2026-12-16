@@ -121,7 +121,10 @@ rdma:
 # stop grace is how long a guest is given to shut down before the controller
 # destroys it; the boot timeout is how long it may take to reach the guest
 # agent before the environment reports it. dnsServers and ntpServers reach the
-# guest through cloud-init and are rendered as one comma-separated flag each.
+# guest through cloud-init and are rendered as one comma-separated flag each;
+# clusterCIDRs are the cluster's own ranges, which the pod interface of an
+# environment with an underlay routes so that a client on the cluster — the
+# console, sshd, the published ports, and the DNS service above — is answered.
 vm:
   diskStorageClass: ceph-rbd-kubevirt   # --vm-disk-storage-class
   stopGrace: 120s                       # --vm-stop-grace
@@ -130,6 +133,33 @@ vm:
     - 10.233.0.3
   ntpServers:                           # --vm-ntp-servers
     - ntp.aliyun.com
+  clusterCIDRs:                         # --vm-cluster-cidrs
+    - 10.233.0.0/18
+    - 10.233.64.0/18
+
+# VM console proxy. A stateless Deployment of the same image in
+# --mode=console-proxy: it validates the portal's session cookie, checks
+# project access with a SubjectAccessReview, and forwards the VNC and serial
+# console websockets to KubeVirt. The chart publishes each VMEnvironment's
+# console through an HTTPRoute in this release's
+# namespace that points at the proxy Service; the manager is told that
+# namespace through --console-proxy-namespace.
+consoleProxy:
+  # Replicas of the proxy Deployment. The proxy keeps no state and is not
+  # leader-elected, so replicas scale freely; 1 is a single point of failure.
+  replicaCount: 1
+  # Pod anti-affinity for the proxy replicas, rendered only when set. When
+  # consoleProxy.replicaCount is above 1, set required hostname anti-affinity
+  # with the selector control-plane: vm-console-proxy so proxy pods land apart
+  # from each other (not the manager's control-plane: controller-manager).
+  affinity: {}
+  # The portal's session signing secret: the proxy verifies the
+  # cubestack-session cookie with the same key the portal signs it with. This
+  # must name the Secret and key the portal chart installed (default: the
+  # portal release's <fullname>-session-secret, key session-secret).
+  sessionSecret:
+    name: cubestack-portal-session-secret
+    key: session-secret
 
 # Replicas of the manager Deployment. The manager is leader-elected, so a
 # second replica is a hot standby: it serves nothing until the leader's lease
@@ -137,10 +167,12 @@ vm:
 # an HA control plane. The platform operator's spec.global.ha writes 2 here.
 replicaCount: 1
 
-# Pod scheduling for the manager, rendered only when non-empty. The platform
-# operator fills nodeSelector/tolerations from spec.global and, when
-# spec.global.ha is on, affinity with required hostname anti-affinity so the
-# replicas land on different nodes.
+# Pod scheduling, rendered only when non-empty. nodeSelector and tolerations
+# apply to both the manager and console proxy Deployments. affinity applies to
+# the manager only; the platform operator fills nodeSelector/tolerations from
+# spec.global and, when spec.global.ha is on, affinity with required hostname
+# anti-affinity (selecting control-plane: controller-manager) so manager
+# replicas land on different nodes. Proxy replicas use consoleProxy.affinity.
 nodeSelector: {}
 tolerations: []
 affinity: {}

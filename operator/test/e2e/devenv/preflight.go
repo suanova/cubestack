@@ -476,7 +476,7 @@ func (p Preflight) checkStorage(ctx context.Context) Result {
 // Only the source Secret: the copy and the ServiceAccount reference are Setup's
 // job, and it either did them or said why not. This check exists so that a run
 // whose images will never pull says so once, in the preflight, rather than as
-// twelve ImagePullBackOff failures that read as image findings.
+// sixteen ImagePullBackOff failures that read as image findings.
 //
 // A run whose images are already on the nodes has no credential and no secret to
 // read; it passes with a detail that says which of the two this was.
@@ -501,7 +501,7 @@ func (p Preflight) checkPullCredential(ctx context.Context) Result {
 // Not a preference. Its xDS translator aborts Envoy Gateway's whole translation
 // as soon as any TCP listener exists, so an installed Agent Router leaves every
 // ssh listener unprogrammed while the environments themselves look perfectly
-// healthy. Diagnosing that from the cases costs twelve identical transport
+// healthy. Diagnosing that from the cases costs sixteen identical transport
 // failures and points at the wrong component.
 func (p Preflight) checkAgentRouter(ctx context.Context) Result {
 	const name = "no Agent Router"

@@ -53,6 +53,11 @@ const (
 	// The multi-pool PD roles of the stage-label specs.
 	testPrefillShortRole = "prefill-short"
 	testPrefillLongRole  = "prefill-long"
+	testDecodeWorkerRole = "decode-worker"
+	// gpuResolveAcmeResource is the extended resource name of a site-defined
+	// catalog entry: no hard-coded vendor list carries it, so only the catalog
+	// can supply it.
+	gpuResolveAcmeResource = "acme.example/gpu"
 )
 
 // gpuCatalogConfigMap is the platform GPU catalog ConfigMap.
@@ -62,6 +67,19 @@ func gpuCatalogConfigMap() *corev1.ConfigMap {
 		Data:       map[string]string{gpuCatalogKey: runtimeCatalogYAML},
 	}
 }
+
+// gpuResolveAcmeEntry declares a GPU type whose extended resource name no
+// hard-coded vendor list carries: only the catalog can name it, so specs
+// exercising the catalog-derived resource set must install it.
+const gpuResolveAcmeEntry = `- pattern: "ACME9000"
+  vendor: acme
+  resource: acme.example/gpu
+  productLabel: acme.example/gpu.product
+  engines:
+    sglang:
+      versions:
+        "0.5.14": sglang-0.5.14-maca
+`
 
 // gpuCatalogProfile is a GPU profile: a prefill role requesting 8 GPUs and a
 // CPU-only Deployment router. The prefill role declares no image: the runtime
@@ -394,12 +412,16 @@ var _ = Describe("GPU resolve", func() {
 gpuTypes:
 - pattern: MXC550
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
         "0.5.14": build-a
 - pattern: MXC900
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
@@ -410,6 +432,11 @@ gpuTypes:
 		mv := validModelVersion("gpu-resolve-multipool-mv")
 		isvc := validInferenceService("gpu-resolve-multipool", mv.Name)
 		isvc.Spec.ProfileRef = profile.Name
+		isvc.Spec.ModelRefs = map[string]string{
+			testPrefillShortRole: mv.Name,
+			testPrefillLongRole:  mv.Name,
+			runtimeDecodeRole:    mv.Name,
+		}
 		isvc.Spec.GpuTypes = map[string]string{
 			testPrefillShortRole: runtimeGPUTypeMetax,
 			testPrefillLongRole:  runtimeGPUTypeAlt,
@@ -435,26 +462,35 @@ gpuTypes:
 gpuTypes:
 - pattern: MXC550
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
         "0.5.14": build-a
 - pattern: MXC900
   vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
   engines:
     sglang:
       versions:
         "0.5.12-h3-patch": build-b
 `},
 		})
-		profile := multiPoolEnvProfile("decode-worker", false)
+		profile := multiPoolEnvProfile(testDecodeWorkerRole, false)
 		mv := validModelVersion("gpu-resolve-multipool-plain-mv")
 		isvc := validInferenceService("gpu-resolve-multipool-plain", mv.Name)
 		isvc.Spec.ProfileRef = profile.Name
+		isvc.Spec.ModelRefs = map[string]string{
+			testPrefillShortRole: mv.Name,
+			testPrefillLongRole:  mv.Name,
+			testDecodeWorkerRole: mv.Name,
+		}
 		isvc.Spec.GpuTypes = map[string]string{
 			testPrefillShortRole: runtimeGPUTypeMetax,
 			testPrefillLongRole:  runtimeGPUTypeAlt,
-			"decode-worker":      runtimeGPUTypeMetax,
+			testDecodeWorkerRole: runtimeGPUTypeMetax,
 		}
 		createGPUResolveFixture(mv, profile, isvc)
 
@@ -535,6 +571,44 @@ gpuTypes:
 			g.Expect(got.Status.Runtime.Engine).To(Equal(runtimeEngine))
 			g.Expect(got.Status.Runtime.Build).To(BeEmpty())
 			g.Expect(got.Status.Runtime.Image).To(BeEmpty())
+		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("treats a role declaring extendedResources as a GPU role", func() {
+		// Any extendedResources declaration makes the role a GPU role, so the
+		// service must name it in gpuTypes; without the key resolution fails
+		// before the renderer could reject the device request.
+		profile := validResolveProfile("gpu-resolve-cpu-ext-res-profile")
+		profile.Spec.Roles[0].PodTemplate.Resources = &aiv1alpha1.PodResources{
+			ExtendedResources: gpuResolveAcmeResource + "=1",
+		}
+		mv := validModelVersion("gpu-resolve-cpu-ext-res-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-ext-res", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		catalog := gpuCatalogConfigMap()
+		catalog.Data[gpuCatalogKey] = runtimeCatalogYAML + gpuResolveAcmeEntry
+		createGPUResolveResource(catalog)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		expectResolvedFalse(isvc.Name, reasonGPUTypeMismatch, "missing roles: "+profile.Spec.Roles[0].Name)
+	})
+
+	It("resolves an all-CPU profile when no catalog exists", func() {
+		// The catalog is read for its resource set, but a missing ConfigMap
+		// must not fail an all-CPU profile: it contributes no GPU names, and
+		// an all-CPU profile with explicit images and sources needs nothing
+		// else from it (design §4.2).
+		profile := validResolveProfile("gpu-resolve-cpu-no-catalog-profile")
+		mv := validModelVersion("gpu-resolve-cpu-no-catalog-mv")
+		isvc := validInferenceService("gpu-resolve-cpu-no-catalog", mv.Name)
+		isvc.Spec.ProfileRef = profile.Name
+		createGPUResolveFixture(mv, profile, isvc)
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionRendered)).To(BeTrue())
 		}, "15s", "200ms").Should(Succeed())
 	})
 

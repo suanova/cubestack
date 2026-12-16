@@ -85,8 +85,8 @@ spec:
 # L1 validation for InferenceRuntimeProfile per docs/design/isvc/api.md §3.2:
 # - metadata.name must start with <engine>- (CREATE)
 # - spec is immutable (UPDATE)
-# - assets[].name unique; assets[].configMapRef.name versioned when declared,
-#   e.g. *-v0.5.12-rc1
+# - assets[].name unique; assets[].configMapRef.name a valid ConfigMap name
+#   when declared (version suffix optional)
 # - engine.version is a build line without MACA or vendor tokens
 # - overrides[].name unique; enum excludes min/max; default must be in enum
 # - roles[].name unique; dependsOn must reference an existing role
@@ -131,11 +131,14 @@ spec:
   - expression: "!has(object.spec.assets) || object.spec.assets.all(a, object.spec.assets.exists_one(b, a.name == b.name))"
     message: "asset names must be unique within the profile"
     reason: Invalid
-  # The regex uses [.] instead of \. because CEL rejects the latter as an
-  # unknown escape sequence. An asset without configMapRef is a catalog slot,
-  # resolved per service, so only declared names are checked.
-  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, !has(a.configMapRef) || a.configMapRef.name.matches('^.+?-v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9]+)?$'))"
-    message: "asset configMapRef.name must use a versioned name, e.g. <name>-v0.5.12-rc1"
+  # The version suffix is no longer required: the GPU catalog owns build-line
+  # resolution, so a profile may pin a stable unversioned source instead. Only
+  # the ConfigMap name shape (lowercase DNS subdomain) is enforced. The regex
+  # uses [.] instead of \. because CEL rejects the latter as an unknown escape
+  # sequence. An asset without configMapRef is a catalog slot, resolved per
+  # service, so only declared names are checked.
+  - expression: "!has(object.spec.assets) || object.spec.assets.all(a, !has(a.configMapRef) || a.configMapRef.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))"
+    message: "asset configMapRef.name must be a valid ConfigMap name (lowercase DNS subdomain)"
     reason: Invalid
   - expression: "!has(object.spec.overrides) || object.spec.overrides.all(o, object.spec.overrides.exists_one(p, o.name == p.name))"
     message: "override names must be unique within the profile"
@@ -200,6 +203,8 @@ spec:
 # - spec.env must not repeat a variable name for the same role
 # - spec.gpuTypes must map role names to non-empty concrete product types
 #   (no wildcards)
+# - spec.modelRefs maps role names to ModelVersion names
+# - spec.modelRefs derived resource names must fit the 253-character limit
 #
 # Reference existence (modelRef/profileRef), override values and modelName
 # uniqueness are validated by the controller at L2 (Resolved/Rendered/RouteReady).
@@ -234,6 +239,21 @@ spec:
   # admit a value like "   " that can never match a catalog entry.
   - expression: "!has(object.spec.gpuTypes) || object.spec.gpuTypes.all(k, k.matches('.*[^[:space:]].*') && object.spec.gpuTypes[k].matches('.*[^[:space:]].*') && !object.spec.gpuTypes[k].contains('*') && !object.spec.gpuTypes[k].contains('?') && !object.spec.gpuTypes[k].contains('['))"
     message: "gpuTypes must map role names to non-empty concrete product types (no wildcards)"
+    reason: Invalid
+  # modelRefs values are ModelVersion names (object names). The role-set and
+  # model-family checks are L2: the VAP cannot resolve profileRef.
+  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, k.matches('.*[^[:space:]].*') && object.spec.modelRefs[k].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))"
+    message: "modelRefs must map role names to ModelVersion names"
+    reason: Invalid
+  # Derived model resource names (design §4.3): the longest is
+  # <isvc>-model-main-<mv>-credentials — 12 characters of "-model-main-" and
+  # 12 of "-credentials" around the service and model names. Checked for every
+  # entry (the heterogeneous form), so adding a second distinct model later —
+  # modelRefs is mutable — cannot produce an un-creatable name. The single
+  # distinct-model form <isvc>-model-main-credentials is len(isvc)+25 and is
+  # covered by the same bound because a ModelVersion name is never empty.
+  - expression: "!has(object.spec.modelRefs) || object.spec.modelRefs.all(k, size(object.metadata.name) + size(object.spec.modelRefs[k]) + 24 <= 253)"
+    message: "modelRefs derived names must fit 253 characters"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -280,4 +300,54 @@ metadata:
   name: vmenvironments-ai-cubestack-io-binding
 spec:
   policyName: vmenvironments-ai-cubestack-io
+  validationActions: [Deny]
+---
+# L1 validation for vm-console-proxy activity writes (issue #518, design §6.2.2
+# point 8): the proxy's ServiceAccount holds cluster-wide `patch` on
+# vmenvironments because RBAC cannot scope a verb to one annotation. This
+# policy enforces the annotation-only contract server-side, so a compromised
+# proxy cannot patch spec or other metadata. It matches the ServiceAccount by
+# name rather than hard-coding the release namespace, so the same manifest is
+# valid in every install namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vmenvironments-console-proxy-ai-cubestack-io
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["ai.cubestack.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["UPDATE"]
+      resources: ["vmenvironments", "vmenvironments/status"]
+  matchConditions:
+  - name: console-proxy-service-account
+    expression: "request.userInfo.username.matches('^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:cubestack-vm-console-proxy$')"
+  validations:
+  - expression: "object.spec == oldObject.spec"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.status) == has(oldObject.status)) && (!has(object.status) || object.status == oldObject.status)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.labels) == has(oldObject.metadata.labels)) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.finalizers) == has(oldObject.metadata.finalizers)) && (!has(object.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences)) && (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.annotations) ? (object.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at' || (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) && (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at' || (has(object.metadata.annotations) && k in object.metadata.annotations)))) : (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at')))"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vmenvironments-console-proxy-ai-cubestack-io-binding
+spec:
+  policyName: vmenvironments-console-proxy-ai-cubestack-io
   validationActions: [Deny]

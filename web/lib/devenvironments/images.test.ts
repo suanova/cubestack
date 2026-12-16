@@ -31,6 +31,8 @@ describe("DEV_IMAGES", () => {
       "harbor.isuanova.com/suanova/cuda-pytorch:latest",
       "harbor.isuanova.com/suanova/maca-pytorch:latest",
       "harbor.isuanova.com/suanova/maca-pytorch:latest",
+      "harbor.isuanova.com/suanova/ppu-pytorch:latest",
+      "harbor.isuanova.com/suanova/ppu-pytorch:latest",
     ]);
   });
 
@@ -41,7 +43,7 @@ describe("DEV_IMAGES", () => {
     // The vendor images come per interface, because CUBESTACK_IMAGE is baked
     // into the image: one image cannot serve both a jupyter and an ssh
     // environment, which is what the wizard warns about.
-    for (const vendor of ["cuda", "maca"]) {
+    for (const vendor of ["cuda", "maca", "ppu"]) {
       const pair = DEV_IMAGES.filter((image) => image.tag.includes(vendor)).map((image) => image.interface);
       expect(pair).toEqual(["jupyter", "ssh"]);
     }
@@ -59,10 +61,12 @@ describe("DEV_IMAGES", () => {
       ["cuda-pytorch:latest", "nvidia", "ssh"],
       ["maca-pytorch:latest", "metax", "jupyter"],
       ["maca-pytorch:latest", "metax", "ssh"],
+      ["ppu-pytorch:latest", "thead", "jupyter"],
+      ["ppu-pytorch:latest", "thead", "ssh"],
     ]);
     // Every vendor with a jupyter image has an ssh one and the other way round,
     // since that is exactly the lookup the wizard performs.
-    for (const vendor of ["cpu", "nvidia", "metax"]) {
+    for (const vendor of ["cpu", "nvidia", "metax", "thead"]) {
       const interfaces = DEV_IMAGES.filter((image) => image.vendor === vendor).map((image) => image.interface);
       expect(interfaces.sort()).toEqual(["jupyter", "ssh"]);
     }
@@ -108,11 +112,13 @@ describe("CUBESTACK_DEV_IMAGE_*_TAG", () => {
     vi.stubEnv("CUBESTACK_DEV_IMAGE_CPU_TAG", "py312-torch2.6-v2.1.0");
     vi.stubEnv("CUBESTACK_DEV_IMAGE_CUDA_TAG", "26.10-v2.1.0");
     vi.stubEnv("CUBESTACK_DEV_IMAGE_MACA_TAG", "3.8.5.2-py312-torch2.8-v2.1.0");
+    vi.stubEnv("CUBESTACK_DEV_IMAGE_PPU_TAG", "sdk2.2.1-py312-torch2.13.0-v2.1.0");
     const { DEV_IMAGES: images } = await import("./images");
     const tags = images.map((image) => image.tag);
     expect(tags).toContain("harbor.isuanova.com/suanova/cpu-pytorch:py312-torch2.6-v2.1.0");
     expect(tags).toContain("harbor.isuanova.com/suanova/cuda-pytorch:26.10-v2.1.0");
     expect(tags).toContain("harbor.isuanova.com/suanova/maca-pytorch:3.8.5.2-py312-torch2.8-v2.1.0");
+    expect(tags).toContain("harbor.isuanova.com/suanova/ppu-pytorch:sdk2.2.1-py312-torch2.13.0-v2.1.0");
   });
 
   it("falls back to latest when a family names no tag", async () => {

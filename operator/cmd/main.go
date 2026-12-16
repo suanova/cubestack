@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -46,6 +47,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+	"github.com/suanova/cubestack/internal/consoleproxy"
 	"github.com/suanova/cubestack/internal/controller"
 	ipam "github.com/suanova/cubestack/internal/controller/ipam"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -84,8 +86,30 @@ func splitList(value string) []string {
 	return out
 }
 
+// consoleProxyArgs reports whether args select the console proxy mode and
+// returns the arguments that remain once the mode selector is removed.
+func consoleProxyArgs(args []string) ([]string, bool) {
+	for i, arg := range args {
+		if arg != "--mode=console-proxy" {
+			continue
+		}
+		rest := make([]string, 0, len(args)-1)
+		rest = append(rest, args[:i]...)
+		rest = append(rest, args[i+1:]...)
+		return rest, true
+	}
+	return nil, false
+}
+
 // nolint:gocyclo
 func main() {
+	if args, ok := consoleProxyArgs(os.Args[1:]); ok {
+		if err := consoleproxy.Main(args); err != nil {
+			fmt.Fprintf(os.Stderr, "console-proxy: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -100,7 +124,8 @@ func main() {
 	var rdmaIBResource, rdmaRoCEResource string
 	var activityAgentImage, permissionInitImage string
 	var vmStopGrace, vmBootTimeout time.Duration
-	var vmDiskStorageClass, vmDNSServers, vmNTPServers string
+	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
+	var consoleProxyNamespace string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&gatewayName, "gateway-name", "",
@@ -164,6 +189,17 @@ func main() {
 	flag.StringVar(&vmNTPServers, "vm-ntp-servers", "ntp.aliyun.com",
 		"Comma-separated time sources written into the guest's cloud-init. A guest whose clock "+
 			"drifts fails TLS and token validation in ways that are hard to diagnose.")
+	flag.StringVar(&vmClusterCIDRs, "vm-cluster-cidrs", "10.233.0.0/18,10.233.64.0/18",
+		"Comma-separated CIDRs of the cluster's own ranges, written into the guest's netplan as "+
+			"routes by the pod interface of an environment that has an underlay. An underlay takes the "+
+			"default route, and its fabric forwards node addresses only, so a guest that reached a "+
+			"client through it would never be answered — and the DNS service the guest is given is in "+
+			"one of these ranges. Leave it to the cluster's own service and pod CIDRs; an explicitly "+
+			"empty value states that the guest needs no routes of its own.")
+	flag.StringVar(&consoleProxyNamespace, "console-proxy-namespace", "cubestack-system",
+		"Namespace of the vm-console-proxy Deployment and Service the VMEnvironment controller "+
+			"publishes console HTTPRoutes into and points them at. The helm chart renders it from "+
+			"the release namespace.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
@@ -220,6 +256,18 @@ func main() {
 		{"rdma-roce-resource", rdmaRoCEResource},
 	} {
 		if err := validateRDMAResource(f.name, f.value); err != nil {
+			setupLog.Error(err, "Invalid flag")
+			os.Exit(1)
+		}
+	}
+
+	// The cluster ranges reach the guest's netplan verbatim. A value the guest
+	// cannot parse is a network configuration refused at boot — per environment,
+	// rather than once here — and a range in another family is one no address on
+	// the pod network can be routed to, so both are caught while the flag is
+	// still text.
+	for _, cidr := range splitList(vmClusterCIDRs) {
+		if err := validateVMClusterCIDR(cidr); err != nil {
 			setupLog.Error(err, "Invalid flag")
 			os.Exit(1)
 		}
@@ -403,10 +451,14 @@ func main() {
 			BootTimeout:               vmBootTimeout,
 			DNSServers:                splitList(vmDNSServers),
 			NTPServers:                splitList(vmNTPServers),
+			ClusterCIDRs:              splitList(vmClusterCIDRs),
 			// The flag carries the default; an explicitly empty flag is an
 			// operator asking for no override.
-			DNSServersConfigured: true,
-			NTPServersConfigured: true,
+			DNSServersConfigured:   true,
+			NTPServersConfigured:   true,
+			ClusterCIDRsConfigured: true,
+			HTTPPort:               80,
+			ConsoleProxyNamespace:  consoleProxyNamespace,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")
@@ -482,12 +534,28 @@ func validateRDMAResource(flagName, value string) error {
 	switch value {
 	case "cpu", "memory":
 		return fmt.Errorf("--%s must name an extended resource, not the native resource %q", flagName, value)
-	case "nvidia.com/gpu", "metax-tech.com/gpu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
 		return fmt.Errorf("--%s must not name the accelerator resource %q that spec.resources.gpu already requests",
 			flagName, value)
 	}
 	if strings.HasPrefix(value, "requests.") {
 		return fmt.Errorf("--%s must not start with %q", flagName, "requests.")
+	}
+	return nil
+}
+
+// validateVMClusterCIDR checks one --vm-cluster-cidrs entry. It becomes a
+// netplan route's destination verbatim, so an unparseable value is a network
+// configuration the guest's own boot refuses, and an address of another family
+// is one the route cannot be laid to at all: the pod network's gateway is IPv4
+// (§9.2).
+func validateVMClusterCIDR(cidr string) error {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return fmt.Errorf("--vm-cluster-cidrs entries must be CIDRs, got %q", cidr)
+	}
+	if !prefix.Addr().Is4() {
+		return fmt.Errorf("--vm-cluster-cidrs entry %q is not IPv4; the pod network's routes are IPv4-only", cidr)
 	}
 	return nil
 }

@@ -26,7 +26,7 @@ import (
 // copy would be the same assertion under a second name:
 //
 //   - M2 (the ssh endpoint answers on a port in the configured pool) is A4, on
-//     every one of the twelve environments.
+//     every one of the sixteen environments.
 //   - M3 (deleting an environment withdraws its port) is G5: the routes, the
 //     listener and the port are read before the environment is allowed to go,
 //     which is the only moment an environment being deleted is still there to be

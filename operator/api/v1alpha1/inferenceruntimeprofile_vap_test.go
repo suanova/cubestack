@@ -224,16 +224,25 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(err.Error()).To(ContainSubstring("asset names must be unique"))
 		})
 
-		It("rejects an asset configMapRef name that is not versioned", func() {
+		It("accepts an asset configMapRef name without a version suffix", func() {
 			setupIRPVAP()
 			defer cleanupIRPVAP()
 
 			irp := validIRPWithMatchingName()
 			irp.Spec.Assets[0].ConfigMapRef.Name = "metax-c500-bootstrap"
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+		It("rejects an asset configMapRef name that is not a valid ConfigMap name", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Assets[0].ConfigMapRef.Name = "Metax_C500_Bootstrap"
 			err := k8sClient.Create(ctx, irp)
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("versioned name"))
+			Expect(err.Error()).To(ContainSubstring("valid ConfigMap name"))
 		})
 		It("accepts an asset without configMapRef as a catalog slot", func() {
 			setupIRPVAP()

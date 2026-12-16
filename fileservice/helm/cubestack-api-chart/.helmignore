@@ -1,0 +1,17 @@
+# Git
+.git
+.gitignore
+
+# IDE
+.idea
+.vscode
+
+# Helm
+*.tgz
+
+# Misc
+.env
+.env.*
+*.env
+.DS_Store
+Thumbs.db

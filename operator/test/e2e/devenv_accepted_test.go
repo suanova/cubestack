@@ -36,7 +36,7 @@ import (
 // which the case changes before anything is created.
 //
 // E8 is the other side of the same contract and rides on the matrix: every one
-// of those twelve environments is a spec applied as written, which is the claim
+// of those sixteen environments is a spec applied as written, which is the claim
 // Accepted=True/reason Accepted makes.
 //
 // Two cases deviate from how §4.E words them, both because the wording names a

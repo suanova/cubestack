@@ -16,7 +16,8 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get
 
 package controller
 
@@ -35,12 +36,12 @@ import (
 
 	"github.com/GehirnInc/crypt/sha512_crypt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -55,6 +56,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
@@ -95,11 +97,32 @@ const (
 	// defaultVMNTP is the time source default; an operator overrides it to
 	// match the environment the cluster runs in.
 	defaultVMNTP = "ntp.aliyun.com"
+
+	// defaultVMClusterServiceCIDR and defaultVMClusterPodCIDR are the cluster's
+	// own ranges: where every client that dials the guest's console, sshd or
+	// published ports lives, and where the DNS service the platform names as the
+	// guest's resolver sits (::defaultVMDNS). They are the default of
+	// ::VMEnvironmentControllerConfig.ClusterCIDRs, which an install whose
+	// cluster was built with other ranges overrides.
+	defaultVMClusterServiceCIDR = "10.233.0.0/18"
+	defaultVMClusterPodCIDR     = "10.233.64.0/18"
+
+	// defaultVMHTTPPort is the Gateway's HTTP listener port console routes are
+	// served on, matching the DevEnvironment controller's default.
+	defaultVMHTTPPort int32 = 80
+
+	// defaultVMConsoleProxyNamespace and defaultVMConsoleProxyName locate the
+	// vm-console-proxy Deployment and Service. The chart installs them in the
+	// release namespace under the fixed name the kustomize namePrefix gives them.
+	defaultVMConsoleProxyNamespace = "cubestack-system"
+	defaultVMConsoleProxyName      = "cubestack-vm-console-proxy"
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
 // the SSH endpoint is published on, the pool it draws from, the storage class
-// the system disk is cloned onto, and the guest's DNS and time sources.
+// the system disk is cloned onto, and the guest's DNS and time sources together
+// with the cluster ranges its pod interface routes when an underlay takes the
+// default route.
 type VMEnvironmentControllerConfig struct {
 	GatewayName               string
 	GatewayNamespace          string
@@ -112,14 +135,24 @@ type VMEnvironmentControllerConfig struct {
 	BootTimeout               time.Duration
 	DNSServers                []string
 	NTPServers                []string
-	// DNSServersConfigured and NTPServersConfigured distinguish an operator's
-	// explicit list from an unset one. An explicitly empty list is a setting —
-	// it leaves the guest's own resolver or time configuration alone — while an
-	// unset one takes the platform default.
-	DNSServersConfigured bool
-	NTPServersConfigured bool
-	KubeVirtNamespace    string
-	KubeVirtName         string
+	ClusterCIDRs              []string
+	// DNSServersConfigured, NTPServersConfigured and ClusterCIDRsConfigured
+	// distinguish an operator's explicit list from an unset one. An explicitly
+	// empty list is a setting — an empty DNS or NTP list leaves the guest's own
+	// resolver or time configuration alone, and an empty CIDR list states that the
+	// guest needs no routes beyond the answers its interfaces are configured from
+	// — while an unset one takes the platform default.
+	DNSServersConfigured   bool
+	NTPServersConfigured   bool
+	ClusterCIDRsConfigured bool
+	KubeVirtNamespace      string
+	KubeVirtName           string
+	// HTTPPort is the Gateway listener port the console HTTPRoute is served on.
+	HTTPPort int32
+	// ConsoleProxyNamespace and ConsoleProxyName locate the console proxy's
+	// Deployment and Service, which the console HTTPRoute points at.
+	ConsoleProxyNamespace string
+	ConsoleProxyName      string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -149,11 +182,23 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	if !c.NTPServersConfigured {
 		c.NTPServers = []string{defaultVMNTP}
 	}
+	if !c.ClusterCIDRsConfigured {
+		c.ClusterCIDRs = []string{defaultVMClusterServiceCIDR, defaultVMClusterPodCIDR}
+	}
 	if c.KubeVirtNamespace == "" {
 		c.KubeVirtNamespace = defaultKubeVirtNamespace
 	}
 	if c.KubeVirtName == "" {
 		c.KubeVirtName = defaultKubeVirtName
+	}
+	if c.HTTPPort == 0 {
+		c.HTTPPort = defaultVMHTTPPort
+	}
+	if c.ConsoleProxyNamespace == "" {
+		c.ConsoleProxyNamespace = defaultVMConsoleProxyNamespace
+	}
+	if c.ConsoleProxyName == "" {
+		c.ConsoleProxyName = defaultVMConsoleProxyName
 	}
 	return c
 }
@@ -238,6 +283,11 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// The status write is the pass's record of what it saw. It runs even when a
 	// step failed, so the failure is on the object rather than only in the log.
+	// It carries the version the pass's read copy ended at: a step may have written
+	// the environment's own metadata — the duplicate-address record
+	// (::recordVMDuplicateAddress) — which advances the stored object's version, and
+	// the copy this pass has been updating would then be refused as a conflict.
+	desired.ResourceVersion = env.ResourceVersion
 	if !apiequality.Semantic.DeepEqual(env.Status, desired.Status) {
 		if err := r.Status().Update(ctx, desired); err != nil {
 			return ctrl.Result{}, err
@@ -253,6 +303,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment) (ctrl.Result, error) {
 	cfg := r.Config.defaulted()
 	now := time.Now()
+	mirrorConsoleSessionAt(env, desired)
 
 	// The derived objects are read once, here: the spec gate, the lifecycle and
 	// the status aggregation all decide on the same snapshot.
@@ -260,11 +311,22 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The data disks are resolved before the gate: the disk rules (shrink, a
+	// change while running) read claim sizes, and the renderer and cloud-init
+	// both need the same resolved set.
+	disks, err := r.vmDataDiskAttachments(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	systemClaim, err := r.currentVMClaim(ctx, env.Namespace, vmRootDiskName(env))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// The rules are evaluated top-down, as the design orders them: a blocking
 	// spec finding outranks a name conflict, and a stopped environment is
 	// Stopped whatever else stands in its way.
-	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv)
+	handled, err := r.vmSpecGate(ctx, env, desired, image, vm, dv, vmi, systemClaim, disks, cfg, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -274,14 +336,22 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 
 	// Objects the environment owns but the current spec no longer wants go
 	// before the new shape is rendered. A pass the gate stopped never reaches
-	// here, so a name conflict deletes nothing.
-	if err := r.collectVMOrphans(ctx, env); err != nil {
+	// here, so a name conflict deletes nothing. A data disk's claim is deferred
+	// while a VMI still exists: the guest may be shutting down and still hold it.
+	if err := r.collectVMOrphans(ctx, env, vmi != nil); err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
 
-	platform, storage, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, cfg)
+	// The address gate inside reads the pass's own decision to have the guest run
+	// rather than the spec: the stop half of a restart asks for a halted guest while
+	// the spec still says running, and the deadline of a stop in flight is enforced
+	// below the gate (::reconcileStop), which returning at the gate would skip. The
+	// decision needs the disks the platform and storage step resolves, so the step
+	// makes it where they are in hand (::reconcilePlatformStorageAndNetwork).
+	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(
+		ctx, env, desired, image, dv, disks, cfg, vm, vmi, now)
 	if handled {
-		return result, nil
+		return result, err
 	}
 
 	// Cloud-init's credentials. A missing Secret the spec references waits for
@@ -311,7 +381,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		}
 	} else {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, true, reasonReady, "The referenced credentials are available")
-		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg); err != nil {
+		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg, disks); err != nil {
 			return r.recordVMStepFailure(desired, err)
 		}
 	}
@@ -327,8 +397,17 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, time.Now())
 
-	vmDesired := newVirtualMachine(env, running)
-	vmDesired.SetAnnotations(vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested))
+	// The record is gone while an instance it started survives, and the disks that
+	// instance carries are not the spec's. The render below can only write the spec,
+	// so the recreated record must not claim them as the set the guest runs: the
+	// disks the instance carries are recorded instead, and the guest is stopped
+	// here, so that the change lands only after the stop the user asks for
+	// (::vmUnrecordedDiskChange).
+	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
+
+	vmDesired := newVirtualMachine(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs)
+	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
+	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
@@ -363,30 +442,30 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// Route publication. It runs for a stopped environment too: keeping the
 	// listener and route in place is what keeps the address the user was given
 	// stable across a stop (the endpoint list itself is withheld).
-	route := vmRouteState{ready: true, reason: "NotRequested", message: "No SSH route was requested"}
-	if vmSSHEnabled(env) {
-		route, err = r.reconcileSSHRoute(ctx, env, cfg)
-		if err != nil {
-			return r.recordVMStepFailure(desired, err)
-		}
-	} else if err := r.removeSSHRoute(ctx, env); err != nil {
+	route, err := r.reconcileVMRoutes(ctx, env, cfg)
+	if err != nil {
 		return r.recordVMStepFailure(desired, err)
 	}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
 
 	// Observation and aggregation.
+	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks)
 	state := vmRuntimeState{
-		vmi:                vmi,
-		launcher:           launcher,
-		ssh:                ssh,
-		storagePhase:       storage.phase,
-		storageMessage:     storage.message,
-		platformPending:    !platform.ready && !platform.fatal,
-		platformFatal:      platform.fatal,
-		assetsBlocked:      assetsBlocked,
-		guestAgentExpected: image != nil && image.Spec.GuestAgent,
-		bootTimeout:        cfg.BootTimeout,
-		now:                now,
+		vmi:                   vmi,
+		launcher:              launcher,
+		ssh:                   ssh,
+		storagePhase:          storage.phase,
+		storageMessage:        storage.message,
+		resizing:              storage.resizing,
+		liveMigratable:        migratable,
+		liveMigratableReason:  migratableReason,
+		liveMigratableMessage: migratableMessage,
+		platformPending:       !platform.ready && !platform.fatal,
+		platformFatal:         platform.fatal,
+		assetsBlocked:         assetsBlocked,
+		guestAgentExpected:    image != nil && image.Spec.GuestAgent,
+		bootTimeout:           cfg.BootTimeout,
+		now:                   now,
 	}
 	return r.observeAndPublish(desired, env, state, route, storage.ready, stopRecorded), nil
 }
@@ -397,10 +476,13 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 // says why the spec cannot be applied. A guest the controller had left running
 // is quarantined when the spec is refused or the environment is stopped: this
 // pass returns before the lifecycle, which is what would otherwise stop it.
+// The stop that quarantine performs is finished here too, because that same
+// return would otherwise leave it without its deadline.
 func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	image *aiv1alpha1.VMImage, vm, dv *unstructured.Unstructured,
+	image *aiv1alpha1.VMImage, vm, dv, vmi *unstructured.Unstructured, systemClaim *corev1.PersistentVolumeClaim,
+	disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, now time.Time,
 ) (bool, error) {
-	findings := vmSpecFindings(env, image, dv)
+	findings := vmSpecFindingsWithGuest(env, image, dv, systemClaim, vm, disks, vmi)
 	conflictErr := r.checkNameConflicts(ctx, env, dv)
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
@@ -410,6 +492,16 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	if len(findings) == 0 && !conflicted {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
 			"Accepted", "The spec is applied as written")
+		// The refusal no longer applies — the disks were reverted or the
+		// environment stopped — and this pass applies the template that lifts
+		// it. Clearing the latch here keeps it from refusing a later
+		// stopped-to-running disk edit (::vmRefusalLifted).
+		if vmRefusalLifted(env, vm, disks) {
+			if err := r.clearVMAnnotations(ctx, vm, vmDiskChangeRefusedAnnotation,
+				vmInstanceDataDiskSignatureAnnotation); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 
@@ -432,13 +524,31 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	// The pass stops here, before the lifecycle, so a guest still marked running
 	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
 	// this environment does not own is left alone — the conflict path is what
-	// reports it.
+	// reports it. A refused disk change is latched: the stop this does is what
+	// would otherwise erase the evidence that the guest ran the old disks.
 	if len(findings) > 0 || !env.Spec.Running {
-		if err := r.quarantineVM(ctx, env, vm); err != nil {
+		if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange), now); err != nil {
+			return false, err
+		}
+		// The quarantine asks the guest to stop, and this is the only pass that
+		// can: the return below skips the lifecycle, including the force-stop
+		// deadline. A guest that ignores the graceful window must still go down
+		// before the refused spec can be applied, so the stop is finished here.
+		if err := r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
+}
+
+// hasVMFinding reports whether the findings include the given reason.
+func hasVMFinding(findings []vmSpecFinding, reason string) bool {
+	for _, finding := range findings {
+		if finding.reason == reason {
+			return true
+		}
+	}
+	return false
 }
 
 // observeAndPublish derives the phase from the objects below the environment,
@@ -464,14 +574,16 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 		desired.Status.Node = vmiNode(state.vmi)
 	}
 	setGuestReadyCondition(&desired.Status, env, state.vmi, state.guestAgentExpected, state.ssh, phase)
-	// M1's guest has no passthrough device and its root disk is requested
-	// ReadWriteMany Block, so nothing blocks a live migration. The reasons that
-	// turn this False arrive with the devices and disks that cause them.
-	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable, true,
-		"LiveMigratable", "The guest can be live-migrated")
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable,
+		state.liveMigratable, state.liveMigratableReason, state.liveMigratableMessage)
 	setVMReadyCondition(&desired.Status, phase)
-	desired.Status.Endpoints = vmEndpoints(env, phase, route.address, route.listenerPort)
+	desired.Status.Endpoints = vmEndpoints(env, phase, route)
 
+	if state.resizing {
+		// No event announces the CSI finishing a volume expansion, so the pass
+		// that reported Resizing comes back to observe the new capacity.
+		return ctrl.Result{RequeueAfter: vmPollInterval}
+	}
 	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
 		return ctrl.Result{RequeueAfter: vmPollInterval}
 	}
@@ -536,37 +648,67 @@ func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1
 }
 
 // reconcilePlatformAndStorage checks the platform the environment needs and
-// converges its system disk, reporting both on their conditions. handled is set
-// when the pass must stop with result before any workload is rendered: an
-// unusable platform, or a clone that failed.
+// converges its disks, reporting the disks on their condition and returning both
+// verdicts. PlatformReady is the caller's to write: the address step reports on
+// it too, and it takes one verdict for the pass.
+// handled is set when the pass must stop with result before any workload is
+// rendered: an unusable platform, or a disk that failed.
 func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig,
-) (vmPlatformState, vmSystemDiskState, ctrl.Result, bool) {
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	guestRunning bool,
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool) {
 	platform := r.vmPlatformCheck(ctx, cfg)
-	if platform.ready {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, true, reasonReady, "The virtualization platform is ready")
-	} else {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, platform.reason, platform.message)
-	}
 
-	// The system disk is converged before any workload is rendered: its claim
-	// is the VM's root volume, and the clone's progress is what the user watches
-	// while the environment is still Pending. With no usable platform there is
+	// The disks are converged before any workload is rendered: their claims are
+	// the VM's volumes, and the clone's progress is what the user watches while
+	// the environment is still Pending. With no usable platform there is
 	// nothing to clone onto, and the storage condition carries the platform's
 	// own reason rather than a failure of its own.
-	storage := vmSystemDiskState{phase: platform.reason, message: platform.message}
+	storage := vmStorageState{phase: platform.reason, message: platform.message}
 	if platform.ready {
-		storage = r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg)
+		system := r.reconcileSystemDisk(ctx, env, desired, image, dv, cfg, guestRunning)
+		storage = vmStorageState(system)
+		// A data disk whose claim the spec only references is reported but never
+		// created; an owned one is created and grown here. A failure is carried
+		// into storage rather than returned: the disk branch below reports it on
+		// the conditions and the phase, and requeues the pass.
+		disksState, resolved, err := r.reconcileDataDisks(ctx, env, desired, disks, cfg, guestRunning)
+		switch {
+		case errors.Is(err, errVMDataDiskRace):
+			// The claim appeared or was replaced after this pass resolved the
+			// disks, so the spec gate above saw a different object and never
+			// checked its volume mode, access modes or retention record. Nothing
+			// is adopted, grown or rendered on this pass's guess: the retry
+			// resolves the stored claim and runs the gate over it. A stop still
+			// proceeds, since it needs no storage.
+			storage = disksState
+			if env.Spec.Running {
+				setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reasonDiskNotBound, err.Error())
+				setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
+				setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reasonDiskNotBound, err.Error())
+				desired.Status.Endpoints = nil
+				setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+				return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
+			}
+		case err != nil:
+			storage = disksState
+		default:
+			disks = resolved
+			storage = worseVMStorageState(storage, disksState)
+		}
 	}
 	if storage.ready {
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The system disk is ready")
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, true, diskPhaseReady, "The environment's disks are ready")
 	} else {
 		// The condition speaks the design's reason vocabulary, which is not the
-		// disk's own phase token: a failed clone is ImportFailed here and
-		// Failed in status.systemDisk.
+		// disk's own phase token: a failed clone is ImportFailed here and Failed
+		// in status.systemDisk, and an unbound claim is DiskNotBound.
 		reason := storage.phase
-		if storage.phase == diskPhaseFailed {
+		switch storage.phase {
+		case diskPhaseFailed:
 			reason = reasonImportFailed
+		case diskPhasePending:
+			reason = reasonDiskNotBound
 		}
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionStorageReady, false, reason, storage.message)
 	}
@@ -580,20 +722,142 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
 		setVMReadyCondition(&desired.Status, phase)
-		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
 
 	// A disk whose clone failed is not a workload to start: nothing below is
 	// rendered until the disk is re-created (the spec change that does so is the
-	// user's).
+	// user's). A stop still proceeds, though: taking a guest down needs no
+	// storage, and leaving it up would keep a disk failure from being acted on.
 	if storage.phase == diskPhaseFailed {
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ImportFailed", storage.message)
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
+		if env.Spec.Running {
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ImportFailed", storage.message)
+			desired.Status.Endpoints = nil
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		}
+	}
+	// A claim the spec references that does not exist yet has no resolved volume
+	// mode: rendering it with the Filesystem guess would record a device shape
+	// the claim may contradict when it appears. Wait for it, and keep a stop
+	// allowed for the same reason as above.
+	if missing := missingExternalVMDataDisk(disks); missing != "" && env.Spec.Running {
+		message := fmt.Sprintf("PersistentVolumeClaim %s/%s does not exist", env.Namespace, missing)
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reasonDiskNotBound, message)
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
-		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
-		return platform, storage, ctrl.Result{RequeueAfter: vmPollInterval}, true
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+		return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true
 	}
-	return platform, storage, ctrl.Result{}, false
+	return platform, storage, disks, ctrl.Result{}, false
+}
+
+// reconcilePlatformStorageAndNetwork converges what the environment needs
+// before anything is rendered, in the order the design gives them: the platform
+// and its disks (§4.2 steps 3 and 4), then the layer-2 address (step 5), which
+// has to be there before the VirtualMachine naming its network is created.
+// handled reports that the pass stops here with result, and err is non-nil only
+// then, when a step could not be run at all. Converging the three in one
+// function keeps the pass with a single decision point before the render.
+//
+// The address gate reads the pass's own decision to have the guest run, made
+// here because it is made on the disks the step above resolved: the stop half of
+// a restart asks for a halted guest while the spec still says running, and a
+// record lost under an instance that survived is recovered by a stop
+// (::vmUnrecordedDiskChange). A pass that is asking for a running guest keeps
+// returning at the gate, so a start stays blocked until the address is usable.
+// The lifecycle block below makes the same decision again at the write, for the
+// render, where its stop clock is stamped (::reconcile).
+func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
+	vm, vmi *unstructured.Unstructured, now time.Time,
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
+	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
+	if handled {
+		// Nothing below is converged, so the platform's own verdict is the one
+		// this pass reports.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+		return platform, storage, disks, result, true, nil
+	}
+
+	startWanted, _, stopRequested := vmRunningDecision(env, vm, vmi, now)
+	// The recovery stop folds into the decision here: it is a stop this pass asks
+	// for, so it is not gated on the address either. Its comparison is the one the
+	// render below makes, against the disks just resolved.
+	_, startWanted, _ = vmUnrecordedDiskChange(env, vm, vmi, disks, startWanted, stopRequested, now)
+
+	// The address converges next, still before anything is rendered: the IPClaim
+	// holds the address and mints the NAD that the VirtualMachine's second
+	// interface names, and a VM rendered before that NAD exists comes up without
+	// it (design §9.2, §9.3). A claim this pass creates is waited for rather than
+	// read: IPAM's own write wakes this environment through the claim watch.
+	underlay, err := r.reconcileUnderlay(ctx, env)
+	if err != nil {
+		if startWanted {
+			// The cause is recorded on the status here; the error itself reaches the
+			// manager from the caller, as a later step's does. The platform's verdict
+			// stands, since the address's was never reached.
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+			stepResult, stepErr := r.recordVMStepFailure(desired, err)
+			return platform, storage, disks, stepResult, true, stepErr
+		}
+		// A stop is not gated on the address, and a claim this pass could not read
+		// or create is not an exception (§10.4, and the rule the not-ready block
+		// below states): a guest the user is done with must come down, and an
+		// in-flight stop must reach its deadline — the stop half of a restart and
+		// the recovery stop for a record lost under a surviving instance included,
+		// both of which ask for a halted guest while the spec still says running, or
+		// a stop could hang on an address no user action shortens. The failure
+		// is this pass's verdict on the address, so it takes the place the address's
+		// own verdict would have taken, and the render below writes the stopped guest
+		// exactly as the not-ready case does — the guest keeps the interface it
+		// already has, and no launcher pod is made for a halted one. Nothing is
+		// started while the address is unresolved either. The address the environment
+		// already holds stays on the status: no claim was read this pass to replace it.
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, vmReasonUnderlayUnavailable, err.Error())
+		return platform, storage, disks, ctrl.Result{}, false, nil
+	}
+	desired.Status.IP = underlay.address
+
+	// PlatformReady carries one composed verdict, and is written once: the
+	// platform the environment needs is the platform the cluster serves, or the
+	// address it asks for. Writing the platform's verdict and then replacing it
+	// with the address's renews LastTransitionTime twice within the pass whenever
+	// the two disagree — meta.SetStatusCondition renews it on every status change
+	// — and the pass then stores a status whose only difference from the stored
+	// one is a timestamp: a status write, which through this controller's own
+	// watch is another pass.
+	ready, reason, message := platform.ready, platform.reason, platform.message
+	if underlay.requested {
+		ready, reason, message = underlay.ready, underlay.reason, underlay.message
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
+
+	if underlay.requested && !underlay.ready {
+		if startWanted {
+			// The platform's resources for this environment are not in place, so
+			// nothing below is rendered — an existing VM is left as it is, and a VM
+			// that is running keeps the address it already holds: a claim that broke
+			// after binding keeps its address (§10.4). The phase stays Pending, never
+			// Failed: a pool the environment cannot get an address from is the
+			// administrator's to fix, and editing the spec cannot change it (§12.2).
+			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
+			desired.Status.Endpoints = nil
+			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+		}
+		// A stop is not gated on the address: taking a guest down needs no
+		// network, and waiting for one would leave an environment the user is done
+		// with running, and an in-flight stop short of its deadline — the stop half
+		// of a restart and the recovery stop for a lost record included, which is
+		// why this reads the pass's own decision rather than the spec. The storage
+		// and credential gates hold to the same rule. Nothing is started here
+		// either — the render below writes a stopped guest, and the route keeps the
+		// verdict the route itself has.
+	}
+	return platform, storage, disks, ctrl.Result{}, false, nil
 }
 
 // reconcileStop drives a stop to completion. A guest still up past the
@@ -1077,6 +1341,13 @@ func (r *VMEnvironmentReconciler) emitVMConditionTransitions(env, desired *aiv1a
 		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonGuestReady, reasonGuestReady,
 			"VMEnvironment %s/%s: the guest is ready", env.Namespace, env.Name)
 	}
+	routeNow := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	routeBefore := meta.FindStatusCondition(env.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	if routeNow != nil && routeNow.Status == metav1.ConditionFalse && routeNow.Reason == reasonConsoleProxyUnavailable &&
+		(routeBefore == nil || routeBefore.Reason != reasonConsoleProxyUnavailable) {
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonConsoleProxyUnavailable, reasonConsoleProxyUnavailable,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, routeNow.Message)
+	}
 }
 
 // vmLauncherFaultState reads the instance's virt-launcher pod and classifies
@@ -1210,9 +1481,17 @@ type vmNameProbe struct {
 	kind   string
 	name   string
 	newObj func() client.Object
-	// retained marks the system disk, which carries no owner reference when the
-	// spec keeps it out of the environment's garbage collection.
+	// retained marks a disk the spec keeps out of the environment's garbage
+	// collection, so it carries no owner reference.
 	retained bool
+	// role is the disk role a retained probe accepts; the system disk also
+	// accepts a pre-label disk (::vmRetainedDiskProbe).
+	role string
+	// fresh reads the object through the API reader rather than the cache. A
+	// data-disk claim is set here because the pass may adopt it: the cache can
+	// lag behind a claim that has just appeared, and adopting one this pass
+	// never checked would hand a foreign claim to the garbage collector.
+	fresh bool
 }
 
 // checkNameConflicts refuses to adopt a same-name object that something else
@@ -1240,8 +1519,20 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 
 	probes := []vmNameProbe{
 		{kind: "VirtualMachine", name: env.Name, newObj: func() client.Object { return newVirtualMachineObject() }},
-		{kind: "DataVolume", name: vmRootDiskName(env), retained: true, newObj: func() client.Object { return newDataVolumeObject() }},
+		{kind: "DataVolume", name: vmRootDiskName(env), retained: env.Spec.SystemDisk.Retain, role: vmSystemDiskRoleValue,
+			newObj: func() client.Object { return newDataVolumeObject() }},
 		{kind: secretKind, name: vmCloudInitSecretName(env), newObj: func() client.Object { return &corev1.Secret{} }},
+	}
+	// A claim the platform creates is checked for a collision too; an external
+	// claim is the user's, and attaching whatever lives under that name is the
+	// point. A retained data claim must carry both provenance labels before it can
+	// be re-used under the same name.
+	for _, disk := range env.Spec.DataDisks {
+		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
+			continue
+		}
+		probes = append(probes, vmNameProbe{kind: persistentVolumeClaimKind, name: vmDataDiskPVCName(env, disk.Name),
+			retained: true, role: vmDataDiskRoleValue, fresh: true, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
 	}
 	if vmSSHEnabled(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
@@ -1260,7 +1551,11 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	}
 	for _, probe := range probes {
 		existing := probe.newObj()
-		err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: probe.name}, existing)
+		var reader client.Reader = r.Client
+		if probe.fresh && r.APIReader != nil {
+			reader = r.APIReader
+		}
+		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: probe.name}, existing)
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			continue
 		}
@@ -1289,7 +1584,7 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 		return err
 	case !vmRootDiskClaimOwnedBy(&claim, env, dv):
 		return &vmNameConflictError{conflict: vmNameConflict{
-			kind: "PersistentVolumeClaim", name: vmRootDiskName(env),
+			kind: persistentVolumeClaimKind, name: vmRootDiskName(env),
 			message: fmt.Sprintf("PersistentVolumeClaim %s/%s already exists and is not controlled by this environment",
 				env.Namespace, vmRootDiskName(env)),
 		}}
@@ -1297,25 +1592,28 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 	return nil
 }
 
-// vmRetainedDiskProbe reports whether a probe found a system disk this
-// environment created and retained. A retained disk carries no owner reference,
-// which is what keeps it out of the environment's collection, so it must also
-// be ownerless here: a disk another controller owns is a conflict whatever its
+// vmRetainedDiskProbe reports whether a probe found a disk this environment
+// created and retained. A retained disk carries no owner reference, which is
+// what keeps it out of the environment's collection, so it must also be
+// ownerless here: a disk another controller owns is a conflict whatever its
 // label says, and adopting it would mount that controller's volume.
 //
-// A disk retained before the role label existed carries none; it is accepted
-// and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
-// A different role means the object is this environment's data disk, not its
-// system disk, and is a conflict for the name.
+// A system disk retained before the role label existed carries none; it is
+// accepted and relabelled on the next pass (::VMEnvironmentReconciler.adoptVMDiskLabels).
+// A data disk must always carry its role label: otherwise the name and
+// environment label alone cannot establish that this platform created it.
 func vmRetainedDiskProbe(probe vmNameProbe, obj client.Object, env *aiv1alpha1.VMEnvironment) bool {
-	if !probe.retained || !env.Spec.SystemDisk.Retain || len(obj.GetOwnerReferences()) != 0 {
+	if !probe.retained || len(obj.GetOwnerReferences()) != 0 {
 		return false
 	}
 	if obj.GetLabels()[vmEnvironmentLabelKey] != env.Name {
 		return false
 	}
 	role, labelled := obj.GetLabels()[vmDiskRoleLabelKey]
-	return !labelled || role == vmSystemDiskRoleValue
+	if probe.role == vmSystemDiskRoleValue {
+		return !labelled || role == probe.role
+	}
+	return labelled && role == probe.role
 }
 
 // vmNameConflictError marks the non-retryable same-name conflict.
@@ -1343,9 +1641,19 @@ type vmSpecFinding struct {
 
 // vmSpecFindings reports every spec value the controller will not apply: the
 // image must be in the catalogue (and not deprecated for a new environment),
-// the disk must meet the image's floor and be the one already created, and the
-// fields later stories own are refused rather than silently dropped.
-func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured) []vmSpecFinding {
+// the disks must meet the image's floor and be the ones already created, a disk
+// is only grown while stopped, and the fields later stories own are refused
+// rather than silently dropped.
+func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured,
+	systemClaim *corev1.PersistentVolumeClaim, vm *unstructured.Unstructured, disks []vmDataDiskAttachment,
+) []vmSpecFinding {
+	return vmSpecFindingsWithGuest(env, image, dv, systemClaim, vm, disks, nil)
+}
+
+func vmSpecFindingsWithGuest(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured,
+	systemClaim *corev1.PersistentVolumeClaim, vm *unstructured.Unstructured, disks []vmDataDiskAttachment,
+	vmi *unstructured.Unstructured,
+) []vmSpecFinding {
 	findings := []vmSpecFinding{}
 	if image == nil {
 		findings = append(findings, vmSpecFinding{reason: reasonImageNotAllowed,
@@ -1360,13 +1668,62 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 					env.Spec.SystemDisk.Size.String(), image.Spec.MinSystemDisk.String())})
 		}
 	}
-	// The disk is created once. A different size would be a resize this story
-	// does not perform, so it is refused rather than accepted as written and
-	// never applied.
-	if size := dataVolumeStorageSize(dv); size != nil && size.Cmp(env.Spec.SystemDisk.Size) != 0 {
-		findings = append(findings, vmSpecFinding{reason: "SystemDiskResizeUnsupported",
-			message: fmt.Sprintf("spec.systemDisk.size %s differs from the disk's created size %s; resizing is not supported",
-				env.Spec.SystemDisk.Size.String(), size.String())})
+	// The volume only grows, and only while the guest is down: a shrink is
+	// never possible, and a change under a running guest would ask KubeVirt to
+	// resize a volume the guest has open.
+	if systemClaim != nil {
+		if size, ok := systemClaim.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+			switch {
+			case env.Spec.SystemDisk.Size.Cmp(size) < 0:
+				findings = append(findings, vmSpecFinding{reason: reasonShrinkNotSupported,
+					message: fmt.Sprintf("spec.systemDisk.size %s is below the disk's current size %s; a volume only grows",
+						env.Spec.SystemDisk.Size.String(), size.String())})
+			case env.Spec.SystemDisk.Size.Cmp(size) > 0 && env.Spec.Running:
+				findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForResize,
+					message: fmt.Sprintf("spec.systemDisk.size changed from %s to %s while the environment is running; stop it to resize",
+						size.String(), env.Spec.SystemDisk.Size.String())})
+			}
+		}
+	}
+	for _, disk := range disks {
+		// Retention is decided when the platform creates the claim and is
+		// recorded on it. A disk removed and re-added with the other value would
+		// otherwise turn a retained disk deletable (or the reverse), so the
+		// record is authoritative and the mismatch is refused. Removing the disk
+		// or matching the record is what fixes it. Only a claim this disk owns is
+		// governed by the record: a referenced claim carries whatever annotation
+		// its creator left on it.
+		if disk.Owned && disk.RetainKnown && disk.Retained != disk.Retain {
+			findings = append(findings, vmSpecFinding{reason: reasonRetainFixed,
+				message: fmt.Sprintf("data disk %s: retain is fixed at creation; the disk's claim was created with retain=%t",
+					disk.Name, disk.Retained)})
+		}
+		// virtiofs has no read-only setting: the flag would be accepted and
+		// silently ignored, and the guest would see a writable share. Refuse the
+		// combination rather than render a disk that does not match the spec.
+		if disk.ReadOnly && disk.Exists && disk.VolumeMode == corev1.PersistentVolumeFilesystem {
+			findings = append(findings, vmSpecFinding{reason: reasonReadOnlyFilesystem,
+				message: fmt.Sprintf("data disk %s: readOnly is not supported for a Filesystem claim; attach it as a Block claim or drop readOnly",
+					disk.Name)})
+		}
+		if !disk.Owned || disk.Requested == nil {
+			continue
+		}
+		switch {
+		case disk.Size.Cmp(*disk.Requested) < 0:
+			findings = append(findings, vmSpecFinding{reason: reasonShrinkNotSupported,
+				message: fmt.Sprintf("data disk %s: size %s is below the disk's current size %s; a volume only grows",
+					disk.Name, disk.Size.String(), disk.Requested.String())})
+		case disk.Size.Cmp(*disk.Requested) > 0 && env.Spec.Running:
+			findings = append(findings, vmSpecFinding{reason: reasonStopRequiredForResize,
+				message: fmt.Sprintf("data disk %s: size changed from %s to %s while the environment is running; stop it to resize",
+					disk.Name, disk.Requested.String(), disk.Size.String())})
+		}
+	}
+	// P2 has no hotplug: adding, removing or re-shaping a disk takes effect only
+	// while the guest is down (design §7.2).
+	if finding, found := vmDiskChangeFindingForGuest(env, vm, disks, vmInstanceOwned(vmi)); found {
+		findings = append(findings, finding)
 	}
 	// The clone is created once, from one image. A different image would leave
 	// the old disk mounted while the rest of the pass assumed the new image's
@@ -1378,21 +1735,168 @@ func vmSpecFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv
 					env.Spec.Image)})
 		}
 	}
+	findings = append(findings, vmReservedFieldFindings(env)...)
+	return findings
+}
+
+// vmDiskChangeFinding reports a data disk set the stored template does not
+// carry while the environment asks for a running guest. The stored VM is what
+// decides that, not the spec: a stop and a disk change in one edit leaves
+// nothing to change, and the render pass writes the new template before it
+// starts the VM again. A claim that does not exist yet has no resolved volume
+// mode, so it cannot be compared: the provisional Filesystem guess is not a
+// change the user made. A change refused while the guest ran is latched on the
+// VM (::quarantineVM), because stopping the guest is how the refusal is
+// enforced and the running flag it replaces was the evidence that the guest
+// had the old template.
+func vmDiskChangeFinding(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured,
+	disks []vmDataDiskAttachment,
+) (vmSpecFinding, bool) {
+	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
+	return vmDiskChangeFindingForGuest(env, vm, disks, refused)
+}
+
+func vmDiskChangeFindingForGuest(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured,
+	disks []vmDataDiskAttachment, guestPresent bool,
+) (vmSpecFinding, bool) {
+	refused := vm != nil && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != ""
+	// A record recreated for an instance that outlived its predecessor holds the
+	// disks that instance is running rather than the ones the user is asking for,
+	// so the verdict on the change has to be reached even though the record was
+	// written stopped and the guest may already be gone. An instance that ran no
+	// data disks records an empty set: that is a record too, and its presence is
+	// what says so (::vmInstanceDataDiskSignatureAnnotation, ::vmInstanceRecorded).
+	unrecorded := vmInstanceRecorded(vm)
+	if !vmStoredRunning(vm) && !guestPresent && !refused && !unrecorded {
+		return vmSpecFinding{}, false
+	}
+	if !env.Spec.Running {
+		return vmSpecFinding{}, false
+	}
+	if vm == nil {
+		// The record is gone while the instance it started survives, so nothing
+		// records what the guest runs. This pass's job is the stop the lifecycle
+		// recreates the record for (::vmRunningDecision), not a disk-change
+		// verdict: refusing here would block that recovery, and there is no latch
+		// to keep without a record either.
+		return vmSpecFinding{}, false
+	}
+	storedSignature, mountPathRecorded := vmStoredDataDiskSignature(vm)
+	knownDisks := vmDisksWithStoredModes(storedSignature, disks)
+	if !vmDataDiskSignatureMatches(storedSignature, mountPathRecorded, knownDisks) {
+		return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+			message: "spec.dataDisks changed while the environment is running; stop it to apply the change"}, true
+	}
+	if refused {
+		if missing := missingExternalVMDataDisk(disks); missing != "" {
+			return vmSpecFinding{reason: reasonStopRequiredForDiskChange,
+				message: fmt.Sprintf("the refused data disk change cannot be verified while PersistentVolumeClaim %s/%s is missing",
+					env.Namespace, missing)}, true
+		}
+	}
+	return vmSpecFinding{}, false
+}
+
+// vmStoredDataDiskMode returns the mode recorded for this named claim so an
+// unresolved external PVC does not make an unchanged disk look reshaped.
+func vmStoredDataDiskMode(signature, name, pvcName string) (corev1.PersistentVolumeMode, bool) {
+	for entry := range strings.SplitSeq(signature, ",") {
+		fields := strings.Split(entry, "|")
+		if len(fields) < 3 || fields[0] != name || fields[2] != pvcName {
+			continue
+		}
+		switch fields[1] {
+		case vmDiskKindBlock:
+			return corev1.PersistentVolumeBlock, true
+		case vmDiskKindFilesystem:
+			return corev1.PersistentVolumeFilesystem, true
+		}
+	}
+	return "", false
+}
+
+// vmUnrecordedDiskChange reports whether this pass recreates a VirtualMachine
+// whose predecessor was deleted while an instance it started survived, with the
+// disks that instance carries differing from the spec's. The render can only
+// write the spec, so the recreated record would say the guest runs disks it never
+// ran and a later pass would read the change as no change; the instance itself is
+// then the only record of what the guest runs
+// (::vmInstanceDataDiskSignatureAnnotation). It also returns the lifecycle
+// decision that recovery needs, since nothing in the spec asks for it: the guest
+// is stopped — the record is written with running=false, carrying this pass's
+// clock when none is in flight — so that the change lands only after the stop the
+// user asks for.
+func vmUnrecordedDiskChange(env *aiv1alpha1.VMEnvironment, vm, vmi *unstructured.Unstructured,
+	disks []vmDataDiskAttachment, running bool, stopRequested string, now time.Time,
+) (unrecorded, stop bool, clock string) {
+	if vm != nil || !env.Spec.Running || !vmInstanceOwned(vmi) {
+		return false, running, stopRequested
+	}
+	signature := vmInstanceDataDiskSignature(vmi)
+	if vmDataDiskSignatureMatches(signature, false, vmDisksWithStoredModes(signature, disks)) {
+		return false, running, stopRequested
+	}
+	if stopRequested == "" {
+		stopRequested = now.UTC().Format(time.RFC3339)
+	}
+	return true, false, stopRequested
+}
+
+// vmRecoveredRecordAnnotations writes the record of what the guest runs onto the
+// rendered VM's annotations. A pass that recreates a record its predecessor lost
+// renders the spec's disks, which no guest has run: the instance's set replaces
+// the render's own signature, and dropping that one leaves no second, false
+// record on the object (::vmStoredDataDiskSignature). An instance that ran no
+// data disks records an empty set, which is a record like any other
+// (::vmInstanceRecorded).
+func vmRecoveredRecordAnnotations(annotations map[string]string, vmi *unstructured.Unstructured,
+	unrecorded bool,
+) map[string]string {
+	if !unrecorded {
+		return annotations
+	}
+	delete(annotations, vmDataDiskSignatureAnnotation)
+	annotations[vmInstanceDataDiskSignatureAnnotation] = vmInstanceDataDiskSignature(vmi)
+	return annotations
+}
+
+// vmRefusalLifted reports whether a latched disk-change refusal no longer
+// applies: the user stopped the environment, or the stored signature matches
+// the spec. A referenced claim that does not exist yet has no resolved volume
+// mode, so the signatures cannot be compared and its return is not evidence of
+// a revert: the latch is kept until the claim is back (::vmDiskChangeFinding).
+// A record recreated for an instance that outlived its predecessor is released
+// the same way, against the disks that instance carries
+// (::vmInstanceDataDiskSignatureAnnotation). That record's presence is what marks
+// it, whatever it holds: an empty set is not the absence of one
+// (::vmInstanceRecorded).
+func vmRefusalLifted(env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured, disks []vmDataDiskAttachment) bool {
+	if vm == nil {
+		return false
+	}
+	latched := vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] != "" || vmInstanceRecorded(vm)
+	if !latched {
+		return false
+	}
+	if !env.Spec.Running {
+		return true
+	}
+	storedSignature, mountPathRecorded := vmStoredDataDiskSignature(vm)
+	return missingExternalVMDataDisk(disks) == "" && vmDataDiskSignatureMatches(storedSignature, mountPathRecorded, disks)
+}
+
+// vmReservedFieldFindings reports the spec fields a later story owns. They are
+// refused rather than silently dropped, so a spec never claims what the
+// platform did not apply.
+func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
+	findings := []vmSpecFinding{}
 	if env.Spec.Resources.Memory == "" {
 		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
 			message: "spec.resources.memory is required"})
 	}
-	if len(env.Spec.DataDisks) > 0 {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.dataDisks is not supported yet"})
-	}
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
 			message: "spec.network.rdmaEnabled is not supported yet"})
-	}
-	if env.Spec.Network != nil && env.Spec.Network.Underlay != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.network.underlay is not supported yet"})
 	}
 	if env.Spec.Resources.GPU != nil {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -1503,11 +2007,14 @@ type vmSystemDiskState struct {
 	phase   string
 	message string
 	ready   bool
+	// resizing is true when the disk is usable but its capacity has not caught
+	// up with the spec yet.
+	resizing bool
 }
 
 // reconcileSystemDisk creates the system disk's clone once the image's golden
 // disk is usable, and reports the clone's progress on status.systemDisk.
-func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig) vmSystemDiskState {
+func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, guestRunning bool) vmSystemDiskState {
 	status := &aiv1alpha1.VMDiskStatus{
 		Name:    vmSystemDiskName,
 		PVCName: vmRootDiskName(env),
@@ -1595,39 +2102,9 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 	status.ImportProgress = state.progress
 	switch state.phase {
 	case diskPhaseReady:
-		// A finished DataVolume promises a claim; one that is gone was deleted
-		// underneath it. The guest's data went with it, so the clone is made
-		// again from the image — this is the one place data loss is accepted.
-		// The read goes through the API server: a cache that has the finished
-		// DataVolume but not yet the claim would report a false loss.
-		var reader client.Reader = r.Client
-		if r.APIReader != nil {
-			reader = r.APIReader
-		}
-		var claim corev1.PersistentVolumeClaim
-		err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
-		switch {
-		case apierrors.IsNotFound(err):
-			if status.Provisioned {
-				r.recordVMDataLost(env)
-			}
-			// The finished DataVolume would never make a new claim; removing it
-			// is what sends CDI back through the clone.
-			if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
-				status.Phase = diskPhaseFailed
-				status.Message = err.Error()
-				return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
-			}
-			status.Message = vmDiskLostMessage
-			return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
-		case err != nil:
-			status.Phase = diskPhaseFailed
-			status.Message = err.Error()
-			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
-		}
-		status.Phase = diskPhaseReady
-		status.Provisioned = true
-		return vmSystemDiskState{phase: diskPhaseReady, ready: true}
+		// A finished DataVolume promises a claim; one that has gone was deleted
+		// underneath it.
+		return r.settleSystemDisk(ctx, env, dv, status, guestRunning)
 	case diskPhaseFailed:
 		status.Phase = diskPhaseFailed
 		status.Message = state.message
@@ -1639,6 +2116,88 @@ func (r *VMEnvironmentReconciler) reconcileSystemDisk(ctx context.Context, env, 
 		}
 		return vmSystemDiskState{phase: diskPhaseImporting, message: status.Message}
 	}
+}
+
+// settleSystemDisk handles a system disk whose clone has finished. A claim that
+// has gone takes the guest's data with it, so the clone is made again from the
+// image — this is the one place data loss is accepted. A claim the spec has
+// outgrown is raised instead, which is the offline grow.
+func (r *VMEnvironmentReconciler) settleSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	dv *unstructured.Unstructured, status *aiv1alpha1.VMDiskStatus, guestRunning bool,
+) vmSystemDiskState {
+	// The read goes through the API server: a cache that has the finished
+	// DataVolume but not yet the claim would report a false loss.
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var claim corev1.PersistentVolumeClaim
+	err := reader.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: vmRootDiskName(env)}, &claim)
+	switch {
+	case apierrors.IsNotFound(err):
+		if status.Provisioned {
+			r.recordVMDataLost(env)
+		}
+		// The finished DataVolume would never make a new claim; removing it is
+		// what sends CDI back through the clone.
+		if err := r.Delete(ctx, dv); err != nil && !apierrors.IsNotFound(err) {
+			status.Phase = diskPhaseFailed
+			status.Message = err.Error()
+			return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+		}
+		status.Message = vmDiskLostMessage
+		return vmSystemDiskState{phase: diskPhaseImporting, message: vmDiskLostMessage}
+	case err != nil:
+		status.Phase = diskPhaseFailed
+		status.Message = err.Error()
+		return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+	}
+	status.Phase = diskPhaseReady
+	status.Provisioned = true
+	resizing, err := r.growVMSystemDisk(ctx, env, &claim, guestRunning)
+	switch {
+	case err != nil:
+		status.Phase = diskPhaseFailed
+		status.Message = err.Error()
+		return vmSystemDiskState{phase: diskPhaseFailed, message: err.Error()}
+	case resizing:
+		status.Phase = diskPhaseResizing
+		status.Message = fmt.Sprintf("Growing %s to %s", claim.Name, env.Spec.SystemDisk.Size.String())
+		return vmSystemDiskState{phase: diskPhaseResizing, message: status.Message, ready: true, resizing: true}
+	}
+	return vmSystemDiskState{phase: diskPhaseReady, ready: true}
+}
+
+// growVMSystemDisk raises the root claim's storage request to the spec's size
+// and reports whether the volume has not reached it yet. Shrinking was refused
+// by the spec gate, and a change is only applied while stopped, so the only
+// case left is a grow: the guest's boot script then extends the filesystem. A
+// guest that is still shutting down keeps its claim open, so the growth waits
+// for the pass after it is gone.
+func (r *VMEnvironmentReconciler) growVMSystemDisk(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	claim *corev1.PersistentVolumeClaim, guestRunning bool,
+) (bool, error) {
+	size := env.Spec.SystemDisk.Size
+	requested, ok := claim.Spec.Resources.Requests[corev1.ResourceStorage]
+	if !ok {
+		return false, nil
+	}
+	switch size.Cmp(requested) {
+	case 1:
+		if guestRunning {
+			return false, nil
+		}
+		patch := client.MergeFrom(claim.DeepCopy())
+		claim.Spec.Resources.Requests[corev1.ResourceStorage] = size
+		if err := r.Patch(ctx, claim, patch); err != nil {
+			return false, err
+		}
+		return true, nil
+	case 0:
+		capacity, ok := claim.Status.Capacity[corev1.ResourceStorage]
+		return ok && capacity.Cmp(size) < 0, nil
+	}
+	return false, nil
 }
 
 // adoptVMDiskLabels stamps the role label onto a system disk retained before
@@ -1653,23 +2212,6 @@ func (r *VMEnvironmentReconciler) adoptVMDiskLabels(ctx context.Context, disk *u
 	labels[vmDiskRoleLabelKey] = vmSystemDiskRoleValue
 	disk.SetLabels(labels)
 	return r.Patch(ctx, disk, patch)
-}
-
-// dataVolumeStorageSize is the size the system disk's DataVolume was created
-// with, nil when there is no disk or it records none.
-func dataVolumeStorageSize(dv *unstructured.Unstructured) *resource.Quantity {
-	if dv == nil {
-		return nil
-	}
-	value, _, _ := unstructured.NestedString(dv.Object, specField, storageField, resourcesField, requestsField, storageField)
-	if value == "" {
-		return nil
-	}
-	size, err := resource.ParseQuantity(value)
-	if err != nil {
-		return nil
-	}
-	return &size
 }
 
 // dataVolumeCloneSource is the claim a DataVolume was cloned from, empty when
@@ -1919,8 +2461,10 @@ func generateVMSSHPassword() (string, error) {
 }
 
 // applyCloudInit creates or updates the cloud-init Secret.
-func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string, cfg VMEnvironmentControllerConfig) error {
-	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers)
+func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string,
+	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment,
+) error {
+	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, cfg.ClusterCIDRs, disks)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}
@@ -2074,17 +2618,21 @@ func (r *VMEnvironmentReconciler) applyVMSSHService(ctx context.Context, env *ai
 
 // quarantineVM withdraws a running workload whose spec the controller refuses.
 // The user's spec is untouched; the derived VM is stopped so the phase Failed
-// reflects that nothing is running.
-func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment, vm *unstructured.Unstructured) error {
+// reflects that nothing is running. A refused disk change is latched on the VM
+// in the same write: the stop is what enforces the refusal, and the running
+// flag it clears is what told the next pass the guest had the old template.
+func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vm *unstructured.Unstructured, refuseDiskChange bool, now time.Time,
+) error {
 	if vm == nil {
 		return nil
 	}
 	if !vmOwnedBy(vm, env) {
 		return nil // the conflict path reports the foreign object; do not touch it
 	}
-	running, _, _ := unstructured.NestedBool(vm.Object, specField, "running")
-	if !running {
-		return nil
+	latch := refuseDiskChange && vm.GetAnnotations()[vmDiskChangeRefusedAnnotation] == ""
+	if !latch && !vmStoredRunning(vm) && vm.GetAnnotations()[vmStopRequestedAnnotation] != "" {
+		return nil // already on its way down, with the clock that bounds it
 	}
 	latest := newVirtualMachineObject()
 	err := r.Get(ctx, client.ObjectKeyFromObject(vm), latest)
@@ -2097,18 +2645,80 @@ func (r *VMEnvironmentReconciler) quarantineVM(ctx context.Context, env *aiv1alp
 	if !vmOwnedBy(latest, env) {
 		return nil
 	}
-	running, _, _ = unstructured.NestedBool(latest.Object, specField, "running")
-	if !running {
+	changed := false
+	if vmStoredRunning(latest) {
+		if err := unstructured.SetNestedField(latest.Object, false, specField, "running"); err != nil {
+			return err
+		}
+		// The hash described the spec before this write. Dropping it makes the next
+		// pass re-apply the desired spec once the user clears the finding, instead
+		// of matching a hash that still says running=true over a VM that is stopped.
+		unstructured.RemoveNestedField(latest.Object, metadataField, annotationsField, vmSpecHashAnnotation)
+		changed = true
+	}
+	annotations := latest.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	if latch && annotations[vmDiskChangeRefusedAnnotation] == "" {
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		changed = true
+	}
+	if !vmStoredRunning(latest) && annotations[vmStopRequestedAnnotation] == "" {
+		// The pass that would have started the stop clock is the pass this refusal
+		// stopped, so start it here. The stored flag cannot say whether an instance
+		// survived the record it belongs to, and a stop with no clock has no
+		// deadline: without one, a guest that ignores the graceful window would
+		// outlive the quarantine holding the refused change off
+		// (::finishQuarantinedVMStop).
+		annotations[vmStopRequestedAnnotation] = now.UTC().Format(time.RFC3339)
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	if err := unstructured.SetNestedField(latest.Object, false, specField, "running"); err != nil {
+	latest.SetAnnotations(annotations)
+	return r.Update(ctx, latest)
+}
+
+// finishQuarantinedVMStop carries out the stop the quarantine performs. A
+// refused pass returns before the lifecycle, so the force-stop deadline that
+// would have bounded the guest is enforced here instead: a guest that ignores
+// its graceful window must not outlive the quarantine simply because the pass
+// stopped where it did. Only this environment's own instance is touched, and
+// nothing the spec refused is rendered or cleared.
+func (r *VMEnvironmentReconciler) finishQuarantinedVMStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time,
+) error {
+	if !vmInstanceOwned(vmi) {
+		return nil
+	}
+	// Read through to the API server: the quarantine wrote the stop clock this
+	// read needs, and the cache can lag a write made in this pass.
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	vm := newVirtualMachineObject()
+	err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, vm)
+	if apierrors.IsNotFound(err) {
+		// The record is gone while the instance it started survives. The lifecycle
+		// recreates the stopped record and dates the deadline on the next pass,
+		// which the missing record no longer refuses (::vmDiskChangeFinding).
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	// The hash described the spec before this write. Dropping it makes the next
-	// pass re-apply the desired spec once the user clears the finding, instead
-	// of matching a hash that still says running=true over a VM that is stopped.
-	unstructured.RemoveNestedField(latest.Object, metadataField, annotationsField, vmSpecHashAnnotation)
-	return r.Update(ctx, latest)
+	if !vmOwnedBy(vm, env) || vmStoredRunning(vm) {
+		return nil
+	}
+	stopRequested := vm.GetAnnotations()[vmStopRequestedAnnotation]
+	if stopRequested == "" {
+		return nil
+	}
+	_, _, err = r.reconcileStop(ctx, env, desired, vm, vmi, false, stopRequested, cfg, now)
+	return err
 }
 
 // forceStopVMI deletes the VMI without a grace period, reporting whether the
@@ -2322,7 +2932,9 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret)).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService))
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim)).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy))
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
@@ -2337,6 +2949,13 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// controller reports). The VMI owns it, not the environment, so a pod
 		// change is mapped back through that reference.
 		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
+	}
+	if ipClaimKindServed(mgr.GetRESTMapper()) {
+		// Owns: the claim is this environment's own child, and what it reports is
+		// this environment's input — the address, and the NAD the address lives
+		// in. Without the watch the address would only ever be noticed at the
+		// next poll, and the environment would render its interfaces late.
+		builder = builder.Owns(&ipamv1alpha1.IPClaim{})
 	}
 	watches := []struct {
 		kind string
@@ -2354,6 +2973,11 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		{tcpRouteKind, func() {
 			builder = builder.Owns(&gatewayv1.TCPRoute{}).
 				Watches(&gatewayv1.TCPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPortRelease))
+		}},
+		{httpRouteKind, func() {
+			// The console route lives in the proxy's namespace, so it cannot be an
+			// Owns watch; its labels carry the environment's identity instead.
+			builder.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleRoute))
 		}},
 	}
 	for _, watch := range watches {
@@ -2382,6 +3006,24 @@ func vmEnqueueForLauncherPod(_ context.Context, obj client.Object) []reconcile.R
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{
 		Namespace: pod.Namespace, Name: owner.Name}}}
+}
+
+// vmEnqueueForDataDiskClaim maps a data disk's claim to its environment, so a
+// claim that binds or finishes expanding is seen at once rather than at the
+// next poll. The role label keeps out claims this controller does not manage:
+// the system disk's claim is watched through its DataVolume. A retained claim
+// carries the environment label even though it has no owner reference, which is
+// why this is a mapping watch rather than ::Owns.
+func vmEnqueueForDataDiskClaim(_ context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetLabels()[vmDiskRoleLabelKey] != vmDataDiskRoleValue {
+		return nil
+	}
+	envName := obj.GetLabels()[vmEnvironmentLabelKey]
+	if envName == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{
+		Namespace: obj.GetNamespace(), Name: envName}}}
 }
 
 // enqueueForVMEnvironmentSecret maps a Secret to the environments that name it

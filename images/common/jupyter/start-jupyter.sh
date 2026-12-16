@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Cubestack jupyter launch chain, shared by all three family images: cpu-pytorch, cuda-pytorch and
-# maca-pytorch.
+# Cubestack jupyter launch chain, shared by all four family images: cpu-pytorch, cuda-pytorch,
+# maca-pytorch and ppu-pytorch.
 #
 # This is the image CMD. common/entrypoint.sh has already started sshd when the operator mounted
 # the ssh host key, and hands off here (mode jupyter). No base ships a usable launcher — the
-# ubuntu one has no notebook server at all, the MACA one has no jupyter, and the CUDA one ships
-# JupyterLab but no command that starts it — so this is the platform's. It replaces docker-stacks'
+# ubuntu one has no notebook server at all, the MACA and PPU ones ship no jupyter, and the CUDA
+# one ships JupyterLab but no command that starts it — so this is the platform's. It replaces
+# docker-stacks'
 # start.sh, which the retired CPU image ran. The controller injects the same two variables for
 # every family:
 #

@@ -15,3 +15,5 @@
 !maca-pytorch/**
 !cuda-pytorch
 !cuda-pytorch/**
+!ppu-pytorch
+!ppu-pytorch/**

@@ -1,0 +1,49 @@
+# L1 validation for vm-console-proxy activity writes (issue #518, design §6.2.2
+# point 8): the proxy's ServiceAccount holds cluster-wide `patch` on
+# vmenvironments because RBAC cannot scope a verb to one annotation. This
+# policy enforces the annotation-only contract server-side, so a compromised
+# proxy cannot patch spec or other metadata. It matches the ServiceAccount by
+# name rather than hard-coding the release namespace, so the same manifest is
+# valid in every install namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vmenvironments-console-proxy-ai-cubestack-io
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["ai.cubestack.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["UPDATE"]
+      resources: ["vmenvironments", "vmenvironments/status"]
+  matchConditions:
+  - name: console-proxy-service-account
+    expression: "request.userInfo.username.matches('^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:cubestack-vm-console-proxy$')"
+  validations:
+  - expression: "object.spec == oldObject.spec"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.status) == has(oldObject.status)) && (!has(object.status) || object.status == oldObject.status)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.labels) == has(oldObject.metadata.labels)) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.finalizers) == has(oldObject.metadata.finalizers)) && (!has(object.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences)) && (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+  - expression: "(has(object.metadata.annotations) ? (object.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at' || (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) && (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at' || (has(object.metadata.annotations) && k in object.metadata.annotations)))) : (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, k == 'ai.cubestack.io/console-session-at')))"
+    message: "the console proxy may only patch the console-session activity annotation"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vmenvironments-console-proxy-ai-cubestack-io-binding
+spec:
+  policyName: vmenvironments-console-proxy-ai-cubestack-io
+  validationActions: [Deny]

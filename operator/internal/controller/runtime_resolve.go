@@ -42,16 +42,21 @@ const (
 	reasonGPUInteropUnsupported    = "GPUInteropUnsupported"
 )
 
-// customEngine is the engine name that disables catalog build resolution: the
-// profile must declare every image and asset source explicitly (design §4.2).
+// customEngine is the escape hatch engine: the profile owns its asset sources
+// and may carry its own images instead of inheriting them from the catalog
+// (design §4.2). A role that omits podTemplate.image still resolves the
+// catalog's custom-engine build for its GPU type, so a custom profile stays
+// GPU-unaware; that build supplies an image only, never an asset source.
 const customEngine = "custom"
 
 // runtimeResolution is the outcome of resolving isvc.spec.gpuTypes through the
-// GPU catalog: the per-role runtime facts, the source ConfigMap of every
-// asset, and the failures to report on the Resolved condition. BuildID and
-// Build are set only when every GPU role resolved to the same build.
+// GPU catalog: the per-role runtime facts, the extended resource name of every
+// catalog GPU type, the source ConfigMap of every asset, and the failures to
+// report on the Resolved condition. BuildID and Build are set only when every
+// GPU role resolved to the same build.
 type runtimeResolution struct {
 	runtimes     map[string]renderer.RoleRuntime
+	gpuResources map[string]bool   // every gpuTypes[].resource the catalog declares
 	assetSources map[string]string // asset name -> source ConfigMap name
 	buildID      string            // set only when every GPU role agrees on one build
 	build        *gpuCatalogBuild
@@ -81,11 +86,17 @@ type roleBuild struct {
 	build *gpuCatalogBuild
 }
 
-// roleRequestsGPU reports whether the role requests GPUs. The set is defined by
-// the presence of podTemplate.resources.gpuPerPod, not its rendered value: the
-// renderer already rejects a non-positive count (design §4.2).
+// roleRequestsGPU reports whether the role requests GPUs: whole cards through
+// podTemplate.resources.gpuPerPod, or an accelerator resource such as
+// metax-tech.com/sgpu through extendedResources. gpuPerPod is judged by field
+// presence, not its rendered value: the renderer already rejects a non-positive
+// count (design §4.2).
 func roleRequestsGPU(role *aiv1alpha1.Role) bool {
-	return role.PodTemplate.Resources != nil && role.PodTemplate.Resources.GPUPerPod != nil
+	resources := role.PodTemplate.Resources
+	if resources == nil {
+		return false
+	}
+	return resources.GPUPerPod != nil || resources.ExtendedResources != ""
 }
 
 // profileRequestsGPU reports whether any role of the profile requests GPUs.
@@ -152,6 +163,11 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		}
 		return rr
 	}
+	// Every resource the catalog declares is a GPU device: the renderer rejects
+	// an extendedResources pair naming any of them, whichever role carries it,
+	// so a GPU request can only come from gpuPerPod. A catalog that does not
+	// cover the service's own types still contributes its resources here.
+	rr.gpuResources = catalogGPUResources(catalog)
 
 	// Rule 5: resolve each GPU type to its catalog entry and report every miss.
 	targets := make([]gpuRole, 0, len(gpuRoles))
@@ -171,7 +187,7 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	}
 
 	if engine == customEngine {
-		resolveCustomRuntimes(isvc, profile, targets, &rr)
+		resolveCustomRuntimes(isvc, profile, targets, catalog, &rr)
 		return rr
 	}
 
@@ -188,6 +204,7 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	// Rule 6: resolve a build for every GPU role that needs one. A fully
 	// explicit PD GPU role cannot have its build line verified; any other
 	// build resolution failure stops the remaining validation.
+	slots := profileAssetNames(profile)
 	roleBuilds := make(map[string]roleBuild, len(targets))
 	for _, target := range targets {
 		role := target.role
@@ -201,7 +218,7 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 		if !needsBuild {
 			continue
 		}
-		id, build, reason, msg := catalog.resolveBuild(target.entry, engine, version)
+		id, build, reason, msg := catalog.resolveBuild(target.entry, engine, version, slots)
 		if reason != "" {
 			rr.fail(reason, fmt.Sprintf("role %q: %s", role.Name, msg))
 			return rr
@@ -215,7 +232,7 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	resolveAssetSources(profile, builds, &rr)
 
 	// Rule 8: resolve the effective image of every role.
-	resolveRoleImages(profile, targets, roleBuilds, allAssetsExplicit, builds, &rr)
+	resolveRoleImages(profile, targets, roleBuilds, builds, &rr)
 
 	// Rule 9: verify the PD version line and cross-vendor KV interoperability.
 	if isPD {
@@ -229,19 +246,73 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	return rr
 }
 
-// resolveCustomRuntimes validates a custom-engine profile: every role image and
-// every asset source must be explicit, and PD roles have no build reference in
-// v1. The catalog is used for the GPU vendor only.
-func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, rr *runtimeResolution) {
+// catalogGPUResources returns the extended resource name of every GPU type the
+// catalog declares, or nil when the catalog was not read (an all-CPU profile).
+func catalogGPUResources(catalog *gpuCatalog) map[string]bool {
+	if catalog == nil {
+		return nil
+	}
+	resources := make(map[string]bool, len(catalog.GPUTypes))
+	for _, gpuType := range catalog.GPUTypes {
+		resources[gpuType.Resource] = true
+	}
+	return resources
+}
+
+// resolveCustomRuntimes validates a custom-engine profile: every asset source
+// must be explicit, PD roles have no build reference in v1, and a role without
+// an image inherits the catalog's custom-engine build for its GPU type. The
+// catalog contributes that image only: a custom build's entrypoints are never
+// consulted, so every asset keeps the profile's own source.
+func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, catalog *gpuCatalog, rr *runtimeResolution) {
+	entries := make(map[string]*gpuCatalogType, len(targets))
+	for _, target := range targets {
+		entries[target.role.Name] = target.entry
+	}
+
+	// Rule 6 for the custom engine: a missing image resolves the custom-engine
+	// build of the role's GPU type, so the profile stays GPU-unaware. Roles
+	// with no catalog entry (CPU roles included) cannot resolve a build; find
+	// them first so their failure keeps the message aggregated while still
+	// being recorded when the first such role is visited.
+	missing := make(map[string]bool, len(profile.Spec.Roles))
 	missingImages := make([]string, 0, len(profile.Spec.Roles))
 	for i := range profile.Spec.Roles {
-		if profile.Spec.Roles[i].PodTemplate.Image == "" {
-			missingImages = append(missingImages, profile.Spec.Roles[i].Name)
+		role := &profile.Spec.Roles[i]
+		if role.PodTemplate.Image != "" {
+			continue
+		}
+		if _, ok := entries[role.Name]; !ok || catalog == nil {
+			missing[role.Name] = true
+			missingImages = append(missingImages, role.Name)
 		}
 	}
-	if len(missingImages) > 0 {
-		rr.fail(reasonEngineUnavailable, fmt.Sprintf(
-			"custom engine requires an explicit podTemplate.image on every role; missing: %s", strings.Join(missingImages, ", ")))
+	missingMsg := fmt.Sprintf(
+		"custom engine requires podTemplate.image on every role whose GPU type resolves no %q build in the GPU catalog; missing: %s",
+		customEngine, strings.Join(missingImages, ", "))
+	missingRecorded := false
+	roleBuilds := make(map[string]roleBuild, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if role.PodTemplate.Image != "" {
+			continue
+		}
+		entry := entries[role.Name]
+		if missing[role.Name] {
+			if !missingRecorded {
+				rr.fail(reasonEngineUnavailable, missingMsg)
+				missingRecorded = true
+			}
+			continue
+		}
+		// A custom build's entrypoints are never consulted, so pass no slots:
+		// only an explicit version, a single line, or the default picks one.
+		id, build, reason, msg := catalog.resolveBuild(entry, customEngine, profile.Spec.Engine.Version, nil)
+		if reason != "" {
+			rr.fail(reason, fmt.Sprintf("role %q: %s", role.Name, msg))
+			continue
+		}
+		roleBuilds[role.Name] = roleBuild{id: id, build: build}
 	}
 
 	if profileHasPDRoles(profile) {
@@ -266,100 +337,110 @@ func resolveCustomRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 	for _, asset := range profile.Spec.Assets {
 		rr.assetSources[asset.Name] = asset.ConfigMapRef.Name
 	}
-	vendors := make(map[string]aiv1alpha1.AcceleratorVendor, len(targets))
-	for _, target := range targets {
-		vendors[target.role.Name] = target.entry.Vendor
-	}
+	// Rule 8 for the custom engine: an explicit image wins, otherwise the
+	// catalog build resolved above supplies it.
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
-		roleRuntime := renderer.RoleRuntime{Image: role.PodTemplate.Image}
-		if vendor, ok := vendors[role.Name]; ok {
-			roleRuntime.Vendor = vendor
+		image := role.PodTemplate.Image
+		if image == "" {
+			if rb, ok := roleBuilds[role.Name]; ok {
+				image = rb.build.Image
+			}
+		}
+		roleRuntime := renderer.RoleRuntime{Image: image}
+		if entry, ok := entries[role.Name]; ok {
+			roleRuntime.Resource = entry.Resource
+			roleRuntime.ProductLabel = entry.ProductLabel
 			roleRuntime.GPUType = isvc.Spec.GpuTypes[role.Name]
 		}
 		rr.runtimes[role.Name] = roleRuntime
 	}
+	// Rule 10 for the custom engine: echo a single build when every GPU role
+	// resolved one, so status names the image line a custom profile ran on.
+	setAgreedBuild(targets, roleBuilds, rr)
 }
 
-// resolveAssetSources fills assetSources from explicit refs and catalog build
-// entrypoints, and verifies that all resolved builds agree on every slot.
+// profileAssetNames returns the profile's asset slot names in declared order.
+func profileAssetNames(profile *aiv1alpha1.InferenceRuntimeProfile) []string {
+	names := make([]string, 0, len(profile.Spec.Assets))
+	for _, asset := range profile.Spec.Assets {
+		names = append(names, asset.Name)
+	}
+	return names
+}
+
+// sourcesFromProfile reports whether every asset's resolved source is still the
+// profile's own configMapRef. A build that declares a slot replaces the ref, so
+// from then on the image-and-source pair is the build's to guarantee.
+func sourcesFromProfile(profile *aiv1alpha1.InferenceRuntimeProfile, rr *runtimeResolution) bool {
+	for _, asset := range profile.Spec.Assets {
+		if asset.ConfigMapRef == nil || rr.assetSources[asset.Name] != asset.ConfigMapRef.Name {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveAssetSources fills assetSources. The catalog owns the source of every
+// slot a resolved build declares: that mapping belongs to the build, so it wins
+// over the profile's own configMapRef and keeps image and script on one build
+// line. A build that declares no mapping makes no claim, and the profile's
+// configMapRef supplies the source instead.
 func resolveAssetSources(profile *aiv1alpha1.InferenceRuntimeProfile, builds []roleBuild, rr *runtimeResolution) {
 	for _, asset := range profile.Spec.Assets {
-		if asset.ConfigMapRef != nil {
-			rr.assetSources[asset.Name] = asset.ConfigMapRef.Name
-			continue
-		}
-		if len(builds) == 0 {
-			rr.fail(reasonEntrypointNotFound, fmt.Sprintf(
-				"asset %q has no configMapRef and no GPU role resolved a build", asset.Name))
-			continue
-		}
-
 		var source string
-		first, missing, conflict := true, false, false
+		declared, conflict := false, false
 		pairs := make([]string, 0, len(builds))
 		for _, rb := range builds {
 			cm, ok := rb.build.Entrypoints[asset.Name]
 			if !ok {
-				rr.fail(reasonEntrypointNotFound, fmt.Sprintf(
-					"build %s has no entrypoint for asset slot %q", rb.id, asset.Name))
-				missing = true
-				break
+				continue
 			}
-			if first {
-				source, first = cm, false
+			if !declared {
+				source, declared = cm, true
 			} else if cm != source {
 				conflict = true
 			}
 			pairs = append(pairs, fmt.Sprintf("%s=%s", rb.id, cm))
-		}
-		if missing {
-			continue
 		}
 		if conflict {
 			rr.fail(reasonGPUInteropUnsupported, fmt.Sprintf(
 				"GPU builds map asset slot %q to different ConfigMaps: %s", asset.Name, strings.Join(pairs, ", ")))
 			continue
 		}
-		rr.assetSources[asset.Name] = source
+		if declared {
+			rr.assetSources[asset.Name] = source
+			continue
+		}
+		if asset.ConfigMapRef != nil {
+			rr.assetSources[asset.Name] = asset.ConfigMapRef.Name
+			continue
+		}
+		rr.fail(reasonEntrypointNotFound, fmt.Sprintf(
+			"asset slot %q has no configMapRef and no resolved build declares it", asset.Name))
 	}
 }
 
-// resolveRoleImages fills every role's runtime and enforces the two-way image
-// and entrypoint build consistency of design §4.2.
-func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, roleBuilds map[string]roleBuild, allAssetsExplicit bool, builds []roleBuild, rr *runtimeResolution) {
+// resolveRoleImages fills every role's runtime. The source of every slot a
+// build declares now comes from the build (resolveAssetSources), so the only
+// remaining build-consistency question is an explicit image that disagrees with
+// the build it resolved: image and script must belong to one build line.
+func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gpuRole, roleBuilds map[string]roleBuild, builds []roleBuild, rr *runtimeResolution) {
+	fromProfile := sourcesFromProfile(profile, rr)
 	for _, target := range targets {
 		role := target.role
 		rb, hasBuild := roleBuilds[role.Name]
-		switch {
-		case role.PodTemplate.Image != "":
-			// An explicit image trusted against catalog slots must still be the
-			// build image, so image and entrypoints come from one build.
-			if hasBuild && !allAssetsExplicit && role.PodTemplate.Image != rb.build.Image {
-				rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
-					"role %q declares image %q but build %s provides %q", role.Name, role.PodTemplate.Image, rb.id, rb.build.Image))
-			}
-		case hasBuild:
-			// An image injected from the build pairs with explicit slots only
-			// when the build maps those slots to the declared sources.
-			for _, asset := range profile.Spec.Assets {
-				if asset.ConfigMapRef == nil {
-					continue
-				}
-				want := rb.build.Entrypoints[asset.Name]
-				if want != asset.ConfigMapRef.Name {
-					rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
-						"role %q takes its image from build %s, but asset %q declares source %q while the build maps the slot to %q",
-						role.Name, rb.id, asset.Name, asset.ConfigMapRef.Name, want))
-				}
-			}
+		if role.PodTemplate.Image != "" && hasBuild && !fromProfile &&
+			role.PodTemplate.Image != rb.build.Image {
+			rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
+				"role %q declares image %q but build %s provides %q", role.Name, role.PodTemplate.Image, rb.id, rb.build.Image))
 		}
 
 		image := role.PodTemplate.Image
 		if image == "" && hasBuild {
 			image = rb.build.Image
 		}
-		rr.runtimes[role.Name] = renderer.RoleRuntime{Vendor: target.entry.Vendor, GPUType: target.gpuType, Image: image}
+		rr.runtimes[role.Name] = renderer.RoleRuntime{Resource: target.entry.Resource, ProductLabel: target.entry.ProductLabel, GPUType: target.gpuType, Image: image}
 	}
 
 	for i := range profile.Spec.Roles {
@@ -371,20 +452,6 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		if image == "" {
 			switch len(builds) {
 			case 1:
-				// The inherited image is a catalog injection, so the same
-				// build-consistency rule as for injected GPU roles applies: an
-				// explicit slot source must belong to that build (design §4.2).
-				for _, asset := range profile.Spec.Assets {
-					if asset.ConfigMapRef == nil {
-						continue
-					}
-					want := builds[0].build.Entrypoints[asset.Name]
-					if want != asset.ConfigMapRef.Name {
-						rr.fail(reasonEntrypointBuildMismatch, fmt.Sprintf(
-							"role %q takes its image from build %s, but asset %q declares source %q while the build maps the slot to %q",
-							role.Name, builds[0].id, asset.Name, asset.ConfigMapRef.Name, want))
-					}
-				}
 				image = builds[0].build.Image
 			case 0:
 				rr.fail(reasonImageAmbiguous, fmt.Sprintf(
@@ -425,7 +492,7 @@ func validatePDRuntimes(targets []gpuRole, roleBuilds map[string]roleBuild, buil
 			"PD roles resolved different engine version lines: %s", strings.Join(versionPairs, ", ")))
 	}
 
-	vendors := map[aiv1alpha1.AcceleratorVendor]bool{}
+	vendors := map[string]bool{}
 	groups := map[string]bool{}
 	groupPairs := make([]string, 0, len(targets))
 	for _, target := range targets {

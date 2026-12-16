@@ -33,7 +33,7 @@ import (
 
 // AcceleratorVendor identifies the GPU vendor; the controller maps it to a
 // Kubernetes GPU extended resource name.
-// +kubebuilder:validation:Enum=metax;nvidia
+// +kubebuilder:validation:Enum=metax;nvidia;thead
 type AcceleratorVendor string
 
 const (
@@ -42,6 +42,11 @@ const (
 
 	// AcceleratorVendorNvidia maps to the nvidia.com/gpu extended resource.
 	AcceleratorVendorNvidia AcceleratorVendor = "nvidia"
+
+	// AcceleratorVendorTHead maps to the alibabacloud.com/ppu extended resource,
+	// one whole PPU card, and to the board-type node label its device plugin
+	// names the board on.
+	AcceleratorVendorTHead AcceleratorVendor = "thead"
 )
 
 // Engine identifies the inference engine and its validated version.
@@ -323,7 +328,14 @@ type PodTemplate struct {
 	// answers to is not an error and leaves nothing to read: no scheduler looks
 	// at the pod at all, so the service stays Pending and only the
 	// PodScheduled condition says it was never placed.
+	//
+	// May be a template referencing overrides, e.g. '{{ overrides.scheduler }}',
+	// so a service can choose its scheduler through spec.overrides. Only
+	// overrides.* is allowed in this field: which scheduler a cluster runs is
+	// the site's fact, not the profile's. An empty resolved value leaves the
+	// cluster's default scheduler to place the pods.
 	// +optional
+	// +kubebuilder:validation:Pattern="^([^{}]*|[{]{2}[^{}]*[}]{2})$"
 	SchedulerName string `json:"schedulerName,omitempty"`
 
 	// Ports lists the container ports.
@@ -402,18 +414,23 @@ type PodResources struct {
 	// +optional
 	GPUPerPod *intstr.IntOrString `json:"gpuPerPod,omitempty"`
 
-	// ExtendedResources lists additional extended resources, e.g. RDMA
-	// devices, written to both requests and limits like gpuPerPod. The value
-	// is a comma-separated list of "name=count" pairs, and may be a template
-	// referencing overrides, e.g. '{{ overrides.extendedResources }}'. Only
-	// overrides.* is allowed in this field: which extended resource a cluster
-	// advertises — an InfiniBand or a RoCE fabric, for example — is the site's
-	// fact, not the profile's. A stringList override supplies several pairs,
-	// one per entry. Each resolved pair is validated at render time: the name
-	// must be a domain-qualified extended resource name that does not collide
-	// with cpu, memory or the GPU resource of either supported vendor, and the
-	// count must be a positive integer. A bad pair fails the render with
-	// InvalidOverride, and an empty resolved value adds no resource.
+	// ExtendedResources lists additional extended resources written to both
+	// requests and limits like gpuPerPod. The value is a comma-separated list
+	// of "name=count" pairs, and may be a template referencing overrides, e.g.
+	// '{{ overrides.extendedResources }}'. Only overrides.* is allowed in this
+	// field: which extended resource a cluster advertises — an InfiniBand or a
+	// RoCE fabric, for example — is the site's fact, not the profile's. A
+	// stringList override supplies several pairs, one per entry. Each resolved
+	// pair is validated at render time: the name must be a domain-qualified
+	// extended resource name that does not collide with cpu, memory or the GPU
+	// resource of either supported vendor, and the count must be a positive
+	// integer. A bad pair fails the render with InvalidOverride, and an empty
+	// resolved value adds no resource.
+	//
+	// Declaring extendedResources also makes the role a GPU role for catalog
+	// resolution: gpuTypes must name it, and the catalog supplies the vendor,
+	// engine build and image. The declared resource list is used as written;
+	// gpuPerPod is not involved, so no whole-card resource is injected.
 	// +optional
 	// +kubebuilder:validation:Pattern="^([^{}=]+=[1-9][0-9]*(,[^{}=]+=[1-9][0-9]*)*|[{]{2}[^{}]*[}]{2})$"
 	ExtendedResources string `json:"extendedResources,omitempty"`

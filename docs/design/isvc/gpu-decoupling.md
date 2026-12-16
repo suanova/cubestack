@@ -68,7 +68,7 @@ spec:
 | D7 | 目录条目把镜像与 entrypoint CM 绑定到同一个"引擎构建"（build），保证脚本与镜像同一构建线 |
 | D8 | profile 定位为**模型族**：族由 `modelRequirements`（architectures + quantization）声明；族内共享一份 profile，per-checkpoint 例外单独出 profile 或走 `custom` |
 | D9 | `modelRequirements` **保留**：它既是"族"的唯一定义，也是 resolve 门禁与控制台过滤依据 |
-| D10 | `engine.version` **可选**，语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/厂商信息。省略时由目录决定：该卡型上该引擎恰好一条线则用之，多条则用该引擎条目的 `default`，无 `default` → 解析失败；显式指定则 pin 到该线 |
+| D10 | `engine.version` **可选**，语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/厂商信息。省略时由目录决定：该卡型上该引擎恰好一条线则用之，多条则用该引擎条目的 `default`；没有 `default` 时，由恰好一条在 `entrypoints` 里声明了 profile 槽位的构建裁决，仍不唯一 → 解析失败；显式指定则 pin 到该线 |
 | D11 | 删除 `roles[].accelerator`（#306 的 profile 侧部分回退）：异构只由 ISVC `gpuTypes` 表达 |
 | D12 | 目录变更中，影响该服务解析结果（镜像、entrypoint CM 名/内容）的部分会滚动该服务（模板 hash 变化）；无关条目不滚动。需要固定的 profile 用显式 `engine.version` pin 构建线 |
 
@@ -133,10 +133,10 @@ type RoleStatus struct {
 | `GPUTypeNotFound` | value 未命中 GPU 目录 |
 | `EngineUnavailable` | 目录条目中没有 profile 的引擎 |
 | `EngineVersionUnavailable` | profile 显式指定的构建线在该卡型的引擎条目中不存在 |
-| `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线但没有 `default` |
+| `EngineVersionRequired` | `engine.version` 省略，且该卡型上该引擎有多条线、没有 `default`，同时声明了 profile 任一槽位的构建不是恰好一条（0 条或多条；唯一命中会成功） |
 | `EntrypointNotFound` | 引擎构建缺少 profile 声明的 asset 槽位 |
 | `ImageAmbiguous` | CPU-only role 未显式声明 image，且服务解析出多个构建 |
-| `EntrypointBuildMismatch` | 同一 role 的 image 与 entrypoint source 来自不同构建（显式 image 对目录 source，或目录 image 对显式 source） |
+| `EntrypointBuildMismatch` | 同一 role 的显式 image 与它解析出的构建镜像不同（槽位 source 由构建声明时始终取构建的，不再与 profile 冲突） |
 | `GPUTypeRequired` | 迁移期 `gpuTypes` 缺失且无法从旧 accelerator 推导（见 §10） |
 | `PDVersionMismatch` | PD 各 role 解析出的构建不属于同一条 `engine.version` 线 |
 | `PDVersionUnverified` | PD 的 GPU role 完全显式、无法解析构建，因而无法验证版本线 |
@@ -151,7 +151,7 @@ type RoleStatus struct {
 | --- | --- |
 | `spec.accelerator` | **删除**（D3） |
 | `spec.engine.name` | 保留，必填；用于目录查询与 status 回显 |
-| `spec.engine.version` | **可选（D10）**：语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/GPU 信息。省略 = 跟随目录（恰好一条线或目录的 `default`）；显式写 = pin 到该线。之所以可选：镜像统一后多数引擎只有一条线，写版本是冗余；同时给需要固定验证线的 profile 保留显式选择。不采用 flavor 进 `engine.name`。**版本是服务级**：一个 PD 服务的所有 role 必须是同一条线（解析结果不同 → `PDVersionMismatch`），只有 vendor/镜像可以按 role 不同 |
+| `spec.engine.version` | **可选（D10）**：语义为**构建线**（如 `0.5.14`、`0.5.12-h3-patch`），不含 MACA/GPU 信息。省略 = 跟随目录（恰好一条线、目录的 `default`，或由 profile 槽位名唯一裁决出的构建）；显式写 = pin 到该线。之所以可选：镜像统一后多数引擎只有一条线，写版本是冗余；同时给需要固定验证线的 profile 保留显式选择。不采用 flavor 进 `engine.name`。**版本是服务级**：一个 PD 服务的所有 role 必须是同一条线（解析结果不同 → `PDVersionMismatch`），只有 vendor/镜像可以按 role 不同 |
 | `roles[].accelerator` | **删除（D11）**：异构只由 ISVC `gpuTypes` 表达；#306 的 profile 侧字段、VAP 规则与 renderer 分支一并回退 |
 | `roles[].podTemplate.image` | 改为可选（D4） |
 | `assets[].configMapRef` | 改为可选（D5）；有值 = 显式 source（custom 逃生口），无值 = 目录槽位 |
@@ -168,18 +168,18 @@ assets:
   mount: {path: /scripts, mode: 0755}
 ```
 
-- 无 `configMapRef` 时，controller 从 `目录.builds[build].entrypoints[<asset.name>]` 取 CM 名；缺失 → `EntrypointNotFound`。
-- 有 `configMapRef` 时行为与今天完全一致（`custom` 引擎的逃生口）。
+- 构建声明了该槽位时，source 用构建的映射，**覆盖** profile 的 `configMapRef`：目录对该槽位负责，脚本与镜像因此始终来自同一个构建。
+- 构建未声明该槽位时（目录不表态），用 profile 的 `configMapRef`（`custom` 引擎与"目录只提供镜像"的逃生口）；两者都没有 → `EntrypointNotFound`。
 
-本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。
+本设计中「请求 GPU 的 role」定义为 `podTemplate.resources.gpuPerPod` 字段存在（非 nil），**或** `podTemplate.resources.extendedResources` 非空（如 sGPU profile 用 `metax-tech.com/sgpu=1,metax-tech.com/vcore=50` 请求切片的卡）。`gpuPerPod` 按字段存在判定而不是渲染后的数值：该字段允许模板，渲染阶段已强制解析为正整数（renderer 现有校验），因此字段存在与实际请求 > 0 张卡等价，resolve 阶段无需渲染 override 即可判定集合。`extendedResources` 同样只按声明是否存在判定，不解析其中的资源名（模板形式在 render 前无法分类）；这类 role 的 GPU 资源由 profile 自己声明，渲染器只写声明的资源，不注入 `gpuPerPod` 对应的整卡资源，目录负责 vendor、构建与镜像。也因此 `extendedResources` 里携带其他设备（如 RDMA）的 role 同样按 GPU role 处理，必须出现在 `gpuTypes` 里。
+
+这类 role 与 `gpuPerPod` role 受同样的产品定位约束：渲染器把目录声明的 `productLabel` 固定为 `gpuTypes` 解析出的卡型，role 显式 selector 与该固定值冲突时报 `ModelSchedulingConflict`；多值 selector 覆盖该标签时仍保留固定值。`extendedResources` 里不得声明 GPU 资源名（目录 GPU type 声明的 `resource` 或厂商整卡资源），否则报 `InvalidOverride`；`metax-tech.com/sgpu` 这类切片资源不在禁止之列。
 
 `podTemplate.image` 注入规则：
 
 - 有显式值 → 使用显式值（兼容存量 profile / custom）。
-- 构建一致性（双向）：同一 role 的 image 与它挂载的 entrypoint 槽位必须来自同一个构建。
-  - 显式 image + 槽位由目录解析：显式 image 必须等于该 role 解析出的构建镜像；
-  - 目录注入 image + 槽位显式 `configMapRef`：显式 source 必须等于该 role 构建的对应槽位；
-  - 不等 → `Resolved=False, reason=EntrypointBuildMismatch`；
+- 构建一致性：同一 role 的 image 与它挂载的 entrypoint 必须来自同一个构建。构建声明的槽位始终取自该构建（见上），因此镜像与脚本不会再来自不同构建；唯一还能不一致的是显式 image 与它解析出的构建镜像：
+  - 显式 image 必须等于该 role 解析出的构建镜像，否则 `Resolved=False, reason=EntrypointBuildMismatch`；
   - 完全显式（image 与所有相关槽位都显式）的 role 视为受信任覆盖，controller 不做构建一致性校验，作者负责；但 PD 的 GPU role 例外（见 §4.4 规则 5，必须可解析构建，否则 `PDVersionUnverified`）；
   - 不在目录中的自定义镜像，必须为它用到的所有槽位显式声明 source。
 - 空 + role 请求 GPU → 该 role 解析出的构建镜像。
@@ -260,6 +260,8 @@ data:
     gpuTypes:
     - pattern: "MXC5*"          # glob，匹配型号 label 的值
       vendor: metax
+      resource: metax-tech.com/gpu                 # GPU pod 请求的扩展资源名
+      productLabel: metax-tech.com/gpu.product     # 承载型号的节点 label key
       engines:
         sglang:
           default: "0.5.14"          # version 省略时的选择；只有一条线时可不写
@@ -271,6 +273,8 @@ data:
             "0.27.0": vllm-0.27.0-maca-3.8.2.302
     - pattern: "MXC550-PL"      # 精确条目优先于 glob
       vendor: metax
+      resource: metax-tech.com/gpu
+      productLabel: metax-tech.com/gpu.product
       engines:
         sglang:
           versions:
@@ -281,8 +285,8 @@ data:
 
 1. 用户值必须精确等于一个具体型号（不允许 glob 输入）；目录用 pattern 匹配该值。UI 的候选值来自节点的 vendor product label（§8.3），不是目录 pattern。
 2. 匹配优先级：精确 key > 最长/最具体的 pattern；多命中且无法裁决 → `GPUTypeNotFound`（message 列出命中的 pattern）。
-3. `vendor` 决定 GPU 扩展资源名与 product label key（metax → `metax-tech.com/gpu` / `metax-tech.com/gpu.product`）；product label **的 value 是用户提供的具体型号**，不注入 pattern。
-4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`，无 `default` 报 `EngineVersionRequired`；引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
+3. 条目直接声明设备插件契约：`resource` 是 GPU pod 请求的扩展资源名（必须是带域名前缀的 qualified name），`productLabel` 是承载型号的节点 label key（合法 label key，`board-type` 这类无前缀写法也可）。二者必填，controller 只做结构校验、不认识任何厂商名——新增厂商 = installer 在目录加条目，operator 零改动。`vendor` 只是身份字符串：用于跨厂商 PD 的 `kvInteropGroup` 判断与排障，不参与调度。product label **的 value 是用户提供的具体型号**，不注入 pattern。
+4. 构建选择：`engine.version` 显式指定 → 取 `engines[engine].versions[version]`，不存在报 `EngineVersionUnavailable`；省略 → 该引擎条目恰好一条线则用之，多条则取 `default`；没有 `default` → 用 profile 的 asset 槽位名裁决：恰好一条线的构建在 `entrypoints` 里声明了 profile 的至少一个槽位则选它，0 条或多条命中 → `EngineVersionRequired`。引擎缺失报 `EngineUnavailable`（message 列出可用线与 default）。
 5. PD 场景（profile 含 prefill/decode role）的版本与互通约束：
    - 各 role 解析出的构建必须属于**同一条 `engine.version` 线**；不同 → `PDVersionMismatch`。PD 的 KV/bootstrap 协议按版本兼容，sglang 自身也要求同版本配对（`--pd-version-group-label`）。
    - PD 的 GPU role 必须有可解析的构建：完全显式（image 与所有槽位都显式）的 GPU role 无法验证版本线 → `PDVersionUnverified`（v1 拒绝；custom PD 待后续定义构建引用）。CPU role（router）可以完全显式。
@@ -290,7 +294,7 @@ data:
 6. 引擎/构建解析按需触发：任一 role 的 image 为空，或任一 asset 槽位没有显式 source 时查询 `builds`。GPU role 用自身的 `(gpuType, engine, version)`；CPU role 的 image 为空时用服务内 GPU role 解析出的唯一构建。image 与 source 都显式的 role 不依赖构建，但 GPU role 仍必须命中 `gpuTypes`（vendor 与节点约束的来源）。
 7. 一个服务内各 GPU role 解析出的构建必须给出相同的 entrypoint 槽位映射（同一槽位 → 同一 CM）；不同则 `GPUInteropUnsupported`（v1 不支持跨脚本契约的异构 PD）。
 
-同一 `(pattern, engine)` 下可并存多条构建线（当前 sglang 有 4 个构建），由 `versions` 映射；`default` 决定省略 version 时的选择。镜像统一后多数引擎只剩一条线，此时 version 可省略、`default` 也可不写。
+同一 `(pattern, engine)` 下可并存多条构建线（当前 sglang 有 4 个构建），由 `versions` 映射；`default` 决定省略 version 时的选择，没有 `default` 时由 profile 的槽位名裁决（见规则 4）。镜像统一后多数引擎只剩一条线，此时 version 可省略、`default` 也可不写。
 
 新增 watch：目录 ConfigMap 变化时，重算所有引用它的 ISVC（通过 profile 反查），并按 §5.5 处理。
 
@@ -417,7 +421,7 @@ issue #53 的"一份 profile 服务多个模型"按族达成：同族所有 chec
 
 | 位置 | 改动 |
 | --- | --- |
-| `cubestack-installer`（或 operator chart） | 下发 `cubestack-gpu-catalog` ConfigMap；升级流程同步镜像/entrypoint |
+| `cubestack-installer`（或 operator chart） | 下发 `cubestack-gpu-catalog` ConfigMap；升级流程同步镜像/entrypoint。目录与 controller 必须同一次发布升级（严格解码 + 必填字段，双向不兼容，见 `api.md` §6.2） |
 | `operator/config/vap/inferenceruntimeprofile_policy.yaml` | 放宽命名规则；删除 accelerator/image 必填规则；`engine.version` 改为可选并校验构建线格式（禁止 MACA/厂商词）；asset source 可选规则；删除 role accelerator 规则（D11） |
 | `operator/config/vap/inferenceservice_policy.yaml` | `gpuTypes` key/value 格式 |
 | `docs/design/isvc/api.md` | 同步 profile/ISVC 语义、reason 列表、status 字段 |

@@ -26,15 +26,6 @@ const (
 	roceResource = "rdma/roce_shared_devices"
 )
 
-// Vendor product labels, written by the vendor device plugin to every GPU
-// node and used as the fact source of the per-role GPU type scheduling
-// constraint (design §3.2): metax records metax-tech.com/gpu.product=MXC500,
-// nvidia nvidia.com/gpu.product=H200.
-const (
-	metaxProductLabel  = "metax-tech.com/gpu.product"
-	nvidiaProductLabel = "nvidia.com/gpu.product"
-)
-
 // Result is the outcome of a full render: resolved overrides, per-role
 // workload structure and rendered pod templates, rendered asset data, and the
 // resolved source ConfigMap of every asset. Errors is empty when the render
@@ -103,11 +94,16 @@ type NodeAffinityRequirement struct {
 // Render renders the full profile for one InferenceService: validates and
 // resolves the overrides, resolves the workload structure (replicas, group
 // size), renders the pod template templated fields, and renders the asset
-// data in the service-level context. runtimes is the controller's resolved
-// per-role runtime (vendor, GPU type and effective image); assetSources is the
-// resolved source ConfigMap of every asset, echoed into Result for the
-// controller's hashing.
-func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, model *aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, assetSources map[string]string) Result {
+// data in the service-level context. models maps each role to its resolved
+// ModelVersion (absent for a role without a spec.modelRefs entry); a role's
+// {{ model.* }} resolves from its own entry, while the service-level asset
+// context resolves only when the service has one distinct model. runtimes is
+// the controller's resolved per-role runtime (vendor, GPU type and effective
+// image); gpuResources is the extended resource name of every GPU type the
+// platform catalog declares, so an extendedResources pair can never request a
+// GPU outside gpuPerPod; and assetSources is the resolved source ConfigMap of
+// every asset, echoed into Result for the controller's hashing.
+func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, models map[string]*aiv1alpha1.ModelVersion, assetData map[string]map[string]string, runtimes map[string]RoleRuntime, gpuResources map[string]bool, assetSources map[string]string) Result {
 	res := Result{
 		Overrides:    map[string]string{},
 		Assets:       make(map[string]map[string]string),
@@ -137,14 +133,9 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		overrides:    overrides,
 		declared:     declared,
 		service:      serviceVars,
-		model:        modelVars(model),
 		route:        routeVars,
 		profileVars:  profile.Spec.Vars,
 		serviceNames: serviceNames,
-		// model.path resolves to the S3 uri and model.credentialsPath is only
-		// available when credentialsRef is set (design §4.5).
-		storageStrategy:  model.Spec.Storage.Strategy,
-		s3CredentialsSet: model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && model.Spec.Storage.S3 != nil && model.Spec.Storage.S3.CredentialsRef != nil,
 	}
 
 	// The placement policy and the node selector are each a single profile-level
@@ -179,16 +170,22 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 				break
 			}
 		}
+		// The role's {{ model.* }} and model.path/credentialsPath resolve from
+		// its own spec.modelRefs entry. A role without an entry has no model:
+		// referencing any model variable is ModelNotAssigned.
+		roleModel := models[role.Name]
+		setModelContext(ctx, roleModel)
 		// S3 strategy: the engine consumes the model by URI — the role never
-		// mounts it, and {{ model.path }} resolves to the uri for every role.
-		// (A profile declaring mounts[] with an S3 ModelVersion is rejected at
-		// Resolved, so the two never combine here.)
-		if roleV.modelPath == "" && model.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && model.Spec.Storage.S3 != nil {
-			roleV.modelPath = model.Spec.Storage.S3.URI
+		// mounts it, and {{ model.path }} resolves to the uri for the role's
+		// model. (A profile declaring mounts[] with a role's S3 ModelVersion
+		// is rejected at Resolved, so the two never combine here.)
+		if roleV.modelPath == "" && roleModel != nil &&
+			roleModel.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 && roleModel.Spec.Storage.S3 != nil {
+			roleV.modelPath = roleModel.Spec.Storage.S3.URI
 		}
 		ctx.role = roleV
 		rr.PodTemplate, res.Errors = renderPodTemplate(ctx, rr.PodTemplate, res.Errors)
-		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, res.Errors)
+		rr.ExtendedResources, res.Errors = resolveExtendedResources(ctx, role.Name, rr.PodTemplate.Resources, gpuResources, res.Errors)
 		// RoCE reaches the host's RDMA device through the host network
 		// namespace, so a role that requests the RoCE resource gets host
 		// networking and the DNS policy that keeps cluster DNS working there.
@@ -211,16 +208,14 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		var roleSelector nodeSelection
 		roleSelector, res.Errors = resolveNodeSelector(ctx, role.Name, role.NodeSelector, res.Errors)
 		selector := mergeNodeSelections(serviceSelector, roleSelector)
-		res.Errors = injectModelSelector(&rr, rt.Vendor, rt.GPUType, selector, res.Errors)
+		res.Errors = injectModelSelector(&rr, rt, selector, res.Errors)
 		// A multi-value selection replaces any podTemplate entry for the same
 		// key: keeping it would AND an equality with the In term, which no node
 		// can satisfy. The gpuType pin is the exception — it is what keeps the
 		// role on its GPU type when the selection spans several.
 		modelPinLabel := ""
-		if rr.PodTemplate.Resources != nil &&
-			rr.PodTemplate.Resources.GPUPerPod != nil &&
-			rt.GPUType != "" {
-			modelPinLabel = productLabel(rt.Vendor)
+		if roleRequestsGPU(&rr, rt) {
+			modelPinLabel = rt.ProductLabel
 		}
 		for label, values := range selector {
 			if len(values) > 1 && label != modelPinLabel {
@@ -247,6 +242,11 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		res.Roles = append(res.Roles, rr)
 	}
 	ctx.role = nil
+	// Assets: service-level context only, so {{ model.* }} in asset data
+	// resolves only when the whole service agrees on one ModelVersion.
+	serviceModel, single := singleDistinctModel(models)
+	setModelContext(ctx, serviceModel)
+	ctx.modelPresent = single
 
 	// Assets: service-level context only. Errors from the overrides and role
 	// phases accumulate into res.Errors; each asset string only appends. The
@@ -285,6 +285,34 @@ func modelVars(model *aiv1alpha1.ModelVersion) map[string]string {
 	}
 }
 
+// modelVarsOf returns the model.<name> values of mv, empty when mv is nil.
+func modelVarsOf(mv *aiv1alpha1.ModelVersion) map[string]string {
+	if mv == nil {
+		return map[string]string{}
+	}
+	return modelVars(mv)
+}
+
+// singleDistinctModel returns the service's only distinct ModelVersion. ok is
+// false when the role map carries several distinct models (or none): the
+// service-level contexts then have no single model to resolve model.* from.
+func singleDistinctModel(models map[string]*aiv1alpha1.ModelVersion) (*aiv1alpha1.ModelVersion, bool) {
+	var one *aiv1alpha1.ModelVersion
+	for _, mv := range models {
+		if mv == nil {
+			continue
+		}
+		if one == nil {
+			one = mv
+			continue
+		}
+		if mv.Name != one.Name {
+			return nil, false
+		}
+	}
+	return one, one != nil
+}
+
 // routeVars renders the route.<name> variables of the templates. The defaults
 // mirror the RouteSpec CRD defaults: an unset timeoutSeconds caps nothing and
 // an unset idleTimeoutSeconds bounds the stream at 300s.
@@ -317,13 +345,35 @@ type renderContext struct {
 	route        map[string]string
 	profileVars  map[string]string
 	serviceNames map[string]string
-	// storageStrategy and s3CredentialsSet describe the referenced
-	// ModelVersion's storage for model.path/model.credentialsPath.
+	// modelPresent reports whether the current context has a model: the role's
+	// own spec.modelRefs entry in a role context, or the service's single
+	// distinct model in the service-level (asset data) context. A context
+	// without one resolves no model.* variable (ModelNotAssigned in a role,
+	// ModelAmbiguous in asset data).
+	modelPresent bool
+	// storageStrategy and s3CredentialsSet describe the current model's
+	// storage for model.path/model.credentialsPath.
 	storageStrategy  aiv1alpha1.StorageStrategy
 	s3CredentialsSet bool
 	// role is the role currently being rendered; nil in service-level
 	// contexts (asset data).
 	role *roleVars
+}
+
+// setModelContext points the render context at mv: the model.<name> values and
+// the storage facts behind model.path/model.credentialsPath. A nil mv leaves
+// the context without a model.
+func setModelContext(ctx *renderContext, mv *aiv1alpha1.ModelVersion) {
+	ctx.model = modelVarsOf(mv)
+	ctx.modelPresent = mv != nil
+	ctx.storageStrategy = ""
+	ctx.s3CredentialsSet = false
+	if mv == nil {
+		return
+	}
+	ctx.storageStrategy = mv.Spec.Storage.Strategy
+	ctx.s3CredentialsSet = mv.Spec.Storage.Strategy == aiv1alpha1.StorageStrategyS3 &&
+		mv.Spec.Storage.S3 != nil && mv.Spec.Storage.S3.CredentialsRef != nil
 }
 
 // mergeNodeSelections combines the service-level and role-level selections:
@@ -369,37 +419,38 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 	}
 }
 
-// productLabel is the node label the accelerator vendor's device plugin writes
-// the GPU model to (design §3.2); the resolved GPU type is injected through it.
-func productLabel(vendor aiv1alpha1.AcceleratorVendor) string {
-	if vendor == aiv1alpha1.AcceleratorVendorNvidia {
-		return nvidiaProductLabel
+// roleRequestsGPU reports whether the role requests GPUs, and so must be
+// constrained to its model's nodes: through gpuPerPod, or through the GPU
+// resource its runtime resolved (an sGPU profile declaring its slice in
+// extendedResources). A CPU-only role — no resolved GPU type, hence no
+// resolved resource either — stays unconstrained.
+func roleRequestsGPU(rr *RenderedRole, rt RoleRuntime) bool {
+	if rt.GPUType == "" {
+		return false
 	}
-	return metaxProductLabel
+	if rr.PodTemplate.Resources != nil && rr.PodTemplate.Resources.GPUPerPod != nil {
+		return true
+	}
+	return rt.Resource != ""
 }
 
 // injectModelSelector pins the role's scheduling to its resolved GPU type
 // (design §3.2/§5.2: the gpuType is the single product value the catalog
-// resolved): it merges a nodeSelector entry on the vendor product label into
-// the pod template. A node selector pinning the vendor label to another value
-// is a ModelSchedulingConflict: the merge would render a pod that can never be
-// scheduled, and the immutable profile must fail at the Rendered stage. The
-// pin may be the role's own podTemplate.nodeSelector, the service-level or
-// role-level nodeSelector template (single value or a multi-value selection,
-// whose In term is AND-combined with the pin). A CPU-only role (no gpuPerPod or
-// no resolved GPU type) is left unconstrained.
-func injectModelSelector(rr *RenderedRole, vendor aiv1alpha1.AcceleratorVendor, gpuType string, sel nodeSelection, errs []Error) []Error {
-	if gpuType == "" {
+// resolved): it merges a nodeSelector entry on the catalog entry's product
+// label into the pod template. A node selector pinning that label to another
+// value is a ModelSchedulingConflict: the merge would render a pod that can
+// never be scheduled, and the immutable profile must fail at the Rendered
+// stage. The pin may be the role's own podTemplate.nodeSelector, the
+// service-level or role-level nodeSelector template (single value or a
+// multi-value selection, whose In term is AND-combined with the pin). A
+// role that requests no GPUs (no gpuPerPod and no resolved GPU resource, or no
+// resolved GPU type) is left unconstrained.
+func injectModelSelector(rr *RenderedRole, rt RoleRuntime, sel nodeSelection, errs []Error) []Error {
+	if !roleRequestsGPU(rr, rt) {
 		return errs
 	}
-	// Only roles that request GPUs are constrained to GPU-model nodes. A
-	// CPU-only auxiliary role (e.g. a router) must be able to run on any node
-	// — pinning it to GPU-model nodes would strand it on clusters without
-	// GPU nodes (or with no model label on non-GPU nodes).
-	if rr.PodTemplate.Resources == nil || rr.PodTemplate.Resources.GPUPerPod == nil {
-		return errs
-	}
-	label := productLabel(vendor)
+	label := rt.ProductLabel
+	gpuType := rt.GPUType
 
 	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok && pinned != gpuType {
 		return append(errs, Error{
@@ -567,6 +618,9 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 		if ctx.role == nil {
 			return "", &Error{Reason: ReasonPhaseViolation, Msg: fmt.Sprintf("variable %q is not available in this context", path)}
 		}
+		if !ctx.modelPresent {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references {{ model.path }} but has no spec.modelRefs entry", ctx.role.name)}
+		}
 		if ctx.role.modelPath == "" {
 			return "", &Error{Reason: ReasonModelNotMounted, Msg: fmt.Sprintf("role %q references {{ model.path }} but declares no model:main mount", ctx.role.name)}
 		}
@@ -575,6 +629,9 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 	if parts[1] == "credentialsPath" {
 		if ctx.role == nil {
 			return "", &Error{Reason: ReasonPhaseViolation, Msg: fmt.Sprintf("variable %q is not available in this context", path)}
+		}
+		if !ctx.modelPresent {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references {{ model.credentialsPath }} but has no spec.modelRefs entry", ctx.role.name)}
 		}
 		if ctx.storageStrategy != aiv1alpha1.StorageStrategyS3 {
 			return "", &Error{Reason: ReasonUnknownPlaceholder, Msg: fmt.Sprintf("role %q references {{ model.credentialsPath }} but the model storage strategy is not S3", ctx.role.name)}
@@ -587,6 +644,13 @@ func resolveModelVar(ctx *renderContext, parts []string, path string) (string, *
 	}
 	if v, ok := ctx.model[parts[1]]; ok {
 		return v, nil
+	}
+	if !ctx.modelPresent {
+		if ctx.role != nil {
+			return "", &Error{Reason: ReasonModelNotAssigned, Msg: fmt.Sprintf("role %q references %q but has no spec.modelRefs entry", ctx.role.name, path)}
+		}
+		return "", &Error{Reason: ReasonModelAmbiguous, Msg: fmt.Sprintf(
+			"variable %q is not available in asset data: the service does not resolve exactly one distinct model", path)}
 	}
 	return "", &Error{Reason: ReasonUnknownPlaceholder, Msg: fmt.Sprintf("unknown variable %q", path)}
 }
@@ -862,11 +926,14 @@ func resolveNodeSelector(ctx *renderContext, roleName, field string, errs []Erro
 // one per entry. An empty resolved value adds no resource, and so does an
 // absent field. Each pair is checked after resolution: the name must be a
 // domain-qualified extended resource name that does not collide with cpu,
-// memory or either vendor's GPU resource, and the count must be a positive
-// integer. A bad pair fails the render with InvalidOverride, so a typo
-// surfaces on the Rendered condition instead of leaving every replica Pending
-// on a resource no node can satisfy.
-func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, errs []Error) (map[string]int64, []Error) {
+// memory, any catalog-declared GPU resource or the standard vendor GPU
+// resources, and the count must be a positive integer. A bad pair fails the
+// render with InvalidOverride, so a typo surfaces on the Rendered condition
+// instead of leaving every replica Pending on a resource no node can satisfy.
+// gpuResources is the extended resource name of every catalog GPU type: a role
+// must not request a GPU through extendedResources, whichever role it is —
+// gpuPerPod owns the GPU request and its scheduling constraint.
+func resolveExtendedResources(ctx *renderContext, roleName string, resources *aiv1alpha1.PodResources, gpuResources map[string]bool, errs []Error) (map[string]int64, []Error) {
 	if resources == nil || resources.ExtendedResources == "" {
 		return nil, errs
 	}
@@ -890,7 +957,7 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 				Msg:    fmt.Sprintf("%s does not resolve to a name=count pair: %q", subject, item),
 			})
 		}
-		if msg := validateExtendedResourceName(name); msg != "" {
+		if msg := validateExtendedResourceName(name, gpuResources); msg != "" {
 			return nil, append(errs, Error{
 				Reason: ReasonInvalidOverride,
 				Msg:    fmt.Sprintf("%s name %q %s", subject, name, msg),
@@ -918,13 +985,24 @@ func resolveExtendedResources(ctx *renderContext, roleName string, resources *ai
 // name, or "" when it can. The rules mirror the ones the VAP applied while the
 // field was a map: a qualified name (content.IsLabelKey, the function
 // pkg/util/validation re-exports as IsQualifiedName) with a domain prefix, not
-// a native resource, not either vendor's GPU resource (gpuPerPod owns those)
-// and not the reserved requests. prefix.
-func validateExtendedResourceName(name string) string {
+// a native resource, not a catalog-declared GPU resource (gpuPerPod owns
+// those) and not the reserved requests. prefix. gpuResources is the extended
+// resource name of every catalog GPU type, so the check covers any vendor's or
+// a site-defined name, not only the role's own: buildPodSpec writes the
+// additional resources after the gpuPerPod request, so a matching name would
+// silently replace the GPU count on a GPU role — and on a CPU-only role it
+// would grant a GPU the platform never pinned to a product type. The standard
+// vendor names stay rejected even when the catalog does not declare them,
+// because requesting a GPU through extendedResources would bypass gpuPerPod's
+// scheduling constraints.
+func validateExtendedResourceName(name string, gpuResources map[string]bool) string {
+	if gpuResources[name] {
+		return fmt.Sprintf("must not collide with the GPU resource %q the catalog declares", name)
+	}
 	switch name {
 	case "cpu", "memory":
 		return "must not collide with the native resource"
-	case "nvidia.com/gpu", "metax-tech.com/gpu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
 		return "must not collide with the vendor GPU resource gpuPerPod requests"
 	}
 	if !strings.Contains(name, "/") {
@@ -941,7 +1019,9 @@ func validateExtendedResourceName(name string) string {
 
 // renderPodTemplate renders the templated fields of a pod template: command,
 // args, env[].value, nodeSelector values, labels values and annotations
-// values (design §3.2: the full variable set is available in pod templates).
+// values (design §3.2: the full variable set is available in pod templates),
+// and schedulerName, which — like extendedResources — admits only overrides so
+// a service can choose its scheduler through spec.overrides.
 func renderPodTemplate(ctx *renderContext, pt aiv1alpha1.PodTemplate, errs []Error) (aiv1alpha1.PodTemplate, []Error) {
 	render := func(s string) string {
 		v, renderErrs := renderString(ctx, s, podTemplateAllowed)
@@ -962,6 +1042,12 @@ func renderPodTemplate(ctx *renderContext, pt aiv1alpha1.PodTemplate, errs []Err
 	pt.NodeSelector = renderMap(pt.NodeSelector, render)
 	pt.Labels = renderMap(pt.Labels, render)
 	pt.Annotations = renderMap(pt.Annotations, render)
+	// schedulerName is a site fact like extendedResources: only overrides.* is
+	// allowed, and the CRD Pattern admits a literal or one whole-value
+	// placeholder.
+	renderedScheduler, renderErrs := renderString(ctx, pt.SchedulerName, workloadAllowed)
+	errs = append(errs, renderErrs...)
+	pt.SchedulerName = renderedScheduler
 
 	// gpuPerPod may be a template referencing overrides (e.g. the tensor-
 	// parallel size of a profile whose pod must be granted as many GPUs as the

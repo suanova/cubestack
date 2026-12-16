@@ -281,16 +281,99 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set replicaCount=2
 ```
 
-`nodeSelector`, `tolerations` and `affinity` are rendered into the manager pod
-spec when set, and omitted otherwise. `affinity` is how the platform's HA
-switch keeps replicas apart: it writes required hostname anti-affinity, which
-needs at least as many nodes as replicas or the extra pods stay `Pending`.
+`nodeSelector` and `tolerations` are rendered into both the manager and the
+console proxy pod specs when set, and omitted otherwise. `affinity` applies only
+to the manager pod spec; it is how the platform's HA switch keeps manager
+replicas apart, writing required hostname anti-affinity with the selector
+`control-plane: controller-manager`, which needs at least as many nodes as
+replicas or the extra pods stay `Pending`.
 
 ```bash
 helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
   --create-namespace --set replicaCount=2 \
   --set-json 'affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}'
 ```
+
+### Console proxy
+
+The chart also installs `cubestack-vm-console-proxy`, a stateless Deployment of
+the same image running `--mode=console-proxy`. It verifies the portal's session
+cookie, checks project access with one `SubjectAccessReview`, and forwards the
+VNC and serial console websockets at `/dev/<ns>/<name>/console/{vnc,serial}` to
+KubeVirt. The portal console supplies the browser client for those endpoints.
+The manager publishes each VMEnvironment's console route to it through
+`--console-proxy-namespace`, which the chart renders as the release namespace.
+
+`consoleProxy.replicaCount` scales the proxy independently of the manager's
+`replicaCount`; the proxy is not leader-elected and keeps no state.
+`nodeSelector` and `tolerations` apply to both Deployments, while
+`consoleProxy.affinity` applies only to the proxy pod spec; the proxy uses the
+same `image.*` values as the manager. When scaling the proxy above one replica,
+set required hostname anti-affinity selecting the proxy's own pods:
+
+```bash
+helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+  --create-namespace --set consoleProxy.replicaCount=2 \
+  --set-json 'consoleProxy.affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"vm-console-proxy"}}}]}}'
+```
+
+The proxy signs no cookies — it only verifies the ones the portal mints with
+`SESSION_SECRET`. `consoleProxy.sessionSecret.name` and
+`consoleProxy.sessionSecret.key` name the portal's Secret and the key inside
+it, defaulting to `cubestack-portal-session-secret` / `session-secret` (the
+Secret the portal chart installs for a release named `cubestack-portal` in
+the same namespace). On a cluster without that portal release, create the
+Secret (or point these values at an existing one) before installing the
+chart; otherwise the proxy pod stays in `ContainerCreating` waiting for it:
+
+```bash
+helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+  --create-namespace \
+  --set consoleProxy.sessionSecret.name=cubestack-portal-session-secret \
+  --set consoleProxy.sessionSecret.key=session-secret
+```
+
+The proxy authorizes each connection with a `SubjectAccessReview` for the
+session's `sub` (the htpasswd username) asking for `get` on the target
+`VMEnvironment`. Portal usernames therefore need that grant in the namespace
+that hosts the environment; the portal chart's ServiceAccount permissions do
+not apply to them. For example:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vm-console-viewer
+  namespace: <project>
+rules:
+- apiGroups: ["ai.cubestack.io"]
+  resources: ["vmenvironments"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: <user>-vm-console
+  namespace: <project>
+subjects:
+- kind: User
+  name: <user>
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: vm-console-viewer
+  apiGroup: rbac.authorization.k8s.io
+```
+
+Without a binding for the user, the proxy rejects the console with `403`
+even though the portal can display the environment. The chart also ships
+the `vmenvironments-console-proxy-ai-cubestack-io` ValidatingAdmissionPolicy,
+which restricts the proxy ServiceAccount's cluster-wide `patch` grant to the
+`ai.cubestack.io/console-session-at` annotation.
+
+If the proxy Deployment is missing or has no available replica, the manager
+reports `RouteReady=False` with reason `ConsoleProxyUnavailable` and a Warning
+event; running environments stay up and their SSH endpoints keep working.
 
 ### Upgrading an existing release
 
@@ -649,7 +732,7 @@ The kustomize deployment (`make deploy`) carries the same two args in
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Five flags carry that, fed by `vm.*` values — these always render:
+Six flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
@@ -658,6 +741,7 @@ Five flags carry that, fed by `vm.*` values — these always render:
 | `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
 | `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
 | `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
+| `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
 
 `diskStorageClass` must name the storage class the platform's KubeVirt and CDI
 install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
@@ -673,9 +757,19 @@ longest a guest you run should plausibly take. `bootTimeout` is how long an
 environment may wait for the guest agent before it reports `GuestBootTimeout`
 instead of staying `Starting` forever.
 
-`dnsServers` and `ntpServers` are lists; each renders as one comma-separated
-argument and reaches the guest through cloud-init's network data. The DNS
-default is the cluster's own service address, which a masquerade guest reaches.
+`dnsServers`, `ntpServers` and `clusterCIDRs` are lists; each renders as one
+comma-separated argument. The first two reach the guest through cloud-init; the
+DNS default is the cluster's own service address, which a masquerade guest
+reaches.
+
+`clusterCIDRs` are the cluster's own ranges — service and pod — written into the
+guest's netplan as routes on the pod interface, and they matter only to an
+environment with an `underlay`. There the pool's gateway is the guest's default
+route and the fabric behind it forwards node addresses rather than the cluster's,
+so a reply the guest sent a cluster client through the underlay would reach
+nothing; the guest's own resolver sits in one of those ranges too, so without
+these routes it has an address it cannot resolve names on. Set them to your
+cluster's CIDRs; the default is the reference install's.
 
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
@@ -686,7 +780,7 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set vm.diskStorageClass=my-rbd-class
 ```
 
-The kustomize deployment (`make deploy`) carries the same five args in
+The kustomize deployment (`make deploy`) carries the same six args in
 `operator/config/manager/manager.yaml`.
 
 ## Uninstall

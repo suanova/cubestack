@@ -47,8 +47,8 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 				Version: "0.5.12",
 			},
 			ModelRequirements: aiv1alpha1.ModelRequirements{
-				Architectures: []string{"deepseek_v4"},
-				Quantization:  []string{"w8a8"},
+				Architectures: []string{gpuResolveArchitecture},
+				Quantization:  []string{gpuResolveQuantization},
 			},
 			Assets: []aiv1alpha1.Asset{
 				{

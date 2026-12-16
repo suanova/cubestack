@@ -58,7 +58,7 @@ export interface DevEnvironmentSummary {
     // from the brand gate. `model` is null when the environment left the model
     // open, which is not the same as an empty model: the CRD rejects "" — an
     // unpinned environment may land on any node offering the vendor's card.
-    gpu: { vendor: "nvidia" | "metax"; count: number; model: string | null } | null;
+    gpu: { vendor: "nvidia" | "metax" | "thead"; count: number; model: string | null } | null;
     cpu: string;
     memory: string;
   };
@@ -196,9 +196,15 @@ function project(env: DevEnv): DevEnvironmentSummary {
     resources: {
       // The vendor defaults to nvidia and the count to 1 exactly as the CRD
       // does; an absent gpu block stays absent rather than becoming a GPU. An
-      // absent model stays null: it is an open model, not an empty one.
+      // absent model stays null: it is an open model, not an empty one. Every
+      // vendor the CRD accepts is taken as written, so a vendor added to the
+      // enum is projected rather than silently read as nvidia.
       gpu: gpu
-        ? { vendor: gpu.vendor === "metax" ? "metax" : "nvidia", count: num(gpu.count) || 1, model: gpu.model?.trim() || null }
+        ? {
+            vendor: gpu.vendor === "metax" || gpu.vendor === "thead" ? gpu.vendor : "nvidia",
+            count: num(gpu.count) || 1,
+            model: gpu.model?.trim() || null,
+          }
         : null,
       cpu: spec.resources?.cpu ?? "—",
       memory: spec.resources?.memory ?? "—",
@@ -318,7 +324,7 @@ const IDLE_TIMEOUT_MAX = 2147483647;
 const DEVENV_TYPES = ["jupyter", "ssh", "vscode"] as const;
 // The accelerator is a single choice, "none" included, mirroring
 // spec.resources.gpu.vendor plus the absence of the block.
-const ACCELERATORS = ["none", "nvidia", "metax"] as const;
+const ACCELERATORS = ["none", "nvidia", "metax", "thead"] as const;
 // spec.resources.gpu.model's own validation, mirrored from the CRD's markers
 // (operator/api/v1alpha1/devenvironment_types.go): a malformed model is refused
 // because no cluster could ever satisfy one, whereas a well-formed model that no

@@ -32,6 +32,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
@@ -46,9 +47,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
+	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
@@ -58,6 +61,9 @@ const (
 
 	// vmTestImageName is the catalogue entry every spec references.
 	vmTestImageName = "ubuntu-22.04-server"
+
+	// vmTestSecondDiskName is a second data disk in the disk-change specs.
+	vmTestSecondDiskName = "more"
 
 	// vmNotInCatalogue is an image reference the catalogue does not hold, so
 	// the spec gate refuses it.
@@ -93,6 +99,12 @@ const (
 	// is configured with; the cloud-init specs read them back out.
 	testVMDNSServer = "10.0.0.53"
 	testVMNTPServer = "ntp.test"
+
+	// testVMServiceCIDR and testVMPodCIDR are the cluster ranges the suite's
+	// controller is configured with: the pod interface of an environment with an
+	// underlay routes them, and every in-cluster client of the guest lives in one.
+	testVMServiceCIDR = "10.1.0.0/18"
+	testVMPodCIDR     = "10.1.64.0/18"
 
 	// vmTestGatewayName is the Gateway the VM specs publish their SSH route on.
 	// It is deliberately not the DevEnvironment specs' own test gateway: those
@@ -147,6 +159,105 @@ func vmTestEnvironment() *aiv1alpha1.VMEnvironment {
 	}
 }
 
+// testKubeVirtInstallation is the KubeVirt CR an in-memory pass reads the
+// platform's version from, which is what makes the platform ready for it.
+func testKubeVirtInstallation() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		apiVersionField: kubeVirtGVK.GroupVersion().String(),
+		kindField:       kubeVirtGVK.Kind,
+		metadataField: map[string]any{
+			nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
+		statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
+	}}
+}
+
+// recoveredRecordDiskChange drives the timeline in which a VirtualMachine is
+// deleted while an instance it started survives and the spec's disks are edited
+// in the same window, over three passes on its own reconciler, and asserts each
+// stage: the recreated record holds the disks the instance carries rather than
+// the spec's, the pass after the instance's stop refuses the change with the
+// record left stopped, and the stop the user asks for releases it and renders
+// the spec (::vmUnrecordedDiskChange). The disks the instance carries are the
+// caller's to choose, and an instance that runs none is one of the cases.
+func recoveredRecordDiskChange(env *aiv1alpha1.VMEnvironment, ran []vmDataDiskAttachment) {
+	readyImage := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	meta.SetStatusCondition(&readyImage.Status.Conditions, metav1.Condition{
+		Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+	})
+	vmi := instanceCarryingDisks(env, ran)
+
+	// Only the platform the pass needs: the record and the disks' claims are what
+	// the pass creates (::reconcileDataDisks). No claim is pre-created, so the one
+	// the spec asks for is resolved by the pass itself.
+	kubeVirt := testKubeVirtInstallation()
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+	mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+	r, c, _ := newLifecycleReconciler(readyImage, kubeVirt, vmi,
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}})
+	r.RESTMapper = mapper
+	r.Config.KubeVirtNamespace = testKubeVirtNamespace
+	r.Config.KubeVirtName = testKubeVirtName
+
+	// Pass one: the record is recreated — stopped, and holding the disks the
+	// instance runs rather than the ones the spec asks for.
+	desired := env.DeepCopy()
+	_, err := r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+
+	stored := newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
+		vmInstanceDataDiskSignatureAnnotation, vmInstanceDataDiskSignature(vmi)),
+		"the recreated record holds the instance's disks — none is a set like any other, and its presence is what makes it a record")
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDataDiskSignatureAnnotation),
+		"and the render's own record of the spec's disks is dropped with it")
+	Expect(vmStoredRunning(stored)).To(BeFalse(),
+		"the record is written stopped, so the change waits for the user's stop")
+	Expect(stored.GetAnnotations()[vmStopRequestedAnnotation]).NotTo(BeEmpty())
+
+	// The instance goes down — the recreated record is stopped, so KubeVirt stops
+	// the guest. Pass two is then the pass the report describes: nothing is
+	// running, the record disagrees with the spec, and with the disks read back
+	// from the render instead of the instance it would say the guest is on the
+	// spec's set and start it onto the change.
+	Expect(c.Delete(ctx, vmi)).To(Succeed())
+
+	desired = env.DeepCopy()
+	_, err = r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+	accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+	Expect(accepted).NotTo(BeNil())
+	Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+	Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+
+	stored = newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue))
+	Expect(stored.GetAnnotations()).To(HaveKey(vmInstanceDataDiskSignatureAnnotation),
+		"what the guest ran outlives the instance and keeps the change from landing")
+	Expect(vmStoredRunning(stored)).To(BeFalse(),
+		"a stopped guest is not restarted onto disks the user never stopped it for")
+
+	// Pass three: the stop the user asks for is what the refusal waits for — the
+	// record of the instance is released and the spec's disks are rendered.
+	env.Spec.Running = false
+	desired = env.DeepCopy()
+	_, err = r.reconcile(ctx, env, desired)
+	Expect(err).NotTo(HaveOccurred())
+
+	stored = newVirtualMachineObject()
+	Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmDiskChangeRefusedAnnotation))
+	Expect(stored.GetAnnotations()).NotTo(HaveKey(vmInstanceDataDiskSignatureAnnotation),
+		"the stop releases the disks the instance left behind")
+	resolved, err := r.vmDataDiskAttachments(ctx, env)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(stored.GetAnnotations()).To(HaveKeyWithValue(
+		vmDataDiskSignatureAnnotation, vmDataDiskSignature(resolved)))
+	Expect(vmStoredRunning(stored)).To(BeFalse())
+}
+
 // kubeVirtVMSchema is the schema KubeVirt v1.10.0 generates for its own
 // VirtualMachine CRD. The release does not ship the CRD as a file — virt-operator
 // builds it in code — so the schema is vendored from the release's generator,
@@ -185,7 +296,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("renders a VM whose root volume is the cloned claim and whose only network is the pod network", func() {
-		vm := newVirtualMachine(env, true)
+		vm := newVirtualMachine(env, true, nil, nil, nil)
 
 		Expect(vm.GetName()).To(Equal(vmTestEnvName))
 		Expect(vm.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
@@ -224,8 +335,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("records a spec hash that changes with the running state", func() {
-		running := newVirtualMachine(env, true)
-		stopped := newVirtualMachine(env, false)
+		running := newVirtualMachine(env, true, nil, nil, nil)
+		stopped := newVirtualMachine(env, false, nil, nil, nil)
 		runningHash, _, _ := unstructured.NestedString(running.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		stoppedHash, _, _ := unstructured.NestedString(stopped.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		Expect(runningHash).NotTo(BeEmpty())
@@ -236,7 +347,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		secret := newCloudInitSecret(env, []string{
 			"ssh-ed25519 AAAA team: laptop",
 			"ssh-ed25519 BBBB",
-		}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		// A key's comment that reads as a mapping has to stay a string, or
@@ -253,7 +364,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
 
@@ -268,13 +379,16 @@ var _ = Describe("VMEnvironment rendering", func() {
 		Expect(userData).NotTo(ContainSubstring(testVMDNSServer))
 
 		Expect(networkData).To(ContainSubstring("version: 2"))
-		Expect(networkData).To(ContainSubstring("driver: virtio_net"))
+		// The interface is matched by the MAC the VirtualMachine asks for, not by
+		// driver: an underlay environment has two virtio NICs a driver match cannot
+		// tell apart (::vmInterfaceMAC).
+		Expect(networkData).To(ContainSubstring("macaddress: " + vmInterfaceMAC(env, vmPodInterfaceName)))
 		Expect(networkData).To(ContainSubstring("dhcp4: true"))
 		Expect(networkData).To(ContainSubstring(testVMDNSServer))
 	})
 
 	It("writes the sshd drop-in with password authentication off by default", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: false\n"))
@@ -291,7 +405,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		hash, err := vmPasswordHash(env, []byte(plaintext))
 		Expect(err).NotTo(HaveOccurred())
 
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer})
+		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
@@ -340,7 +454,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	It("renders the SSH Service on the guest's sshd port", func() {
 		svc := newVMSSHService(env)
 		Expect(svc.GetName()).To(Equal(vmSSHServiceName(env)))
-		Expect(svc.Spec.Selector).To(Equal(map[string]string{"kubevirt.io/domain": vmTestEnvName}))
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vm.kubevirt.io/name": vmTestEnvName}))
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
@@ -397,7 +511,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	// understands; the OpenAPI schema that release generates is then applied
 	// on top, since required fields and value constraints live only there.
 	It("renders a VirtualMachine that passes KubeVirt v1.10.0's OpenAPI schema validation", func() {
-		rendered := newVirtualMachine(vmTestEnvironment(), true)
+		rendered := newVirtualMachine(vmTestEnvironment(), true, nil, nil, nil)
 		payload, err := json.Marshal(rendered.Object)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -544,10 +658,7 @@ var _ = Describe("VMEnvironment SSH password", func() {
 				Data:       map[string][]byte{vmSSHPasswordKey: []byte(password)},
 			}
 			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, secret))).To(Succeed())
-			DeferCleanup(func() {
-				_ = k8sClient.Delete(ctx, secret)
-			})
-
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
 			_, _, blocked, err := resolve(env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(blocked).NotTo(BeNil())
@@ -690,7 +801,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 
 	vmWith := func(running bool, annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), running)
+		vm := newVirtualMachine(vmTestEnvironment(), running, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -812,7 +923,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 
 var _ = Describe("VMEnvironment VM annotation merge", func() {
 	vmWith := func(annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), false)
+		vm := newVirtualMachine(vmTestEnvironment(), false, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -917,6 +1028,16 @@ var _ = Describe("VMEnvironment phase derivation", func() {
 		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{storagePhase: diskPhaseImporting, now: now})
 		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
 		Expect(reason).To(Equal(diskPhaseImporting))
+	})
+
+	It("reports a waiting claim with the storage reason, not an import", func() {
+		// A claim that has not bound is a different cause from a clone still
+		// importing: StorageReady already says DiskNotBound for it.
+		phase, reason, _ := deriveVMPhase(env, vmRuntimeState{
+			storagePhase: diskPhasePending, storageMessage: "Waiting for PersistentVolumeClaim team/bulk to bind", now: now,
+		})
+		Expect(phase).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(reason).To(Equal(reasonDiskNotBound))
 	})
 
 	It("reports an import failure with the importer's own message", func() {
@@ -1318,11 +1439,11 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 
 	It("accepts a spec the controller can apply", func() {
-		Expect(vmSpecFindings(vmTestEnvironment(), image, nil)).To(BeEmpty())
+		Expect(vmSpecFindings(vmTestEnvironment(), image, nil, nil, nil, nil)).To(BeEmpty())
 	})
 
 	It("refuses an image that is not in the catalogue", func() {
-		findings := vmSpecFindings(vmTestEnvironment(), nil, nil)
+		findings := vmSpecFindings(vmTestEnvironment(), nil, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("ImageNotAllowed"))
 	})
@@ -1343,7 +1464,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme}
 		desired := env.DeepCopy()
-		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil)
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil, r.Config.defaulted(), time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(handled).To(BeTrue())
 		Expect(desired.Status.Endpoints).To(BeEmpty(),
@@ -1353,36 +1474,453 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		Expect(accepted.Reason).To(Equal("NameConflict"))
 	})
 
+	It("finishes the stop a refused disk change asks for", func() {
+		// The refusal stops the guest, and the gate returns before the lifecycle —
+		// including the force-stop deadline that bounds the graceful window. The
+		// clock here belongs to a stop already in flight, the stop half of a
+		// restart, that the guest ignored: the refusal is latched onto it, and the
+		// deadline must still be enforced although no lifecycle pass reaches it
+		// (::finishQuarantinedVMStop).
+		env := vmTestEnvironment()
+		env.Name = vmTestEnvName + "-gate-refused-stop"
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
+		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
+		Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, vm)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vm), vm)).To(Succeed())
+
+		// The instance KubeVirt started for it, still up past the window.
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		vmi.SetLabels(vmLabels(env.Name))
+		ownVMI(vmi)
+		Expect(k8sClient.Create(ctx, vmi)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, vmi)
+		})
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+
+		// The disk the user added while the guest ran.
+		size := resource.MustParse(vmTestDataDiskSize)
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+
+		recorder := events.NewFakeRecorder(4)
+		r := &VMEnvironmentReconciler{Client: k8sClient, Scheme: testScheme, Recorder: recorder}
+		desired := env.DeepCopy()
+		// The suite's short grace stands in for the production window, which is
+		// longer than a spec waits.
+		cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+		handled, err := r.vmSpecGate(ctx, env, desired, image, vm, nil, vmi, nil, disks, cfg, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeTrue(), "a refused spec stops the pass before the lifecycle")
+
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The guest ignored its graceful window, so the deadline was met here:
+		// the instance is gone.
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).
+			To(BeTrue(), "the force delete the gate would otherwise never reach was issued")
+		Expect(desired.Status.Stopping).To(BeTrue(),
+			"the delete is asynchronous, so the stop stays in flight until a pass reads the instance as gone")
+
+		stored := newVirtualMachineObject()
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored)).To(Succeed())
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmDiskChangeRefusedAnnotation, vmDiskChangeRefusedValue),
+			"the refusal is latched, and the stop is what enforces it")
+		Expect(stored.GetAnnotations()).To(HaveKeyWithValue(vmStopRequestedAnnotation, requested.Format(time.RFC3339)),
+			"the clock belongs to the stop in flight and is not restarted")
+	})
+
 	It("refuses a deprecated image for a new environment but not for one that already cloned it", func() {
 		deprecated := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 		deprecated.Spec.Deprecated = true
 		cloned := newSystemDiskDataVolume(vmTestEnvironment(), goldenDataVolumeName(deprecated.Name), testVMDiskStorageClass)
-		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, nil)).To(HaveLen(1))
-		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, cloned)).To(BeEmpty())
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, nil, nil, nil, nil)).To(HaveLen(1))
+		Expect(vmSpecFindings(vmTestEnvironment(), deprecated, cloned, nil, nil, nil)).To(BeEmpty())
 	})
 
 	It("refuses a system disk below the image's floor", func() {
 		env := vmTestEnvironment()
 		env.Spec.SystemDisk.Size = resource.MustParse("10Gi")
-		findings := vmSpecFindings(env, image, nil)
+		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("SystemDiskTooSmall"))
 	})
 
-	It("refuses a size the created disk does not have", func() {
+	It("refuses a shrink but grows only while stopped", func() {
 		env := vmTestEnvironment()
-		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
+		claim := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: vmRootDiskName(env), Namespace: env.Namespace},
+			Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(vmTestDiskSize)},
+			}},
+		}
+
+		env.Spec.SystemDisk.Size = resource.MustParse("20Gi")
+		findings := vmSpecFindings(env, image, nil, claim, nil, nil)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonShrinkNotSupported))
 
 		env.Spec.SystemDisk.Size = resource.MustParse("60Gi")
-		findings := vmSpecFindings(env, image, disk)
+		findings = vmSpecFindings(env, image, nil, claim, nil, nil)
 		Expect(findings).To(HaveLen(1))
-		Expect(findings[0].reason).To(Equal("SystemDiskResizeUnsupported"))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForResize))
+
+		env.Spec.Running = false
+		Expect(vmSpecFindings(env, image, nil, claim, nil, nil)).To(BeEmpty())
+	})
+
+	It("refuses a data disk change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size}}
+		vm := newVirtualMachine(env, true, attached, nil, nil)
+
+		Expect(vmSpecFindings(env, image, nil, nil, vm, attached)).To(BeEmpty())
+
+		// A new disk on a running guest is a hotplug this story does not do.
+		second := size.DeepCopy()
+		env.Spec.DataDisks = append(env.Spec.DataDisks, aiv1alpha1.VMDataDisk{Name: vmTestSecondDiskName, Size: &second})
+		attached = []vmDataDiskAttachment{
+			attached[0],
+			{Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+				VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second},
+		}
+		findings := vmSpecFindings(env, image, nil, nil, vm, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("does not mistake a stopped VM for a disk change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		attached := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		// The stored VM is stopped, so no guest is attached to a disk set: a
+		// change and the start can arrive in one edit, and the render pass
+		// writes the new template before it starts the VM.
+		stopped := newVirtualMachine(env, false, attached, nil, nil)
+		second := size.DeepCopy()
+		added := []vmDataDiskAttachment{
+			attached[0],
+			{Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+				VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second},
+		}
+
+		Expect(vmSpecFindings(env, image, nil, nil, stopped, added)).To(BeEmpty())
+
+		// A refusal the gate issued is latched on the VM, and the stop it
+		// enforced is not permission to apply the change: the latched refusal
+		// holds until the user reverts the change or stops the environment.
+		latched := stopped.DeepCopy()
+		annotations := latched.GetAnnotations()
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		latched.SetAnnotations(annotations)
+		findings := vmSpecFindings(env, image, nil, nil, latched, added)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses disk edits while the old owned VMI remains during restart's stop half", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse(vmTestDataDiskSize)
+		attached := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		stoppingVM := newVirtualMachine(env, false, attached, nil, nil)
+		second := size.DeepCopy()
+		changed := append(append([]vmDataDiskAttachment(nil), attached...), vmDataDiskAttachment{
+			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second,
+		})
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		ownVMI(vmi)
+
+		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stoppingVM, changed, vmi)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// An explicit stop remains the user's authorization to reshape disks.
+		env.Spec.Running = false
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, stoppingVM, changed, vmi)).To(BeEmpty())
+	})
+
+	It("does not read a lost VM record as an empty disk set", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse(vmTestDataDiskSize)
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
+		}}
+		second := size.DeepCopy()
+		changed := append(append([]vmDataDiskAttachment(nil), disks...), vmDataDiskAttachment{
+			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &second, Requested: &second,
+		})
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		ownVMI(vmi)
+
+		// The record is gone while the instance it started survives. Nothing says
+		// what the guest runs, so a spec on its own cannot be a change: this pass's
+		// stop is what makes the lifecycle recreate the record the next pass reads.
+		// Refusing here would block that recovery, and a spec read as an empty set
+		// would refuse a disk set no guest ever had.
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, nil, changed, vmi)).To(BeEmpty())
+		Expect(vmSpecFindingsWithGuest(env, image, nil, nil, nil, disks, vmi)).To(BeEmpty())
+
+		// The refusal is only about the missing record: with the record back, a
+		// change under a running guest is refused as before.
+		stored := newVirtualMachine(env, true, disks, nil, nil)
+		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stored, changed, vmi)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("keeps a disk change under a surviving instance refused across the recovered record", func() {
+		// The record is deleted while the instance it started survives, and the
+		// spec's disks are edited in the same window. Nothing then says what the
+		// guest runs, and the pass that recreates the record can only render the
+		// spec: recorded as the spec asks, the next pass would compare the spec with
+		// itself and the guest would restart onto the change with no stop by the
+		// user (::vmUnrecordedDiskChange).
+		env := vmTestEnvironment()
+
+		// The disk the guest was started with, and the one the user added while the
+		// record was missing.
+		size := vmTestQuantity(vmTestDataDiskSize)
+		ran := []vmDataDiskAttachment{{
+			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, MountPath: vmTestDataDiskPath,
+			Owned: true, Size: size, Requested: size,
+		}}
+		kept := vmTestDataDisk(vmTestDataDiskName, size)
+		kept.MountPath = vmTestDataDiskPath
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			kept,
+			vmTestDataDisk(vmTestSecondDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+
+		recoveredRecordDiskChange(env, ran)
+	})
+
+	It("refuses a disk added to an instance that was running without any", func() {
+		// The same window, with an instance that runs no data disks at all: the
+		// record of what it carries is an empty set. An empty record is a record,
+		// and read as the absence of one it would let the added disk start with no
+		// stop by the user (::vmInstanceRecorded).
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestSecondDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+
+		recoveredRecordDiskChange(env, nil)
+	})
+
+	It("keeps a latched disk removal refused if an external claim is missing", func() {
+		env := vmTestEnvironment()
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
+			Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim,
+		}}
+		storedDisks := []vmDataDiskAttachment{
+			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
+			{Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeBlock},
+		}
+		stored := newVirtualMachine(env, true, storedDisks, nil, nil)
+		annotations := stored.GetAnnotations()
+		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
+		stored.SetAnnotations(annotations)
+		remaining := []vmDataDiskAttachment{{
+			Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		// The desired set removes dataset but still references a different, absent
+		// claim. Even with its mode unresolved, the signature must expose the
+		// removal.
+		finding, found := vmDiskChangeFinding(env, stored, remaining)
+		Expect(found).To(BeTrue())
+		Expect(finding.reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The refusal has to stop the pass, not just report itself: the removed
+		// disk's claim is collected after the gate, so a pass that got through
+		// would delete a volume the user never stopped the guest for.
+		Expect(controllerutil.SetControllerReference(env, stored, testScheme)).To(Succeed())
+		drop := vmTestOwnedClaim(env, vmTestSharedDiskName)
+		Expect(controllerutil.SetControllerReference(env, drop, testScheme)).To(Succeed())
+		r, c, _ := newLifecycleReconciler(stored, drop, image)
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		Expect(err).NotTo(HaveOccurred())
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+		Expect(accepted.Reason).To(Equal(reasonStopRequiredForDiskChange))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(drop), &corev1.PersistentVolumeClaim{})).To(Succeed())
+
+		// The control: the same pass over a spec whose signatures match the stored
+		// VM, with no refusal latched, does reach the collector — which is what
+		// makes the survival above the gate's doing rather than the collector's.
+		collects := env.DeepCopy()
+		collects.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			{Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim},
+			{Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim},
+		}
+		unlatched := newVirtualMachine(env, true, storedDisks, nil, nil)
+		Expect(controllerutil.SetControllerReference(env, unlatched, testScheme)).To(Succeed())
+		control, controlClient, _ := newLifecycleReconciler(unlatched, drop, image)
+		controlDesired := collects.DeepCopy()
+		_, err = control.reconcile(ctx, collects, controlDesired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(controlClient.Get(ctx, client.ObjectKeyFromObject(drop),
+			&corev1.PersistentVolumeClaim{}))).To(BeTrue())
+	})
+
+	It("detects known added disks before deferring an unknown external mode", func() {
+		env := vmTestEnvironment()
+		stored := newVirtualMachine(env, true, nil, nil, nil)
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
+			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
+		}}
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		finding, found := vmDiskChangeFinding(env, stored, disks)
+		Expect(found).To(BeTrue())
+		Expect(finding.reason).To(Equal(reasonStopRequiredForDiskChange))
+
+		// The same unresolved claim, by itself, is not evidence of a shape change:
+		// its eventual volume mode remains unknown until it exists.
+		unchanged := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
+		}}, nil, nil)
+		finding, found = vmDiskChangeFinding(env, unchanged, disks)
+		Expect(found).To(BeFalse())
+	})
+
+	It("does not mistake a missing claim's provisional mode for a disk edit", func() {
+		env := vmTestEnvironment()
+		stored := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeBlock,
+		}}, nil, nil)
+		// The claim has not been created yet, so the resolver can only guess
+		// Filesystem while the stored VM says Block: not a change the user made.
+		missing := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeFilesystem,
+		}}
+		Expect(vmSpecFindings(env, image, nil, nil, stored, missing)).To(BeEmpty())
+
+		// Once the claim exists its real mode is compared, and a real change is
+		// still refused under a running guest.
+		missing[0].Exists = true
+		findings := vmSpecFindings(env, image, nil, nil, stored, missing)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses a read-only Filesystem claim", func() {
+		env := vmTestEnvironment()
+		disks := []vmDataDiskAttachment{{
+			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
+			VolumeMode: corev1.PersistentVolumeFilesystem, ReadOnly: true, Exists: true,
+		}}
+
+		findings := vmSpecFindings(env, image, nil, nil, nil, disks)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonReadOnlyFilesystem))
+
+		// A Block claim can be read-only, and a writable Filesystem claim stays
+		// supported.
+		disks[0].VolumeMode = corev1.PersistentVolumeBlock
+		Expect(vmSpecFindings(env, image, nil, nil, nil, disks)).To(BeEmpty())
+		disks[0].VolumeMode = corev1.PersistentVolumeFilesystem
+		disks[0].ReadOnly = false
+		Expect(vmSpecFindings(env, image, nil, nil, nil, disks)).To(BeEmpty())
+	})
+
+	It("refuses a data disk mount path change under a running guest", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size, MountPath: "/data/one"}
+		vm := newVirtualMachine(env, true, []vmDataDiskAttachment{disk}, nil, nil)
+		Expect(vmSpecFindings(env, image, nil, nil, vm, []vmDataDiskAttachment{disk})).To(BeEmpty())
+
+		// The mount path reaches the guest only through cloud-init, which a new
+		// instance-id re-reads on the next boot: under a running guest the change
+		// would be recorded and never applied, so it is refused until stopped.
+		moved := []vmDataDiskAttachment{disk}
+		moved[0].MountPath = "/data/two"
+		findings := vmSpecFindings(env, image, nil, nil, vm, moved)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
+	})
+
+	It("refuses a re-added disk whose retention differs from its claim's record", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("100Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Exists: true, Size: &size, Requested: &size,
+			Retained: true, RetainKnown: true}
+		findings := vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{disk})
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonRetainFixed))
+
+		// A record that matches the spec is the normal pass.
+		disk.Retained = false
+		Expect(vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{disk})).To(BeEmpty())
+
+		// A claim the platform does not own is not governed by its record: the
+		// annotation may have been written for whatever created the claim.
+		external := disk
+		external.Owned = false
+		external.Retained = true
+		Expect(vmSpecFindings(env, image, nil, nil, nil, []vmDataDiskAttachment{external})).To(BeEmpty())
+	})
+
+	It("refuses a data disk shrink and a grow while running", func() {
+		env := vmTestEnvironment()
+		size := resource.MustParse("200Gi")
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
+		current := resource.MustParse("100Gi")
+		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &current}}
+
+		findings := vmSpecFindings(env, image, nil, nil, nil, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonStopRequiredForResize))
+
+		small := resource.MustParse("50Gi")
+		attached[0].Size = &small
+		findings = vmSpecFindings(env, image, nil, nil, nil, attached)
+		Expect(findings).To(HaveLen(1))
+		Expect(findings[0].reason).To(Equal(reasonShrinkNotSupported))
 	})
 
 	It("refuses an image change once the disk is cloned", func() {
 		env := vmTestEnvironment()
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName("another-image"), testVMDiskStorageClass)
-		findings := vmSpecFindings(env, image, disk)
+		findings := vmSpecFindings(env, image, disk, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal("ImageChangeUnsupported"))
 	})
@@ -1392,7 +1930,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env.Spec.SystemDisk.Retain = true
 		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(image.Name), testVMDiskStorageClass)
 		disk.SetOwnerReferences([]metav1.OwnerReference{{Name: "someone-else", UID: types.UID("someone-else")}})
-		probe := vmNameProbe{kind: "DataVolume", retained: true}
+		probe := vmNameProbe{kind: "DataVolume", retained: true, role: vmSystemDiskRoleValue}
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 
 		disk.SetOwnerReferences(nil)
@@ -1402,18 +1940,19 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// carrying a different role is this environment's other disk.
 		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name})
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeTrue())
-		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: "vm-data-disk"})
+		disk.SetLabels(map[string]string{vmEnvironmentLabelKey: env.Name, vmDiskRoleLabelKey: vmDataDiskRoleValue})
 		Expect(vmRetainedDiskProbe(probe, disk, env)).To(BeFalse())
 	})
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
 		env := vmTestEnvironment()
 		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
+		// The underlay is implemented now and is no longer refused; RDMA and ports
+		// still belong to later stories.
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
-		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: "data-disk"}}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
-		findings := vmSpecFindings(env, image, nil)
-		Expect(findings).To(HaveLen(5))
+		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
+		Expect(findings).To(HaveLen(3))
 		for _, finding := range findings {
 			Expect(finding.reason).To(Equal("NotSupported"))
 		}
@@ -1422,7 +1961,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	It("accepts password authentication now that it is implemented", func() {
 		env := vmTestEnvironment()
 		env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
-		Expect(vmSpecFindings(env, image, nil)).To(BeEmpty())
+		Expect(vmSpecFindings(env, image, nil, nil, nil, nil)).To(BeEmpty())
 	})
 })
 
@@ -1489,6 +2028,59 @@ var _ = Describe("VMEnvironment password authentication is fixed at creation", f
 
 		patch := client.RawPatch(types.MergePatchType,
 			[]byte(`{"spec":{"ssh":{"passwordAuth":{"passwordSecret":{"name":"another-secret","key":"password"}}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+})
+
+var _ = Describe("VMEnvironment underlay is fixed at creation", func() {
+	attachedEnv := func(name string, underlay *aiv1alpha1.VMUnderlaySpec) *aiv1alpha1.VMEnvironment {
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				Network:    &aiv1alpha1.VMNetworkSpec{Underlay: underlay},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		return env
+	}
+
+	It("refuses to attach it once the environment exists", func() {
+		env := createVMLoopEnvironment(vmLoopEnvName+"-underlay-added", false)
+		DeferCleanup(func() {
+			deleteVMEnvironment(vmLoopEnvName + "-underlay-added")
+		})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"network":{"underlay":{"pool":"`+vmTestUnderlayPool+`"}}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to detach it once the environment exists", func() {
+		env := attachedEnv(vmLoopEnvName+"-underlay-removed",
+			&aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool})
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"network":{"underlay":null}}}`))
+		err := k8sClient.Patch(ctx, env, patch)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
+		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
+	})
+
+	It("refuses to point it at another pool", func() {
+		env := attachedEnv(vmLoopEnvName+"-underlay-repointed",
+			&aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool})
+
+		patch := client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"network":{"underlay":{"pool":"another-pool"}}}}`))
 		err := k8sClient.Patch(ctx, env, patch)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected the CRD to refuse the change: %v", err)
 		Expect(err.Error()).To(ContainSubstring(creationLockMessage))
@@ -1599,13 +2191,24 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 
 		Eventually(func(g Gomega) {
 			// Stand in for the gateway controller: admit the listener, then the
-			// route attached to it.
+			// route attached to it, and the console HTTPRoute's parent.
 			stampListenerSet(g, vmListenerSetName(env), true, "", "")
 			routes := &gatewayv1.TCPRouteList{}
 			g.Expect(k8sClient.List(ctx, routes, client.InNamespace(testNamespace),
 				client.MatchingLabels{vmEnvironmentLabelKey: vmLoopEnvName})).To(Succeed())
 			for i := range routes.Items {
 				route := &routes.Items[i]
+				wanted := gatewayRouteParents(route.Spec.ParentRefs[0], route.Generation, true, "", "")
+				if !routesEqual(route.Status.Parents, wanted) {
+					route.Status.Parents = wanted
+					g.Expect(k8sClient.Status().Update(ctx, route)).To(Succeed())
+				}
+			}
+			consoleRoutes := &gatewayv1.HTTPRouteList{}
+			g.Expect(k8sClient.List(ctx, consoleRoutes, client.InNamespace(testNamespace),
+				client.MatchingLabels{vmEnvironmentLabelKey: vmLoopEnvName})).To(Succeed())
+			for i := range consoleRoutes.Items {
+				route := &consoleRoutes.Items[i]
 				wanted := gatewayRouteParents(route.Spec.ParentRefs[0], route.Generation, true, "", "")
 				if !routesEqual(route.Status.Parents, wanted) {
 					route.Status.Parents = wanted
@@ -1632,10 +2235,17 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(got.Status.Node).To(Equal("test-node"))
 			g.Expect(got.Status.SystemDisk).NotTo(BeNil())
 			g.Expect(got.Status.SystemDisk.Phase).To(Equal(diskPhaseReady))
-			g.Expect(got.Status.Endpoints).To(HaveLen(1))
+			g.Expect(got.Status.Endpoints).To(HaveLen(3))
 			g.Expect(got.Status.Endpoints[0].Name).To(Equal(sshPortName))
 			g.Expect(strings.HasPrefix(got.Status.Endpoints[0].Address, "ssh://"+vmGuestUser+"@"+testGatewayIP+":")).To(BeTrue())
 			g.Expect(got.Status.Endpoints[0].ListenerPort).To(BeNumerically(">=", testL4PortRangeStart))
+			consoleBase := testGatewayIP + ":80/dev/" + testNamespace + "/" + vmLoopEnvName + "/console"
+			g.Expect(got.Status.Endpoints[1]).To(Equal(aiv1alpha1.Endpoint{
+				Name: "vnc", Address: "vnc://" + consoleBase + "/vnc",
+			}))
+			g.Expect(got.Status.Endpoints[2]).To(Equal(aiv1alpha1.Endpoint{
+				Name: "serial", Address: "serial://" + consoleBase + "/serial",
+			}))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 
 		// The minted keypair is recorded and its public half reached cloud-init.
@@ -1657,6 +2267,212 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			}
 			g.Expect(reasons).To(ContainElements(
 				eventReasonCreated, eventReasonStarted, reasonImported, reasonGuestReady))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("attaches the underlay only once the claim holds an address", func() {
+		// The pool the address comes from. It is also what names the guest's
+		// effective default route once an underlay exists (§9.3), so the status
+		// message is asserted against its gateway.
+		pool := &ipamv1alpha1.IPPool{
+			ObjectMeta: metav1.ObjectMeta{Name: vmTestUnderlayPool},
+			Spec: ipamv1alpha1.IPPoolSpec{
+				Range:      ipamv1alpha1.IPRange{Start: vmTestUnderlayAddress, End: vmTestUnderlayAddress},
+				Namespaces: []string{testNamespace},
+				NADTemplate: &ipamv1alpha1.NADTemplate{
+					Subnet: "10.66.3.0/24", Gateway: vmTestUnderlayGateway, Bridge: "br0",
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pool))).To(Succeed())
+		})
+
+		ensureLoopImage()
+		name := vmLoopEnvName + "-underlay"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    true,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+				Network:    &aiv1alpha1.VMNetworkSpec{Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		// The clone CDI would run: envtest has no importer, so the spec writes the
+		// status the importer would.
+		ensureVMRootDiskClaim(name)
+		dv := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+			}, dv)).To(Succeed())
+			dv.Object[statusField] = map[string]any{phaseField: dvPhaseSucceeded}
+			g.Expect(k8sClient.Status().Update(ctx, dv)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// The claim is the environment's own, named for it, and asks for the NAD
+		// the VirtualMachine's second interface will name.
+		claim := &ipamv1alpha1.IPClaim{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmIPClaimSuffix,
+			}, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(claim.Spec.PoolRef).To(Equal(vmTestUnderlayPool))
+		Expect(claim.Spec.NAD).To(Equal(name + vmUnderlayNADSuffix))
+		Expect(vmOwnedBy(claim, env)).To(BeTrue())
+
+		// Storage is ready and the address is not, which is the window the
+		// ordering exists for: a VM rendered here would come up without the
+		// interface, because its NAD is minted by the claim that has not bound.
+		vm := newVirtualMachineObject()
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name,
+			}, vm))
+		}, 2*time.Second, 100*time.Millisecond).Should(BeTrue())
+
+		// The platform condition carries one composed verdict, and a pass stores it
+		// only when something about it changed: an address that stays unready renews
+		// nothing and writes nothing. A transition time that moved on every pass
+		// would be a status write on every pass — and on this controller's watch a
+		// status write is another pass.
+		var settled time.Time
+		Eventually(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			settled = condition.LastTransitionTime.Time
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Consistently(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.LastTransitionTime.Time.Equal(settled)).To(BeTrue(),
+				"the platform condition's transition time was renewed: %s", condition.LastTransitionTime)
+		}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// An annotation on the spec wakes the controller without touching the
+		// condition: the pass finds no difference and stores none. A condition
+		// composed from two verdicts within the pass would flip the status twice,
+		// meta.SetStatusCondition renews the transition time on each flip, and the
+		// pass would end by storing a status whose only difference is a timestamp.
+		probe := &aiv1alpha1.VMEnvironment{}
+		var updateErr error
+		for range 3 {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), probe)).To(Succeed())
+			probe.SetAnnotations(map[string]string{"e2e.cubestack.io/probe": "one-pass"})
+			updateErr = k8sClient.Update(ctx, probe)
+			if updateErr == nil || !apierrors.IsConflict(updateErr) {
+				break
+			}
+		}
+		Expect(updateErr).NotTo(HaveOccurred())
+		Consistently(func(g Gomega) {
+			after := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), after)).To(Succeed())
+			condition := meta.FindStatusCondition(after.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.LastTransitionTime.Time.Equal(settled)).To(BeTrue(),
+				"a pass over an unchanged verdict renewed the transition time: %s", condition.LastTransitionTime)
+		}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// IPAM's half, stood in for: the address, and the verdict that the NAD
+		// carrying it exists — Ready=True is the claim's own promise that it does.
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+			claim.Status.AssignedIP = vmTestUnderlayAddress
+			meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+				Type: ipamv1alpha1.ConditionReady, Status: metav1.ConditionTrue,
+				Reason: ipamv1alpha1.ReasonBound, Message: "address bound",
+			})
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, vm)).To(Succeed())
+			networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
+			g.Expect(networks).To(HaveLen(2))
+			multus, _, _ := unstructured.NestedStringMap(networks[1].(map[string]any), "multus")
+			g.Expect(multus).To(HaveKeyWithValue("networkName", testNamespace+"/"+name+vmUnderlayNADSuffix))
+
+			// status.ip is the product's own statement of the address, and the
+			// gateway the pool decides is where the design puts it.
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			g.Expect(got.Status.IP).To(Equal(vmTestUnderlayAddress))
+			platformState := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(platformState).NotTo(BeNil())
+			g.Expect(platformState.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(platformState.Message).To(ContainSubstring(vmTestUnderlayGateway))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	// The address gate blocks a start, not a stop: taking a guest down needs no
+	// network, and waiting for one would leave an environment the user is done
+	// with running. The underlay is attached at creation, so an environment whose
+	// address is unavailable while a guest runs got there by losing the address,
+	// never by gaining one: the claim is bound, the guest comes up, and the claim
+	// then goes back to unready.
+	It("stops an environment whose address is not available", func() {
+		ensureLoopImage()
+		name := vmLoopEnvName + "-underlay-stop"
+		env := createVMLoopUnderlayEnvironment(name)
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+		markVMLoopDiskReady(name)
+
+		// The address, written the way IPAM writes it: no IPAM controller runs in
+		// this suite, so the spec puts the claim the environment made into the
+		// state a bound one has.
+		claim := &ipamv1alpha1.IPClaim{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmIPClaimSuffix,
+			}, claim)).To(Succeed())
+			claim.Status.AssignedIP = vmTestUnderlayAddress
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		waitForVMState(name, true)
+
+		// The address is unavailable from here on: the claim holds it while its
+		// network is minted again, which Reserved is what IPAM writes. Running with
+		// the address unavailable is what the gate is for: nothing is rendered, and
+		// the guest keeps the address it already holds (§10.4).
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+			setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonReserved,
+				"the address is held while the network carrying it is minted again")
+			g.Expect(k8sClient.Status().Update(ctx, claim)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		waitForVMState(name, true)
+
+		requestStop(env)
+
+		// The stop reaches the guest, and the environment is Stopped while
+		// PlatformReady still reports the address as what stands in the way.
+		waitForVMState(name, false)
+		Eventually(func(g Gomega) {
+			stored := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			g.Expect(stored.Status.Phase).NotTo(BeNil())
+			g.Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
+			condition := meta.FindStatusCondition(stored.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
@@ -1698,6 +2514,47 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(storage).NotTo(BeNil())
 			g.Expect(storage.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(storage.Reason).To(Equal(reasonImportFailed))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
+
+	It("keeps a stopped environment stopped when its system disk cannot be imported", func() {
+		// A failed clone blocks a start, but it must not skip a stop: the
+		// failure is reported on StorageReady and the environment still
+		// reports the phase its lifecycle is in.
+		ensureLoopImage()
+		name := vmLoopEnvName + "-stop-import-failed"
+		env := &aiv1alpha1.VMEnvironment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: aiv1alpha1.VMEnvironmentSpec{
+				Image:      vmLoopImageName,
+				Running:    false,
+				Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+				SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		DeferCleanup(func() {
+			deleteVMEnvironment(name)
+		})
+
+		disk := newDataVolumeObject()
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+				Namespace: testNamespace, Name: name + vmRootDiskSuffix,
+			}, disk)).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		disk.Object[statusField] = map[string]any{phaseField: cdiPhaseFailed}
+		Expect(k8sClient.Status().Update(ctx, disk)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.VMEnvironment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
+			storage := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionStorageReady)
+			g.Expect(storage).NotTo(BeNil())
+			g.Expect(storage.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(storage.Reason).To(Equal(reasonImportFailed))
+			g.Expect(got.Status.Phase).NotTo(BeNil())
+			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
@@ -1854,7 +2711,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env.Spec.Running = false
 		completed := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 		requested := completed.Add(-2 * time.Minute).Format(time.RFC3339)
-		vm := newVirtualMachine(env, false)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmStopRequestedAnnotation:        requested,
 			vmStopCompletedAnnotation:        completed.Format(time.RFC3339),
@@ -2045,7 +2902,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = true
 		env.Name = vmTestEnvName + "-restart-kill"
-		vm := newVirtualMachine(env, false)
+		vm := newVirtualMachine(env, false, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmForceStopRequestedAnnotation: requested,
 			vmForceStopAcceptedAnnotation:  requested,
@@ -2332,7 +3189,54 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		Expect(conflict.name).To(Equal(vmRootDiskName(env)))
 	})
 
-	// A minted keypair whose Secret lacks its public half blocks provisioning.
+	// A data-disk claim is adopted by reference, so the conflict check must see
+	// it as it is: a cache that has not yet observed a newly appeared foreign
+	// claim would let the pass add this environment's reference to it.
+	It("checks a data-disk claim through the API reader, not the cache", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-data-claim-cache"
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestBoundClaim(vmDataDiskPVCName(env, vmTestDataDiskName), env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, claim)
+		})
+
+		// An empty cached client is a cache that has not observed the claim; the
+		// API reader is the one that has it.
+		r, _, _ := newLifecycleReconciler()
+		r.APIReader = k8sClient
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal("PersistentVolumeClaim"))
+		Expect(conflict.name).To(Equal(vmDataDiskPVCName(env, vmTestDataDiskName)))
+	})
+
+	It("reuses only a retained data-disk claim with the role label", func() {
+		env := vmTestEnvironment()
+		env.Name = vmLoopEnvName + "-retained-data-probe"
+		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+			vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+		}
+		claim := vmTestOwnedClaim(env, vmDataDiskPVCName(env, vmTestDataDiskName))
+		claim.Annotations = map[string]string{vmRetainAnnotation: vmTestRetainedValue}
+		claim.OwnerReferences = nil
+		delete(claim.Labels, vmDiskRoleLabelKey)
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, claim))).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, claim) })
+
+		r := &VMEnvironmentReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		var conflict vmNameConflict
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeTrue())
+		Expect(conflict.kind).To(Equal(persistentVolumeClaimKind))
+
+		claim.Labels[vmDiskRoleLabelKey] = vmDataDiskRoleValue
+		Expect(k8sClient.Update(ctx, claim)).To(Succeed())
+		Expect(nameConflictOf(r.checkNameConflicts(ctx, env, nil), &conflict)).To(BeFalse())
+	})
+
 	// The message has to name that Secret; reading the (absent) selector would
 	// take the reconcile down before it could report anything.
 	DescribeTable("reports the minted key Secret when it holds no public key",
@@ -2749,7 +3653,7 @@ func createStopFixture(name string, annotations map[string]string) (*aiv1alpha1.
 	env := vmTestEnvironment()
 	env.Name = name
 	env.Spec.Running = false
-	vm := newVirtualMachine(env, false)
+	vm := newVirtualMachine(env, false, nil, nil, nil)
 	vm.SetAnnotations(annotations)
 	Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 	DeferCleanup(func() {
@@ -2770,17 +3674,40 @@ func (c failingUpdateClient) Update(context.Context, client.Object, ...client.Up
 	return c.err
 }
 
+// vmLoopEnvSpec is the loop environment's spec: the smallest environment the
+// controller provisions a guest for. network is the underlay it is created with,
+// if any.
+func vmLoopEnvSpec(running bool, network *aiv1alpha1.VMNetworkSpec) aiv1alpha1.VMEnvironmentSpec {
+	return aiv1alpha1.VMEnvironmentSpec{
+		Image:      vmLoopImageName,
+		Running:    running,
+		Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
+		SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
+		Network:    network,
+	}
+}
+
 // createVMLoopEnvironment creates an environment of the minimal-loop image in
 // the running state the caller asks for.
 func createVMLoopEnvironment(name string, running bool) *aiv1alpha1.VMEnvironment {
 	env := &aiv1alpha1.VMEnvironment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec: aiv1alpha1.VMEnvironmentSpec{
-			Image:      vmLoopImageName,
-			Running:    running,
-			Resources:  aiv1alpha1.ResourcesSpec{Memory: testLoopMemory},
-			SystemDisk: aiv1alpha1.VMSystemDisk{Size: resource.MustParse(vmTestDiskSize)},
-		},
+		Spec:       vmLoopEnvSpec(running, nil),
+	}
+	Expect(k8sClient.Create(ctx, env)).To(Succeed())
+	return env
+}
+
+// createVMLoopUnderlayEnvironment is the same environment with an underlay
+// already attached. The underlay is fixed at creation (the CRD's CEL rule), so an
+// environment that is to carry a layer-2 address has to be created with one; it
+// cannot be attached to a running environment later.
+func createVMLoopUnderlayEnvironment(name string) *aiv1alpha1.VMEnvironment {
+	env := &aiv1alpha1.VMEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: vmLoopEnvSpec(true, &aiv1alpha1.VMNetworkSpec{
+			Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: vmTestUnderlayPool},
+		}),
 	}
 	Expect(k8sClient.Create(ctx, env)).To(Succeed())
 	return env
@@ -2961,6 +3888,12 @@ func deleteVMEnvironment(name string) {
 			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &routes.Items[i]))).To(Succeed())
 		}
 
+		consoleRoutes := &gatewayv1.HTTPRouteList{}
+		g.Expect(k8sClient.List(ctx, consoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		for i := range consoleRoutes.Items {
+			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &consoleRoutes.Items[i]))).To(Succeed())
+		}
+
 		sets := &gatewayv1.ListenerSetList{}
 		g.Expect(k8sClient.List(ctx, sets, client.InNamespace(testNamespace), label)).To(Succeed())
 		for i := range sets.Items {
@@ -2998,6 +3931,9 @@ func deleteVMEnvironment(name string) {
 		leftRoutes := &gatewayv1.TCPRouteList{}
 		g.Expect(k8sClient.List(ctx, leftRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftRoutes.Items).To(BeEmpty())
+		leftConsoleRoutes := &gatewayv1.HTTPRouteList{}
+		g.Expect(k8sClient.List(ctx, leftConsoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		g.Expect(leftConsoleRoutes.Items).To(BeEmpty())
 		leftSets := &gatewayv1.ListenerSetList{}
 		g.Expect(k8sClient.List(ctx, leftSets, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftSets.Items).To(BeEmpty())

@@ -24,9 +24,9 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
-
-	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
 
 const (
@@ -55,12 +55,19 @@ type gpuCatalogBuild struct {
 	Entrypoints    map[string]string `json:"entrypoints"`
 }
 
-// gpuCatalogType maps a GPU type pattern to its vendor and the engine versions
-// available on it.
+// gpuCatalogType maps a GPU type pattern to its device contract and the engine
+// versions available on it. Resource and productLabel are the device plugin's
+// contract — the extended resource name a GPU pod requests and the node label
+// key that carries the model — so supporting a new accelerator vendor is a
+// catalog change with no operator code change. Vendor is an identity string
+// only: it groups builds for the cross-vendor PD KV interop rule and names the
+// vendor in diagnostics.
 type gpuCatalogType struct {
-	Pattern string                       `json:"pattern"`
-	Vendor  aiv1alpha1.AcceleratorVendor `json:"vendor"`
-	Engines map[string]gpuCatalogEngine  `json:"engines"`
+	Pattern      string                      `json:"pattern"`
+	Vendor       string                      `json:"vendor"`
+	Resource     string                      `json:"resource"`
+	ProductLabel string                      `json:"productLabel"`
+	Engines      map[string]gpuCatalogEngine `json:"engines"`
 }
 
 // gpuCatalogEngine is the set of version lines available for one engine on a
@@ -72,8 +79,9 @@ type gpuCatalogEngine struct {
 
 // parseGPUCatalog parses the catalog ConfigMap data. Structural problems
 // (missing catalog.yaml, YAML error, empty, malformed or duplicate pattern,
-// unknown vendor, default not in versions, empty entrypoint slot or ConfigMap
-// name) are returned as errors and surface as CatalogInvalid.
+// empty vendor, invalid resource or productLabel, default not in versions,
+// empty entrypoint slot or ConfigMap name) are returned as errors and surface
+// as CatalogInvalid.
 func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 	raw, ok := data[gpuCatalogKey]
 	if !ok {
@@ -104,10 +112,30 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 				prev, i, gpuType.Pattern)
 		}
 		seenPatterns[gpuType.Pattern] = i
-		switch gpuType.Vendor {
-		case aiv1alpha1.AcceleratorVendorMetax, aiv1alpha1.AcceleratorVendorNvidia:
-		default:
-			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] (%q) has unknown vendor %q", i, gpuType.Pattern, gpuType.Vendor)
+		if gpuType.Vendor == "" {
+			return nil, fmt.Errorf("GPU catalog gpuTypes[%d] (%q) has an empty vendor", i, gpuType.Pattern)
+		}
+		if errs := validation.IsQualifiedName(gpuType.Resource); len(errs) > 0 || !strings.Contains(gpuType.Resource, "/") {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid resource %q: an extended resource name must be a qualified name with a domain prefix",
+				i, gpuType.Pattern, gpuType.Resource)
+		}
+		// A qualified name is not yet a resource the apiserver accepts: an
+		// extended resource may not live in a native namespace. Mirror
+		// k8s.io/kubernetes' helper.IsExtendedResourceName — the requests.
+		// prefix is reserved for the standard requests.<resource> names, and
+		// any name in the kubernetes.io/ namespace is native — so that a typo
+		// surfaces as CatalogInvalid instead of a pod admission failure.
+		if strings.HasPrefix(gpuType.Resource, corev1.DefaultResourceRequestsPrefix) ||
+			strings.Contains(gpuType.Resource, corev1.ResourceDefaultNamespacePrefix) {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid resource %q: an extended resource name must not use a native or reserved namespace",
+				i, gpuType.Pattern, gpuType.Resource)
+		}
+		if errs := validation.IsQualifiedName(gpuType.ProductLabel); len(errs) > 0 {
+			return nil, fmt.Errorf(
+				"GPU catalog gpuTypes[%d] (%q) has an invalid productLabel %q: must be a valid label key",
+				i, gpuType.Pattern, gpuType.ProductLabel)
 		}
 		for engine, entry := range gpuType.Engines {
 			if entry.Default == "" {
@@ -213,10 +241,12 @@ func isCatalogParseError(err error) bool {
 	return errors.As(err, &parseErr)
 }
 
-// resolveBuild resolves a build for (entry, engine, version). reason is ""
+// resolveBuild resolves a build for (entry, engine, version). slots are the
+// profile's asset names: with no version, no default and several lines, the
+// one line whose build declares any of those slots picks itself. reason is ""
 // on success, else one of EngineUnavailable, EngineVersionUnavailable,
 // EngineVersionRequired, CatalogInvalid.
-func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (buildID string, build *gpuCatalogBuild, reason, msg string) {
+func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string, slots []string) (buildID string, build *gpuCatalogBuild, reason, msg string) {
 	if t == nil {
 		return "", nil, reasonCatalogInvalid, "no GPU catalog entry given"
 	}
@@ -229,7 +259,8 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	}
 
 	// Resolve the version line: an explicit version pins one, otherwise the
-	// engine entry must name a single line or a default.
+	// engine entry must name a single line, or a default, or hold exactly one
+	// line whose build declares one of the profile's slots.
 	line := version
 	switch {
 	case version != "":
@@ -240,9 +271,23 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	case entry.Default != "":
 		line = entry.Default
 	default:
-		return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
-			"GPU type %q engine %q has no default version and engine.version is empty (versions: %s); set engine.version",
-			t.Pattern, engine, sortedMapKeys(entry.Versions))
+		// No default to fall back on. The profile's slot names are the other
+		// discriminator: a build that declares one of them carries a script
+		// the profile asks for, so it is the line the profile was written
+		// against. Ambiguity is an error, not a guess.
+		matches := c.linesDeclaringSlots(entry.Versions, slots)
+		switch len(matches) {
+		case 1:
+			line = matches[0]
+		case 0:
+			return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
+				"GPU type %q engine %q has no default version, engine.version is empty and none of the versions (%s) declares the profile's entrypoint slots (%s); set engine.version",
+				t.Pattern, engine, sortedMapKeys(entry.Versions), sortedList(slots))
+		default:
+			return "", nil, reasonEngineVersionRequired, fmt.Sprintf(
+				"GPU type %q engine %q has no default version and engine.version is empty, and several versions (%s) declare the profile's entrypoint slots; set engine.version",
+				t.Pattern, engine, strings.Join(matches, ", "))
+		}
 	}
 
 	id, ok := entry.Versions[line]
@@ -272,6 +317,37 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string) (bu
 	}
 
 	return id, &resolved, "", ""
+}
+
+// linesDeclaringSlots returns, sorted, the version lines whose build declares
+// at least one of slots in its entrypoints.
+func (c *gpuCatalog) linesDeclaringSlots(versions map[string]string, slots []string) []string {
+	var lines []string
+	for line, id := range versions {
+		build, ok := c.Builds[id]
+		if !ok {
+			continue
+		}
+		for _, slot := range slots {
+			if _, declared := build.Entrypoints[slot]; declared {
+				lines = append(lines, line)
+				break
+			}
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// sortedList returns items sorted alphabetically, or "none" for an empty
+// slice, for use in error messages.
+func sortedList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	out := slices.Clone(items)
+	slices.Sort(out)
+	return strings.Join(out, ", ")
 }
 
 // sortedMapKeys returns the keys of m sorted alphabetically, or "none" for an

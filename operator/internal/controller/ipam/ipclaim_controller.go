@@ -276,7 +276,25 @@ func (r *IPClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				})
 				return ctrl.Result{}, patchStatusIfChanged(ctx, r.Client, original, claim, original.Status, claim.Status)
 			}
-			return ctrl.Result{}, fmt.Errorf("ensuring NAD %s/%s: %w", claim.Namespace, claim.Spec.NAD, err)
+			// Neither a foreign object nor one on its way out: the NAD could not be
+			// read, minted or brought back to content at all — which is also what a
+			// NAD deleted since the pass that bound this claim looks like. Ready goes
+			// False before the error is returned, so a claim bound earlier stops
+			// asserting the network its address is for: a start reading it waits,
+			// rather than rendering an interface over a NAD that is not there. The
+			// error is returned all the same, for the retry that may mint it.
+			ensureErr := fmt.Errorf("ensuring NAD %s/%s: %w", claim.Namespace, claim.Spec.NAD, err)
+			apimeta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+				Type:               ipamv1alpha1.ConditionReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             ipamv1alpha1.ReasonReserved,
+				Message:            fmt.Sprintf("address %s is held; NAD %s could not be ensured: %v", addr, claim.Spec.NAD, err),
+				ObservedGeneration: claim.Generation,
+			})
+			if patchErr := patchStatusIfChanged(ctx, r.Client, original, claim, original.Status, claim.Status); patchErr != nil {
+				return ctrl.Result{}, errors.Join(ensureErr, patchErr)
+			}
+			return ctrl.Result{}, ensureErr
 		}
 		message += fmt.Sprintf("; NAD %s ready", claim.Spec.NAD)
 	}

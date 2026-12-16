@@ -35,6 +35,8 @@ import (
 const (
 	testVMImage = "ubuntu-24.04"
 	testVMData  = "scratch"
+	// testVMDataSecond is a second data disk where one spec needs two.
+	testVMDataSecond = "second"
 
 	// testVMImageRegistry is the catalogue artifact the VMImage specs import.
 	testVMImageRegistry = "harbor.isuanova.com/suanova/ubuntu:24.04"
@@ -241,6 +243,21 @@ var _ = Describe("VMEnvironment", func() {
 			Expect(k8sClient.Delete(ctx, got)).To(Succeed())
 		})
 
+		It("accepts a shared disk attached from an existing claim", func() {
+			// Type records ownership: a claim named by pvcName is external, which
+			// the spec spells as shared; a block disk is one the platform creates.
+			vme := validVMEnvironment("vme-external-disk")
+			vme.Spec.DataDisks = []VMDataDisk{
+				{Name: testVMData, Type: VMDataDiskShared, PVCName: "dataset", MountPath: "/data/dataset", ReadOnly: true},
+				{Name: "second", Type: VMDataDiskShared, PVCName: "shared-data", MountPath: "/data/other"},
+				// A dot inside a segment is an ordinary name, not a traversal.
+				{Name: "dotted", Type: VMDataDiskShared, PVCName: "dotted-data", MountPath: "/data.v2"},
+			}
+
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
+		})
+
 		It("updates status through the status subresource", func() {
 			vme := validVMEnvironment("vme-status")
 			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
@@ -298,14 +315,108 @@ var _ = Describe("VMEnvironment", func() {
 					s.DataDisks = []VMDataDisk{{Name: testVMData}}
 				},
 				"exactly one of size and pvcName"),
-			Entry("pvcName on a block disk",
-				"vme-invalid-disk-pvc-block",
+			Entry("shared disk without a pvcName",
+				"vme-invalid-disk-shared-nopvc",
 				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
 					s.DataDisks = []VMDataDisk{{
-						Name: testVMData, Type: VMDataDiskBlock, PVCName: "shared-data",
+						Name: testVMData, Type: VMDataDiskShared, Size: &size,
+					}}
+				},
+				"type=shared requires pvcName"),
+			Entry("block disk naming a claim",
+				"vme-invalid-disk-blockpvc",
+				func(s *VMEnvironmentSpec) {
+					// A claim named by pvcName is external, and an external disk is
+					// spelled as shared; block means the platform creates the claim.
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, PVCName: "dataset",
 					}}
 				},
 				"pvcName is only allowed for type=shared"),
+			Entry("data disk named like a platform device",
+				"vme-invalid-disk-reserved",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: "rootdisk", Type: VMDataDiskBlock, Size: &size,
+					}}
+				},
+				"data disk name must not be rootdisk or cloudinit"),
+			Entry("data disk with a relative mountPath",
+				"vme-invalid-disk-relpath",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "data",
+					}}
+				},
+				"mountPath must be an absolute path other than /"),
+			Entry("data disk with a mountPath shell would split",
+				"vme-invalid-disk-mountchars",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/my disk",
+					}}
+				},
+				"mountPath in body should match"),
+			Entry("data disk with a trailing slash",
+				"vme-invalid-disk-mountslash",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/",
+					}}
+				},
+				"mountPath in body should match"),
+			Entry("data disk mounted on the current directory",
+				"vme-invalid-disk-mountdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/.",
+					}}
+				},
+				"mountPath segments must not be . or .."),
+			Entry("data disk mounted on the parent directory",
+				"vme-invalid-disk-mountdotdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/..",
+					}}
+				},
+				"mountPath segments must not be . or .."),
+			Entry("data disk mounted on the root through a dot",
+				"vme-invalid-disk-mountrootdot",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{{
+						Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/.",
+					}}
+				},
+				"mountPath segments must not be . or .."),
+			Entry("data disks sharing a mountPath",
+				"vme-invalid-disk-dupmount",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{
+						{Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/one"},
+						{Name: "second", Type: VMDataDiskBlock, Size: &size, MountPath: "/data/one"},
+					}
+				},
+				"mountPath must be unique across data disks"),
+			Entry("data disks with a nested mountPath",
+				"vme-invalid-disk-nestedmount",
+				func(s *VMEnvironmentSpec) {
+					size := resource.MustParse("100Gi")
+					s.DataDisks = []VMDataDisk{
+						{Name: testVMData, Type: VMDataDiskBlock, Size: &size, MountPath: "/data"},
+						{Name: testVMDataSecond, Type: VMDataDiskBlock, Size: &size, MountPath: "/data/nested"},
+					}
+				},
+				"mountPath must not be nested inside another data disk's mountPath"),
 			Entry("underlay without a pool",
 				"vme-invalid-underlay",
 				func(s *VMEnvironmentSpec) {
@@ -404,6 +515,39 @@ var _ = Describe("VMEnvironment", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("DNS-1035"))
+		})
+
+		It("fixes a data disk's retain once the disk exists", func() {
+			// The claim records the decision at creation; a later flip would
+			// leave the two disagreeing until the next reconcile, and a removal
+			// in between would read the stale record and delete the disk.
+			name := "vme-immutable-retain"
+			size := resource.MustParse("100Gi")
+			vme := validVMEnvironment(name)
+			vme.Spec.DataDisks = []VMDataDisk{{
+				Name: testVMData, Type: VMDataDiskBlock, Size: &size, Retain: true,
+			}}
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vme) })
+
+			edited := &VMEnvironment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vme), edited)).To(Succeed())
+			edited.Spec.DataDisks[0].Retain = false
+
+			err := k8sClient.Update(ctx, edited)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("dataDisks[].retain is fixed at creation"))
+
+			// A disk added later decides for itself: the rule pins a decision
+			// that was made, it does not freeze the disk set.
+			edited = &VMEnvironment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vme), edited)).To(Succeed())
+			second := size.DeepCopy()
+			edited.Spec.DataDisks = append(edited.Spec.DataDisks, VMDataDisk{
+				Name: testVMDataSecond, Type: VMDataDiskBlock, Size: &second,
+			})
+			Expect(k8sClient.Update(ctx, edited)).To(Succeed())
 		})
 	})
 })

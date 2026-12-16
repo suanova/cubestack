@@ -454,6 +454,14 @@ helm-e2e-crds-sync: $(HELM_E2E_CODEGEN_TARGETS)
 # images (helm-e2e-images), and loads only once both exist — so under -j those two run
 # together and nothing loads into a cluster that is still being created.
 helm-e2e-install: helm-e2e-setup helm-e2e-images-load helm-e2e-crds-sync ## Install the operator via helm into the dedicated kind cluster
+	# The console proxy's Deployment mounts the portal's session Secret; this
+	# harness installs the operator chart alone, so seed the same Secret the
+	# portal chart would create or the proxy pod never leaves ContainerCreating.
+	@echo "Creating the throwaway portal session secret the console proxy reads..." ; \
+	$(HELM_E2E_KUBECTL) create namespace $(HELM_NAMESPACE) --dry-run=client -o yaml | $(HELM_E2E_KUBECTL) apply -f - >/dev/null && \
+	$(HELM_E2E_KUBECTL) create secret generic cubestack-portal-session-secret -n $(HELM_NAMESPACE) \
+		--from-literal=session-secret=$$(openssl rand -hex 32) \
+		--dry-run=client -o yaml | $(HELM_E2E_KUBECTL) apply -f - >/dev/null
 	$(HELM_E2E_HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
 		--namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(HELM_E2E_IMAGE_REPO) \
@@ -556,7 +564,7 @@ helm-e2e-devenv-verify: ## Create a real DevEnvironment and assert Jupyter and S
 		hack/verify-devenv.sh
 
 # The conformance suite's CPU selection by label. It is the whole matrix minus the
-# four vendor rows (test/e2e/devenv_conformance_test.go's `environments`), so every
+# six vendor rows (test/e2e/devenv_conformance_test.go's `environments`), so every
 # environment it brings up runs the one image helm-e2e-images-load put on the node.
 # A new vendor row has to be added here too. A row that leaks fails loudly rather
 # than silently: its image is not on the node, so the pull fails and the
@@ -580,10 +588,10 @@ DEVENV_E2E_SHARD_p2 = (p2 || shard:p2) && !shard:p0 && !shard:p1
 
 # One line, because Ginkgo's tokenizer skips spaces but not a newline: a
 # backslash continuation would put one inside the filter.
-DEVENV_E2E_CPU_LABELS ?= devenv-conformance && !image:maca-pytorch-ssh && !image:maca-pytorch-jupyter && !image:cuda-pytorch-ssh && !image:cuda-pytorch-jupyter$(if $(DEVENV_E2E_PRIORITY), && $(DEVENV_E2E_SHARD_$(DEVENV_E2E_PRIORITY)))
+DEVENV_E2E_CPU_LABELS ?= devenv-conformance && !image:maca-pytorch-ssh && !image:maca-pytorch-jupyter && !image:cuda-pytorch-ssh && !image:cuda-pytorch-jupyter && !image:ppu-pytorch-ssh && !image:ppu-pytorch-jupyter$(if $(DEVENV_E2E_PRIORITY), && $(DEVENV_E2E_SHARD_$(DEVENV_E2E_PRIORITY)))
 
 # Optional shard, `p0`, `p1` or `p2`. Every spec in the selection above runs in
-# exactly one of them (96, 78 and 9 of them today), so the shards partition
+# exactly one of them (96, 83 and 9 of them today), so the shards partition
 # it: CI runs one job per shard, in parallel, and the suite's wall time is the
 # longest leg rather than the whole. Empty runs the selection in one pass. A
 # spec that names no shard would silently not run, which is why the split is
@@ -681,9 +689,9 @@ helm-e2e-cleanup: ## Delete the dedicated kind cluster
 # DEVENV_E2E_TIMEOUT is go test's -timeout, and it is a hard stop rather than a
 # per-case budget: when it expires the binary panics mid-run and the namespaces it
 # had open are left behind (see devenv-e2e-cleanup). Sizing it is therefore about
-# the whole selection, and the full twelve-environment matrix is a slow thing —
+# the whole selection, and the full sixteen-environment matrix is a slow thing —
 # each environment pulls its image, waits for a pod, and C4 restarts the pod and
-# stops and starts the environment before its cases are done. Four of the six
+# stops and starts the environment before its cases are done. Six of the eight
 # images are vendor builds of tens of gigabytes. The default is the full matrix
 # with room to spare; a narrower filter finishes long before it and pays nothing.
 DEVENV_E2E_KUBECONFIG ?= $(KUBECONFIG)
@@ -814,6 +822,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
+	cd config/consoleproxy && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
 
 ##@ Deployment
@@ -835,6 +844,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
+	cd config/consoleproxy && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
