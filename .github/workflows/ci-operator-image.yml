@@ -196,7 +196,7 @@ jobs:
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg line "${{ needs.build-push-image.outputs.line }}" \
-            --arg component "cubestack-controller-manager" \
+            --arg component "cubestack-core" \
             --argjson images "${IMAGES_JSON}" \
             '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,line:$line,component:$component,images:$images}}')"
           for i in 1 2 3; do

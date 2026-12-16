@@ -9,7 +9,7 @@ metadata:
   name: cubestack-controller-manager
   namespace: {{ .Release.Namespace }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ .Values.controllerManager.replicaCount }}
   selector:
     matchLabels:
       app.kubernetes.io/name: cubestack
@@ -22,15 +22,15 @@ spec:
         app.kubernetes.io/name: cubestack
         control-plane: controller-manager
     spec:
-      {{- with .Values.nodeSelector }}
+      {{- with .Values.controllerManager.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with .Values.controllerManager.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with .Values.controllerManager.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -39,37 +39,37 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        {{- with .Values.gateway.name }}
+        {{- with .Values.controllerManager.gateway.name }}
         - --gateway-name={{ . }}
         {{- end }}
-        - --gateway-namespace={{ .Values.gateway.namespace | default "envoy-gateway-system" }}
-        {{- with .Values.gateway.dataplaneNamespace }}
+        - --gateway-namespace={{ .Values.controllerManager.gateway.namespace | default "envoy-gateway-system" }}
+        {{- with .Values.controllerManager.gateway.dataplaneNamespace }}
         - --gateway-dataplane-namespace={{ . }}
         {{- end }}
-        {{- if .Values.gateway.catalogHostname }}
-        - --gateway-catalog-hostname={{ .Values.gateway.catalogHostname }}
+        {{- if .Values.controllerManager.gateway.catalogHostname }}
+        - --gateway-catalog-hostname={{ .Values.controllerManager.gateway.catalogHostname }}
         {{- end }}
-        - --l4-port-range-start={{ .Values.l4PortRange.start }}
-        - --l4-port-range-end={{ .Values.l4PortRange.end }}
-        - --host-port-range-start={{ .Values.hostPortRange.start }}
-        - --host-port-range-end={{ .Values.hostPortRange.end }}
-        - --rdma-ib-resource={{ .Values.rdma.ibResource }}
-        - --rdma-roce-resource={{ .Values.rdma.roceResource }}
-        {{- with .Values.activityAgent.image.repository }}
-        - --activity-agent-image={{ . }}:{{ $.Values.activityAgent.image.tag | default $.Chart.AppVersion }}
+        - --l4-port-range-start={{ .Values.controllerManager.l4PortRange.start }}
+        - --l4-port-range-end={{ .Values.controllerManager.l4PortRange.end }}
+        - --host-port-range-start={{ .Values.controllerManager.hostPortRange.start }}
+        - --host-port-range-end={{ .Values.controllerManager.hostPortRange.end }}
+        - --rdma-ib-resource={{ .Values.controllerManager.rdma.ibResource }}
+        - --rdma-roce-resource={{ .Values.controllerManager.rdma.roceResource }}
+        {{- with .Values.controllerManager.activityAgent.image.repository }}
+        - --activity-agent-image={{ . }}:{{ $.Values.controllerManager.activityAgent.image.tag | default $.Chart.AppVersion }}
         {{- end }}
-        {{- with .Values.permissionInit.image.repository }}
-        - --permission-init-image={{ . }}:{{ $.Values.permissionInit.image.tag | default $.Chart.AppVersion }}
+        {{- with .Values.controllerManager.permissionInit.image.repository }}
+        - --permission-init-image={{ . }}:{{ $.Values.controllerManager.permissionInit.image.tag | default $.Chart.AppVersion }}
         {{- end }}
-        - --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}
-        - --vm-stop-grace={{ .Values.vm.stopGrace }}
-        - --vm-boot-timeout={{ .Values.vm.bootTimeout }}
-        - --vm-dns-servers={{ join "," .Values.vm.dnsServers }}
-        - --vm-ntp-servers={{ join "," .Values.vm.ntpServers }}
+        - --vm-disk-storage-class={{ .Values.controllerManager.vm.diskStorageClass }}
+        - --vm-stop-grace={{ .Values.controllerManager.vm.stopGrace }}
+        - --vm-boot-timeout={{ .Values.controllerManager.vm.bootTimeout }}
+        - --vm-dns-servers={{ join "," .Values.controllerManager.vm.dnsServers }}
+        - --vm-ntp-servers={{ join "," .Values.controllerManager.vm.ntpServers }}
         command:
         - /manager
-        image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}"
+        imagePullPolicy: {{ .Values.controllerManager.image.pullPolicy }}
         livenessProbe:
           httpGet:
             path: /healthz

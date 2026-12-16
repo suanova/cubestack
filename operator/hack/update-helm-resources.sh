@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the static content of helm/cubestack-controller-manager-chart from the kustomize
+# Regenerates the static content of core/helm/cubestack-core-chart from the kustomize
 # sources in config/. Idempotent: run after any change under config/ and commit
 # the chart. CI runs this script and fails on git diff (make helm-resources-check).
 #
@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."          # operator/
 OP="${PWD}"
-CHART="${OP}/helm/cubestack-controller-manager-chart"
+CHART="${OP}/../core/helm/cubestack-core-chart"
 TEMPLATES="${CHART}/templates"
 RENDER_DIR="$(mktemp -d)"
 
@@ -58,36 +58,36 @@ trap 'rm -rf "${OUT}" "${RENDER_DIR}"' EXIT
 # `#` not `|` as the s/// delimiter: the replacement's `default` call is a pipe.
 # The empty tag falls back to the chart's appVersion, which is what makes a
 # released chart pull the manager image released with it.
-sed -i 's#^\(\s*\)image: example\.com/cubestack:v0\.0\.1$#\1image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"#' "${OUT}"
+sed -i 's#^\(\s*\)image: example\.com/cubestack:v0\.0\.1$#\1image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}"#' "${OUT}"
 # Fail loudly if the needle above matched nothing: a silent no-op would leave a
 # stale hardcoded image in the chart while the drift gate stays green.
-grep -q 'image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"' "${OUT}" \
+grep -q 'image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}"' "${OUT}" \
   || { echo "image rewrite no-op'd — update needle in update-helm-resources.sh"; exit 1; }
 # The pull policy is a values knob: values.yaml defaults it to IfNotPresent,
 # which is what lets a kind-loaded image win over the registry, and an install
 # with a mutable tag sets Always. The literal in config/manager/manager.yaml
 # stays the one `make deploy` uses; only the chart's copy is rewritten.
-sed -i 's#^\(\s*\)imagePullPolicy: IfNotPresent$#\1imagePullPolicy: {{ .Values.image.pullPolicy }}#' "${OUT}"
+sed -i 's#^\(\s*\)imagePullPolicy: IfNotPresent$#\1imagePullPolicy: {{ .Values.controllerManager.image.pullPolicy }}#' "${OUT}"
 # Fail loudly here too: a needle that stopped matching (the policy changed in
 # config/manager/manager.yaml) would leave the chart's hardcoded literal in
 # place while values.yaml claims to drive it — and the drift gate would pass,
 # because the script is the only thing that produces the template.
-grep -q 'imagePullPolicy: {{ .Values.image.pullPolicy }}' "${OUT}" \
+grep -q 'imagePullPolicy: {{ .Values.controllerManager.image.pullPolicy }}' "${OUT}" \
   || { echo "imagePullPolicy rewrite no-op'd — update needle in update-helm-resources.sh"; exit 1; }
 # Replace the hardcoded namespace (metadata + binding subjects) with the release ns.
 sed -i 's|namespace: cubestack-system|namespace: {{ .Release.Namespace }}|g' "${OUT}"
 
 # Rewrite the manager's platform-Gateway args into values-driven Go template
 # conditionals: --gateway-name (a literal from the config/manager base) becomes
-# a {{- with .Values.gateway.name }} block, and the flags deliberately absent
+# a {{- with .Values.controllerManager.gateway.name }} block, and the flags deliberately absent
 # from the kustomize base, see config/manager/manager.yaml — the shared catalog
 # route, the catalog hostname and the dataplane namespace — are injected as
-# {{- if/with .Values.gateway.* }} blocks.
+# {{- if/with .Values.controllerManager.gateway.* }} blocks.
 # Each flag renders only while its value is non-empty, so an empty name
 # reproduces the unconfigured state (no gateway to publish to).
 #
 # --gateway-namespace is the exception: it renders unconditionally, from
-# .Values.gateway.namespace, and with `| default` rather than a {{- with }}
+# .Values.controllerManager.gateway.namespace, and with `| default` rather than a {{- with }}
 # guard. The namespace is not a switch like the catalog hostname — it names the
 # namespace the platform put the Gateway in, which this manager is pointed at —
 # and an omitted flag does not mean "unconfigured": cmd/main.go defaults it to
@@ -107,7 +107,7 @@ sed -i 's|namespace: cubestack-system|namespace: {{ .Release.Namespace }}|g' "${
 # config/default, and so never reach the splitter above.
 #
 # The DevEnvironment L4 port pool flags are rewritten the same way, but
-# unconditionally: the pool always has a range, so .Values.l4PortRange.start/end
+# unconditionally: the pool always has a range, so .Values.controllerManager.l4PortRange.start/end
 # are always passed. The RDMA extended resource flags follow that pattern for
 # the same reason — a name always exists, and the cluster's device plugin
 # ConfigMap, not this chart, is what defines it. The VMEnvironment platform
@@ -118,15 +118,15 @@ awk '
 /^[[:space:]]*- --gateway-name=cubestack-gateway$/ {
   if (gateway_name++) { print "duplicate --gateway-name line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "{{- with .Values.gateway.name }}"
+  print ind "{{- with .Values.controllerManager.gateway.name }}"
   print ind "- --gateway-name={{ . }}"
   print ind "{{- end }}"
-  print ind "- --gateway-namespace={{ .Values.gateway.namespace | default \"envoy-gateway-system\" }}"
-  print ind "{{- with .Values.gateway.dataplaneNamespace }}"
+  print ind "- --gateway-namespace={{ .Values.controllerManager.gateway.namespace | default \"envoy-gateway-system\" }}"
+  print ind "{{- with .Values.controllerManager.gateway.dataplaneNamespace }}"
   print ind "- --gateway-dataplane-namespace={{ . }}"
   print ind "{{- end }}"
-  print ind "{{- if .Values.gateway.catalogHostname }}"
-  print ind "- --gateway-catalog-hostname={{ .Values.gateway.catalogHostname }}"
+  print ind "{{- if .Values.controllerManager.gateway.catalogHostname }}"
+  print ind "- --gateway-catalog-hostname={{ .Values.controllerManager.gateway.catalogHostname }}"
   print ind "{{- end }}"
   next
 }
@@ -138,66 +138,66 @@ awk '
 /^[[:space:]]*- --l4-port-range-start=[0-9]+$/ {
   if (l4_start++) { print "duplicate --l4-port-range-start line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --l4-port-range-start={{ .Values.l4PortRange.start }}"
+  print ind "- --l4-port-range-start={{ .Values.controllerManager.l4PortRange.start }}"
   next
 }
 /^[[:space:]]*- --l4-port-range-end=[0-9]+$/ {
   if (l4_end++) { print "duplicate --l4-port-range-end line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --l4-port-range-end={{ .Values.l4PortRange.end }}"
+  print ind "- --l4-port-range-end={{ .Values.controllerManager.l4PortRange.end }}"
   next
 }
 /^[[:space:]]*- --host-port-range-start=[0-9]+$/ {
   if (host_start++) { print "duplicate --host-port-range-start line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --host-port-range-start={{ .Values.hostPortRange.start }}"
+  print ind "- --host-port-range-start={{ .Values.controllerManager.hostPortRange.start }}"
   next
 }
 /^[[:space:]]*- --host-port-range-end=[0-9]+$/ {
   if (host_end++) { print "duplicate --host-port-range-end line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --host-port-range-end={{ .Values.hostPortRange.end }}"
+  print ind "- --host-port-range-end={{ .Values.controllerManager.hostPortRange.end }}"
   next
 }
 /^[[:space:]]*- --rdma-ib-resource=rdma\/ib_shared_devices$/ {
   if (rdma_ib++) { print "duplicate --rdma-ib-resource line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --rdma-ib-resource={{ .Values.rdma.ibResource }}"
+  print ind "- --rdma-ib-resource={{ .Values.controllerManager.rdma.ibResource }}"
   next
 }
 /^[[:space:]]*- --rdma-roce-resource=rdma\/roce_shared_devices$/ {
   if (rdma_roce++) { print "duplicate --rdma-roce-resource line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --rdma-roce-resource={{ .Values.rdma.roceResource }}"
+  print ind "- --rdma-roce-resource={{ .Values.controllerManager.rdma.roceResource }}"
   # The two image references the manager names for the pods it creates have no
   # line in the kustomize base: they are defaults compiled into the binary
   # (internal/controller/assets.go), and this chart renders them only when
   # values name one. Emitting them here keeps the arg list in one place; a
   # base without them simply means "use the baked-in reference".
-  print ind "{{- with .Values.activityAgent.image.repository }}"
-  print ind "- --activity-agent-image={{ . }}:{{ $.Values.activityAgent.image.tag | default $.Chart.AppVersion }}"
+  print ind "{{- with .Values.controllerManager.activityAgent.image.repository }}"
+  print ind "- --activity-agent-image={{ . }}:{{ $.Values.controllerManager.activityAgent.image.tag | default $.Chart.AppVersion }}"
   print ind "{{- end }}"
-  print ind "{{- with .Values.permissionInit.image.repository }}"
-  print ind "- --permission-init-image={{ . }}:{{ $.Values.permissionInit.image.tag | default $.Chart.AppVersion }}"
+  print ind "{{- with .Values.controllerManager.permissionInit.image.repository }}"
+  print ind "- --permission-init-image={{ . }}:{{ $.Values.controllerManager.permissionInit.image.tag | default $.Chart.AppVersion }}"
   print ind "{{- end }}"
   next
 }
 /^[[:space:]]*- --vm-disk-storage-class=ceph-rbd-kubevirt$/ {
   if (vm_disk_class++) { print "duplicate --vm-disk-storage-class line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}"
+  print ind "- --vm-disk-storage-class={{ .Values.controllerManager.vm.diskStorageClass }}"
   next
 }
 /^[[:space:]]*- --vm-stop-grace=[0-9]+s$/ {
   if (vm_stop_grace++) { print "duplicate --vm-stop-grace line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-stop-grace={{ .Values.vm.stopGrace }}"
+  print ind "- --vm-stop-grace={{ .Values.controllerManager.vm.stopGrace }}"
   next
 }
 /^[[:space:]]*- --vm-boot-timeout=[0-9]+m$/ {
   if (vm_boot_timeout++) { print "duplicate --vm-boot-timeout line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-boot-timeout={{ .Values.vm.bootTimeout }}"
+  print ind "- --vm-boot-timeout={{ .Values.controllerManager.vm.bootTimeout }}"
   next
 }
 # The two list flags render as one comma-separated argument each: that is the
@@ -205,13 +205,13 @@ awk '
 /^[[:space:]]*- --vm-dns-servers=10\.233\.0\.3$/ {
   if (vm_dns++) { print "duplicate --vm-dns-servers line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-dns-servers={{ join \",\" .Values.vm.dnsServers }}"
+  print ind "- --vm-dns-servers={{ join \",\" .Values.controllerManager.vm.dnsServers }}"
   next
 }
 /^[[:space:]]*- --vm-ntp-servers=ntp\.aliyun\.com$/ {
   if (vm_ntp++) { print "duplicate --vm-ntp-servers line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-ntp-servers={{ join \",\" .Values.vm.ntpServers }}"
+  print ind "- --vm-ntp-servers={{ join \",\" .Values.controllerManager.vm.ntpServers }}"
   next
 }
 { print }
@@ -282,21 +282,21 @@ MANAGER_TPL="${TEMPLATES}/deployment-cubestack-controller-manager.yaml"
   || { echo "manager Deployment template not generated at ${MANAGER_TPL} — update section 2b of update-helm-resources.sh"; exit 1; }
 awk '
 /^  replicas: 1$/ {
-  print "  replicas: {{ .Values.replicaCount }}"
+  print "  replicas: {{ .Values.controllerManager.replicaCount }}"
   replicas++
   next
 }
 /^    spec:$/ {
   print
-  print "      {{- with .Values.nodeSelector }}"
+  print "      {{- with .Values.controllerManager.nodeSelector }}"
   print "      nodeSelector:"
   print "        {{- toYaml . | nindent 8 }}"
   print "      {{- end }}"
-  print "      {{- with .Values.tolerations }}"
+  print "      {{- with .Values.controllerManager.tolerations }}"
   print "      tolerations:"
   print "        {{- toYaml . | nindent 8 }}"
   print "      {{- end }}"
-  print "      {{- with .Values.affinity }}"
+  print "      {{- with .Values.controllerManager.affinity }}"
   print "      affinity:"
   print "        {{- toYaml . | nindent 8 }}"
   print "      {{- end }}"
@@ -321,7 +321,7 @@ END {
 
 # --- 3. Validate the values-driven chart content (manager gateway args, absence of the platform's objects) ---
 # The manager's platform-Gateway args are injected into the deployment
-# template from .Values.gateway (section 2 rewrite). Assert the rendered args
+# template from .Values.controllerManager.gateway (section 2 rewrite). Assert the rendered args
 # for every value combination that changes behavior: defaults pass name and the
 # dataplane namespace but no catalog hostname (the hostname is display-only —
 # publishing is selected per service by spec.route.aigatewayRouter, not by the
@@ -330,7 +330,7 @@ END {
 # — no --gateway-name, no --gateway-catalog-hostname, no
 # --gateway-dataplane-namespace (RouteReady=False, GatewayNotConfigured, and
 # environments left default-deny inbound). The
-# namespace is not in that set: it always renders, from .Values.gateway.namespace,
+# namespace is not in that set: it always renders, from .Values.controllerManager.gateway.namespace,
 # because an omitted flag would leave the manager's own envoy-gateway-system
 # default in force.
 #
@@ -364,25 +364,25 @@ expect_render defaults absent  '^[[:space:]]*- --gateway-catalog-hostname=' --na
 expect_render defaults absent '^[[:space:]]*- --gateway-catalog-route=' --namespace cubestack-system
 # The retired gateway.catalogRoute value is inert: a values file that still
 # carries it must render nothing rather than fail the release.
-expect_render catalog-route-retired absent '^[[:space:]]*- --gateway-catalog-route=' --set gateway.catalogRoute=my-catalog-route
+expect_render catalog-route-retired absent '^[[:space:]]*- --gateway-catalog-route=' --set controllerManager.gateway.catalogRoute=my-catalog-route
 # The dataplane namespace is passed by default: it is what lets the DevEnvironment
 # controller admit the Gateway's proxies into environment pods.
 expect_render defaults present '^[[:space:]]*- --gateway-dataplane-namespace=envoy-gateway-system$' --namespace cubestack-system
 # The catalog hostname is display-only (the status public address); setting it
 # passes the flag through but does not gate publishing.
-expect_render catalog-set present '^[[:space:]]*- --gateway-catalog-hostname=ai\.example\.com$' --set gateway.catalogHostname=ai.example.com
+expect_render catalog-set present '^[[:space:]]*- --gateway-catalog-hostname=ai\.example\.com$' --set controllerManager.gateway.catalogHostname=ai.example.com
 # The retired gateway.domain is inert: a values file that still carries it must
 # render nothing (the flag is gone from the manager) rather than fail the
 # release. helm ignores values no template reads.
-expect_render domain-retired absent '^[[:space:]]*- --gateway-domain=' --set gateway.domain=example.com
+expect_render domain-retired absent '^[[:space:]]*- --gateway-domain=' --set controllerManager.gateway.domain=example.com
 # An emptied name drops --gateway-name (publishing off) while the namespace
 # keeps rendering; a custom name is passed verbatim.
-expect_render name-empty absent '^[[:space:]]*- --gateway-name=' --namespace cubestack-system --set gateway.name=
-expect_render name-empty present '^[[:space:]]*- --gateway-namespace=envoy-gateway-system$' --namespace cubestack-system --set gateway.name=
-expect_render name-custom present '^[[:space:]]*- --gateway-name=my-gateway$' --set gateway.name=my-gateway
+expect_render name-empty absent '^[[:space:]]*- --gateway-name=' --namespace cubestack-system --set controllerManager.gateway.name=
+expect_render name-empty present '^[[:space:]]*- --gateway-namespace=envoy-gateway-system$' --namespace cubestack-system --set controllerManager.gateway.name=
+expect_render name-custom present '^[[:space:]]*- --gateway-name=my-gateway$' --set controllerManager.gateway.name=my-gateway
 # Emptied dataplane namespace drops its flag alone, leaving environments default-deny.
-expect_render dataplane-empty absent '^[[:space:]]*- --gateway-dataplane-namespace=' --set gateway.dataplaneNamespace=
-expect_render dataplane-empty present '^[[:space:]]*- --gateway-name=cubestack-gateway$' --set gateway.dataplaneNamespace=
+expect_render dataplane-empty absent '^[[:space:]]*- --gateway-dataplane-namespace=' --set controllerManager.gateway.dataplaneNamespace=
+expect_render dataplane-empty present '^[[:space:]]*- --gateway-name=cubestack-gateway$' --set controllerManager.gateway.dataplaneNamespace=
 # The namespace follows its value and never the release namespace. The Gateway
 # object belongs to the platform and does not move with the release, so an
 # install into some other namespace must still render the configured default:
@@ -392,36 +392,36 @@ expect_render ns-release present '^[[:space:]]*- --gateway-namespace=envoy-gatew
 # All the optional flags empty: reproduce the unconfigured state. Only the
 # namespace line is left, and it is asserted present rather than skipped.
 expect_render all-empty absent '^[[:space:]]*- --gateway-(name|catalog-hostname|dataplane-namespace)=' \
-  --set gateway.name= --set gateway.catalogHostname= --set gateway.dataplaneNamespace=
+  --set controllerManager.gateway.name= --set controllerManager.gateway.catalogHostname= --set controllerManager.gateway.dataplaneNamespace=
 expect_render all-empty present '^[[:space:]]*- --gateway-namespace=envoy-gateway-system$' \
-  --set gateway.name= --set gateway.catalogHostname= --set gateway.dataplaneNamespace=
+  --set controllerManager.gateway.name= --set controllerManager.gateway.catalogHostname= --set controllerManager.gateway.dataplaneNamespace=
 # The namespace follows its value verbatim, and an emptied value must NOT drop
 # the flag: an omitted flag falls back to envoy-gateway-system inside the
 # manager. These two pin the `| default` choice — the first proves a custom
 # value reaches the manager, the second proves an empty one cannot silently
 # re-point it.
-expect_render gw-ns-custom present '^[[:space:]]*- --gateway-namespace=platform-gateway$' --set gateway.namespace=platform-gateway
-expect_render gw-ns-empty present '^[[:space:]]*- --gateway-namespace=envoy-gateway-system$' --set gateway.namespace=
+expect_render gw-ns-custom present '^[[:space:]]*- --gateway-namespace=platform-gateway$' --set controllerManager.gateway.namespace=platform-gateway
+expect_render gw-ns-empty present '^[[:space:]]*- --gateway-namespace=envoy-gateway-system$' --set controllerManager.gateway.namespace=
 # The retired gateway.className is inert, like gateway.domain above: the value
 # only ever fed the Gateway object this chart no longer ships, so a values file
 # still carrying it must render nothing rather than fail the release.
-expect_render class-retired absent '^[[:space:]]*gatewayClassName:' --set gateway.className=my-class
+expect_render class-retired absent '^[[:space:]]*gatewayClassName:' --set controllerManager.gateway.className=my-class
 # The L4 port pool always renders, and follows its values verbatim: the range
 # decides which ports the controller may allocate, so a value that did not
 # reach the manager would make environments collide on ports the platform
 # Gateway's dataplane Service does not carry.
 expect_render defaults present '^[[:space:]]*- --l4-port-range-start=20000$'
 expect_render defaults present '^[[:space:]]*- --l4-port-range-end=20999$'
-expect_render l4-range-custom present '^[[:space:]]*- --l4-port-range-start=30000$' --set l4PortRange.start=30000
-expect_render l4-range-custom present '^[[:space:]]*- --l4-port-range-end=30999$' --set l4PortRange.end=30999
+expect_render l4-range-custom present '^[[:space:]]*- --l4-port-range-start=30000$' --set controllerManager.l4PortRange.start=30000
+expect_render l4-range-custom present '^[[:space:]]*- --l4-port-range-end=30999$' --set controllerManager.l4PortRange.end=30999
 
 # The host port pool a RoCE environment draws its notebook and sshd ports from
 # always renders too, and follows its values verbatim: the range is what keeps
 # those ports clear of whatever else a node binds.
 expect_render defaults present '^[[:space:]]*- --host-port-range-start=21000$'
 expect_render defaults present '^[[:space:]]*- --host-port-range-end=29999$'
-expect_render host-range-custom present '^[[:space:]]*- --host-port-range-start=40000$' --set hostPortRange.start=40000
-expect_render host-range-custom present '^[[:space:]]*- --host-port-range-end=40999$' --set hostPortRange.end=40999
+expect_render host-range-custom present '^[[:space:]]*- --host-port-range-start=40000$' --set controllerManager.hostPortRange.start=40000
+expect_render host-range-custom present '^[[:space:]]*- --host-port-range-end=40999$' --set controllerManager.hostPortRange.end=40999
 
 # The RDMA extended resource names also always render, and follow their values
 # verbatim. They are defined by the cluster's shared device plugin, not by this
@@ -430,8 +430,8 @@ expect_render host-range-custom present '^[[:space:]]*- --host-port-range-end=40
 # with nothing in the environment's own spec to explain why.
 expect_render defaults present '^[[:space:]]*- --rdma-ib-resource=rdma/ib_shared_devices$'
 expect_render defaults present '^[[:space:]]*- --rdma-roce-resource=rdma/roce_shared_devices$'
-expect_render rdma-custom present '^[[:space:]]*- --rdma-ib-resource=example\.com/ib$' --set rdma.ibResource=example.com/ib
-expect_render rdma-custom present '^[[:space:]]*- --rdma-roce-resource=example\.com/roce$' --set rdma.roceResource=example.com/roce
+expect_render rdma-custom present '^[[:space:]]*- --rdma-ib-resource=example\.com/ib$' --set controllerManager.rdma.ibResource=example.com/ib
+expect_render rdma-custom present '^[[:space:]]*- --rdma-roce-resource=example\.com/roce$' --set controllerManager.rdma.roceResource=example.com/roce
 
 # The chart ships no Gateway and no ClientTrafficPolicy: the platform owns both
 # (test/e2e/assets/gateway.yaml is the reference shape it applies, and the chart
@@ -458,29 +458,29 @@ expect_render defaults absent '^[[:space:]]*parametersRef:'
 CHART_APP_VERSION="$(helm show chart "${CHART}" | awk '/^appVersion:/{gsub(/"/,"",$2); print $2}')"
 expect_render defaults present "^[[:space:]]*image: \"harbor\.isuanova\.com/suanova/cubestack-controller-manager:${CHART_APP_VERSION}\"$" --namespace cubestack-system
 # An explicit tag still wins, which is how a rolling install points at `latest`.
-expect_render image-tag-set present '^[[:space:]]*image: "harbor\.isuanova\.com/suanova/cubestack-controller-manager:v9\.9\.9"$' --set image.tag=v9.9.9
+expect_render image-tag-set present '^[[:space:]]*image: "harbor\.isuanova\.com/suanova/cubestack-controller-manager:v9\.9\.9"$' --set controllerManager.image.tag=v9.9.9
 # The pull policy is driven by values rather than baked in (section 2 rewrites
 # it). The override is what proves that: the default is the same value the
 # kustomize base carries, so a template that ignored the value entirely would
 # still satisfy it — only `Always` reaching the container distinguishes an
 # interpolated policy from a literal one.
 expect_render defaults present '^[[:space:]]*imagePullPolicy: IfNotPresent$' --namespace cubestack-system
-expect_render pull-policy-set present '^[[:space:]]*imagePullPolicy: Always$' --set image.pullPolicy=Always
+expect_render pull-policy-set present '^[[:space:]]*imagePullPolicy: Always$' --set controllerManager.image.pullPolicy=Always
 # Replica count is wired to spec.replicas. The default equals the kustomize
 # literal, so only an override proves interpolation (same argument as the pull
 # policy above); the platform operator's HA switch writes exactly this value.
 expect_render defaults present '^  replicas: 1$' --namespace cubestack-system
-expect_render replicas-set present '^  replicas: 2$' --set replicaCount=2 --namespace cubestack-system
+expect_render replicas-set present '^  replicas: 2$' --set controllerManager.replicaCount=2 --namespace cubestack-system
 # Pod scheduling is rendered from values only when set, and the operator's HA
 # injection writes required hostname anti-affinity -- if the block is dropped
 # from the template, two replicas can land on one node without any error.
 expect_render affinity-set present '^[[:space:]]*topologyKey: kubernetes\.io/hostname$' \
-  --set-json 'affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}' \
+  --set-json 'controllerManager.affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}' \
   --namespace cubestack-system
 expect_render node-selector-set present '^[[:space:]]*disk: ssd$' \
-  --set-json 'nodeSelector={"disk":"ssd"}' --namespace cubestack-system
+  --set-json 'controllerManager.nodeSelector={"disk":"ssd"}' --namespace cubestack-system
 expect_render tolerations-set present '^[[:space:]]*key: dedicated$' \
-  --set-json 'tolerations=[{"key":"dedicated","operator":"Equal","value":"gpu","effect":"NoSchedule"}]' \
+  --set-json 'controllerManager.tolerations=[{"key":"dedicated","operator":"Equal","value":"gpu","effect":"NoSchedule"}]' \
   --namespace cubestack-system
 
 echo "chart resources regenerated under ${CHART}"

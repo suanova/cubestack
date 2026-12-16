@@ -8,6 +8,7 @@ This is a multi-project monorepo for the CubeStack.
 | Path | Tech Stack | Description | Agent Guidance |
 |------|-----------|-------------|----------------|
 | `operator/` | Go / Kubebuilder | K8s operator for platform resources | See `operator/AGENTS.md` |
+| `core/` | Helm | Platform core components chart (`cubestack-core-chart`: controller manager; API joins in 2.2) | See `core/AGENTS.md` |
 | `web/` | TypeScript / React (example) | Platform Web Portal | See `web/AGENTS.md` |
 
 > **Rule:** Each sub-project MUST have its own `AGENTS.md` with tech-stack-specific rules.

@@ -1,4 +1,6 @@
-# cubestack-controller-manager-chart
+# cubestack-core-chart
+
+> Chart values live under the `controllerManager:` block (2.2 adds the `api:` block for the internal API).
 
 The CubeStack operator chart: installs the `ai.cubestack.io` CRDs
 (ModelVersion, InferenceRuntimeProfile, InferenceService, DevEnvironment,
@@ -144,7 +146,7 @@ controller prerequisite below.
 
   The names and namespace above are the defaults the chart expects, so a Gateway
   created this way needs no `--set` at all. Create it elsewhere and point the
-  chart at it with `gateway.name` / `gateway.namespace`. `operator/test/e2e/assets/gateway.yaml`
+  chart at it with `controllerManager.gateway.name` / `controllerManager.gateway.namespace`. `operator/test/e2e/assets/gateway.yaml`
   is the same pair, applied by the operator's own end-to-end setup.
 
 - The **Agent Router** (`ai-gateway-controller` v1.1.0, namespace
@@ -154,7 +156,7 @@ controller prerequisite below.
   with a non-empty `spec.route.aigatewayRouter` reports `RouteReady=False,
   reason=AgentRouterUnavailable` and no catalog entry is created.
 
-- The **two shared catalog routes**, in `gateway.namespace`: the
+- The **two shared catalog routes**, in `controllerManager.gateway.namespace`: the
   `AIGatewayRoute`s `cubestack-ai-gateway` (public) and
   `cubestack-ai-gateway-private` (private) serve all four catalog paths —
   `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`
@@ -208,7 +210,7 @@ prereq of `helm-package` and `helm-e2e-install`, so packaged charts and the
 `helm-e2e-*` flow already contain the CRDs).
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system --create-namespace
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system --create-namespace
 ```
 
 The platform GPU catalog is not part of the chart. The controller reads
@@ -239,7 +241,7 @@ LeaderWorkerSet controller must already be installed (the chart installs the
 `ai.cubestack.io` CRDs only):
 
 ```bash
-helm install cubestack oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
+helm install cubestack oci://harbor.isuanova.com/suanova/cubestack-core-chart \
   --version 0.1.0 -n cubestack-system --create-namespace
 ```
 
@@ -249,13 +251,13 @@ The default image is `harbor.isuanova.com/suanova/cubestack-controller-manager:l
 (the team's registry). Override repository and tag with `--set`:
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
   --create-namespace \
-  --set image.repository=myregistry.example.com/cubestack \
-  --set image.tag=v1.2.3
+  --set controllerManager.image.repository=myregistry.example.com/cubestack \
+  --set controllerManager.image.tag=v1.2.3
 ```
 
-`image.pullPolicy` sets the manager container's `imagePullPolicy` and defaults
+`controllerManager.image.pullPolicy` sets the manager container's `imagePullPolicy` and defaults
 to `IfNotPresent`. Local kind testing therefore works with the `:latest`
 default: the built image is kind-loaded into the cluster, and `IfNotPresent`
 makes the loaded image win over the registry instead of the kubelet's `Always`
@@ -264,32 +266,32 @@ the tag is mutable and a re-pushed image should be picked up without the pod
 being deleted:
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set image.pullPolicy=Always
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.image.pullPolicy=Always
 ```
 
 ### Replicas and scheduling
 
-`replicaCount` sets the manager Deployment's replica count. The manager is
+`controllerManager.replicaCount` sets the manager Deployment's replica count. The manager is
 leader-elected, so a second replica is a hot standby rather than extra
 capacity: it serves nothing until the leader's lease expires, then takes over.
 One replica is a single point of failure; use 2 or more for an HA control
 plane:
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set replicaCount=2
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.replicaCount=2
 ```
 
-`nodeSelector`, `tolerations` and `affinity` are rendered into the manager pod
-spec when set, and omitted otherwise. `affinity` is how the platform's HA
+`controllerManager.nodeSelector`, `controllerManager.tolerations` and `controllerManager.affinity` are rendered into the manager pod
+spec when set, and omitted otherwise. `controllerManager.affinity` is how the platform's HA
 switch keeps replicas apart: it writes required hostname anti-affinity, which
 needs at least as many nodes as replicas or the extra pods stay `Pending`.
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set replicaCount=2 \
-  --set-json 'affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}'
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.replicaCount=2 \
+  --set-json 'controllerManager.affinity={"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"control-plane":"controller-manager"}}}]}}'
 ```
 
 ### Upgrading an existing release
@@ -308,17 +310,17 @@ the ones a given version adds. Apply the CRDs before upgrading:
 
 ```bash
 make -C operator helm-crds-sync
-kubectl apply --server-side -f operator/helm/cubestack-controller-manager-chart/crds/
-helm upgrade cubestack ./operator/helm/cubestack-controller-manager-chart -n cubestack-system
+kubectl apply --server-side -f core/helm/cubestack-core-chart/crds/
+helm upgrade cubestack ./core/helm/cubestack-core-chart -n cubestack-system
 ```
 
 Without a checkout, `helm show crds` reads the same files out of a published
 chart:
 
 ```bash
-helm show crds oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
+helm show crds oci://harbor.isuanova.com/suanova/cubestack-core-chart \
   --version 2.0.0 | kubectl apply --server-side -f -
-helm upgrade cubestack oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
+helm upgrade cubestack oci://harbor.isuanova.com/suanova/cubestack-core-chart \
   --version 2.0.0 -n cubestack-system
 ```
 
@@ -329,12 +331,12 @@ deletes it**, along with its `ClientTrafficPolicy` and, from an even earlier
 release, the `EnvoyProxy` it tracked. Helm removes the resources a release owns
 that have dropped out of its manifest, and this chart now carries neither
 object. The flag the manager receives changes too: `--gateway-namespace` used to
-follow the release namespace, and now follows `gateway.namespace` —
+follow the release namespace, and now follows `controllerManager.gateway.namespace` —
 `envoy-gateway-system` by default.
 
 Every published InferenceService route and every DevEnvironment ListenerSet goes
 `GatewayNotFound` the moment the old release's objects are pruned, and nothing
-recovers until a Gateway matching `gateway.name` / `gateway.namespace` exists.
+recovers until a Gateway matching `controllerManager.gateway.name` / `controllerManager.gateway.namespace` exists.
 
 Where the platform Gateway goes decides whether the upgrade has a gap. The old
 chart put both objects in the **release namespace** (`cubestack-gateway` and
@@ -344,7 +346,7 @@ them — so no second Gateway may take their place there beforehand:
 - **Move them to `envoy-gateway-system`** (the default, and where Envoy Gateway
   itself runs): create the platform Gateway and its `ClientTrafficPolicy` there
   before upgrading. They collide with nothing the release owns, the old pair is
-  pruned harmlessly, and both `gateway.name` and `gateway.namespace` already
+  pruned harmlessly, and both `controllerManager.gateway.name` and `controllerManager.gateway.namespace` already
   default to the new location — no `--set` needed. No gap in service. This is
   what to do by default.
 - **Keep them in the release namespace**: they cannot pre-exist under those
@@ -353,7 +355,7 @@ them — so no second Gateway may take their place there beforehand:
   pre-create a Gateway under a *different* name in that namespace, with a
   `ClientTrafficPolicy` (under a new name too — `cubestack-gateway-ai` is
   release-owned there as well) `targetRefs`-ing it, and pass `--set
-  gateway.name=<that name> --set gateway.namespace=<release namespace>`: the
+  controllerManager.gateway.name=<that name> --set controllerManager.gateway.namespace=<release namespace>`: the
   namespace flag is needed either way, since the manager's default is
   `envoy-gateway-system`. Only the pre-create route avoids the gap.
 
@@ -372,7 +374,7 @@ diff.
 
 ```bash
 helm get manifest cubestack -n cubestack-system > /tmp/before.yaml
-helm template cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system > /tmp/after.yaml
+helm template cubestack ./core/helm/cubestack-core-chart -n cubestack-system > /tmp/after.yaml
 diff /tmp/before.yaml /tmp/after.yaml
 ```
 
@@ -421,7 +423,7 @@ default is too small for — is the platform's as well, and travels with the
 Gateway (the YAML under Prerequisites includes it). Only the cluster's Envoy
 Gateway controller reads it, so on a cluster without one it is inert.
 
-`gateway.name` and `gateway.namespace` are the pair several readers have to
+`controllerManager.gateway.name` and `controllerManager.gateway.namespace` are the pair several readers have to
 agree on: they are the `--gateway-name` / `--gateway-namespace` the manager
 receives, and they are how the DevEnvironment controller finds the Gateway its
 ListenerSets attach to. Both must match the Gateway the platform created — a
@@ -437,7 +439,7 @@ Gateway API object, because the chart writes none:
   `--gateway-namespace` falls back inside the manager to `envoy-gateway-system`,
   which is the convention but not necessarily where this platform put the
   Gateway, so the chart always renders it, under a `| default` guard — a release
-  that rendered a bare flag is still pointed at `gateway.namespace`.
+  that rendered a bare flag is still pointed at `controllerManager.gateway.namespace`.
 - **Flags an empty value omits** — `name`, `catalogHostname`,
   `dataplaneNamespace`. Omitting `catalogHostname` just leaves
   `status.endpoint.public` unset (display only, not a publish gate);
@@ -447,10 +449,10 @@ Gateway API object, because the chart writes none:
 
 | Key | Manager flag | Default | Notes |
 |---|---|---|---|
-| `gateway.name` | `--gateway-name` | `cubestack-gateway` | Names the platform's Gateway — the object the operator publishes through and attaches ListenerSets to. Leave it set. Empty = flag omitted, and the two controllers then disagree: publishing is off (`RouteReady=False`, `GatewayNotConfigured`), while the DevEnvironment controller falls back to the manager's own built-in name, `cubestack-gateway` — looked for in whatever namespace `gateway.namespace` gave it, since that flag renders either way. |
-| `gateway.namespace` | `--gateway-namespace` | `envoy-gateway-system` | Namespace of that Gateway object — **not** where its dataplane pods run (`dataplaneNamespace`). Always rendered. Must match where the platform created the Gateway; `envoy-gateway-system` is where Envoy Gateway and the `eg` class live, so it is the conventional home unless the Gateway was put elsewhere. |
-| `gateway.catalogHostname` | `--gateway-catalog-hostname` | `""` | Empty = flag omitted. Display only: surfaced in `status.endpoint.public` so the Agent Router can advertise the catalog's host. It does not gate publishing — publishing is on when the service's `spec.route.aigatewayRouter` names a route the platform installed. |
-| `gateway.dataplaneNamespace` | `--gateway-dataplane-namespace` | `envoy-gateway-system` | Names the namespace the Gateway's dataplane pods run in. **Not** a publishing switch. Two things read it: environment pods admit ingress from that Gateway, and the controller looks up the dataplane Service there to learn which port each listener is reachable on. Empty = flag omitted: environments stay default-deny inbound, and endpoint addresses fall back to assuming the listener port is the reachable one — true of a LoadBalancer or ClusterIP dataplane, not of a NodePort one. |
+| `controllerManager.gateway.name` | `--gateway-name` | `cubestack-gateway` | Names the platform's Gateway — the object the operator publishes through and attaches ListenerSets to. Leave it set. Empty = flag omitted, and the two controllers then disagree: publishing is off (`RouteReady=False`, `GatewayNotConfigured`), while the DevEnvironment controller falls back to the manager's own built-in name, `cubestack-gateway` — looked for in whatever namespace `controllerManager.gateway.namespace` gave it, since that flag renders either way. |
+| `controllerManager.gateway.namespace` | `--gateway-namespace` | `envoy-gateway-system` | Namespace of that Gateway object — **not** where its dataplane pods run (`dataplaneNamespace`). Always rendered. Must match where the platform created the Gateway; `envoy-gateway-system` is where Envoy Gateway and the `eg` class live, so it is the conventional home unless the Gateway was put elsewhere. |
+| `controllerManager.gateway.catalogHostname` | `--gateway-catalog-hostname` | `""` | Empty = flag omitted. Display only: surfaced in `status.endpoint.public` so the Agent Router can advertise the catalog's host. It does not gate publishing — publishing is on when the service's `spec.route.aigatewayRouter` names a route the platform installed. |
+| `controllerManager.gateway.dataplaneNamespace` | `--gateway-dataplane-namespace` | `envoy-gateway-system` | Names the namespace the Gateway's dataplane pods run in. **Not** a publishing switch. Two things read it: environment pods admit ingress from that Gateway, and the controller looks up the dataplane Service there to learn which port each listener is reachable on. Empty = flag omitted: environments stay default-deny inbound, and endpoint addresses fall back to assuming the listener port is the reachable one — true of a LoadBalancer or ClusterIP dataplane, not of a NodePort one. |
 
 `dataplaneNamespace` is the key here the **DevEnvironment** controller is
 affected by most: the namespace is where its NetworkPolicy allowance points and
@@ -475,8 +477,8 @@ catalog hostname only to surface the public address
 in `status.endpoint.public`:
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set gateway.catalogHostname=ai.example.com
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.gateway.catalogHostname=ai.example.com
 ```
 
 Pass `--set` again on `helm upgrade` (or use a `--values` file) — the flags
@@ -485,7 +487,7 @@ release that was created by an older chart, drop `--reuse-values` (or pass
 the `gateway.*` keys explicitly): reused values are the release's stored
 values and do not pick up these new chart defaults.
 
-Renaming the Gateway here — `--set gateway.name=...`, or `gateway.namespace` —
+Renaming the Gateway here — `--set controllerManager.gateway.name=...`, or `controllerManager.gateway.namespace` —
 does not move or create anything: the chart owns neither object, so the change
 only points the operator at a different Gateway. If nothing is there under the
 new name, every environment loses its published address until one is. Change the
@@ -512,8 +514,8 @@ through two flags, fed by the `l4PortRange.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
-| `l4PortRange.start` | `--l4-port-range-start` | `20000` |
-| `l4PortRange.end` | `--l4-port-range-end` | `20999` |
+| `controllerManager.l4PortRange.start` | `--l4-port-range-start` | `20000` |
+| `controllerManager.l4PortRange.end` | `--l4-port-range-end` | `20999` |
 
 A port is allocated to the lowest free number in the range and stays with the
 environment across restarts. `tcp` and `udp` draw on the same numbering — one
@@ -524,7 +526,7 @@ to pre-publish the range**: Envoy Gateway adds the port of every accepted
 listener to the proxy Service it manages for the Gateway, and where that
 Service is a `NodePort` — a property of the class's `EnvoyProxy`, see
 Prerequisites — it also assigns the nodePort. The controller reads the
-dataplane Service back (see `gateway.dataplaneNamespace`) and publishes the port
+dataplane Service back (see `controllerManager.gateway.dataplaneNamespace`) and publishes the port
 it is actually reachable on in `status.endpoints[].address`, keeping the pool
 port in `listenerPort`. Widen the range as the number of environments grows —
 the pool, not the Service, is what runs out.
@@ -549,8 +551,8 @@ Two things have to be in place for a listener to take effect, once per cluster:
   environment never reaches `RouteReady=True`.
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set l4PortRange.start=20000 --set l4PortRange.end=29999
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.l4PortRange.start=20000 --set controllerManager.l4PortRange.end=29999
 ```
 
 The kustomize deployment (`make deploy`) carries the same two args in
@@ -566,8 +568,8 @@ values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
-| `hostPortRange.start` | `--host-port-range-start` | `21000` |
-| `hostPortRange.end` | `--host-port-range-end` | `29999` |
+| `controllerManager.hostPortRange.start` | `--host-port-range-start` | `21000` |
+| `controllerManager.hostPortRange.end` | `--host-port-range-end` | `29999` |
 
 The notebook port is allocated for every host-network environment; the sshd
 port only when `spec.ssh` is enabled and the type is not `ssh`, whose single
@@ -580,8 +582,8 @@ cluster-wide and the width of the range bounds how many host-network
 environments can run.
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set hostPortRange.start=21000 --set hostPortRange.end=29999
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.hostPortRange.start=21000 --set controllerManager.hostPortRange.end=29999
 ```
 
 The kustomize deployment (`make deploy`) carries the same two args in
@@ -595,8 +597,8 @@ these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
-| `rdma.ibResource` | `--rdma-ib-resource` | `rdma/ib_shared_devices` |
-| `rdma.roceResource` | `--rdma-roce-resource` | `rdma/roce_shared_devices` |
+| `controllerManager.rdma.ibResource` | `--rdma-ib-resource` | `rdma/ib_shared_devices` |
+| `controllerManager.rdma.roceResource` | `--rdma-roce-resource` | `rdma/roce_shared_devices` |
 
 The `rdma/` prefix is the device plugin's own default — its `resourcePrefix`,
 which is literally `rdma` when unset — so a ConfigMap that leaves it alone needs
@@ -638,8 +640,8 @@ as the fabric a user asks for, and this section as what the current
 implementation does about it.
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set rdma.ibResource=example.com/ib
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.rdma.ibResource=example.com/ib
 ```
 
 The kustomize deployment (`make deploy`) carries the same two args in
@@ -653,11 +655,11 @@ Five flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
-| `vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-kubevirt` |
-| `vm.stopGrace` | `--vm-stop-grace` | `120s` |
-| `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
-| `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
-| `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
+| `controllerManager.vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-kubevirt` |
+| `controllerManager.vm.stopGrace` | `--vm-stop-grace` | `120s` |
+| `controllerManager.vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
+| `controllerManager.vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
+| `controllerManager.vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
 
 `diskStorageClass` must name the storage class the platform's KubeVirt and CDI
 install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
@@ -682,8 +684,8 @@ manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
 shared Gateway provides (the `gateway.*` and `l4PortRange.*` values above).
 
 ```bash
-helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-system \
-  --create-namespace --set vm.diskStorageClass=my-rbd-class
+helm install cubestack ./core/helm/cubestack-core-chart -n cubestack-system \
+  --create-namespace --set controllerManager.vm.diskStorageClass=my-rbd-class
 ```
 
 The kustomize deployment (`make deploy`) carries the same five args in
@@ -731,7 +733,7 @@ paths change. To publish manually, from `operator/`:
 ```bash
 make helm-package   # regenerates chart resources from config/, then packages
 helm registry login harbor.isuanova.com -u <CI_BOT_NAME> -p <CI_BOT_PASSWORD>
-helm push helm/cubestack-controller-manager-chart/cubestack-controller-manager-chart-0.1.0.tgz oci://harbor.isuanova.com/suanova
+helm push core/helm/cubestack-core-chart/cubestack-core-chart-0.1.0.tgz oci://harbor.isuanova.com/suanova
 ```
 
 The OCI version tag comes from the Chart.yaml `version` — CI derives the

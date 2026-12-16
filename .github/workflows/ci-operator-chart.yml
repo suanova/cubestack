@@ -3,7 +3,7 @@ name: CI Operator Chart
 # Push-only so the chart publish job never appears in pull request checks —
 # same as the operator image workflow. The chart's static content (templates/,
 # vap.yaml) is generated from config/ by hack/update-helm-resources.sh, so this
-# workflow triggers only on chart-relevant paths: helm/ is the packaged
+# workflow triggers only on chart-relevant paths: core/helm/ is the packaged
 # content, config/ and hack/ are its generator inputs, the Makefile owns the
 # regenerate/package targets, and this workflow file itself is included so a
 # workflow-only fix re-triggers a publish. Everything else under operator/ is
@@ -46,7 +46,7 @@ jobs:
         with:
           filters: |
             chart:
-              - 'operator/helm/**'
+              - 'core/helm/**'
               - 'operator/config/**'
               - 'operator/hack/**'
               - 'operator/Makefile'
@@ -104,7 +104,7 @@ jobs:
       # HEAD first (helm-resources-update dependency) so the pushed artifact
       # always matches the committed sources — the generator fails loudly on
       # errors — and drops any stale tgz before packaging. The tgz lands next
-      # to the chart (helm/cubestack-controller-manager-chart/cubestack-controller-manager-chart-<version>.tgz).
+      # to the chart (../core/helm/cubestack-core-chart/cubestack-core-chart-<version>.tgz).
       #
       # A release names itself: the tag becomes both version and appVersion, and
       # appVersion is what the templates resolve images from. A merge packages
@@ -127,7 +127,7 @@ jobs:
             # release lock records this version, the installer pushes the chart
             # into the cluster registry under it, and the CR names it back, so
             # the tag has to be unique per commit and never `latest`.
-            BASE="$(grep '^version:' helm/cubestack-controller-manager-chart/Chart.yaml | awk '{print $2}')"
+            BASE="$(grep '^version:' ../core/helm/cubestack-core-chart/Chart.yaml | awk '{print $2}')"
             VERSION="${BASE}-sha${GITHUB_SHA::7}"
             # appVersion stays `latest`, deliberately. These repos build each
             # image only when its own paths change (`operator/**`, `web/**`), so
@@ -141,7 +141,7 @@ jobs:
             # of an older run must not roll `<version>-latest` back.
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               git fetch --no-tags --depth=1 origin main
-              if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- operator/helm operator/config operator/hack operator/Makefile .github/workflows/ci-operator-chart.yml; then
+              if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- :/core/helm :/operator/config :/operator/hack :/operator/Makefile :/.github/workflows/ci-operator-chart.yml; then
                 EXTRA_VERSION="${BASE}-latest"
               else
                 echo "Skipping '${BASE}-latest': a later commit changed this chart"
@@ -150,16 +150,16 @@ jobs:
             echo "dev=true" >> "${GITHUB_OUTPUT}"
           fi
           # operator/Makefile's helm-package starts with
-          # `rm -f helm/cubestack-controller-manager-chart/*.tgz`, so a second
+          # `rm -f ../core/helm/cubestack-core-chart/*.tgz`, so a second
           # run deletes the first package. Move each one out of the chart dir
           # before packaging the next.
           make helm-package HELM_CHART_VERSION="${VERSION}" HELM_CHART_APP_VERSION="${APP_VERSION}"
-          tgz="${RUNNER_TEMP}/cubestack-controller-manager-chart-${VERSION}.tgz"
-          mv "helm/cubestack-controller-manager-chart/cubestack-controller-manager-chart-${VERSION}.tgz" "${tgz}"
+          tgz="${RUNNER_TEMP}/cubestack-core-chart-${VERSION}.tgz"
+          mv "../core/helm/cubestack-core-chart/cubestack-core-chart-${VERSION}.tgz" "${tgz}"
           if [ -n "${EXTRA_VERSION:-}" ]; then
             make helm-package HELM_CHART_VERSION="${EXTRA_VERSION}" HELM_CHART_APP_VERSION="${APP_VERSION}"
-            extra_tgz="${RUNNER_TEMP}/cubestack-controller-manager-chart-${EXTRA_VERSION}.tgz"
-            mv "helm/cubestack-controller-manager-chart/cubestack-controller-manager-chart-${EXTRA_VERSION}.tgz" "${extra_tgz}"
+            extra_tgz="${RUNNER_TEMP}/cubestack-core-chart-${EXTRA_VERSION}.tgz"
+            mv "../core/helm/cubestack-core-chart/cubestack-core-chart-${EXTRA_VERSION}.tgz" "${extra_tgz}"
             echo "extra-version=${EXTRA_VERSION}" >> "${GITHUB_OUTPUT}"
             echo "extra-tgz=${extra_tgz}" >> "${GITHUB_OUTPUT}"
           fi
@@ -194,7 +194,7 @@ jobs:
           EXTRA_TGZ: ${{ steps.package.outputs.extra-tgz }}
         run: |
           set -euo pipefail
-          chart_repo="harbor.isuanova.com/suanova/cubestack-controller-manager-chart"
+          chart_repo="harbor.isuanova.com/suanova/cubestack-core-chart"
           # A Debian-packaged python refuses a system-wide install (PEP 668);
           # hosted runners pre-install PyYAML and never reach the install.
           python3 -c 'import yaml' 2>/dev/null \
@@ -259,7 +259,7 @@ jobs:
             --arg repo "suanova/cubestack" \
             --arg commit "${GITHUB_SHA}" \
             --arg line "${{ needs.build-push-chart.outputs.line }}" \
-            --arg component "cubestack-controller-manager" \
+            --arg component "cubestack-core" \
             --argjson chart "${CHART_JSON}" \
             '{event_type:"component-built",client_payload:{repo:$repo,commit:$commit,line:$line,component:$component,chart:$chart}}')"
           for i in 1 2 3; do

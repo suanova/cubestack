@@ -4,7 +4,7 @@ The CubeStack operator manages the `ai.cubestack.io` resources: `ModelVersion`,
 `InferenceRuntimeProfile`, `InferenceService` and `DevEnvironment`. The chart
 also ships `Dataset`, a cluster-scoped registry entry for a dataset version;
 there is no Dataset controller yet, so `Dataset` objects carry spec only. It
-ships as a Helm chart (see [helm/cubestack-controller-manager-chart](helm/cubestack-controller-manager-chart/README.md));
+ships as a Helm chart (see [../core/helm/cubestack-core-chart](../core/helm/cubestack-core-chart/README.md));
 the `make helm-e2e-*` targets below are the quickest way to install it locally
 and verify it end-to-end on a dedicated kind cluster.
 
@@ -124,5 +124,5 @@ Use `kubectl delete crd <name>` explicitly if you want them gone.
 
 ## Installing via Helm (production-like)
 
-See [helm/cubestack-controller-manager-chart/README.md](helm/cubestack-controller-manager-chart/README.md) for
+See [../core/helm/cubestack-core-chart/README.md](../core/helm/cubestack-core-chart/README.md) for
 chart values, CRD lifecycle semantics and the prerequisite install commands.

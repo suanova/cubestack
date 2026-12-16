@@ -50,6 +50,7 @@ jobs:
           filters: |
             operator:
               - 'operator/**'
+              - 'core/helm/**'
               - 'Makefile'
               - '.github/**'
             # The deep DevEnvironment suite is the expensive job: three kind

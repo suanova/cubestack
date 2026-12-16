@@ -381,7 +381,7 @@ issue #53 的"一份 profile 服务多个模型"按族达成：同族所有 chec
 | `api/v1alpha1/inferenceservice_types.go` | 新增 `Spec.GpuTypes`；`Status.Runtime`、`RoleStatus.GPUType/Image` |
 | `api/v1alpha1/inferenceruntimeprofile_types.go` | 删除 `Spec.Accelerator`、`Role.Accelerator`、`EffectiveAccelerator`（D11）；`PodTemplate.Image` 可选；`Asset.ConfigMapRef` 可选；`Engine.Version` 可选，语义为构建线（D10）；`ModelRequirements` 保留；printcolumn 调整 |
 | `api/v1alpha1/zz_generated.deepcopy.go` | 重新生成 |
-| `config/crd/bases/`、`helm/cubestack-controller-manager-chart/` | `make manifests` 重新生成 |
+| `config/crd/bases/`、`core/helm/cubestack-core-chart/` | `make manifests` 重新生成 |
 
 ### 8.2 operator / 控制器
 

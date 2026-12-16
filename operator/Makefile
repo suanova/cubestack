@@ -169,7 +169,7 @@ ENVOY_GATEWAY_IMAGE_TAG = $(shell echo '$(ENVOY_GATEWAY_IMAGE)' | sed -E 's/^.*:
 # chart, and the file is kept between runs, which also makes the re-install that
 # `helm-e2e-verify` triggers a no-op here.
 ENVOY_GATEWAY_CHART_TGZ ?= $(LOCALBIN)/envoy-gateway-chart-$(ENVOY_GATEWAY_VERSION).tgz
-HELM_CHART_DIR ?= helm/cubestack-controller-manager-chart
+HELM_CHART_DIR ?= ../core/helm/cubestack-core-chart
 ECHO_IMG ?= example.com/cubestack-e2e-echo:v0.0.1
 HELM_RELEASE ?= cubestack
 # --- DevEnvironment image the e2e environment runs ---
@@ -456,8 +456,8 @@ helm-e2e-crds-sync: $(HELM_E2E_CODEGEN_TARGETS)
 helm-e2e-install: helm-e2e-setup helm-e2e-images-load helm-e2e-crds-sync ## Install the operator via helm into the dedicated kind cluster
 	$(HELM_E2E_HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
 		--namespace $(HELM_NAMESPACE) --create-namespace \
-		--set image.repository=$(HELM_E2E_IMAGE_REPO) \
-		--set image.tag=$(HELM_E2E_IMAGE_TAG) \
+		--set controllerManager.image.repository=$(HELM_E2E_IMAGE_REPO) \
+		--set controllerManager.image.tag=$(HELM_E2E_IMAGE_TAG) \
 		--wait --timeout 5m
 	@echo "manager rollout status:"
 	$(HELM_E2E_KUBECTL) rollout status deployment/cubestack-controller-manager -n $(HELM_NAMESPACE) --timeout=3m
@@ -728,7 +728,7 @@ helm-resources-update: ## Regenerate chart resources from config/ sources
 
 .PHONY: helm-resources-check
 helm-resources-check: ## Fail if chart resources are out of sync with config/ sources
-	hack/update-helm-resources.sh && git diff --exit-code -- helm hack/update-helm-resources.sh || { echo "chart resources out of date — run: make helm-resources-update"; exit 1; }
+	hack/update-helm-resources.sh && git diff --exit-code -- ../core/helm hack/update-helm-resources.sh || { echo "chart resources out of date — run: make helm-resources-update"; exit 1; }
 
 # Version overrides for the packaged chart; empty leaves helm to take both from
 # Chart.yaml. CI sets them — see .github/workflows/ci-operator-chart.yml.
