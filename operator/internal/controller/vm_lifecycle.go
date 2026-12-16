@@ -87,6 +87,15 @@ func (r *VMEnvironmentReconciler) finalizeVMEnvironment(ctx context.Context, env
 	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseTerminating, "Deleting", "The environment is being deleted")
 	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseTerminating)
 
+	// Resolve the adopted object names after the Terminating status is prepared
+	// so a lookup error still records the deletion and withdraws access; the
+	// guest stop itself needs these names and waits for the next retry.
+	if err := r.resolveDerivedNames(ctx, env); err != nil {
+		_ = r.removeVMAccessRoutes(ctx, env)
+		_ = r.writeVMStatus(ctx, env, desired)
+		return ctrl.Result{}, err
+	}
+
 	done, result, err := r.cleanupVM(ctx, env)
 	if err != nil {
 		// The status write is the pass's record even on failure, but it must not

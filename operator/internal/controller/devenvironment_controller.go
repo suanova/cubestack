@@ -794,6 +794,21 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	for _, obj := range []client.Object{
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}},
 		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}},
+	} {
+		if err := r.deleteDevEnvObject(ctx, env, obj); err != nil {
+			return err
+		}
+	}
+	if err := r.deleteRoutes(ctx, env); err != nil {
+		return err
+	}
+	// Resolve the managed Secrets' names only after the workload is gone and
+	// the routes are withdrawn: a lookup error must not keep compute or access
+	// alive while the teardown retries.
+	if err := r.resolveDerivedNames(ctx, env); err != nil {
+		return err
+	}
+	for _, obj := range []client.Object{
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sshHostKeySecretName(env), Namespace: env.Namespace}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sshClientKeySecretName(env), Namespace: env.Namespace}},
 		// The pre-split bundled Secret: nothing creates it any more, but an
@@ -801,22 +816,9 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sshLegacySecretName(env), Namespace: env.Namespace}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: jupyterTokenSecretName(env), Namespace: env.Namespace}},
 	} {
-		if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
+		if err := r.deleteDevEnvObject(ctx, env, obj); err != nil {
 			return err
 		}
-		// A same-name resource owned by someone else must never be deleted.
-		if err := ensureDevEnvOwned(obj, env); err != nil {
-			continue
-		}
-		if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	if err := r.deleteRoutes(ctx, env); err != nil {
-		return err
 	}
 
 	// Re-fetch for a fresh resourceVersion before mutating finalizers: the
@@ -828,6 +830,25 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	}
 	fresh.Finalizers = slices.DeleteFunc(fresh.Finalizers, func(f string) bool { return f == devEnvFinalizer })
 	return r.Update(ctx, fresh)
+}
+
+// deleteDevEnvObject deletes one derived object owned by env. A missing or
+// foreign object is left alone.
+func (r *DevEnvironmentReconciler) deleteDevEnvObject(ctx context.Context, env *aiv1alpha1.DevEnvironment, obj client.Object) error {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	// A same-name resource owned by someone else must never be deleted.
+	if err := ensureDevEnvOwned(obj, env); err != nil {
+		return nil
+	}
+	if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 // deleteStatefulSet deletes the environment's StatefulSet, which is what ends
@@ -3895,11 +3916,15 @@ func devEnvResolvedSecretName(env *aiv1alpha1.DevEnvironment, annotation, suffix
 // getAndResolve reads the environment and resolves the names of the managed
 // Secrets that may still carry the unbounded pre-bound name
 // (::lookupDerivedName). The resolution lives on the in-memory copy only and is
-// re-read from the cluster on every pass; a deletion gets the same resolution
-// so cleanup removes the adopted Secrets too.
+// re-read from the cluster on every pass. A deleting environment skips it here:
+// cleanup resolves the names once it has stopped the workload and withdrawn the
+// routes, so a lookup error cannot hold those containment steps back.
 func (r *DevEnvironmentReconciler) getAndResolve(ctx context.Context, key types.NamespacedName, env *aiv1alpha1.DevEnvironment) error {
 	if err := r.Get(ctx, key, env); err != nil {
 		return err
+	}
+	if env.DeletionTimestamp != nil {
+		return nil
 	}
 	return r.resolveDerivedNames(ctx, env)
 }

@@ -32,6 +32,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	appsv1 "k8s.io/api/apps/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -158,7 +161,7 @@ var _ = Describe("VMEnvironment derived-name adoption", func() {
 		Expect(vmRootDiskName(env)).To(Equal(legacyRoot))
 		Expect(newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass).GetName()).To(Equal(legacyRoot))
 		Expect(vmCloudInitSecretName(env)).To(Equal(legacyCloudInit))
-		Expect(newCloudInitSecret(env, nil, "", nil, nil, nil, nil).Name).To(Equal(legacyCloudInit))
+		Expect(newCloudInitSecretWithRoCE(env, nil, "", nil, nil, nil, nil, nil).Name).To(Equal(legacyCloudInit))
 		Expect(vmSSHClientKeySecretName(env)).To(Equal(legacyClientKey))
 		Expect(vmSSHPasswordSecretName(env)).To(Equal(legacyPassword))
 		Expect(vmDataDiskPVCName(env, vmTestDataDiskName)).To(Equal(legacyDataDisk))
@@ -341,5 +344,81 @@ var _ = Describe("DevEnvironment derived-name adoption", func() {
 				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), secret.Name)
 			}
 		}, "15s", "200ms").Should(Succeed())
+	})
+})
+
+// failingSecretReader fails Secret reads so a derived-name lookup error can be
+// injected while other reads still succeed.
+type failingSecretReader struct {
+	client.Reader
+}
+
+func (r failingSecretReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return errors.New("secret lookup unavailable")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+var _ = Describe("derived-name resolution errors during deletion", func() {
+	It("withdraws a DevEnvironment's workload and routes before failing on Secret lookup", func() {
+		name := "de-" + strings.Repeat("c", 52)
+		now := metav1.Now()
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-adoption-uid")
+		env.DeletionTimestamp = &now
+		env.Finalizers = []string{devEnvFinalizer}
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+			Name: "de-adoption-route", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(env, route, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, sts, route).Build()
+		r := &DevEnvironmentReconciler{
+			Client:    c,
+			APIReader: failingSecretReader{Reader: c},
+			Scheme:    testScheme,
+		}
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).To(MatchError(ContainSubstring("secret lookup unavailable")))
+
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))).To(BeTrue())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(route), &gatewayv1.HTTPRoute{}))).To(BeTrue())
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Status.Phase).NotTo(BeNil())
+		Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.PhaseTerminating))
+		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
+	})
+
+	It("records Terminating and withdraws a VMEnvironment's routes before failing on Secret lookup", func() {
+		env := deletingEnvironment("vm-" + strings.Repeat("c", 52))
+		set := &gatewayv1.ListenerSet{ObjectMeta: metav1.ObjectMeta{
+			Name: vmListenerSetName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		ownedBy(set, env)
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.VMEnvironment{}).
+			WithObjects(env, set).Build()
+		r := &VMEnvironmentReconciler{
+			Client:    c,
+			APIReader: failingSecretReader{Reader: c},
+			Scheme:    testScheme,
+		}
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).To(MatchError(ContainSubstring("secret lookup unavailable")))
+
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(set), &gatewayv1.ListenerSet{}))).To(BeTrue())
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Status.Phase).NotTo(BeNil())
+		Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseTerminating))
+		Expect(stored.Finalizers).To(ContainElement(vmFinalizer))
 	})
 })
