@@ -219,10 +219,10 @@ func (r *InferenceServiceReconciler) applyExistingWorkload(ctx context.Context, 
 		// along is written by the same whole-object update.
 		if existingGroupSize(existing) != desiredGroupSize(desired) || strategyDrifted {
 			// The group size or rollout strategy changed (alone or with
-			// replicas): apply the whole desired object; the identical
-			// template means the LWS resizes its groups without restarting
-			// pods.
-			if err := r.updateWorkload(ctx, existing, desired); err != nil {
+			// replicas): apply the whole desired object minus its Pod
+			// template; the identical combined hash means a diagnostic
+			// overrides annotation change must not restart pods.
+			if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
 				return false, err
 			}
 		} else if err := r.scaleWorkload(ctx, existing, desiredReplicas(desired)); err != nil {
@@ -233,12 +233,33 @@ func (r *InferenceServiceReconciler) applyExistingWorkload(ctx context.Context, 
 	case strategyDrifted:
 		// A rollout-strategy-only edit: update the strategy without
 		// template-rollout gating or ProgressingRollout, since it does not
-		// restart Pods. Rollout values stay out of the pod hash.
-		if err := r.updateWorkload(ctx, existing, desired); err != nil {
+		// restart Pods. Rollout values stay out of the pod hash; keep the
+		// existing Pod template so the diagnostic overrides annotation cannot
+		// trigger a rollout.
+		if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
 			return false, err
 		}
 	}
 	return false, nil
+}
+
+// workloadWithoutTemplateChange returns desired with the existing workload's
+// Pod template kept. Used when the combined template hash is unchanged so a
+// diagnostic annotation difference (the overrides hash) cannot make
+// .spec.template differ and trigger an unwanted rollout.
+func workloadWithoutTemplateChange(existing, desired client.Object) client.Object {
+	out := desired.DeepCopyObject().(client.Object)
+	switch d := out.(type) {
+	case *appsv1.Deployment:
+		if e, ok := existing.(*appsv1.Deployment); ok {
+			d.Spec.Template = *e.Spec.Template.DeepCopy()
+		}
+	case *leaderworkersetv1.LeaderWorkerSet:
+		if e, ok := existing.(*leaderworkersetv1.LeaderWorkerSet); ok {
+			d.Spec.LeaderWorkerTemplate.WorkerTemplate = *e.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()
+		}
+	}
+	return out
 }
 
 // applyServiceMonitor creates or updates the ServiceMonitor scraping this

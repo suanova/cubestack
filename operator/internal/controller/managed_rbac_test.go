@@ -275,6 +275,37 @@ var _ = Describe("managed discovery RBAC", func() {
 		expectNotFound(&rbacv1.RoleBinding{}, "managed-defer-router-endpointslices")
 	})
 
+	It("keeps a managed account that the desired profile explicitly selects", func() {
+		profile := managedRBACProfile("managed-keep", true)
+		mv := validModelVersion("managed-keep-mv")
+		isvc := gpuCatalogService("managed-keep", profile.Name, mv.Name)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		getEventually(&corev1.ServiceAccount{}, "managed-keep-router")
+		getEventually(&rbacv1.Role{}, "managed-keep-router-endpointslices")
+
+		explicit := managedRBACProfile("managed-keep-explicit", false)
+		explicit.Spec.Roles[1].PodTemplate.ServiceAccountName = "managed-keep-router"
+		createGPUResolveResource(explicit)
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			got.Spec.ProfileRef = explicit.Name
+			g.Expect(k8sClient.Update(ctx, got)).To(Succeed())
+		}, "15s", "200ms").Should(Succeed())
+
+		// The discovery grant is obsolete and goes; the explicitly selected
+		// account survives and the service stays resolved.
+		expectNotFound(&rbacv1.Role{}, "managed-keep-router-endpointslices")
+		expectNotFound(&rbacv1.RoleBinding{}, "managed-keep-router-endpointslices")
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "managed-keep-router", Namespace: testNamespace}, &corev1.ServiceAccount{})).To(Succeed())
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionResolved)).To(BeTrue())
+		}, "15s", "200ms").Should(Succeed())
+	})
+
 	It("does not let a same-name desired object of another kind keep an obsolete grant", func() {
 		isvc := &aiv1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "rbac-collision", Namespace: testNamespace, UID: types.UID("rbac-collision-uid")},

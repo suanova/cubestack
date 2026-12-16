@@ -190,6 +190,21 @@ func managedRBACInUse(obj client.Object, usedAccounts map[string]bool) bool {
 	return false
 }
 
+// referencedServiceAccounts returns the ServiceAccount names the desired
+// profile explicitly selects through podTemplate.serviceAccountName. Such an
+// account must survive cleanup even when no Pod uses it yet: the profile
+// resolution just accepted its existence, and deleting it would make the
+// service unresolved.
+func referencedServiceAccounts(profile *aiv1alpha1.InferenceRuntimeProfile) map[string]bool {
+	refs := make(map[string]bool)
+	for i := range profile.Spec.Roles {
+		if sa := profile.Spec.Roles[i].PodTemplate.ServiceAccountName; sa != "" {
+			refs[sa] = true
+		}
+	}
+	return refs
+}
+
 // reconcileManagedRBAC creates, updates and deletes the platform-managed RBAC
 // objects of every role that requests kubernetesAPI.serviceDiscovery, and
 // deletes the ones whose role stopped requesting it (or disappeared). Only
@@ -236,7 +251,13 @@ func (r *InferenceServiceReconciler) reconcileManagedRBAC(ctx context.Context, i
 		if err != nil {
 			return false, err
 		}
+		referenced := referencedServiceAccounts(profile)
 		for _, item := range obsolete {
+			if sa, ok := item.(*corev1.ServiceAccount); ok && referenced[sa.Name] {
+				// The desired profile explicitly selected this account; keep it
+				// without scheduling a retry (the grant is still obsolete).
+				continue
+			}
 			if managedRBACInUse(item, used) {
 				pending = true
 				continue

@@ -594,18 +594,18 @@ git add operator && git commit -m "feat(isvc): label role Services with the reso
 
 **Interfaces:**
 - Produces:
-  - `nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string) *aiv1alpha1.RolloutStatus`
-  - `advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated map[string]bool, targetReady map[string]bool, endpointRole string) *aiv1alpha1.RolloutStatus`
+  - `nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string, live lineBaseline) *aiv1alpha1.RolloutStatus`，`lineBaseline{workloadsExist bool; line string}`（`workloadsExist` 表示已存在 GPU workload；`line` 为空表示 serving Pod 跨线或无法解析）
+  - `advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated map[string]bool, targetReady map[string]bool, endpointPods int, endpointRole string) *aiv1alpha1.RolloutStatus`
   - `lineChangeGate(status *aiv1alpha1.RolloutStatus, endpointRole string) *applyGate`，`applyGate{onlyRole string; replicas map[string]int64}`。
 
 - [ ] **Step 1: 写失败测试**
 
 表驱动 `linechange_test.go`：
 1. `pd=false` 或 `line=""` → `nextLineChange` 返回 nil。
-2. `appliedEngineVersion=""` 且无现存 GPU workload → nil（首次不触发）；存在 live GPU workload 时以 live workload 解析出的线为基线，不同则进入编排（`appliedEngineVersion` 为空不等于首次创建）。
+2. `appliedEngineVersion=""`：`live.workloadsExist=false` → nil（首次不触发）；`live.workloadsExist=true` 且 `live.line` 与目标线不同（含 `live.line==""` 的跨线/无法解析）→ `{Draining, target}`；`live.line == line` → nil（普通 apply 后播种）。
 3. `appliedEngineVersion="0.5.12"`、`line="0.5.13"` → `{Draining, 0.5.13}`（StartedAt 非零）。
 4. 已有 `Rollout` → `TargetLine` 更新为当前 line（回滚时跟随）；原 phase 为 `Restoring` 时回到 `Draining`（router 重新缩 0 后才能更新 worker），其余 phase 保持。
-5. `advanceLineChange`：Draining 且 endpoint `Replicas=0, ReadyReplicas=0` → Upgrading；否则保持 Draining。
+5. `advanceLineChange`：Draining 且 endpoint `Replicas=0, ReadyReplicas=0` 且 `endpointPods=0`（没有剩余 router Pod，包括 terminating）→ Upgrading；否则保持 Draining。
 6. Upgrading 且所有非 endpoint role 的 `targetReady=true`（目标模板的副本已就绪，而非旧模板副本的 `readyReplicas`）且 `updated` 不含任何非 endpoint role → Restoring；任一 role 本轮被更新过或目标模板副本未就绪 → 保持 Upgrading。
 7. Restoring 且所有 role `Ready=true` 且 endpoint 本轮未被更新 → nil（序列完成）；否则保持。
 8. `lineChangeGate`：Draining → `onlyRole=endpoint`、`replicas[endpoint]=0`；Upgrading → `onlyRole=""`、`replicas[endpoint]=0`；Restoring/nil → nil。
@@ -617,7 +617,7 @@ Expected: FAIL。
 
 - [ ] **Step 3: 实现**
 
-按 Interfaces 定义；`nextLineChange` 在目标线变化且当前 phase 为 `Restoring` 时把 phase 重置为 `Draining`（避免 router 仍服务时更新 worker）；`advanceLineChange` 的 `Restoring` 判定只认 `targetReady`——由 workload 状态计算：`observedGeneration == metadata.generation`、`updatedReplicas == 期望副本数`、`readyReplicas == 期望副本数`（PVC 门仍保留），不能只看 `readyReplicas`；`roleReady` 保持不变供普通聚合使用。`applyGate` 类型放同文件：
+按 Interfaces 定义；`nextLineChange` 在目标线变化且当前 phase 为 `Restoring` 时把 phase 重置为 `Draining`（避免 router 仍服务时更新 worker）；`appliedEngineVersion` 为空时只能用传入的 `lineBaseline` 决定基线：`workloadsExist=false` 视为首次，`workloadsExist=true` 时只有 `live.line == line` 才接受为匹配基线，否则进入 Draining。`advanceLineChange` 的 `Restoring` 判定只认 `targetReady`——由 workload 状态计算：`observedGeneration == metadata.generation`、`updatedReplicas == 期望副本数`、`readyReplicas == 期望副本数`（PVC 门仍保留），不能只看 `readyReplicas`；Draining 判定还必须要求 `endpointPods==0`（包括 terminating Pod），副本数归零不足以推进。`roleReady` 保持不变供普通聚合使用。`applyGate` 类型放同文件：
 
 ```go
 // applyGate constrains one apply pass during a line-change sequence.
@@ -695,15 +695,18 @@ func (r *InferenceServiceReconciler) applyWorkloads(...) ([]aiv1alpha1.RoleStatu
 ```go
 	pd := profileHasPDRoles(resolved.profile)
 	line := resolved.line
-	desired.Status.Rollout = nextLineChange(&isvc, pd, line)
+	live := r.inspectLiveLine(ctx, &isvc, resolved.profile)
+	desired.Status.Rollout = nextLineChange(&isvc, pd, line, live)
 	gate := lineChangeGate(desired.Status.Rollout, resolved.profile.Spec.Endpoint.Role)
 ```
+
+`live` 的获得方式：列出该 ISVC 的 GPU role workload；一个都不存在 → `lineBaseline{workloadsExist: false}`；存在则读取这些 role 的 serving Pod（含 terminating）镜像与 workload 的 Pod 模板镜像（role Service 已有 `ai.cubestack.io/engine-version` 标签时优先取它），逐个通过目录解析构建线；所有镜像一致 → `{workloadsExist: true, line: 该线}`，任一 serving Pod 与模板跨线或无法解析 → `{workloadsExist: true, line: ""}`。这样 `appliedEngineVersion` 为空但存量服务正在滚动时不会被误判为匹配基线。`endpointPods` 统计 endpoint role 的 Pod（含 terminating），用于 Draining 判定。
 
 调用 `r.applyWorkloadsGated(..., gate)`。apply 成功后：`targetReady` 从每个非 endpoint workload 的 status 计算——`observedGeneration == metadata.generation`、`updatedReplicas == 期望副本数`、`readyReplicas == 期望副本数`（PVC 门仍保留）；只有目标模板的副本全部就绪才为 true，旧模板副本的 `readyReplicas` 不能推进 `Restoring`。
 
 ```go
 	if desired.Status.Rollout != nil {
-		advanced := advanceLineChange(desired.Status.Rollout, rolesStatus, applyRes.Updated, targetReady, resolved.profile.Spec.Endpoint.Role)
+		advanced := advanceLineChange(desired.Status.Rollout, rolesStatus, applyRes.Updated, targetReady, endpointPods, resolved.profile.Spec.Endpoint.Role)
 		if advanced == nil {
 			desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
 		}
