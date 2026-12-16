@@ -187,11 +187,13 @@ spec:
                   rdmaType:
                     default: roce
                     description: |-
-                      RDMAType names the fabric; effective when rdmaEnabled=true. Only roce is
-                      offered: InfiniBand is refused at admission rather than accepted and
-                      reported against the environment later.
+                      RDMAType names the fabric; effective when rdmaEnabled=true. RoCE is
+                      delivered in P2; InfiniBand is accepted by the schema so the controller
+                      can report it as unsupported (RdmaTypeNotSupported) rather than a generic
+                      admission error.
                     enum:
                     - roce
+                    - infiniband
                     type: string
                   underlay:
                     description: |-

@@ -370,7 +370,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
 		env := underlayEnvironment()
 		env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested}
-		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		vm.SetUID(types.UID("vm-" + env.Name))
 		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested})
 		ownedBy(vm, env)
@@ -457,7 +457,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 
 		// The pass did not stop at the address: the recreated record exists, asks
 		// for a halted guest, and names the disks the instance actually runs.
-		stored := newVirtualMachine(env, false, nil, nil, nil)
+		stored := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(stored), stored)).To(Succeed())
 		running, _, err := unstructured.NestedBool(stored.Object, specField, "running")
 		Expect(err).NotTo(HaveOccurred())
@@ -533,7 +533,7 @@ var _ = Describe("VMEnvironment underlay", func() {
 var _ = Describe("VMEnvironment underlay rendering", func() {
 	It("attaches the second interface to the NAD the claim mints", func() {
 		env := underlayEnvironment()
-		vm := newVirtualMachine(env, true, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 
 		interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
 		Expect(interfaces).To(HaveLen(2))
@@ -566,7 +566,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// assuming the binding's default: a value the netplan names is one this
 		// operator has to know, not one it may leave to whoever changes a default.
 		podNetworkOf := func(env *aiv1alpha1.VMEnvironment) map[string]any {
-			vm := newVirtualMachine(env, true, nil, nil, nil)
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 			networks, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "networks")
 			pod, _, _ := unstructured.NestedMap(networks[0].(map[string]any), "pod")
 			return pod
@@ -598,8 +598,8 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 				} `json:"dhcp4-overrides"`
 			} `yaml:"ethernets"`
 		}
-		Expect(yaml.Unmarshal([]byte(vmNetworkData(env, []string{testVMDNSServer},
-			[]string{testVMServiceCIDR, testVMPodCIDR})), &parsed)).To(Succeed())
+		Expect(yaml.Unmarshal([]byte(vmNetworkDataWithRoCE(env, []string{testVMDNSServer},
+			[]string{testVMServiceCIDR, testVMPodCIDR}, nil)), &parsed)).To(Succeed())
 		Expect(parsed.Ethernets).To(HaveLen(2))
 
 		pod := parsed.Ethernets[vmPodInterfaceName]
@@ -654,7 +654,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// saying it has none to route: the guest then answers nothing it is asked
 		// through the underlay, which is the state stood up before the ranges were
 		// a value the platform states.
-		network := vmNetworkData(underlayEnvironment(), []string{testVMDNSServer}, nil)
+		network := vmNetworkDataWithRoCE(underlayEnvironment(), []string{testVMDNSServer}, nil, nil)
 		Expect(network).NotTo(ContainSubstring("routes:"))
 	})
 
@@ -662,7 +662,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// An explicitly empty list is the operator saying to leave the guest's
 		// resolver configuration alone, so neither the nameservers nor the key
 		// that suppresses the DHCP answer may be written.
-		network := vmNetworkData(vmTestEnvironment(), nil, []string{testVMServiceCIDR})
+		network := vmNetworkDataWithRoCE(vmTestEnvironment(), nil, []string{testVMServiceCIDR}, nil)
 		Expect(network).NotTo(ContainSubstring("use-dns"))
 		Expect(network).NotTo(ContainSubstring("nameservers"))
 		// The default route is still ordered, with no underlay to order it against.
@@ -682,7 +682,7 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// the platform already publishes services over.
 		Expect(vmInterfaceMAC(attached, vmPodInterfaceName)).To(Equal(vmInterfaceMAC(plain, vmPodInterfaceName)))
 		for _, env := range []*aiv1alpha1.VMEnvironment{plain, attached} {
-			vm := newVirtualMachine(env, true, nil, nil, nil)
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 			interfaces, _, _ := unstructured.NestedSlice(vm.Object, "spec", "template", "spec", "domain", "devices", "interfaces")
 			Expect(interfaces[0]).To(HaveKeyWithValue("macAddress", vmInterfaceMAC(env, vmPodInterfaceName)))
 		}
@@ -724,11 +724,11 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// whose netplan gains an interface needs a new instance-id or its next
 		// start comes up without the configuration (::vmFirmwareUUID). The two
 		// fixtures share an identity, so the interfaces are the whole difference.
-		Expect(vmFirmwareUUID(attached, nil, nil, nil)).NotTo(Equal(vmFirmwareUUID(plain, nil, nil, nil)))
+		Expect(vmFirmwareUUIDWithRoCE(attached, nil, nil, nil, nil)).NotTo(Equal(vmFirmwareUUIDWithRoCE(plain, nil, nil, nil, nil)))
 		// Stable for an unchanged spec, so an ordinary stop and start does not
 		// re-run per-instance configuration.
-		Expect(vmFirmwareUUID(attached, nil, nil, nil)).To(Equal(vmFirmwareUUID(attached.DeepCopy(), nil, nil, nil)))
-		Expect(vmFirmwareUUID(plain, nil, nil, nil)).To(Equal(vmFirmwareUUID(plain.DeepCopy(), nil, nil, nil)))
+		Expect(vmFirmwareUUIDWithRoCE(attached, nil, nil, nil, nil)).To(Equal(vmFirmwareUUIDWithRoCE(attached.DeepCopy(), nil, nil, nil, nil)))
+		Expect(vmFirmwareUUIDWithRoCE(plain, nil, nil, nil, nil)).To(Equal(vmFirmwareUUIDWithRoCE(plain.DeepCopy(), nil, nil, nil, nil)))
 	})
 
 	It("gives a guest that has already booted a new instance-id when the platform's own values change", func() {
@@ -742,14 +742,14 @@ var _ = Describe("VMEnvironment underlay rendering", func() {
 		// resolves names through — unless the instance-id changes with them
 		// (::vmFirmwareUUID). The same holds for a reordering that is not a
 		// correction, which is why the values are hashed rather than rendered.
-		before := vmFirmwareUUID(env, nil, dns, cidrs)
+		before := vmFirmwareUUIDWithRoCE(env, nil, dns, cidrs, nil)
 		otherCidrs := []string{testVMServiceCIDR, "10.1.128.0/18"}
-		Expect(vmFirmwareUUID(env, nil, dns, otherCidrs)).NotTo(Equal(before))
-		Expect(vmFirmwareUUID(env, nil, []string{"10.0.0.54"}, cidrs)).NotTo(Equal(before))
+		Expect(vmFirmwareUUIDWithRoCE(env, nil, dns, otherCidrs, nil)).NotTo(Equal(before))
+		Expect(vmFirmwareUUIDWithRoCE(env, nil, []string{"10.0.0.54"}, cidrs, nil)).NotTo(Equal(before))
 		// An underlay environment is the one whose netplan carries the routes, but
 		// the resolver is stated for every environment, so the identity follows the
 		// values rather than the interfaces.
 		plain := vmTestEnvironment()
-		Expect(vmFirmwareUUID(plain, nil, dns, cidrs)).NotTo(Equal(vmFirmwareUUID(plain, nil, dns, nil)))
+		Expect(vmFirmwareUUIDWithRoCE(plain, nil, dns, cidrs, nil)).NotTo(Equal(vmFirmwareUUIDWithRoCE(plain, nil, dns, nil, nil)))
 	})
 })

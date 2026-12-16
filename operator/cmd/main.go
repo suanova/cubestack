@@ -125,6 +125,7 @@ func main() {
 	var activityAgentImage, permissionInitImage string
 	var vmStopGrace, vmBootTimeout time.Duration
 	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
+	var vmRoCEResource, vmRoCENetwork string
 	var consoleProxyNamespace string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -196,6 +197,13 @@ func main() {
 			"client through it would never be answered — and the DNS service the guest is given is in "+
 			"one of these ranges. Leave it to the cluster's own service and pod CIDRs; an explicitly "+
 			"empty value states that the guest needs no routes of its own.")
+	flag.StringVar(&vmRoCEResource, "vm-roce-resource", "mellanox.com/roce_vf",
+		"Extended resource the SR-IOV node policy advertises for the RoCE VFs a VMEnvironment "+
+			"requests. It must match the k8s.v1.cni.cncf.io/resourceName annotation on the shared "+
+			"RoCE NetworkAttachmentDefinition.")
+	flag.StringVar(&vmRoCENetwork, "vm-roce-nad", "cubestack-system/vm-roce-network",
+		"Namespace/name of the shared SR-IOV NetworkAttachmentDefinition backing the RoCE VFs. "+
+			"A VMEnvironment asking for RoCE passes it in its multus network.")
 	flag.StringVar(&consoleProxyNamespace, "console-proxy-namespace", "cubestack-system",
 		"Namespace of the vm-console-proxy Deployment and Service the VMEnvironment controller "+
 			"publishes console HTTPRoutes into and points them at. The helm chart renders it from "+
@@ -459,6 +467,8 @@ func main() {
 			ClusterCIDRsConfigured: true,
 			HTTPPort:               80,
 			ConsoleProxyNamespace:  consoleProxyNamespace,
+			RoCEResource:           vmRoCEResource,
+			RoCENetwork:            vmRoCENetwork,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")

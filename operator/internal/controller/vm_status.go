@@ -32,9 +32,11 @@ import (
 // because a condition, a phase and a disk state can carry the same token, and
 // the same text also appears in the VMImage controller.
 const (
-	reasonPlatformNotReady = "PlatformNotReady"
-	reasonReady            = "Ready"
-	reasonNotSupported     = "NotSupported"
+	reasonPlatformNotReady     = "PlatformNotReady"
+	reasonReady                = "Ready"
+	reasonNotSupported         = "NotSupported"
+	reasonRdmaTypeNotSupported = "RdmaTypeNotSupported"
+	vmRDMAInfiniBandMessage    = "InfiniBand VF passthrough is not supported in P2; delivered in P3"
 	// reasonImageNotAllowed is both a spec finding's reason and the system disk
 	// state reported while it stands.
 	reasonImageNotAllowed = "ImageNotAllowed"

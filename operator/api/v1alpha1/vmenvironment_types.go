@@ -201,10 +201,11 @@ type VMNetworkSpec struct {
 	// +optional
 	RDMAEnabled bool `json:"rdmaEnabled,omitempty"`
 
-	// RDMAType names the fabric; effective when rdmaEnabled=true. Only roce is
-	// offered: InfiniBand is refused at admission rather than accepted and
-	// reported against the environment later.
-	// +kubebuilder:validation:Enum=roce
+	// RDMAType names the fabric; effective when rdmaEnabled=true. RoCE is
+	// delivered in P2; InfiniBand is accepted by the schema so the controller
+	// can report it as unsupported (RdmaTypeNotSupported) rather than a generic
+	// admission error.
+	// +kubebuilder:validation:Enum=roce;infiniband
 	// +kubebuilder:default=roce
 	// +optional
 	RDMAType RDMAType `json:"rdmaType,omitempty"`

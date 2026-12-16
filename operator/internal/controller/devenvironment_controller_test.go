@@ -259,7 +259,7 @@ func createStatefulPod(env *aiv1alpha1.DevEnvironment, ready bool, waiting *core
 			Labels:    map[string]string{devEnvironmentLabelKey: env.Name},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:   "node-a",
+			NodeName:   vmTestNodeName,
 			Containers: []corev1.Container{{Name: testJupyterName, Image: testDevImage}},
 		},
 	}

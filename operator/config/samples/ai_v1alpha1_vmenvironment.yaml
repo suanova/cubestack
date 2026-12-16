@@ -1,7 +1,11 @@
 # A virtual machine environment in its minimal working form: the pod network,
-# SSH, and a system disk cloned from a catalogued image. Data disks, underlay,
-# RDMA, GPUs and application ports are accepted by the CRD but refused by the
-# controller until the stories that implement them land.
+# SSH, and a system disk cloned from a catalogued image. Data disks, underlay
+# and RoCE are implemented; GPUs, InfiniBand and application ports are accepted
+# by the CRD but refused by the controller until their stories land. To attach
+# a RoCE VF, add:
+#   network:
+#     rdmaEnabled: true
+#     rdmaType: roce
 #
 # The image names an entry in the VMImage catalogue, not a container image:
 # an environment can only be built from a disk the platform has imported.

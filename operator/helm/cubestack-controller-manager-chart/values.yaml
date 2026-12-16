@@ -136,6 +136,12 @@ vm:
   clusterCIDRs:                         # --vm-cluster-cidrs
     - 10.233.0.0/18
     - 10.233.64.0/18
+  # Extended resource the SR-IOV node policy advertises for RoCE VFs, and the
+  # namespace-qualified shared NetworkAttachmentDefinition they are given
+  # through. Both must match the cluster's SR-IOV configuration; an
+  # environment asking for RoCE stays Pending/RdmaUnavailable until they do.
+  roceResource: mellanox.com/roce_vf      # --vm-roce-resource
+  roceNetwork: cubestack-system/vm-roce-network  # --vm-roce-nad
 
 # VM console proxy. A stateless Deployment of the same image in
 # --mode=console-proxy: it validates the portal's session cookie, checks
