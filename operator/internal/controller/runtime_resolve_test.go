@@ -48,6 +48,8 @@ const (
 	runtimeNvidiaImage    = "registry.example/sglang:0.5.14-nvidia"
 	runtimeCustomImage    = "registry.example/custom:1"
 	runtimeCustomSource   = "custom-entrypoint"
+	runtimeCustomVersion  = "0.1.0"
+	runtimeCustomBuildID  = "custom-med-serve-0.1.0"
 	runtimeRouterImage    = "registry.example/router:stable"
 	runtimeEngineVLLM     = "vllm"
 	runtimeEntrypointSlot = "entrypoint"
@@ -136,7 +138,8 @@ func mustGPUCatalog(raw string) *gpuCatalog {
 var runtimeCatalog = mustGPUCatalog(runtimeCatalogYAML)
 
 // vendorOnlyCatalog carries a vendor but no engine builds: a fully explicit
-// role or a custom engine must resolve against it without an engine lookup.
+// role, or a custom role that carries its own image, must resolve against it
+// without an engine lookup.
 func vendorOnlyCatalog() *gpuCatalog {
 	return &gpuCatalog{GPUTypes: []gpuCatalogType{{
 		Pattern:      runtimeGPUTypeMetaxPL,
@@ -144,6 +147,33 @@ func vendorOnlyCatalog() *gpuCatalog {
 		Resource:     testResourceMetax,
 		ProductLabel: testProductLabelMetax,
 	}}}
+}
+
+// customBuildCatalog carries the custom engine's single build line: a custom
+// profile that omits podTemplate.image inherits its image, while its own
+// configMapRef keeps supplying the asset, because the build declares no slots.
+func customBuildCatalog() *gpuCatalog {
+	return &gpuCatalog{
+		Builds: map[string]gpuCatalogBuild{
+			runtimeCustomBuildID: {
+				Engine:  runtimeEngineCustom,
+				Version: runtimeCustomVersion,
+				Image:   runtimeCustomImage,
+			},
+		},
+		GPUTypes: []gpuCatalogType{{
+			Pattern:      runtimeGPUTypeMetaxPL,
+			Vendor:       testVendorMetax,
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			Engines: map[string]gpuCatalogEngine{
+				runtimeEngineCustom: {
+					Default:  runtimeCustomVersion,
+					Versions: map[string]string{runtimeCustomVersion: runtimeCustomBuildID},
+				},
+			},
+		}},
+	}
 }
 
 // noSlotCatalog has one build that declares no entrypoint slots: the profile
@@ -502,13 +532,20 @@ var _ = Describe("runtime resolution", func() {
 				catalog: danglingBuildCatalog(),
 			},
 			reasonCatalogInvalid, "sglang-missing"),
-		Entry("custom engine without image",
+		Entry("custom engine without image and without a catalog custom build",
 			runtimeCase{
 				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
 				profile: testCustomProfile(""),
 				catalog: vendorOnlyCatalog(),
 			},
 			reasonEngineUnavailable, runtimeEngineCustom),
+		Entry("custom engine without image resolving the catalog custom build",
+			runtimeCase{
+				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
+				profile: testCustomProfile(""),
+				catalog: customBuildCatalog(),
+			},
+			"", ""),
 		Entry("custom engine with explicit image and sources",
 			runtimeCase{
 				isvc:    runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL}),
@@ -880,7 +917,92 @@ gpuTypes:
 		Expect(rr.buildID).To(Equal(runtimeMainBuildID))
 	})
 
-	It("resolves a custom engine GPU role using the catalog only for its vendor", func() {
+	It("resolves a custom engine GPU role image from the catalog build", func() {
+		profile := testCustomProfile("")
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes).To(HaveKeyWithValue(runtimeWorkerRole, renderer.RoleRuntime{
+			Resource:     testResourceMetax,
+			ProductLabel: testProductLabelMetax,
+			GPUType:      runtimeGPUTypeMetaxPL,
+			Image:        runtimeCustomImage,
+		}))
+		Expect(rr.assetSources).To(HaveKeyWithValue(runtimeEntrypointSlot, runtimeCustomSource))
+		Expect(rr.buildID).To(Equal(runtimeCustomBuildID))
+		Expect(rr.build).NotTo(BeNil())
+	})
+
+	It("sets engine.version to pin the custom build line", func() {
+		profile := testCustomProfile("")
+		profile.Spec.Engine.Version = runtimeVersion
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineVersionUnavailable))
+		Expect(strings.Join(rr.failures, "\n")).To(ContainSubstring(runtimeWorkerRole))
+	})
+
+	It("does not select a custom version line by entrypoint slots", func() {
+		catalog := &gpuCatalog{
+			Builds: map[string]gpuCatalogBuild{
+				"custom-0.1.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.1.0",
+					Image:   runtimeCustomImage,
+					Entrypoints: map[string]string{
+						runtimeEntrypointSlot: runtimeCustomSource,
+					},
+				},
+				"custom-0.2.0": {
+					Engine:  runtimeEngineCustom,
+					Version: "0.2.0",
+					Image:   "registry.example/custom:2",
+				},
+			},
+			GPUTypes: []gpuCatalogType{{
+				Pattern:      runtimeGPUTypeMetaxPL,
+				Vendor:       testVendorMetax,
+				Resource:     testResourceMetax,
+				ProductLabel: testProductLabelMetax,
+				Engines: map[string]gpuCatalogEngine{
+					runtimeEngineCustom: {
+						Versions: map[string]string{
+							"0.1.0": "custom-0.1.0",
+							"0.2.0": "custom-0.2.0",
+						},
+					},
+				},
+			}},
+		}
+		profile := testCustomProfile("")
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, catalog, nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineVersionRequired))
+	})
+
+	It("records a missing CPU image before a later GPU role's build failure", func() {
+		profile := runtimeTestProfile("sglang-custom", runtimeEngineCustom, runtimeVersion, []aiv1alpha1.Asset{
+			testExplicitAsset(runtimeEntrypointSlot, runtimeCustomSource),
+		},
+			testCPURole(runtimeRouterRole, ""),
+			testGPURole(runtimeWorkerRole, ""))
+		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
+
+		rr := resolveRuntimes(isvc, profile, customBuildCatalog(), nil)
+
+		Expect(rr.reason).To(Equal(reasonEngineUnavailable))
+		Expect(rr.failures).To(HaveLen(2))
+		Expect(rr.failures[0]).To(ContainSubstring(runtimeRouterRole))
+		Expect(rr.failures[1]).To(ContainSubstring(runtimeWorkerRole))
+	})
+
+	It("resolves a custom engine GPU role from its explicit image", func() {
 		profile := testCustomProfile(runtimeCustomImage)
 		isvc := runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetaxPL})
 
