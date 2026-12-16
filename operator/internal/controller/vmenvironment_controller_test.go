@@ -454,7 +454,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	It("renders the SSH Service on the guest's sshd port", func() {
 		svc := newVMSSHService(env)
 		Expect(svc.GetName()).To(Equal(vmSSHServiceName(env)))
-		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vm.kubevirt.io/name": vmTestEnvName}))
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vmi.kubevirt.io/id": vmTestEnvName}))
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))

@@ -1024,8 +1024,11 @@ func stringMap(in map[string]string) map[string]any {
 }
 
 // newVMSSHService renders the Service the gateway and the guest's users reach
-// sshd through. KubeVirt 1.10 labels virt-launcher pods with vm.kubevirt.io/name
-// rather than kubevirt.io/domain, so the selector follows that label.
+// sshd through. KubeVirt's VirtualMachineInstanceIDLabel (vmi.kubevirt.io/id) is
+// the stable label on virt-launcher pods for Service selectors; kubevirt.io/domain
+// is an annotation and vm.kubevirt.io/name is deprecated. The CRD caps the
+// environment name at a DNS-1035 label, so the VMI name — and the label value —
+// is env.Name verbatim.
 func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1034,7 +1037,7 @@ func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 			Labels:    vmLabels(env.Name),
 		},
 		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"vm.kubevirt.io/name": env.Name},
+			Selector: map[string]string{"vmi.kubevirt.io/id": env.Name},
 			Ports: []corev1.ServicePort{{
 				Name:       sshPortName,
 				Protocol:   corev1.ProtocolTCP,
