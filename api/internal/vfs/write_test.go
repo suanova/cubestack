@@ -461,3 +461,46 @@ func TestRemoveTreeDoesNotFollowASwappedDirectoryName(t *testing.T) {
 		t.Errorf("the child of the directory that was opened survived: %v", err)
 	}
 }
+
+func TestScanNamesCountsRawNamesAndStopsAtItsBudget(t *testing.T) {
+	root := newTree(t)
+	f := opened(t, root)
+	if err := f.Mkdir(TempDirName, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, TempDirName, "up-1"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+	if err := os.Symlink("up-1", filepath.Join(root, TempDirName, "up-2")); err != nil {
+		t.Fatalf("seed symlink: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, TempDirName, "sub"), 0o700); err != nil {
+		t.Fatalf("seed dir: %v", err)
+	}
+
+	var all []string
+	if err := f.ScanNames(context.Background(), TempDirName, 10, func(name string) error {
+		all = append(all, name)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanNames all: %v", err)
+	}
+	if len(all) != 3 {
+		t.Errorf("ScanNames visited %d names (%v), want all 3 raw names", len(all), all)
+	}
+
+	calls := 0
+	if err := f.ScanNames(context.Background(), TempDirName, 2, func(string) error {
+		calls++
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanNames budget: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("ScanNames with budget 2 made %d calls, want 2", calls)
+	}
+
+	if err := f.ScanNames(context.Background(), "missing", 10, func(string) error { return nil }); !os.IsNotExist(err) {
+		t.Errorf("ScanNames of a missing directory = %v, want not-exist", err)
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path"
 	"strings"
@@ -39,22 +38,22 @@ func Reserved(rel string) bool {
 // owner both able to write.
 const ownRootMode = 0o755
 
-// checkParent verifies every component above the last one. The last component is
-// the name being created or looked up, so it is deliberately not checked here:
-// whether it may exist is the operation's own question, and the kernel answers
-// that one atomically.
-func (f *FS) checkParent(rel string) error {
+// openParent validates rel and opens its parent directory one component at a
+// time. Operations then run against that descriptor, so a parent swapped for a
+// symlink after a check cannot redirect them inside the space.
+func (f *FS) openParent(rel string) (*os.File, string, error) {
 	if rel == "." {
-		return fmt.Errorf("%w: %q names the space root", ErrBadPath, rel)
+		return nil, "", fmt.Errorf("%w: %q names the space root", ErrBadPath, rel)
 	}
-	dir, base := path.Split(rel)
-	if dir == "" {
-		dir = "."
+	dir, base := splitRel(rel)
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) || strings.ContainsRune(base, '/') {
+		return nil, "", fmt.Errorf("%w: %q does not name an entry", ErrBadPath, rel)
 	}
-	if base == "" || base == "." || base == ".." {
-		return fmt.Errorf("%w: %q does not name an entry", ErrBadPath, rel)
+	parent, err := f.openDirAt(dir)
+	if err != nil {
+		return nil, "", err
 	}
-	return f.check(dir)
+	return parent, base, nil
 }
 
 // join is the space-relative join the rest of the package uses.
@@ -121,11 +120,7 @@ func splitRel(rel string) (string, string) {
 // ChownNoFollow gives the entry at rel to uid/gid on its own descriptor, and
 // only while it still names expected — a symlink or a replacement is refused.
 func (f *FS) ChownNoFollow(rel string, expected os.FileInfo, uid, gid int) error {
-	if err := f.checkParent(rel); err != nil {
-		return err
-	}
-	dir, base := splitRel(rel)
-	parent, err := f.openDirAt(dir)
+	parent, base, err := f.openParent(rel)
 	if err != nil {
 		return err
 	}
@@ -150,11 +145,13 @@ func (f *FS) ChownNoFollow(rel string, expected os.FileInfo, uid, gid int) error
 // tree one level at a time (design §8.2). An existing name is ErrExists, which
 // the caller turns into "fine" or "conflict" depending on what it found there.
 func (f *FS) Mkdir(rel string, perm os.FileMode) error {
-	if err := f.checkParent(rel); err != nil {
+	parent, base, err := f.openParent(rel)
+	if err != nil {
 		return err
 	}
-	if err := f.root.Mkdir(rel, perm); err != nil {
-		if errors.Is(err, fs.ErrExist) {
+	defer func() { _ = parent.Close() }()
+	if err := unix.Mkdirat(int(parent.Fd()), base, uint32(perm.Perm())); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
 			return fmt.Errorf("%w: %s", ErrExists, rel)
 		}
 		return err
@@ -166,17 +163,19 @@ func (f *FS) Mkdir(rel string, perm os.FileMode) error {
 // upload's staging file is made: a name that cannot be reused, so two uploads
 // can never share one.
 func (f *FS) CreateExclusive(rel string, perm os.FileMode) (*os.File, error) {
-	if err := f.checkParent(rel); err != nil {
+	parent, base, err := f.openParent(rel)
+	if err != nil {
 		return nil, err
 	}
-	file, err := f.root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	defer func() { _ = parent.Close() }()
+	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
+		if errors.Is(err, syscall.EEXIST) {
 			return nil, fmt.Errorf("%w: %s", ErrExists, rel)
 		}
 		return nil, err
 	}
-	return file, nil
+	return os.NewFile(uintptr(fd), rel), nil
 }
 
 // Link creates newRel as a second name for oldRel, and is the commit step of an
@@ -184,20 +183,12 @@ func (f *FS) CreateExclusive(rel string, perm os.FileMode) (*os.File, error) {
 // already there is never touched. Both parents are opened without following
 // symlinks and linkat runs relative to those descriptors.
 func (f *FS) Link(oldRel, newRel string) error {
-	if err := f.check(oldRel); err != nil {
-		return err
-	}
-	if err := f.checkParent(newRel); err != nil {
-		return err
-	}
-	srcDir, srcBase := splitRel(oldRel)
-	dstDir, dstBase := splitRel(newRel)
-	srcParent, err := f.openDirAt(srcDir)
+	srcParent, srcBase, err := f.openParent(oldRel)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = srcParent.Close() }()
-	dstParent, err := f.openDirAt(dstDir)
+	dstParent, dstBase, err := f.openParent(newRel)
 	if err != nil {
 		return err
 	}
@@ -226,13 +217,17 @@ func (f *FS) Rename(oldRel, newRel string) error {
 	if oldRel == "." {
 		return fmt.Errorf("%w: the space root cannot be renamed", ErrBadPath)
 	}
-	if err := f.check(oldRel); err != nil {
+	oldParent, oldBase, err := f.openParent(oldRel)
+	if err != nil {
 		return err
 	}
-	if err := f.checkParent(newRel); err != nil {
+	defer func() { _ = oldParent.Close() }()
+	newParent, newBase, err := f.openParent(newRel)
+	if err != nil {
 		return err
 	}
-	return f.root.Rename(oldRel, newRel)
+	defer func() { _ = newParent.Close() }()
+	return unix.Renameat(int(oldParent.Fd()), oldBase, int(newParent.Fd()), newBase)
 }
 
 // Remove deletes one entry: a file, a symlink, a special file, or an empty
@@ -240,11 +235,21 @@ func (f *FS) Rename(oldRel, newRel string) error {
 // type — unlink and rmdir do not follow a symlink, so removing one deletes the
 // link and nothing else.
 func (f *FS) Remove(rel string) error {
-	if err := f.checkParent(rel); err != nil {
+	parent, base, err := f.openParent(rel)
+	if err != nil {
 		return err
 	}
-	if err := f.root.Remove(rel); err != nil {
-		if errors.Is(err, syscall.ENOTEMPTY) {
+	defer func() { _ = parent.Close() }()
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(parent.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	flag := 0
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		flag = unix.AT_REMOVEDIR
+	}
+	if err := unix.Unlinkat(int(parent.Fd()), base, flag); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 			return fmt.Errorf("%w: %s", ErrNotEmpty, rel)
 		}
 		return err
@@ -268,16 +273,54 @@ func (f *FS) RemoveTree(ctx context.Context, rel string, limits RemoveLimits) (i
 	if rel == "." {
 		return 0, fmt.Errorf("%w: the space root cannot be deleted", ErrBadPath)
 	}
-	if err := f.checkParent(rel); err != nil {
-		return 0, err
-	}
-	dir, base := splitRel(rel)
-	parent, err := f.openDirAt(dir)
+	parent, base, err := f.openParent(rel)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = parent.Close() }()
 	return f.removeAt(ctx, parent, base, rel, limits)
+}
+
+// ScanNames calls fn for up to maxNames raw names directly under rel, counting
+// every name read from the directory regardless of type, so a caller like the
+// staging sweep can bound its own work. openDirAt refuses a symlinked path;
+// what each name is belongs to the caller, checked on its own descriptor.
+func (f *FS) ScanNames(ctx context.Context, rel string, maxNames int, fn func(name string) error) error {
+	if maxNames < 1 {
+		return fmt.Errorf("vfs: maxNames must be positive")
+	}
+	dir, err := f.openDirAt(rel)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	scanned := 0
+	for scanned < maxNames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := maxNames - scanned
+		if n > readdirBatch {
+			n = readdirBatch
+		}
+		batch, err := dir.ReadDir(n)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range batch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			scanned++
+			if err := fn(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // openDirAt opens rel under the space root one component at a time, refusing a
@@ -300,8 +343,16 @@ func (f *FS) openDirAt(rel string) (*os.File, error) {
 		}
 		fd, err := unix.Openat(int(cur.Fd()), comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
+			// O_DIRECTORY|O_NOFOLLOW reports ENOTDIR (not ELOOP) on a symlink;
+			// tell a symlink apart from a regular file so callers keep ErrSymlink.
+			var st unix.Stat_t
+			isSymlink := errors.Is(err, syscall.ELOOP)
+			if errors.Is(err, syscall.ENOTDIR) {
+				isSymlink = unix.Fstatat(int(cur.Fd()), comp, &st, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+					st.Mode&unix.S_IFMT == unix.S_IFLNK
+			}
 			_ = cur.Close()
-			if errors.Is(err, syscall.ELOOP) {
+			if isSymlink {
 				return nil, fmt.Errorf("%w: %s", ErrSymlink, prefix)
 			}
 			return nil, err

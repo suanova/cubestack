@@ -40,43 +40,25 @@ func Sweep(ctx context.Context, fsys *vfs.FS, now time.Time, opts SweepOptions) 
 	var result SweepResult
 	cutoff := now.Add(-opts.Retention)
 
-	scanned := 0
-	after := ""
-	for scanned < opts.MaxEntries {
-		page, err := fsys.ReadDir(ctx, vfs.TempDirName, after, sweepPage, opts.MaxEntries)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return result, nil
-			}
-			return result, err
+	err := fsys.ScanNames(ctx, vfs.TempDirName, opts.MaxEntries, func(name string) error {
+		rel := vfs.TempDirName + "/" + name
+		removed, err := sweepOne(fsys, rel, cutoff)
+		switch {
+		case errors.Is(err, vfs.ErrSymlink), errors.Is(err, vfs.ErrUnsupportedType), errors.Is(err, vfs.ErrBadPath), errors.Is(err, fs.ErrNotExist):
+			// Not a regular staging file (a symlink, a directory, a special
+			// file, or a name that just vanished): leave it alone.
+		case err != nil:
+			result.Failed++
+		case removed:
+			result.Removed++
 		}
-		for _, entry := range page.Entries {
-			if scanned >= opts.MaxEntries {
-				return result, nil
-			}
-			scanned++
-			if entry.IsDir || entry.ModTime.After(cutoff) {
-				continue
-			}
-			removed, err := sweepOne(fsys, vfs.TempDirName+"/"+entry.Name, cutoff)
-			switch {
-			case err != nil:
-				result.Failed++
-			case removed:
-				result.Removed++
-			}
-		}
-		if page.Status == vfs.StatusComplete || page.Next == "" {
-			return result, nil
-		}
-		after = page.Next
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return result, nil
 	}
-	return result, nil
+	return result, err
 }
-
-// sweepPage is how many staging names one read materializes. The directory is
-// ours and shallow, so a page is enough to walk it without holding it all.
-const sweepPage = 256
 
 // sweepOne removes one candidate, or reports that it is in use: open without
 // creating, truncating or following anything; take the lock without waiting; and

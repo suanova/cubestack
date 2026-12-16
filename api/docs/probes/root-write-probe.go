@@ -111,7 +111,7 @@ func run() int {
 	}
 	defer root.Close()
 
-	name := fmt.Sprintf("zj-goprobe-%d", time.Now().Unix())
+	name := fmt.Sprintf("zj-goprobe-%d-%d", time.Now().UnixNano(), os.Getpid())
 	if err := root.Mkdir(name, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "mkdir probe dir: %v\n", err)
 		return 1

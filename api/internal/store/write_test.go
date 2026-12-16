@@ -585,3 +585,36 @@ func TestUploadDoesNotCommitWhenTheContextExpiresDuringRecheck(t *testing.T) {
 		t.Errorf("staging left behind: %v", left)
 	}
 }
+
+func TestSweepSkipsUnservableStagingNames(t *testing.T) {
+	root := t.TempDir()
+	fsys := spaceAt(t, root)
+	if err := fsys.Mkdir(vfs.TempDirName, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	if err := os.Symlink("target", filepath.Join(root, vfs.TempDirName, "up-link")); err != nil {
+		t.Fatalf("seed symlink: %v", err)
+	}
+	stale := filepath.Join(root, vfs.TempDirName, "up-stale")
+	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed stale: %v", err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+
+	result, err := Sweep(context.Background(), fsys, time.Now(), SweepOptions{Retention: time.Hour, MaxEntries: 10})
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if result.Removed != 1 || result.Failed != 0 {
+		t.Errorf("sweep result = %+v, want one removed and the symlink skipped, not failed", result)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Error("the stale staging file is still there")
+	}
+	if _, err := os.Lstat(filepath.Join(root, vfs.TempDirName, "up-link")); err != nil {
+		t.Errorf("the symlink in staging was removed: %v", err)
+	}
+}
