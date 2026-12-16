@@ -174,7 +174,7 @@ type KubernetesAPIAccess struct {
   - RoleBinding 把 Role 绑到该 SA；
   - PodSpec 的 `serviceAccountName` 设为该 SA（用户不需要再写 `serviceAccountName`）。
 - `kubernetesAPI` 与显式 `serviceAccountName` **互斥**（VAP）：前者表示平台代管，后者表示自带 SA（RBAC 由用户或平台另行提供）。
-- 生命周期：ISVC 删除时由 ownerRef 回收；**role 被移除或 `serviceDiscovery` 关闭时**，controller 主动删除该 role 的 managed SA/Role/RoleBinding（现有 `cleanupOrphanWorkloads` 只清 Deployment/LWS/Service，需要扩展）。只删除 operator 自己创建的 SA，绝不删除用户用 `serviceAccountName` 指定的 SA。
+- 生命周期：ISVC 删除时由 ownerRef 回收；**role 被移除或 `serviceDiscovery` 关闭时**，controller 主动删除该 role 的 managed SA/Role/RoleBinding（现有 `cleanupOrphanWorkloads` 只清 Deployment/LWS/Service，需要扩展）。只删除 operator 自己创建的 SA，绝不删除用户用 `serviceAccountName` 指定的 SA。清理按 controller ownerRef 识别归属（不依赖可变 labels），并按 kind+name 判定是否仍为 desired；若仍有运行中（含 terminating）Pod 使用该 managed SA，则暂缓删除并定时重试，等旧 Pod 退出后再回收。controller 监听自己拥有的 SA/Role/RoleBinding，被删除或改动后会重建/修正。
 - 创建走与 workload 相同的 `applyResource` 约定：同名的既有 SA/Role/RoleBinding 若不由本 ISVC 拥有，controller 不碰它，报 `ServiceAccountNotFound` 之外的显式错误（`ManagedRBACConflict`，见 §5.5）而不是覆盖。
 - operator 的 ClusterRole 已具备 serviceaccounts / roles / rolebindings 的全部动词（`operator/config/rbac/role.yaml`，DevEnvironment activity-agent 在用）；需要新增的是 **`discovery.k8s.io/endpointslices` 的 get/list/watch**——创建授予该权限的 Role 时，Kubernetes 要求创建者本身持有这些权限（否则需要 `escalate`）。
 - 只授予 `endpointslices` 读权限，不做通用 RBAC 授权。
@@ -209,6 +209,7 @@ type RoleService struct {
 | --- | --- | --- |
 | `ServiceAccountNotFound` | `serviceAccountName` 非空，但该 SA 在 ISVC namespace 不存在 | `Resolved=False` |
 | `ManagedRBACConflict` | `kubernetesAPI.serviceDiscovery: true`，但同名的 SA/Role/RoleBinding 已存在且不由本 ISVC 拥有 | `Provisioned=False` |
+| `ManagedRBACFailed` | managed discovery RBAC 的创建/更新/清理失败（非同名冲突错误） | `Provisioned=False` |
 | `InvalidRollout` | `rollout` 的模板解析后不满足 Kubernetes 约束（如两者为 0、负数、非法百分比） | `Rendered=False` |
 | `PDLineChangeFailed` | 版本线变更编排停在内某阶段（apply 出错，或阶段内 role 持续报 Pod 问题），服务保持停流；controller 继续按 reconcile 重试，问题消失后自动推进 | `Ready=False` |
 
@@ -248,7 +249,7 @@ type RolloutStatus struct {
 }
 ```
 
-写入点：`appliedEngineVersion` 在 apply 成功（`WorkloadsApplied=True`）且当前不在 line-change 序列内时写入当前解析出的构建线——首次 apply 即播种，不等全部 Ready（否则"已在服务但未收敛"的 PD 服务切版本线会走普通滚动、混线）。`status.rollout` 只由编排状态机写入与清空（§7.1），跨 reconcile 持久化。
+写入点：`appliedEngineVersion` 在 apply 成功（`WorkloadsApplied=True`）且当前不在 line-change 序列内时写入当前解析出的构建线——首次 apply 即播种，不等全部 Ready（否则"已在服务但未收敛"的 PD 服务切版本线会走普通滚动、混线）。**空值不等于没有工作负载**：存量 PD 服务（升级前创建、字段尚未写入）可能已有运行中的 prefill/decode；此时不能把当前目标线当成基线播种——先看现存 GPU workload：不存在才算首次创建，存在则取 live workload 的 Pod 模板镜像（role Service 上已有 `ai.cubestack.io/engine-version` 标签时优先取该标签）按目录解析出当前构建线，再与目标线比较，决定是否进入 line-change（§7.1）。`status.rollout` 只由编排状态机写入与清空（§7.1），跨 reconcile 持久化。
 
 ### 5.7 PD 阶段的识别
 
@@ -345,7 +346,7 @@ env:
 
 目标：PD 服务在构建线变化时**从不服务跨线配对**。由 operator 编排，顺序固定：
 
-1. **检测**：resolve 出的构建 `version`（构建线）与 `status.appliedEngineVersion`（上次应用的线，§5.6）不同，且 profile 是 PD（§5.7）→ 进入 line-change 模式，而不是普通滚动。`appliedEngineVersion` 为空表示尚未成功 apply 过（首次创建），不触发。PD profile 建议显式写 `engine.version`，让线变化总是显式且可预测。
+1. **检测**：resolve 出的构建 `version`（构建线）与当前运行线不同，且 profile 是 PD（§5.7）→ 进入 line-change 模式，而不是普通滚动。当前运行线以 `status.appliedEngineVersion` 为准；该字段为空时不能直接当作首次创建：先检查现存 GPU workload——不存在（首次创建）→ 不触发，apply 成功后播种当前线；已存在（存量服务首次升级到该逻辑）→ 从 live workload 的 Pod 模板镜像在目录中解析当前构建线（role Service 已有 `ai.cubestack.io/engine-version` 标签时优先取它）作为基线，只有与目标线相同才按普通 apply 并补写字段，不同（或 live 线无法解析）则按本节进入 line-change。PD profile 建议显式写 `engine.version`，让线变化总是显式且可预测。
 2. **Drain**：**endpoint role（PD profile 的 router）**的期望副本临时置 0；等待 router Pod 全部退出（尊重 drain / grace）。网关 route 仍指向服务，此窗口请求返回 503，即设计约定的停流窗口。
 3. **Upgrade**：按新渲染结果更新 prefill/decode 的 workload；等待两侧全部副本 Ready 且旧 generation 退出。
 4. **Restore**：router 副本恢复为渲染值；等待 Ready；清空 `status.rollout`，更新 `status.appliedEngineVersion`。
@@ -354,7 +355,7 @@ env:
 
 - `status.rollout: {phase, targetLine, startedAt}` 跨 reconcile 持久化，controller 重启后从当前 phase 继续。
 - **失败判定是就绪门 + 持续重试，没有超时**：阶段不因时间流逝失败。Draining 等 router 副本归零；Upgrading 等 prefill/decode 全部 Ready 且旧 generation 退出；Restoring 等 router Ready。阶段内 apply 出错或 role 持续报 Pod 问题（Pending / ImagePull / CrashLoop，沿用现有 pod problems 汇总）时置 `Ready=False, reason=PDLineChangeFailed` 作为可见性，但不冻结状态机——问题消失后自动继续推进。GPU 排队长不会误报死锁。
-- **router 在 drain 之后、prefill/decode 全部 Ready 之前绝不恢复**，这是"从不服务跨线配对"的不变量。用户回滚 profileRef 后，`targetLine` 跟随当前解析结果，同一序列把两侧带回旧线后再恢复 router。
+- **router 在 drain 之后、prefill/decode 全部 Ready 之前绝不恢复**，这是"从不服务跨线配对"的不变量。用户回滚 profileRef 后，`targetLine` 跟随当前解析结果，同一序列把两侧带回旧线后再恢复 router；若目标线在 Restoring 阶段变化，必须先回到 Draining（router 重新缩 0），不能在 router 仍服务时直接更新 prefill/decode。
 - 非 PD 服务、或同一条线内的镜像 / entrypoint 变化：仍走普通滚动，不进入该序列。
 - vLLM 同样适用：proxy 也是 router role，drain / restore 相同；区别只是不依赖版本分组标签。
 

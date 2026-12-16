@@ -30,7 +30,7 @@
 - **rollout 未声明时行为不变**：Deployment/LWS 仍是 `maxSurge: 0 / maxUnavailable: 1`；模板解析后两者同时为 0 必须 `Rendered=False, reason=InvalidRollout`，不能把非法值写进 workload。
 - **managed RBAC 不碰外来对象**：同名 SA/Role/RoleBinding 已存在但不归本 ISVC 时，必须 `Provisioned=False, reason=ManagedRBACConflict`；role 移除或开关关闭时只删 operator 自己创建的三个对象。
 - **stage 标签只进 ClusterIP Service**：headless 兄弟 Service 的 EndpointSlice 含全部 worker，绝不能带 stage/engine-version 标签；保留键（含 `ai.cubestack.io/headless`）在 VAP 拒绝，controller 合并时平台标签永远优先。
-- **appliedEngineVersion 的基线安全**：它在顶层 status，profile 短暂解析失败不得清空；编排进行中不得推进；为空（首次）不得触发编排，首次 apply 成功即播种。
+- **appliedEngineVersion 的基线安全**：它在顶层 status，profile 短暂解析失败不得清空；编排进行中不得推进；为空时不得直接当作首次——先检查 live GPU workloads 确定当前运行线，只有不存在 GPU workload 才算首次（不触发编排，apply 成功后播种）。
 - **编排期间不串线**：Draining 阶段不得应用 prefill/decode 的模板变更；router 在 prefill/decode 全部采纳新模板并 Ready 之前不得恢复。
 
 ---
@@ -46,7 +46,7 @@
 - Test: `operator/internal/controller/podspec_test.go`、`operator/internal/controller/resolve_gpu_test.go`
 
 **Interfaces:**
-- Produces: `PodTemplate.ServiceAccountName string`；resolve 失败 reason `ServiceAccountNotFound`；`resolve` 在 runtime 解析之后、asset 读取之前校验每个 `serviceAccountName` 非空且 `kubernetesAPI` 未启用的 role。
+- Produces: `PodTemplate.ServiceAccountName string`；resolve 失败 reason `ServiceAccountNotFound`；`resolve` 在 runtime 解析之后、asset 读取之前校验每个 `serviceAccountName` 非空的 role（`kubernetesAPI` 的发现 role 例外由 Task 2 在字段存在后加入）。
 
 - [ ] **Step 1: 加 API 字段**
 
@@ -84,7 +84,7 @@ Expected: FAIL（字段不存在）。
 	if rr.profile != nil {
 		for _, role := range rr.profile.Spec.Roles {
 			sa := role.PodTemplate.ServiceAccountName
-			if sa == "" || (role.PodTemplate.KubernetesAPI != nil && role.PodTemplate.KubernetesAPI.ServiceDiscovery) {
+			if sa == "" {
 				continue
 			}
 			account := &corev1.ServiceAccount{}
@@ -102,6 +102,8 @@ Expected: FAIL（字段不存在）。
 	}
 ```
 
+（Task 2 加上 `KubernetesAPI` 字段后，把跳过条件扩为 `sa == "" || serviceDiscoveryEnabled(role)`：operator 代管 SA 的 role 不要求用户预先声明同名账号。）
+
 （`resolve` 的 reason 优先级注释同步加 `ServiceAccountNotFound`，位置在 runtime reasons 与 AssetNotFound 之间。）
 
 - [ ] **Step 5: 跑测试确认通过**
@@ -112,7 +114,7 @@ Expected: PASS。
 - [ ] **Step 6: 生成并提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): add PodTemplate.serviceAccountName"
 ```
 
@@ -120,6 +122,7 @@ git add operator && git commit -m "feat(isvc): add PodTemplate.serviceAccountNam
 
 **Files:**
 - Modify: `operator/api/v1alpha1/inferenceruntimeprofile_types.go`（`PodTemplate` 同 Task 1 位置）
+- Modify: `operator/internal/controller/resolve.go`（`validateRoleServiceAccounts` 跳过 `serviceDiscoveryEnabled` 的 role）
 - Create: `operator/internal/controller/managed_rbac.go`
 - Modify: `operator/internal/controller/inferenceservice_controller.go`（Reconcile 的 provision 段，约 :270–290）
 - Modify: `operator/internal/controller/apply.go`（`desiredWorkload`，约 :395–420）
@@ -203,6 +206,8 @@ func (e managedRBACConflictErr) Unwrap() error { return e.err }
 
 `apply.go` 的 `desiredWorkload`：在 `buildPodSpec` 之后、hash 之前，若 `serviceDiscoveryEnabled(role)` 则 `podSpec.ServiceAccountName = managedRBACName(isvc.Name, role.Name)`。
 
+`resolve.go` 的 `validateRoleServiceAccounts` 跳过 `serviceDiscoveryEnabled(role)` 的 role（operator 代管该账号，不要求用户预先创建）。
+
 `inferenceservice_controller.go` 在 `provisionModelCredentials` 之后、`setProvisionedCondition(..., "", nil)` 之前调用 `reconcileManagedRBAC`；冲突时 `setProvisionedCondition(&desired.Status.Conditions, "ManagedRBACConflict", err)`、`writeStatus()`、`return ctrl.Result{}, err`。
 
 - [ ] **Step 5: 跑测试确认通过**
@@ -213,7 +218,7 @@ Expected: PASS。
 - [ ] **Step 6: 生成并提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): manage router discovery RBAC per InferenceService"
 ```
 
@@ -319,7 +324,7 @@ Expected: PASS。
 - [ ] **Step 6: 生成并提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): make workload rollout strategy configurable"
 ```
 
@@ -395,7 +400,7 @@ Expected: PASS。
 - [ ] **Step 6: 生成并提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): allow labels on a role's ClusterIP Service"
 ```
 
@@ -531,7 +536,7 @@ type RolloutStatus struct {
 - [ ] **Step 2: 生成并提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): add appliedEngineVersion and rollout status fields"
 ```
 
@@ -577,7 +582,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-cd operator && make manifests generate && make helm-resources-update
+(cd operator && make manifests generate && make helm-resources-update)
 git add operator && git commit -m "feat(isvc): label role Services with the resolved engine version line"
 ```
 
@@ -590,18 +595,18 @@ git add operator && git commit -m "feat(isvc): label role Services with the reso
 **Interfaces:**
 - Produces:
   - `nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string) *aiv1alpha1.RolloutStatus`
-  - `advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated map[string]bool, endpointRole string) *aiv1alpha1.RolloutStatus`
+  - `advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated map[string]bool, targetReady map[string]bool, endpointRole string) *aiv1alpha1.RolloutStatus`
   - `lineChangeGate(status *aiv1alpha1.RolloutStatus, endpointRole string) *applyGate`，`applyGate{onlyRole string; replicas map[string]int64}`。
 
 - [ ] **Step 1: 写失败测试**
 
 表驱动 `linechange_test.go`：
 1. `pd=false` 或 `line=""` → `nextLineChange` 返回 nil。
-2. `appliedEngineVersion=""` → nil（首次不触发）。
+2. `appliedEngineVersion=""` 且无现存 GPU workload → nil（首次不触发）；存在 live GPU workload 时以 live workload 解析出的线为基线，不同则进入编排（`appliedEngineVersion` 为空不等于首次创建）。
 3. `appliedEngineVersion="0.5.12"`、`line="0.5.13"` → `{Draining, 0.5.13}`（StartedAt 非零）。
-4. 已有 `Rollout` → 返回同 phase、`TargetLine` 更新为当前 line（回滚时跟随）。
+4. 已有 `Rollout` → `TargetLine` 更新为当前 line（回滚时跟随）；原 phase 为 `Restoring` 时回到 `Draining`（router 重新缩 0 后才能更新 worker），其余 phase 保持。
 5. `advanceLineChange`：Draining 且 endpoint `Replicas=0, ReadyReplicas=0` → Upgrading；否则保持 Draining。
-6. Upgrading 且所有非 endpoint role `Ready=true` 且 `updated` 不含任何非 endpoint role → Restoring；任一 role 本轮被更新过 → 保持 Upgrading。
+6. Upgrading 且所有非 endpoint role 的 `targetReady=true`（目标模板的副本已就绪，而非旧模板副本的 `readyReplicas`）且 `updated` 不含任何非 endpoint role → Restoring；任一 role 本轮被更新过或目标模板副本未就绪 → 保持 Upgrading。
 7. Restoring 且所有 role `Ready=true` 且 endpoint 本轮未被更新 → nil（序列完成）；否则保持。
 8. `lineChangeGate`：Draining → `onlyRole=endpoint`、`replicas[endpoint]=0`；Upgrading → `onlyRole=""`、`replicas[endpoint]=0`；Restoring/nil → nil。
 
@@ -612,7 +617,7 @@ Expected: FAIL。
 
 - [ ] **Step 3: 实现**
 
-按 Interfaces 定义；`applyGate` 类型放同文件：
+按 Interfaces 定义；`nextLineChange` 在目标线变化且当前 phase 为 `Restoring` 时把 phase 重置为 `Draining`（避免 router 仍服务时更新 worker）；`advanceLineChange` 的 `Restoring` 判定只认 `targetReady`——由 workload 状态计算：`observedGeneration == metadata.generation`、`updatedReplicas == 期望副本数`、`readyReplicas == 期望副本数`（PVC 门仍保留），不能只看 `readyReplicas`；`roleReady` 保持不变供普通聚合使用。`applyGate` 类型放同文件：
 
 ```go
 // applyGate constrains one apply pass during a line-change sequence.
@@ -694,11 +699,11 @@ func (r *InferenceServiceReconciler) applyWorkloads(...) ([]aiv1alpha1.RoleStatu
 	gate := lineChangeGate(desired.Status.Rollout, resolved.profile.Spec.Endpoint.Role)
 ```
 
-调用 `r.applyWorkloadsGated(..., gate)`。apply 成功后：
+调用 `r.applyWorkloadsGated(..., gate)`。apply 成功后：`targetReady` 从每个非 endpoint workload 的 status 计算——`observedGeneration == metadata.generation`、`updatedReplicas == 期望副本数`、`readyReplicas == 期望副本数`（PVC 门仍保留）；只有目标模板的副本全部就绪才为 true，旧模板副本的 `readyReplicas` 不能推进 `Restoring`。
 
 ```go
 	if desired.Status.Rollout != nil {
-		advanced := advanceLineChange(desired.Status.Rollout, rolesStatus, applyRes.Updated, resolved.profile.Spec.Endpoint.Role)
+		advanced := advanceLineChange(desired.Status.Rollout, rolesStatus, applyRes.Updated, targetReady, resolved.profile.Spec.Endpoint.Role)
 		if advanced == nil {
 			desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
 		}

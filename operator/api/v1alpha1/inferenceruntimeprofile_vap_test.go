@@ -449,6 +449,11 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Entry("a negative integer", &Rollout{MaxSurge: ptrTo(intstr.FromInt(-1))}),
 			Entry("a malformed string", &Rollout{MaxSurge: ptrTo(intstr.FromString("abc"))}),
 			Entry("both literal zeros", &Rollout{MaxSurge: ptrTo(intstr.FromInt(0)), MaxUnavailable: ptrTo(intstr.FromInt(0))}),
+			Entry("both literal zero percentages", &Rollout{MaxSurge: ptrTo(intstr.FromString("0%")), MaxUnavailable: ptrTo(intstr.FromString("0%"))}),
+			Entry("omitted surge with zero unavailable", &Rollout{MaxUnavailable: ptrTo(intstr.FromInt(0))}),
+			Entry("omitted surge with zero-percent unavailable", &Rollout{MaxUnavailable: ptrTo(intstr.FromString("0%"))}),
+			Entry("a percentage above 100", &Rollout{MaxSurge: ptrTo(intstr.FromString("101%"))}),
+			Entry("an unavailable percentage above 100", &Rollout{MaxUnavailable: ptrTo(intstr.FromString("101%"))}),
 		)
 
 		It("accepts a templated rollout and a percentage", func() {
@@ -459,6 +464,25 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
 				MaxSurge:       ptrTo(intstr.FromString("{{ overrides.rolloutSurge }}")),
 				MaxUnavailable: ptrTo(intstr.FromString("25%")),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+
+		It("accepts a one-sided zero surge and 100%", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxSurge: ptrTo(intstr.FromInt(0)),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+
+			irp = validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxUnavailable: ptrTo(intstr.FromString("100%")),
 			}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())

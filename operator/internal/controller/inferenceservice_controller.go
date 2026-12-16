@@ -49,6 +49,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -240,10 +241,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// asset ConfigMaps.
 	res := ctrl.Result{}
 	if len(rendered.Errors) == 0 {
-		assetStatuses, credEchoes, err := r.provisionRendered(ctx, &isvc, resolved, &rendered, desired, writeStatus)
+		assetStatuses, credEchoes, rbacCleanupPending, err := r.provisionRendered(ctx, &isvc, resolved, &rendered, desired, writeStatus)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		setManagedRBACCleanupRequeue(&res, rbacCleanupPending)
 		desired.Status.Assets = assetStatuses
 		// The service-level credentials echo describes the single distinct
 		// model; a heterogeneous service reports each role's copy in
@@ -354,19 +356,29 @@ func persistCredentialsLedger(isvc, desired *aiv1alpha1.InferenceService, writeS
 	return writeStatus()
 }
 
+// setManagedRBACCleanupRequeue asks for a retry when a managed RBAC cleanup
+// was deferred because old Pods still use the account.
+func setManagedRBACCleanupRequeue(res *ctrl.Result, pending bool) {
+	if pending && res.RequeueAfter == 0 {
+		res.RequeueAfter = managedRBACCleanupRetryInterval
+	}
+}
+
 // provisionRendered provisions the rendered asset ConfigMaps, the model PVCs
-// of every distinct model and the S3 credentials copies. On failure it records
-// the Provisioned condition reason, writes the status through writeStatus and
-// returns the error so the reconcile is requeued — the status write must not
-// swallow it. The returned credentials echoes are keyed by ModelVersion name.
-func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, desired *aiv1alpha1.InferenceService, writeStatus func() error) ([]aiv1alpha1.AssetStatus, map[string]*aiv1alpha1.ModelCredentialsStatus, error) {
+// of every distinct model, the S3 credentials copies and the managed discovery
+// RBAC. On failure it records the Provisioned condition reason, writes the
+// status through writeStatus and returns the error so the reconcile is
+// requeued — the status write must not swallow it. The returned credentials
+// echoes are keyed by ModelVersion name; rbacCleanupPending reports that a
+// managed RBAC cleanup was deferred because old Pods still use the account.
+func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, desired *aiv1alpha1.InferenceService, writeStatus func() error) ([]aiv1alpha1.AssetStatus, map[string]*aiv1alpha1.ModelCredentialsStatus, bool, error) {
 	assetStatuses, err := r.provisionAssets(ctx, isvc, resolved.profile, rendered, resolved.assetSources)
 	if err != nil {
 		setProvisionedCondition(&desired.Status.Conditions, "AssetConfigMapFailed", err)
 		if statusErr := writeStatus(); statusErr != nil {
-			return nil, nil, statusErr
+			return nil, nil, false, statusErr
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if err := r.provisionModelPVCs(ctx, isvc, resolved.models); err != nil {
 		reason := "PVCCreateFailed"
@@ -376,26 +388,27 @@ func (r *InferenceServiceReconciler) provisionRendered(ctx context.Context, isvc
 		}
 		setProvisionedCondition(&desired.Status.Conditions, reason, err)
 		if statusErr := writeStatus(); statusErr != nil {
-			return nil, nil, statusErr
+			return nil, nil, false, statusErr
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	credEchoes, ledger, err := r.provisionModelCredentials(ctx, isvc, resolved.models, desired.Status.CredentialsCopies)
 	desired.Status.CredentialsCopies = ledger
 	if err != nil {
 		setProvisionedCondition(&desired.Status.Conditions, "SecretCopyFailed", err)
 		if statusErr := writeStatus(); statusErr != nil {
-			return nil, nil, statusErr
+			return nil, nil, false, statusErr
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if err := persistCredentialsLedger(isvc, desired, writeStatus); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	if err := r.provisionManagedRBAC(ctx, isvc, desired, resolved.profile, writeStatus); err != nil {
-		return nil, nil, err
+	rbacCleanupPending, err := r.provisionManagedRBAC(ctx, isvc, desired, resolved.profile, writeStatus)
+	if err != nil {
+		return nil, nil, false, err
 	}
-	return assetStatuses, credEchoes, nil
+	return assetStatuses, credEchoes, rbacCleanupPending, nil
 }
 
 // markRenderFailed records a pass whose render failed: the applied-result
@@ -567,7 +580,10 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.Secret{}).
 		Owns(&appsv1.Deployment{}).
-		Owns(&corev1.Service{})
+		Owns(&corev1.Service{}).
+		Owns(&corev1.ServiceAccount{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{})
 	if ServiceMonitorAvailable(mgr.GetRESTMapper()) {
 		// Owns() starts an informer on the kind: registering it where the CRD
 		// is not served would abort controller startup — the very failure the

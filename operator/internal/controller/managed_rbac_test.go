@@ -23,8 +23,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -40,7 +42,7 @@ func managedRBACProfile(name string, discovery bool) *aiv1alpha1.InferenceRuntim
 			Kind:     aiv1alpha1.WorkloadKindDeployment,
 			Replicas: ptrTo(intstr.FromInt(1)),
 		},
-		PodTemplate: aiv1alpha1.PodTemplate{Image: "registry.local/router:v1"},
+		PodTemplate: aiv1alpha1.PodTemplate{Image: testRouterImage},
 	}
 	if discovery {
 		router.PodTemplate.KubernetesAPI = &aiv1alpha1.KubernetesAPIAccess{ServiceDiscovery: true}
@@ -93,6 +95,8 @@ func getDeployment(name string) *appsv1.Deployment {
 	}, "15s", "200ms").Should(Succeed())
 	return dep
 }
+
+const testCollisionSharedName = "rbac-collision-router-endpointslices"
 
 var _ = Describe("managed discovery RBAC", func() {
 	BeforeEach(func() {
@@ -173,6 +177,21 @@ var _ = Describe("managed discovery RBAC", func() {
 
 		getEventually(&rbacv1.Role{}, "managed-cleanup-router-endpointslices")
 
+		// Cleanup must not depend on the mutable selector labels: strip them
+		// from the owned objects before disabling discovery.
+		sa := &corev1.ServiceAccount{}
+		getEventually(sa, "managed-cleanup-router")
+		sa.Labels = nil
+		Expect(k8sClient.Update(ctx, sa)).To(Succeed())
+		role := &rbacv1.Role{}
+		getEventually(role, "managed-cleanup-router-endpointslices")
+		role.Labels = nil
+		Expect(k8sClient.Update(ctx, role)).To(Succeed())
+		binding := &rbacv1.RoleBinding{}
+		getEventually(binding, "managed-cleanup-router-endpointslices")
+		binding.Labels = nil
+		Expect(k8sClient.Update(ctx, binding)).To(Succeed())
+
 		// A user-created account with the same name as the managed one must
 		// survive the cleanup: only objects this ISVC owns are deleted.
 		plain := managedRBACProfile("managed-cleanup-plain", false)
@@ -187,5 +206,101 @@ var _ = Describe("managed discovery RBAC", func() {
 		expectNotFound(&corev1.ServiceAccount{}, "managed-cleanup-router")
 		expectNotFound(&rbacv1.Role{}, "managed-cleanup-router-endpointslices")
 		expectNotFound(&rbacv1.RoleBinding{}, "managed-cleanup-router-endpointslices")
+	})
+
+	It("repairs a deleted managed grant through the owner watch", func() {
+		profile := managedRBACProfile("managed-repair", true)
+		mv := validModelVersion("managed-repair-mv")
+		isvc := gpuCatalogService("managed-repair", profile.Name, mv.Name)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		role := &rbacv1.Role{}
+		getEventually(role, "managed-repair-router-endpointslices")
+		Expect(k8sClient.Delete(ctx, role)).To(Succeed())
+
+		getEventually(&rbacv1.Role{}, "managed-repair-router-endpointslices")
+	})
+
+	It("keeps obsolete grants while a Pod still uses the managed account", func() {
+		profile := managedRBACProfile("managed-defer", true)
+		mv := validModelVersion("managed-defer-mv")
+		isvc := gpuCatalogService("managed-defer", profile.Name, mv.Name)
+		createGPUResolveFixture(mv, profile, isvc)
+
+		getEventually(&corev1.ServiceAccount{}, "managed-defer-router")
+		getEventually(&rbacv1.Role{}, "managed-defer-router-endpointslices")
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-defer-router-pod", Namespace: testNamespace},
+			Spec: corev1.PodSpec{
+				ServiceAccountName: "managed-defer-router",
+				Containers:         []corev1.Container{{Name: "router", Image: testRouterImage}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+
+		plain := managedRBACProfile("managed-defer-plain", false)
+		createGPUResolveResource(plain)
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			got.Spec.ProfileRef = plain.Name
+			g.Expect(k8sClient.Update(ctx, got)).To(Succeed())
+		}, "15s", "200ms").Should(Succeed())
+
+		// The Deployment rollout confirms the controller reconciled with the
+		// new profile; the Pod still using the account keeps the grants.
+		Eventually(func(g Gomega) {
+			d := getDeployment("managed-defer-router")
+			g.Expect(d.Spec.Template.Spec.ServiceAccountName).To(BeEmpty())
+		}, "15s", "200ms").Should(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "managed-defer-router", Namespace: testNamespace}, &corev1.ServiceAccount{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "managed-defer-router-endpointslices", Namespace: testNamespace}, &rbacv1.Role{})).To(Succeed())
+
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		// Trigger a reconcile without waiting for the retry timer.
+		Eventually(func(g Gomega) {
+			got := &aiv1alpha1.InferenceService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: isvc.Name, Namespace: testNamespace}, got)).To(Succeed())
+			if got.Annotations == nil {
+				got.Annotations = map[string]string{}
+			}
+			got.Annotations["test.cubestack.io/retrigger"] = "1"
+			g.Expect(k8sClient.Update(ctx, got)).To(Succeed())
+		}, "15s", "200ms").Should(Succeed())
+
+		expectNotFound(&corev1.ServiceAccount{}, "managed-defer-router")
+		expectNotFound(&rbacv1.Role{}, "managed-defer-router-endpointslices")
+		expectNotFound(&rbacv1.RoleBinding{}, "managed-defer-router-endpointslices")
+	})
+
+	It("does not let a same-name desired object of another kind keep an obsolete grant", func() {
+		isvc := &aiv1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "rbac-collision", Namespace: testNamespace, UID: types.UID("rbac-collision-uid")},
+		}
+		fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(isvc).Build()
+		r := &InferenceServiceReconciler{Client: fakeClient, Scheme: testScheme}
+
+		build := func(name string, routerDiscovery bool) *aiv1alpha1.InferenceRuntimeProfile {
+			p := managedRBACProfile(name, routerDiscovery)
+			extra := p.Spec.Roles[1]
+			extra.Name = "router-endpointslices"
+			extra.DependsOn = nil
+			extra.PodTemplate.KubernetesAPI = &aiv1alpha1.KubernetesAPIAccess{ServiceDiscovery: true}
+			p.Spec.Roles = append(p.Spec.Roles, extra)
+			return p
+		}
+		_, err := r.reconcileManagedRBAC(ctx, isvc, build("collision-v1", true))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = r.reconcileManagedRBAC(ctx, isvc, build("collision-v2", false))
+		Expect(err).NotTo(HaveOccurred())
+
+		err = fakeClient.Get(ctx, client.ObjectKey{Name: testCollisionSharedName, Namespace: testNamespace}, &rbacv1.Role{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		err = fakeClient.Get(ctx, client.ObjectKey{Name: testCollisionSharedName, Namespace: testNamespace}, &rbacv1.RoleBinding{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		Expect(fakeClient.Get(ctx, client.ObjectKey{Name: testCollisionSharedName, Namespace: testNamespace}, &corev1.ServiceAccount{})).To(Succeed())
 	})
 })

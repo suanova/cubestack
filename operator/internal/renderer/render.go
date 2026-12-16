@@ -775,7 +775,7 @@ func resolveRollout(ctx *renderContext, roleName string, in *aiv1alpha1.Rollout,
 							"rollout.%s of role %q is a percentage above 100: %q", name, roleName, rendered)})
 						return resolved{}, false
 					}
-					v := intstr.FromString(token)
+					v := intstr.FromString(strconv.FormatInt(n, 10) + "%")
 					value, num = &v, n
 				}
 			} else if n, err := strconv.ParseInt(token, 10, 32); err == nil && n >= 0 {

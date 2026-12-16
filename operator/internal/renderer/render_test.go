@@ -289,6 +289,19 @@ var _ = Describe("Render", func() {
 			Expect(res.Roles[1].Rollout.MaxSurge.StrVal).To(Equal("25%"))
 		})
 
+		It("canonicalizes a signed percentage", func() {
+			plus := intstr.FromString("+25%")
+			res := renderRollout(&aiv1alpha1.Rollout{MaxSurge: &plus})
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.Type).To(Equal(intstr.String))
+			Expect(res.Roles[1].Rollout.MaxSurge.StrVal).To(Equal("25%"))
+
+			negZero := intstr.FromString("-0%")
+			res = renderRollout(&aiv1alpha1.Rollout{MaxSurge: &negZero})
+			Expect(res.Errors).To(BeEmpty())
+			Expect(res.Roles[1].Rollout.MaxSurge.StrVal).To(Equal("0%"))
+		})
+
 		It("resolves a templated value through overrides", func() {
 			tpl := intstr.FromString("{{ overrides.rolloutSurge }}")
 			res := renderRollout(&aiv1alpha1.Rollout{MaxSurge: &tpl})

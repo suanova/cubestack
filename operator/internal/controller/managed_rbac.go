@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -33,6 +35,13 @@ import (
 )
 
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
+
+// managedRBACCleanupRetryInterval is how often a pass retries a cleanup it
+// deferred because old Pods still use the managed account.
+const managedRBACCleanupRetryInterval = 30 * time.Second
 
 // endpointslicesGroup is the API group of EndpointSlice, the resource a
 // discovery router reads to find its workers.
@@ -108,19 +117,77 @@ func desiredManagedRBAC(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.I
 // provisionManagedRBAC reconciles the platform-managed discovery RBAC of the
 // service and reports a same-name foreign object as
 // Provisioned=False/ManagedRBACConflict before returning the error that
-// requeues the pass.
-func (r *InferenceServiceReconciler) provisionManagedRBAC(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, writeStatus func() error) error {
-	if err := r.reconcileManagedRBAC(ctx, isvc, profile); err != nil {
+// requeues the pass. Other provisioning errors are reported as
+// Provisioned=False/ManagedRBACFailed; the original error is always returned so
+// the pass retries, even when the status write fails. pending reports a
+// cleanup deferred because old Pods still use the managed account.
+func (r *InferenceServiceReconciler) provisionManagedRBAC(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, writeStatus func() error) (pending bool, err error) {
+	pending, err = r.reconcileManagedRBAC(ctx, isvc, profile)
+	if err != nil {
+		reason := "ManagedRBACFailed"
 		var conflict managedRBACConflictErr
 		if errors.As(err, &conflict) {
-			setProvisionedCondition(&desired.Status.Conditions, "ManagedRBACConflict", err)
-			if statusErr := writeStatus(); statusErr != nil {
-				return statusErr
+			reason = "ManagedRBACConflict"
+		}
+		setProvisionedCondition(&desired.Status.Conditions, reason, err)
+		if statusErr := writeStatus(); statusErr != nil {
+			// Preserve the provisioning error: it is what drives the retry.
+			ctrl.LoggerFrom(ctx).Error(statusErr, "failed to write InferenceService status")
+		}
+		return false, err
+	}
+	return pending, nil
+}
+
+// managedRBACKey identifies a managed object by kind and name: one role's
+// ServiceAccount can share a name with another role's Role (role
+// "router-endpointslices"), so a desired name alone must not keep an obsolete
+// object of a different kind alive.
+func managedRBACKey(obj client.Object) string {
+	return fmt.Sprintf("%T/%s", obj, obj.GetName())
+}
+
+// activeServiceAccounts returns the ServiceAccount names still referenced by
+// Pods in the namespace. A terminating Pod still counts: its API requests can
+// continue until the Pod is gone.
+func (r *InferenceServiceReconciler) activeServiceAccounts(ctx context.Context, namespace string) (map[string]bool, error) {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(namespace)); err != nil {
+		return nil, err
+	}
+	used := make(map[string]bool)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if pod.Spec.ServiceAccountName != "" {
+			used[pod.Spec.ServiceAccountName] = true
+		}
+	}
+	return used, nil
+}
+
+// managedRBACInUse reports whether an obsolete managed grant must be kept
+// because a Pod still runs as its ServiceAccount. RoleBindings name their
+// subject directly; a Role is tied to the account by the controller's
+// <account>-endpointslices naming convention.
+func managedRBACInUse(obj client.Object, usedAccounts map[string]bool) bool {
+	switch o := obj.(type) {
+	case *corev1.ServiceAccount:
+		return usedAccounts[o.Name]
+	case *rbacv1.RoleBinding:
+		for _, subject := range o.Subjects {
+			if subject.Kind == rbacv1.ServiceAccountKind && usedAccounts[subject.Name] {
+				return true
 			}
 		}
-		return err
+		return false
+	case *rbacv1.Role:
+		saName := strings.TrimSuffix(o.Name, "-endpointslices")
+		return saName != o.Name && usedAccounts[saName]
 	}
-	return nil
+	return false
 }
 
 // reconcileManagedRBAC creates, updates and deletes the platform-managed RBAC
@@ -128,13 +195,17 @@ func (r *InferenceServiceReconciler) provisionManagedRBAC(ctx context.Context, i
 // deletes the ones whose role stopped requesting it (or disappeared). Only
 // objects this service owns are ever deleted; a same-name foreign object is
 // never touched — creating over it fails with managedRBACConflictErr instead.
-func (r *InferenceServiceReconciler) reconcileManagedRBAC(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile) error {
+// Cleanup discovers the owned objects by their controller owner reference, not
+// by mutable labels, and keeps an obsolete object while any live Pod still
+// runs as its ServiceAccount; pending reports such a deferred cleanup.
+func (r *InferenceServiceReconciler) reconcileManagedRBAC(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile) (pending bool, err error) {
 	desired := desiredManagedRBAC(isvc, profile)
-	desiredNames := make(map[string]bool, len(desired))
+	desiredKeys := make(map[string]bool, len(desired))
 	for _, obj := range desired {
-		desiredNames[obj.GetName()] = true
+		desiredKeys[managedRBACKey(obj)] = true
 	}
 
+	var obsolete []client.Object
 	for _, listAndKind := range []struct {
 		list client.ObjectList
 		kind client.Object
@@ -143,54 +214,66 @@ func (r *InferenceServiceReconciler) reconcileManagedRBAC(ctx context.Context, i
 		{&rbacv1.RoleList{}, &rbacv1.Role{}},
 		{&rbacv1.RoleBindingList{}, &rbacv1.RoleBinding{}},
 	} {
-		if err := r.List(ctx, listAndKind.list, client.InNamespace(isvc.Namespace),
-			client.MatchingLabels{inferenceServiceLabelKey: isvc.Name, managedByLabelKey: managedByValue}); err != nil {
-			return err
+		if err := r.List(ctx, listAndKind.list, client.InNamespace(isvc.Namespace)); err != nil {
+			return false, err
 		}
 		items, err := listItems(listAndKind.list)
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, item := range items {
-			if desiredNames[item.GetName()] {
+			if desiredKeys[managedRBACKey(item)] {
 				continue
 			}
 			if owner := metav1.GetControllerOf(item); owner == nil || owner.UID != isvc.UID {
 				continue
 			}
+			obsolete = append(obsolete, item)
+		}
+	}
+	if len(obsolete) > 0 {
+		used, err := r.activeServiceAccounts(ctx, isvc.Namespace)
+		if err != nil {
+			return false, err
+		}
+		for _, item := range obsolete {
+			if managedRBACInUse(item, used) {
+				pending = true
+				continue
+			}
 			if err := r.Delete(ctx, item); err != nil && !apierrors.IsNotFound(err) {
-				return err
+				return false, err
 			}
 		}
 	}
 
 	for _, obj := range desired {
 		if err := ctrl.SetControllerReference(isvc, obj, r.Scheme); err != nil {
-			return err
+			return false, err
 		}
 		existing := blankObjectOf(obj)
 		err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 		if apierrors.IsNotFound(err) {
 			if err := r.Create(ctx, obj); err != nil {
-				return err
+				return false, err
 			}
 			continue
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if err := ensureOwned(existing, isvc.UID); err != nil {
-			return managedRBACConflictErr{err: err}
+			return false, managedRBACConflictErr{err: err}
 		}
 		if !managedRBACDrifted(existing, obj) {
 			continue
 		}
 		obj.SetResourceVersion(existing.GetResourceVersion())
 		if err := r.Update(ctx, obj); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 // listItems returns the items of a typed list as client.Objects.
