@@ -69,6 +69,7 @@ describe("access control RBAC mockup", () => {
       go(section);
       expect(container.querySelectorAll("h1")).toHaveLength(1);
       expect(container.querySelectorAll("h2")).toHaveLength(0);
+      expect(container.querySelector('[class*="innerBreadcrumb"]')).toBeNull();
     }
     act(() => root.unmount());
   });

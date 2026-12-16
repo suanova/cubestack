@@ -270,7 +270,6 @@ export default function AccessControlPage() {
 
 
         <div className={styles.content}>
-          <div className={styles.innerBreadcrumb}>访问控制 <span>›</span> <b>{pageTitle}</b></div>
           <div className={styles.pageHead}>
             <div className={styles.pageHeadTitle}>
               <span className={`${styles.pageHeadIcon} ${section === "organizations" ? styles.green : section === "roles" ? styles.purple : ""}`}><Glyph name={navItems.find((item) => item.id === section)?.icon ?? "users"} size={22}/></span>
