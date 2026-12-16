@@ -133,11 +133,15 @@ func (r *RouteSpec) Exposes(path CatalogPath) bool {
 
 // InferenceServiceSpec defines the desired state of InferenceService.
 type InferenceServiceSpec struct {
-	// ModelRef references the ModelVersion to serve. The ModelVersion spec is
-	// immutable, so changing this field switches the model version for
-	// upgrade or rollback.
-	// +kubebuilder:validation:Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-	ModelRef string `json:"modelRef"`
+	// ModelRefs maps a role name to the ModelVersion that role serves. Keys
+	// must name roles of the resolved profile, every entry must reference an
+	// existing ModelVersion of one model family (same spec.model), and every
+	// role that mounts the model must have an entry; there is no default and
+	// no fallback, so a heterogeneous service cannot silently serve another
+	// role's weights. At least one entry is required.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=16
+	ModelRefs map[string]string `json:"modelRefs"`
 
 	// ProfileRef references the InferenceRuntimeProfile to use. The Profile
 	// spec is immutable, so changing this field switches the runtime
@@ -233,6 +237,20 @@ type ModelCredentialsStatus struct {
 	ResourceVersion string `json:"resourceVersion"`
 }
 
+// ModelCredentialsCopyStatus records one S3 credentials copy the controller
+// has provisioned for this service and the source credentials Secret it syncs
+// from. The ledger is controller-written status so a retired copy still mounted
+// by an old workload or running Pod can keep rotating after its model leaves
+// spec.modelRefs, while a namespaced Secret or workload cannot select an
+// arbitrary source (design §3.3).
+type ModelCredentialsCopyStatus struct {
+	// Name is the credentials copy Secret name in the service namespace.
+	Name string `json:"name"`
+
+	// Source is the source credentials Secret name in cubestack-system.
+	Source string `json:"source"`
+}
+
 // RuntimeStatus echoes the engine runtime resolved through the GPU catalog.
 // Build and Image are only set when every GPU role resolves to the same build;
 // with heterogeneous roles roles[].image is authoritative.
@@ -286,6 +304,18 @@ type RoleStatus struct {
 	// Image is the role's effective container image.
 	// +optional
 	Image string `json:"image,omitempty"`
+
+	// Model is the name of the ModelVersion the role resolves to.
+	// +optional
+	Model string `json:"model,omitempty"`
+
+	// Credentials echoes the synced S3 credentials copy source of the role's
+	// model; only present when that model is S3 with credentialsRef set. The
+	// service-level status.model.credentials covers single-model services;
+	// this per-role echo is the audit trail for heterogeneous ones, where
+	// status.model is empty (design §3.3).
+	// +optional
+	Credentials *ModelCredentialsStatus `json:"credentials,omitempty"`
 }
 
 // EndpointStatus reports the service endpoints.
@@ -384,6 +414,14 @@ type InferenceServiceStatus struct {
 	// +optional
 	Runtime *RuntimeStatus `json:"runtime,omitempty"`
 
+	// CredentialsCopies records every S3 credentials copy this service has
+	// provisioned and its trusted source Secret. The controller keeps each
+	// remaining copy synced on source rotation, including copies whose models
+	// left spec.modelRefs but are still mounted by retiring workloads
+	// (design §3.3).
+	// +optional
+	CredentialsCopies []ModelCredentialsCopyStatus `json:"credentialsCopies,omitempty"`
+
 	// conditions represent the current state of the InferenceService resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
 	//
@@ -421,7 +459,7 @@ type InferenceServiceStatus struct {
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase.name"
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.phase.reason"
-// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".spec.modelRef"
+// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".status.model.name"
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=".spec.profileRef"
 
 // InferenceService is the Schema for the inferenceservices API

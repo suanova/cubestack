@@ -180,17 +180,17 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "0.5.12-h3-patch", nil)
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "0.5.12-h3-patch", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.12-h3-maca-3.8.2.7"))
 		Expect(build).NotTo(BeNil())
-		Expect(build.Engine).To(Equal("sglang"))
+		Expect(build.Engine).To(Equal(testLauncher))
 		Expect(build.Version).To(Equal("0.5.12-h3-patch"))
 		Expect(build.Image).To(ContainSubstring("h3-patch"))
 		Expect(build.Entrypoints).To(HaveKeyWithValue("entrypoint", "sglang-0.5.12-h3-tp-entrypoint"))
 
-		buildID, build, reason, msg = catalog.resolveBuild(entry, "sglang", "0.5.14", nil)
+		buildID, build, reason, msg = catalog.resolveBuild(entry, testLauncher, "0.5.14", nil)
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-0.5.14-maca-3.8.2.122"))
@@ -203,7 +203,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "9.9.9", nil)
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "9.9.9", nil)
 
 		Expect(reason).To(Equal("EngineVersionUnavailable"))
 		Expect(buildID).To(BeEmpty())
@@ -217,7 +217,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550-PL")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", nil)
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -230,7 +230,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC550")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", nil)
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", nil)
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -257,7 +257,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
 
 		Expect(reason).To(Equal("EngineVersionRequired"))
 		Expect(buildID).To(BeEmpty())
@@ -297,7 +297,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
 
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
@@ -324,7 +324,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, build, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogSharedSlot})
+		buildID, build, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogSharedSlot})
 
 		Expect(reason).To(Equal("EngineVersionRequired"))
 		Expect(buildID).To(BeEmpty())
@@ -352,7 +352,7 @@ gpuTypes:
 		entry, msg := catalog.matchGPUType("MXC900")
 		Expect(msg).To(BeEmpty())
 
-		buildID, _, reason, msg := catalog.resolveBuild(entry, "sglang", "", []string{catalogTP8Slot})
+		buildID, _, reason, msg := catalog.resolveBuild(entry, testLauncher, "", []string{catalogTP8Slot})
 		Expect(reason).To(BeEmpty())
 		Expect(msg).To(BeEmpty())
 		Expect(buildID).To(Equal("sglang-1.0"))
@@ -368,7 +368,7 @@ gpuTypes:
 		Expect(reason).To(Equal("EngineUnavailable"))
 		Expect(buildID).To(BeEmpty())
 		Expect(build).To(BeNil())
-		Expect(msg).To(ContainSubstring("sglang"))
+		Expect(msg).To(ContainSubstring(testLauncher))
 	})
 
 	It("reports a dangling build reference", func() {
@@ -380,12 +380,12 @@ gpuTypes:
 				Resource:     testResourceMetax,
 				ProductLabel: testProductLabelMetax,
 				Engines: map[string]gpuCatalogEngine{
-					"sglang": {Versions: map[string]string{"0.5.14": "sglang-missing"}},
+					testLauncher: {Versions: map[string]string{"0.5.14": "sglang-missing"}},
 				},
 			}},
 		}
 
-		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], "sglang", "0.5.14", nil)
+		buildID, build, reason, msg := catalog.resolveBuild(&catalog.GPUTypes[0], testLauncher, "0.5.14", nil)
 
 		Expect(reason).To(Equal("CatalogInvalid"))
 		Expect(buildID).To(BeEmpty())
