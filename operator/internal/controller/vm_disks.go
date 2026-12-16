@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -108,8 +109,22 @@ type vmDataDiskAttachment struct {
 // §A.1), so the pair is bounded the way every derived name is
 // (::derivedName): shortened with a digest of the environment name when the
 // two do not fit as one label, so two environments sharing a prefix still get
-// distinct claims.
+// distinct claims. A pass resolves each owned disk's existing claim once, and
+// an existing claim under the legacy pre-bound name is kept
+// (::lookupDerivedName); the resolution rides on the in-memory annotation so
+// every caller of this function — render, conflict probes, orphan sweep, the
+// retention fallback — names the same claim.
 func vmDataDiskPVCName(env *aiv1alpha1.VMEnvironment, disk string) string {
+	if env != nil && env.Annotations != nil {
+		if raw := env.Annotations[vmResolvedDataDiskClaimsAnnotation]; raw != "" {
+			var names map[string]string
+			if json.Unmarshal([]byte(raw), &names) == nil {
+				if name := names[disk]; name != "" {
+					return name
+				}
+			}
+		}
+	}
 	return derivedName(env.Name, vmDataDiskInfix+disk)
 }
 

@@ -88,6 +88,18 @@ const (
 	// platform mints when password auth is on and the spec names no Secret.
 	vmSSHPasswordSuffix = "-ssh-password"
 
+	// The annotations below carry, in memory for one reconcile pass only, the
+	// names a pass resolved for derived objects that may still exist under the
+	// unbounded pre-bound name (::lookupDerivedName). They are never persisted on
+	// the environment: every pass resolves them afresh from the objects present,
+	// so the cluster is the record and deleting an annotation cannot strand a
+	// disk or identity.
+	vmResolvedRootDiskAnnotation       = "internal.cubestack.io/resolved-root-disk"
+	vmResolvedCloudInitAnnotation      = "internal.cubestack.io/resolved-cloud-init"
+	vmResolvedSSHClientKeyAnnotation   = "internal.cubestack.io/resolved-ssh-client-key"
+	vmResolvedSSHPasswordAnnotation    = "internal.cubestack.io/resolved-ssh-password"
+	vmResolvedDataDiskClaimsAnnotation = "internal.cubestack.io/resolved-data-disk-claims"
+
 	// vmSSHPasswordKey is the data key the minted password Secret holds the
 	// password under.
 	vmSSHPasswordKey = "password"
@@ -294,20 +306,32 @@ func vmLabels(name string) map[string]string {
 	}
 }
 
+// vmResolvedDerivedName returns the name resolved for env this pass, or the
+// bounded derivation when no resolution ran (unit tests and the unchanged short
+// names, where the two agree).
+func vmResolvedDerivedName(env *aiv1alpha1.VMEnvironment, annotation, suffix string) string {
+	if env != nil && env.Annotations != nil {
+		if name := env.Annotations[annotation]; name != "" {
+			return name
+		}
+	}
+	return derivedName(env.Name, suffix)
+}
+
 func vmRootDiskName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmRootDiskSuffix)
+	return vmResolvedDerivedName(env, vmResolvedRootDiskAnnotation, vmRootDiskSuffix)
 }
 
 func vmCloudInitSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmCloudInitSuffix)
+	return vmResolvedDerivedName(env, vmResolvedCloudInitAnnotation, vmCloudInitSuffix)
 }
 
 func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmSSHClientKeySuffix)
+	return vmResolvedDerivedName(env, vmResolvedSSHClientKeyAnnotation, vmSSHClientKeySuffix)
 }
 
 func vmSSHPasswordSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmSSHPasswordSuffix)
+	return vmResolvedDerivedName(env, vmResolvedSSHPasswordAnnotation, vmSSHPasswordSuffix)
 }
 
 // vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's

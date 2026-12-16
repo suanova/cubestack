@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -259,6 +260,15 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var env aiv1alpha1.VMEnvironment
 	if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Resolve the names of the objects that may still carry the unbounded
+	// pre-bound name once, before any lookup in the pass reads them. The
+	// resolution lives on the in-memory copy only; a deletion gets the same
+	// resolution so cleanup finds the adopted system disk, data disks and
+	// Secrets too.
+	if err := r.resolveDerivedNames(ctx, &env); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// A deleting environment gets its own pass: the cleanup order, the
@@ -645,6 +655,75 @@ func (r *VMEnvironmentReconciler) readVMObjects(ctx context.Context, env *aiv1al
 		return nil, nil, nil, nil, err
 	}
 	return image, vm, vmi, dv, nil
+}
+
+// resolveDerivedNames resolves, once per pass, the names of the data and
+// identity objects that may still exist under the unbounded pre-bound name
+// (::lookupDerivedName). The resolution is carried on the in-memory copy's
+// annotations, so every helper and renderer in the pass names the object the
+// cluster already has; it is never persisted and every pass re-reads the
+// cluster. A role the current spec does not ask the platform to mint is left
+// unresolved: its helper falls back to the bounded derivation, which is also
+// what cleanup and orphan sweeps expect for the objects they do not create.
+func (r *VMEnvironmentReconciler) resolveDerivedNames(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	secretObj := func() client.Object { return &corev1.Secret{} }
+	claimObj := func() client.Object { return &corev1.PersistentVolumeClaim{} }
+
+	root, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmRootDiskSuffix,
+		func() client.Object { return newDataVolumeObject() }, claimObj)
+	if err != nil {
+		return err
+	}
+	env.Annotations[vmResolvedRootDiskAnnotation] = root
+
+	cloudInit, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmCloudInitSuffix, secretObj)
+	if err != nil {
+		return err
+	}
+	env.Annotations[vmResolvedCloudInitAnnotation] = cloudInit
+
+	if vmSSHEnabled(env) && (env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil) {
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmSSHClientKeySuffix, secretObj)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedSSHClientKeyAnnotation] = name
+	}
+	if vmSSHEnabled(env) && env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil &&
+		env.Spec.SSH.PasswordAuth.PasswordSecret == nil {
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmSSHPasswordSuffix, secretObj)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedSSHPasswordAnnotation] = name
+	}
+
+	claims := make(map[string]string, len(env.Spec.DataDisks))
+	for _, disk := range env.Spec.DataDisks {
+		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
+			continue
+		}
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmDataDiskInfix+disk.Name, claimObj)
+		if err != nil {
+			return err
+		}
+		claims[disk.Name] = name
+	}
+	if len(claims) > 0 {
+		raw, err := json.Marshal(claims)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedDataDiskClaimsAnnotation] = string(raw)
+	}
+	return nil
 }
 
 // readGuest re-reads the VirtualMachine and the running instance as they stand
