@@ -820,7 +820,7 @@ type InferenceRuntimeProfileStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:resource:scope=Cluster,shortName=irp
 // +kubebuilder:printcolumn:name="Engine",type=string,JSONPath=".spec.engine.name"
 
 // InferenceRuntimeProfile is the Schema for the inferenceruntimeprofiles API

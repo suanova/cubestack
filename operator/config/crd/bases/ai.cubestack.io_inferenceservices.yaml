@@ -11,6 +11,9 @@ spec:
     kind: InferenceService
     listKind: InferenceServiceList
     plural: inferenceservices
+    shortNames:
+    - is
+    - isvc
     singular: inferenceservice
   scope: Namespaced
   versions:
