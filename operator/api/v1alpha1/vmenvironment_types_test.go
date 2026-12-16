@@ -156,6 +156,18 @@ var _ = Describe("VMEnvironment", func() {
 			Expect(k8sClient.Delete(ctx, vme)).To(Succeed())
 		})
 
+		It("accepts rdmaType=infiniband so the controller can reject it", func() {
+			vme := validVMEnvironment("vme-rdma-ib")
+			vme.Spec.Network = &VMNetworkSpec{RDMAEnabled: true, RDMAType: RDMATypeInfiniBand}
+			Expect(k8sClient.Create(ctx, vme)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, vme)
+			})
+			got := &VMEnvironment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vme), got)).To(Succeed())
+			Expect(got.Spec.Network.RDMAType).To(Equal(RDMATypeInfiniBand))
+		})
+
 		It("accepts the minimal spec, with no data disks, network or ssh block", func() {
 			vme := &VMEnvironment{
 				ObjectMeta: metav1.ObjectMeta{Name: "vme-minimal", Namespace: testNamespace},
@@ -429,12 +441,13 @@ var _ = Describe("VMEnvironment", func() {
 					s.SSH = &VMSSHSpec{Enabled: ptrTo(false), PasswordAuth: &VMSSHPasswordAuth{}}
 				},
 				"passwordAuth requires ssh.enabled"),
-			Entry("infiniBand rdmaType",
+			Entry("unknown rdmaType",
 				"vme-invalid-rdmatype",
 				func(s *VMEnvironmentSpec) {
-					// The fabric enum offers roce only: InfiniBand is refused at
-					// admission rather than accepted and reported later.
-					s.Network = &VMNetworkSpec{RDMAEnabled: true, RDMAType: RDMAType("infiniband")}
+					// InfiniBand is accepted by the schema so the controller can
+					// report it as unsupported; a fabric outside the enum is refused
+					// at admission.
+					s.Network = &VMNetworkSpec{RDMAEnabled: true, RDMAType: RDMAType("iwarp")}
 				},
 				"Unsupported value"),
 			Entry("image that is not a VMImage name",
