@@ -732,7 +732,7 @@ The kustomize deployment (`make deploy`) carries the same two args in
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Six flags carry that, fed by `vm.*` values — these always render:
+Eight flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
@@ -742,6 +742,8 @@ Six flags carry that, fed by `vm.*` values — these always render:
 | `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
 | `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
 | `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
+| `vm.roceResource` | `--vm-roce-resource` | `mellanox.com/roce_vf` |
+| `vm.roceNetwork` | `--vm-roce-nad` | `cubestack-system/vm-roce-network` |
 
 `diskStorageClass` must name the storage class the platform's KubeVirt and CDI
 install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
@@ -771,6 +773,36 @@ nothing; the guest's own resolver sits in one of those ranges too, so without
 these routes it has an address it cannot resolve names on. Set them to your
 cluster's CIDRs; the default is the reference install's.
 
+`vm.roceResource` and `vm.roceNetwork` configure RoCE VF passthrough for
+environments that ask for it with `spec.network.rdmaEnabled: true` and
+`rdmaType: roce`. InfiniBand is refused with `RdmaTypeNotSupported` (delivered
+in P3). Before such an environment can start, an administrator must provision:
+
+- An SR-IOV node policy advertising the VF resource. `resourceName: roce_vf`
+  advertises `mellanox.com/roce_vf`; if the policy uses another name, set
+  `vm.roceResource` to match it.
+- A shared SR-IOV NetworkAttachmentDefinition at `vm.roceNetwork`
+  (`cubestack-system/vm-roce-network` by default), annotated
+  `k8s.v1.cni.cncf.io/resourceName` with the same resource name. It carries no
+  `ipam` block; the guest address comes from IPAM through the platform.
+- An IPPool labelled `ai.cubestack.io/roce-pool: "true"` whose
+  `spec.namespaces` lists the project namespace — exactly one such pool per
+  namespace. Its range supplies the guest's RoCE address, which cloud-init hands
+  to the in-guest `roce-up` script. A pool without `nadTemplate.subnet` gives
+  guests a `/24` prefix, so its range must lie inside one `/24`; a wider range
+  needs a `nadTemplate.subnet` (or a pool split per `/24`).
+
+A missing RoCE pool, shared NAD, advertised resource, free VF, or a NAD whose
+`k8s.v1.cni.cncf.io/resourceName` annotation is missing or names a different
+resource leaves the environment `Pending` with `PlatformReady=False`, reason
+`RdmaUnavailable`, and a message naming what to fix; it is not a spec error.
+Common guest problems: `ibv_devinfo` reports no device when the image lacks
+`mlx5_ib` — the `roce-up` script installs `linux-modules-extra` for the running
+kernel and runs `modprobe mlx5_ib`, which needs the guest to reach a package
+mirror; and a resource name that the nodes do not advertise leaves the request
+unmatched (`No node advertises the extended resource ...`) until
+`vm.roceResource`, the NAD's `resourceName` annotation and the node policy agree.
+
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
 shared Gateway provides (the `gateway.*` and `l4PortRange.*` values above).
@@ -780,7 +812,7 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set vm.diskStorageClass=my-rbd-class
 ```
 
-The kustomize deployment (`make deploy`) carries the same six args in
+The kustomize deployment (`make deploy`) carries the same eight args in
 `operator/config/manager/manager.yaml`.
 
 ## Uninstall

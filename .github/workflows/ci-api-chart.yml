@@ -43,7 +43,7 @@ jobs:
         with:
           filters: |
             chart:
-              - 'fileservice/helm/**'
+              - 'api/helm/**'
               - '.github/workflows/ci-api-chart.yml'
 
   build-push-chart:
@@ -113,7 +113,7 @@ jobs:
             -u "$HARBOR_USERNAME" --password-stdin
       - name: Package the chart
         id: package
-        working-directory: fileservice/helm/cubestack-api-chart
+        working-directory: api/helm/cubestack-api-chart
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_APP_VERSION: ${{ steps.release.outputs.app-version }}
@@ -132,7 +132,7 @@ jobs:
             VERSION="${BASE}-sha${GITHUB_SHA::7}"
             # appVersion stays `latest`, deliberately. These repos build each
             # image only when its own paths change (`operator/**`, `web/**`,
-            # `fileservice/**`), so a commit-addressed tag may exist for one
+            # `api/**`), so a commit-addressed tag may exist for one
             # image and not another; `latest` always exists. Commercial installs
             # never read appVersion (spec.global.images injects the tag), so this
             # only decides what a bare `helm install` pulls.
@@ -142,7 +142,7 @@ jobs:
             # of an older run must not roll `<version>-latest` back.
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               git fetch --no-tags --depth=1 origin main
-              if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- fileservice/helm .github/workflows/ci-api-chart.yml; then
+              if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- api/helm .github/workflows/ci-api-chart.yml; then
                 EXTRA_VERSION="${BASE}-latest"
               else
                 echo "Skipping '${BASE}-latest': a later commit changed this chart"
@@ -160,7 +160,7 @@ jobs:
           echo "tgz=cubestack-api-chart-${VERSION}.tgz" >> "$GITHUB_OUTPUT"
       - name: Push release chart (OCI)
         if: steps.package.outputs.dev != 'true'
-        working-directory: fileservice/helm/cubestack-api-chart
+        working-directory: api/helm/cubestack-api-chart
         run: |
           set -euo pipefail
           helm push "cubestack-api-chart-${{ steps.package.outputs.version }}.tgz" \
@@ -168,7 +168,7 @@ jobs:
       - name: Push dev charts with channel tags
         id: push
         if: steps.package.outputs.dev == 'true'
-        working-directory: fileservice/helm/cubestack-api-chart
+        working-directory: api/helm/cubestack-api-chart
         env:
           CHART_VERSION: ${{ steps.package.outputs.version }}
           CHART_TGZ: ${{ steps.package.outputs.tgz }}

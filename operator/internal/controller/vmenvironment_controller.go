@@ -17,7 +17,8 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get
+// +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get;list
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 package controller
 
@@ -27,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -153,6 +155,11 @@ type VMEnvironmentControllerConfig struct {
 	// Deployment and Service, which the console HTTPRoute points at.
 	ConsoleProxyNamespace string
 	ConsoleProxyName      string
+	// RoCEResource is the extended resource the SR-IOV node policy advertises
+	// for the RoCE VFs, and RoCENetwork is the namespace-qualified shared NAD
+	// those VFs back.
+	RoCEResource string
+	RoCENetwork  string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -200,6 +207,12 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	if c.ConsoleProxyName == "" {
 		c.ConsoleProxyName = defaultVMConsoleProxyName
 	}
+	if c.RoCEResource == "" {
+		c.RoCEResource = defaultVMRoCEResource
+	}
+	if c.RoCENetwork == "" {
+		c.RoCENetwork = defaultVMRoCENetwork
+	}
 	return c
 }
 
@@ -217,9 +230,10 @@ func (c VMEnvironmentControllerConfig) portPool() portPoolConfig {
 // VMEnvironmentReconciler runs the minimal VM environment loop: the spec gate,
 // the system-disk clone, the SSH credentials and cloud-init Secret, the
 // VirtualMachine and its Service, start/stop/restart, and the status
-// aggregation. Data disks, underlay, RDMA, passthrough devices, the console and
-// application ports belong to later stories; their spec fields are refused
-// until then rather than silently ignored.
+// aggregation. Data disks, underlay and RoCE are delivered; InfiniBand,
+// passthrough devices, the console and application ports belong to later
+// stories; their spec fields are refused until then rather than silently
+// ignored.
 type VMEnvironmentReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -246,6 +260,15 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var env aiv1alpha1.VMEnvironment
 	if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Resolve the names of the objects that may still carry the unbounded
+	// pre-bound name once, before any lookup in the pass reads them. The
+	// resolution lives on the in-memory copy only; a deletion gets the same
+	// resolution so cleanup finds the adopted system disk, data disks and
+	// Secrets too.
+	if err := r.resolveDerivedNames(ctx, &env); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// A deleting environment gets its own pass: the cleanup order, the
@@ -348,11 +371,12 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// below the gate (::reconcileStop), which returning at the gate would skip. The
 	// decision needs the disks the platform and storage step resolves, so the step
 	// makes it where they are in hand (::reconcilePlatformStorageAndNetwork).
-	platform, storage, disks, result, handled, err := r.reconcilePlatformStorageAndNetwork(
+	platform, storage, disks, roce, result, handled, err := r.reconcilePlatformStorageAndNetwork(
 		ctx, env, desired, image, dv, disks, cfg, vm, vmi, now)
 	if handled {
 		return result, err
 	}
+	roceAttachment := vmRoCEAttachmentFor(env, cfg, roce)
 
 	// Cloud-init's credentials. A missing Secret the spec references waits for
 	// the user to create it; nothing below is rendered, and an existing VM is
@@ -381,7 +405,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		}
 	} else {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAssetsReady, true, reasonReady, "The referenced credentials are available")
-		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg, disks); err != nil {
+		if err := r.applyCloudInit(ctx, env, keys, passwordHash, cfg, disks, roceAttachment); err != nil {
 			return r.recordVMStepFailure(desired, err)
 		}
 	}
@@ -405,7 +429,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachine(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs)
+	vmDesired := newVirtualMachineWithRoCE(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -633,6 +657,75 @@ func (r *VMEnvironmentReconciler) readVMObjects(ctx context.Context, env *aiv1al
 	return image, vm, vmi, dv, nil
 }
 
+// resolveDerivedNames resolves, once per pass, the names of the data and
+// identity objects that may still exist under the unbounded pre-bound name
+// (::lookupDerivedName). The resolution is carried on the in-memory copy's
+// annotations, so every helper and renderer in the pass names the object the
+// cluster already has; it is never persisted and every pass re-reads the
+// cluster. A role the current spec does not ask the platform to mint is left
+// unresolved: its helper falls back to the bounded derivation, which is also
+// what cleanup and orphan sweeps expect for the objects they do not create.
+func (r *VMEnvironmentReconciler) resolveDerivedNames(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	secretObj := func() client.Object { return &corev1.Secret{} }
+	claimObj := func() client.Object { return &corev1.PersistentVolumeClaim{} }
+
+	root, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmRootDiskSuffix,
+		func() client.Object { return newDataVolumeObject() }, claimObj)
+	if err != nil {
+		return err
+	}
+	env.Annotations[vmResolvedRootDiskAnnotation] = root
+
+	cloudInit, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmCloudInitSuffix, secretObj)
+	if err != nil {
+		return err
+	}
+	env.Annotations[vmResolvedCloudInitAnnotation] = cloudInit
+
+	if vmSSHEnabled(env) && (env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil) {
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmSSHClientKeySuffix, secretObj)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedSSHClientKeyAnnotation] = name
+	}
+	if vmSSHEnabled(env) && env.Spec.SSH != nil && env.Spec.SSH.PasswordAuth != nil &&
+		env.Spec.SSH.PasswordAuth.PasswordSecret == nil {
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmSSHPasswordSuffix, secretObj)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedSSHPasswordAnnotation] = name
+	}
+
+	claims := make(map[string]string, len(env.Spec.DataDisks))
+	for _, disk := range env.Spec.DataDisks {
+		if disk.Type != aiv1alpha1.VMDataDiskBlock || disk.Size == nil {
+			continue
+		}
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, vmDataDiskInfix+disk.Name, claimObj)
+		if err != nil {
+			return err
+		}
+		claims[disk.Name] = name
+	}
+	if len(claims) > 0 {
+		raw, err := json.Marshal(claims)
+		if err != nil {
+			return err
+		}
+		env.Annotations[vmResolvedDataDiskClaimsAnnotation] = string(raw)
+	}
+	return nil
+}
+
 // readGuest re-reads the VirtualMachine and the running instance as they stand
 // now, nil when KubeVirt has neither.
 func (r *VMEnvironmentReconciler) readGuest(ctx context.Context, env *aiv1alpha1.VMEnvironment) (*unstructured.Unstructured, *unstructured.Unstructured, error) {
@@ -772,92 +865,123 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
 	vm, vmi *unstructured.Unstructured, now time.Time,
-) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, ctrl.Result, bool, error) {
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, vmRoCEState, ctrl.Result, bool, error) {
 	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
 		// Nothing below is converged, so the platform's own verdict is the one
 		// this pass reports.
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
-		return platform, storage, disks, result, true, nil
+		return platform, storage, disks, vmRoCEState{}, result, true, nil
 	}
+	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, now)
+	return platform, storage, disks, roce, result, handled, err
+}
 
+// reconcileVMNetworkGate converges the guest's network attachments after the
+// platform is ready, composes their verdict into the single PlatformReady
+// write, and holds back a start until every requested attachment is ready. A
+// stop is never gated on an attachment: taking a guest down needs no address,
+// so the pass keeps moving while the guest is meant to be halted.
+// The lifecycle decision is made here because it is made on the disks the
+// platform step resolved: the stop half of a restart asks for a halted guest
+// while the spec still says running, and a record lost under an instance that
+// survived is recovered by a stop (::vmUnrecordedDiskChange).
+func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	platform vmPlatformState, disks []vmDataDiskAttachment,
+	vm, vmi *unstructured.Unstructured, now time.Time,
+) (vmRoCEState, ctrl.Result, bool, error) {
 	startWanted, _, stopRequested := vmRunningDecision(env, vm, vmi, now)
 	// The recovery stop folds into the decision here: it is a stop this pass asks
-	// for, so it is not gated on the address either. Its comparison is the one the
-	// render below makes, against the disks just resolved.
+	// for, so it is not gated on an attachment either.
 	_, startWanted, _ = vmUnrecordedDiskChange(env, vm, vmi, disks, startWanted, stopRequested, now)
 
-	// The address converges next, still before anything is rendered: the IPClaim
-	// holds the address and mints the NAD that the VirtualMachine's second
-	// interface names, and a VM rendered before that NAD exists comes up without
-	// it (design §9.2, §9.3). A claim this pass creates is waited for rather than
-	// read: IPAM's own write wakes this environment through the claim watch.
+	// The underlay converges first: the IPClaim holds the address and mints the
+	// NAD that the VirtualMachine's second interface names, and a VM rendered
+	// before that NAD exists comes up without it (design §9.2, §9.3).
 	underlay, err := r.reconcileUnderlay(ctx, env)
 	if err != nil {
-		if startWanted {
-			// The cause is recorded on the status here; the error itself reaches the
-			// manager from the caller, as a later step's does. The platform's verdict
-			// stands, since the address's was never reached.
-			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
-			stepResult, stepErr := r.recordVMStepFailure(desired, err)
-			return platform, storage, disks, stepResult, true, stepErr
-		}
-		// A stop is not gated on the address, and a claim this pass could not read
-		// or create is not an exception (§10.4, and the rule the not-ready block
-		// below states): a guest the user is done with must come down, and an
-		// in-flight stop must reach its deadline — the stop half of a restart and
-		// the recovery stop for a record lost under a surviving instance included,
-		// both of which ask for a halted guest while the spec still says running, or
-		// a stop could hang on an address no user action shortens. The failure
-		// is this pass's verdict on the address, so it takes the place the address's
-		// own verdict would have taken, and the render below writes the stopped guest
-		// exactly as the not-ready case does — the guest keeps the interface it
-		// already has, and no launcher pod is made for a halted one. Nothing is
-		// started while the address is unresolved either. The address the environment
-		// already holds stays on the status: no claim was read this pass to replace it.
-		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, vmReasonUnderlayUnavailable, err.Error())
-		return platform, storage, disks, ctrl.Result{}, false, nil
+		return r.networkStepFailure(desired, platform, vmReasonUnderlayUnavailable, startWanted, err)
 	}
 	desired.Status.IP = underlay.address
+	roce, err := r.reconcileRoCE(ctx, env)
+	if err != nil {
+		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
+	}
 
 	// PlatformReady carries one composed verdict, and is written once: the
 	// platform the environment needs is the platform the cluster serves, or the
-	// address it asks for. Writing the platform's verdict and then replacing it
-	// with the address's renews LastTransitionTime twice within the pass whenever
-	// the two disagree — meta.SetStatusCondition renews it on every status change
-	// — and the pass then stores a status whose only difference from the stored
-	// one is a timestamp: a status write, which through this controller's own
-	// watch is another pass.
+	// attachments it asks for. Writing the platform's verdict and then replacing
+	// it with the network's renews LastTransitionTime twice within the pass
+	// whenever the two disagree — meta.SetStatusCondition renews it on every
+	// status change — and the pass then stores a status whose only difference
+	// from the stored one is a timestamp: a status write, which through this
+	// controller's own watch is another pass.
+	ready, reason, message := vmNetworkVerdict(platform, underlay, roce)
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
+
+	failedUnderlay := underlay.requested && !underlay.ready
+	failedRoCE := roce.requested && !roce.ready
+	if (failedUnderlay || failedRoCE) && startWanted {
+		failureReason, failureMessage := underlay.reason, underlay.message
+		if !failedUnderlay {
+			failureReason, failureMessage = roce.reason, roce.message
+		}
+		// The platform's resources for this environment are not in place, so
+		// nothing below is rendered — an existing VM is left as it is, and a VM
+		// that is running keeps the address it already holds: a claim that broke
+		// after binding keeps its address (§10.4). The phase stays Pending, never
+		// Failed (§12.2).
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, failureReason, failureMessage)
+		desired.Status.Endpoints = nil
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+		return roce, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+	}
+	return roce, ctrl.Result{}, false, nil
+}
+
+// networkStepFailure records a network step that could not be run at all. A
+// start is stopped with the failure recorded as a step failure; a stop keeps
+// going with the failure as the pass's network verdict, because taking a guest
+// down needs no address and an in-flight stop must reach its deadline.
+func (r *VMEnvironmentReconciler) networkStepFailure(desired *aiv1alpha1.VMEnvironment, platform vmPlatformState,
+	reason string, startWanted bool, err error,
+) (vmRoCEState, ctrl.Result, bool, error) {
+	if startWanted {
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
+		stepResult, stepErr := r.recordVMStepFailure(desired, err)
+		return vmRoCEState{requested: true}, stepResult, true, stepErr
+	}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, false, reason, err.Error())
+	return vmRoCEState{requested: true}, ctrl.Result{}, false, nil
+}
+
+// vmNetworkVerdict composes the platform's verdict with the requested
+// attachments' into the one PlatformReady verdict the pass writes.
+func vmNetworkVerdict(platform vmPlatformState, underlay vmUnderlayState, roce vmRoCEState) (bool, string, string) {
 	ready, reason, message := platform.ready, platform.reason, platform.message
 	if underlay.requested {
 		ready, reason, message = underlay.ready, underlay.reason, underlay.message
 	}
-	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
-
-	if underlay.requested && !underlay.ready {
-		if startWanted {
-			// The platform's resources for this environment are not in place, so
-			// nothing below is rendered — an existing VM is left as it is, and a VM
-			// that is running keeps the address it already holds: a claim that broke
-			// after binding keeps its address (§10.4). The phase stays Pending, never
-			// Failed: a pool the environment cannot get an address from is the
-			// administrator's to fix, and editing the spec cannot change it (§12.2).
-			setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, underlay.reason, underlay.message)
-			desired.Status.Endpoints = nil
-			setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
-			setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
-			return platform, storage, disks, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
-		}
-		// A stop is not gated on the address: taking a guest down needs no
-		// network, and waiting for one would leave an environment the user is done
-		// with running, and an in-flight stop short of its deadline — the stop half
-		// of a restart and the recovery stop for a lost record included, which is
-		// why this reads the pass's own decision rather than the spec. The storage
-		// and credential gates hold to the same rule. Nothing is started here
-		// either — the render below writes a stopped guest, and the route keeps the
-		// verdict the route itself has.
+	if !roce.requested {
+		return ready, reason, message
 	}
-	return platform, storage, disks, ctrl.Result{}, false, nil
+	if !underlay.requested {
+		return roce.ready, roce.reason, roce.message
+	}
+	if !underlay.ready {
+		// Both attachments are requested and the underlay is not ready: its
+		// verdict stands, and the gate reports it below.
+		return ready, reason, message
+	}
+	// The underlay is ready and RoCE was requested too: a RoCE failure is the
+	// composed verdict, and with both ready the underlay's gateway sentence is
+	// the more informative one unless it is the generic ready sentence, in
+	// which case the RoCE sentence (address, pool, duplicate finding) is.
+	if !roce.ready || message == platform.message {
+		ready, reason, message = roce.ready, roce.reason, roce.message
+	}
+	return ready, reason, message
 }
 
 // reconcileStop drives a stop to completion. A guest still up past the
@@ -1894,9 +2018,8 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 		findings = append(findings, vmSpecFinding{reason: "ResourcesIncomplete",
 			message: "spec.resources.memory is required"})
 	}
-	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.network.rdmaEnabled is not supported yet"})
+	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled && env.Spec.Network.RDMAType == aiv1alpha1.RDMATypeInfiniBand {
+		findings = append(findings, vmSpecFinding{reason: reasonRdmaTypeNotSupported, message: vmRDMAInfiniBandMessage})
 	}
 	if env.Spec.Resources.GPU != nil {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -2462,9 +2585,9 @@ func generateVMSSHPassword() (string, error) {
 
 // applyCloudInit creates or updates the cloud-init Secret.
 func (r *VMEnvironmentReconciler) applyCloudInit(ctx context.Context, env *aiv1alpha1.VMEnvironment, keys []string, passwordHash string,
-	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment,
+	cfg VMEnvironmentControllerConfig, disks []vmDataDiskAttachment, roce *vmRoCEAttachment,
 ) error {
-	desired := newCloudInitSecret(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, cfg.ClusterCIDRs, disks)
+	desired := newCloudInitSecretWithRoCE(env, keys, passwordHash, cfg.DNSServers, cfg.NTPServers, cfg.ClusterCIDRs, disks, roce)
 	if err := ctrl.SetControllerReference(env, desired, r.Scheme); err != nil {
 		return err
 	}
@@ -2913,6 +3036,9 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if cfg.L4PortRangeStart < 1 || cfg.L4PortRangeEnd > 65535 || cfg.L4PortRangeStart > cfg.L4PortRangeEnd {
 		return fmt.Errorf("the L4 port range %d-%d is not a usable range", cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
+	}
+	if err := validateVMRoCEConfig(cfg); err != nil {
+		return err
 	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder(vmManagedByValue)

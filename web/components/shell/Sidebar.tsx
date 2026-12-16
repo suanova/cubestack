@@ -9,7 +9,7 @@
 import { Box, SxProps, Theme, Typography } from "@mui/material";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import { IconName, NavIcon } from "@/components/shell/NavIcons";
 import {
@@ -20,6 +20,7 @@ import {
 import { offerHandoffFromFloatingChat } from "@/components/cubepilot/agentHandoff";
 import { getTabSnapshot, setStoredTab } from "@/components/cubepilot/tabStore";
 import { withViewTransition } from "@/components/cubepilot/viewTransition";
+import { withBasePath } from "@/lib/base-path";
 import { MessageKey, useI18n } from "@/lib/i18n";
 import { isActive } from "@/lib/nav";
 
@@ -44,6 +45,64 @@ const LINK_ITEMS: NavItem[] = [
   { key: "nav.devenv", href: "/dev-environments", icon: "code", dataOdId: "nav-devenv" },
   { key: "nav.cubepilot", href: "/cubepilot", icon: "spark", dataOdId: "nav-copilot" },
 ];
+
+interface AccessItem {
+  key: MessageKey;
+  hash: string;
+  icon: IconName;
+  dataOdId: string;
+}
+
+const ACCESS_ITEMS: AccessItem[] = [
+  { key: "nav.ac.users", hash: "users", icon: "users", dataOdId: "nav-access-users" },
+  { key: "nav.ac.organizations", hash: "organizations", icon: "org", dataOdId: "nav-access-organizations" },
+  { key: "nav.ac.projects", hash: "projects", icon: "folder", dataOdId: "nav-access-projects" },
+  { key: "nav.ac.quota", hash: "quota", icon: "org", dataOdId: "nav-access-quota" },
+  { key: "nav.ac.roles", hash: "roles", icon: "shield", dataOdId: "nav-access-roles" },
+  { key: "nav.ac.audit", hash: "audit", icon: "clock", dataOdId: "nav-access-audit" },
+];
+
+/** The hash the current tab is showing; sub-nav sections live in `#section`. */
+function useCurrentHash(): string {
+  const [hash, setHash] = useState("");
+  useEffect(() => {
+    const sync = () => setHash(window.location.hash.replace(/^#/, ""));
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  return hash;
+}
+
+function AccessLink({ item, pathname, label }: { item: AccessItem; pathname: string; label: string }) {
+  const hash = useCurrentHash();
+  const active = pathname === "/access-control" && (hash === item.hash || (hash === "" && item.hash === "users"));
+  return (
+    <Box
+      component="a"
+      href={withBasePath(`/access-control#${item.hash}`)}
+      data-od-id={item.dataOdId}
+      aria-current={active ? "page" : undefined}
+      sx={{
+        display: "flex",
+        alignItems: "center",
+        gap: "9px",
+        padding: "7px 10px 7px 30px",
+        borderRadius: "var(--radius)",
+        fontSize: 13,
+        color: "text.secondary",
+        textDecoration: "none",
+        ...(active ? { bgcolor: "var(--accent-soft)", color: "var(--accent-strong)", fontWeight: 550 } : {}),
+        "&:hover": { bgcolor: "var(--surface)", color: "text.primary" },
+      }}
+    >
+      <NavIcon name={item.icon} size={14} />
+      <Box component="span" sx={{ lineHeight: 1.4 }}>
+        {label}
+      </Box>
+    </Box>
+  );
+}
 
 function NavLink({
   item,
@@ -137,6 +196,9 @@ function NavLink({
 
 export function Sidebar() {
   const pathname = usePathname();
+  // Start expanded when the current route is already inside Access Control;
+  // otherwise the group opens on first click.
+  const [accessOpen, setAccessOpen] = useState(() => pathname.startsWith("/access-control"));
   const { t } = useI18n();
   // The cluster-wide logo + wordmark an admin set on the 设置 page. The server
   // renders the defaults; the store fills them in after hydration.
@@ -258,6 +320,52 @@ export function Sidebar() {
             label={t(item.key)}
           />
         ))}
+        <Box
+          component="button"
+          type="button"
+          data-od-id="nav-access-control"
+          aria-expanded={accessOpen}
+          onClick={() => setAccessOpen((open) => !open)}
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            gap: "9px",
+            width: "100%",
+            padding: "8px 10px",
+            border: 0,
+            borderRadius: "var(--radius)",
+            background: "none",
+            font: "inherit",
+            fontSize: 13.5,
+            textAlign: "left",
+            cursor: "pointer",
+            color: pathname.startsWith("/access-control") ? "var(--accent-strong)" : "text.secondary",
+            fontWeight: pathname.startsWith("/access-control") ? 550 : 400,
+            "&:hover": { bgcolor: "var(--surface)", color: "text.primary" },
+          }}
+        >
+          <NavIcon name="shield" />
+          <Box component="span" sx={{ lineHeight: 1.4 }}>
+            {t("nav.accessControl")}
+          </Box>
+          <Box
+            component="span"
+            sx={{
+              marginLeft: "auto",
+              display: "flex",
+              color: "text.secondary",
+              transition: "transform 150ms ease",
+              transform: accessOpen ? "rotate(90deg)" : "none",
+            }}
+          >
+            <NavIcon name="chevron" size={13} />
+          </Box>
+        </Box>
+        {accessOpen
+          ? ACCESS_ITEMS.map((item) => (
+              <AccessLink key={item.key} item={item} pathname={pathname} label={t(item.key)} />
+            ))
+          : null}
       </Box>
     </Box>
   );

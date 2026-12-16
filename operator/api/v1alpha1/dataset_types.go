@@ -81,7 +81,7 @@ type DatasetSpec struct {
 }
 
 // +kubebuilder:object:root=true
-// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:resource:scope=Cluster,shortName=ds
 // +kubebuilder:printcolumn:name="Dataset",type=string,JSONPath=".spec.dataset"
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=".spec.version"
 // +kubebuilder:printcolumn:name="Format",type=string,JSONPath=".spec.format"

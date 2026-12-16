@@ -39,7 +39,7 @@ var _ = Describe("host port allocation", func() {
 			},
 			Spec: corev1.PodSpec{
 				HostNetwork: true,
-				NodeName:    "node-a",
+				NodeName:    vmTestNodeName,
 				Containers:  []corev1.Container{{Name: testJupyterName, Image: testDevImage, Ports: ports}},
 			},
 		}

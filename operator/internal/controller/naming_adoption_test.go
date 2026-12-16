@@ -1,0 +1,345 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+)
+
+// longVMAdoptionEnvironment is a VMEnvironment whose name is long enough that
+// every derived pair in these specs is shortened by derivedName, so the bounded
+// name and the legacy unbounded name differ.
+func longVMAdoptionEnvironment() *aiv1alpha1.VMEnvironment {
+	env := vmTestEnvironment()
+	env.Name = "vm-" + strings.Repeat("a", 52)
+	env.Spec.SSH = &aiv1alpha1.VMSSHSpec{PasswordAuth: &aiv1alpha1.VMSSHPasswordAuth{}}
+	env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{
+		vmTestDataDisk(vmTestDataDiskName, vmTestQuantity(vmTestDataDiskSize)),
+	}
+	return env
+}
+
+var _ = Describe("lookupDerivedName", func() {
+	const suffix = "-ssh-client-key"
+	const name = "lookup-" + "lllllllllllllllllllllllllllllllllllllllllllllll"
+	bounded := derivedName(name, suffix)
+	legacy := name + suffix
+	secretObj := func() client.Object { return &corev1.Secret{} }
+	claimObj := func() client.Object { return &corev1.PersistentVolumeClaim{} }
+
+	newReader := func(objs ...client.Object) client.Reader {
+		return fake.NewClientBuilder().WithScheme(testScheme).WithObjects(objs...).Build()
+	}
+
+	It("returns the bounded name when neither name has an object", func() {
+		Expect(bounded).NotTo(Equal(legacy))
+		got, err := lookupDerivedName(context.Background(), newReader(), testNamespace, name, suffix, secretObj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal(bounded))
+	})
+
+	It("adopts the legacy object when the bounded name is absent", func() {
+		legacySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: legacy, Namespace: testNamespace}}
+		got, err := lookupDerivedName(context.Background(), newReader(legacySecret), testNamespace, name, suffix, secretObj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal(legacy))
+	})
+
+	It("prefers the bounded object when both names exist", func() {
+		boundedSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: bounded, Namespace: testNamespace}}
+		legacySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: legacy, Namespace: testNamespace}}
+		got, err := lookupDerivedName(context.Background(), newReader(boundedSecret, legacySecret), testNamespace, name, suffix, secretObj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal(bounded))
+	})
+
+	It("checks every kind under the bounded name before adopting a legacy one", func() {
+		boundedClaim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: bounded, Namespace: testNamespace}}
+		legacySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: legacy, Namespace: testNamespace}}
+		got, err := lookupDerivedName(context.Background(), newReader(boundedClaim, legacySecret), testNamespace, name, suffix,
+			secretObj, claimObj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal(bounded))
+	})
+
+	It("skips the read when the pair is already a legal name", func() {
+		reader := fake.NewClientBuilder().WithScheme(testScheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("unexpected read")
+			},
+		}).Build()
+		got, err := lookupDerivedName(context.Background(), reader, testNamespace, "dev-1", suffix, secretObj)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal("dev-1" + suffix))
+	})
+})
+
+var _ = Describe("VMEnvironment derived-name adoption", func() {
+	It("adopts the legacy system disk, data disk claim and minted Secrets", func() {
+		env := longVMAdoptionEnvironment()
+		legacyRoot := env.Name + vmRootDiskSuffix
+		legacyCloudInit := env.Name + vmCloudInitSuffix
+		legacyClientKey := env.Name + vmSSHClientKeySuffix
+		legacyPassword := env.Name + vmSSHPasswordSuffix
+		legacyDataDisk := env.Name + vmDataDiskInfix + vmTestDataDiskName
+
+		for _, pair := range []struct{ name, suffix string }{
+			{legacyRoot, vmRootDiskSuffix},
+			{legacyCloudInit, vmCloudInitSuffix},
+			{legacyClientKey, vmSSHClientKeySuffix},
+			{legacyPassword, vmSSHPasswordSuffix},
+			{legacyDataDisk, vmDataDiskInfix + vmTestDataDiskName},
+		} {
+			Expect(derivedName(env.Name, pair.suffix)).NotTo(Equal(pair.name))
+		}
+
+		disk := newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass)
+		disk.SetName(legacyRoot)
+		ownedBy(disk, env)
+		rootClaim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: legacyRoot, Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		cdiOwnsClaim(rootClaim, disk)
+		cloudInit := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: legacyCloudInit, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
+			Data:       map[string][]byte{vmCloudInitUserDataKey: []byte("#cloud-config\n")},
+		}
+		ownedBy(cloudInit, env)
+		clientKey := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: legacyClientKey, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
+			Data: map[string][]byte{
+				sshClientKeyKey:    []byte(testVMSSHKey),
+				sshClientPubKeyKey: []byte(testVMSSHKey),
+			},
+		}
+		ownedBy(clientKey, env)
+		password := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: legacyPassword, Namespace: env.Namespace, Labels: vmLabels(env.Name)},
+			Data:       map[string][]byte{vmSSHPasswordKey: []byte("legacy-password")},
+		}
+		ownedBy(password, env)
+		dataClaim := vmTestBoundClaim(legacyDataDisk, env.Namespace, vmTestDataDiskSize, vmTestDataDiskSize)
+		dataClaim.Labels = vmLabels(env.Name)
+		ownedBy(dataClaim, env)
+
+		r, c, _ := newLifecycleReconciler(env, disk, rootClaim, cloudInit, clientKey, password, dataClaim)
+		Expect(r.resolveDerivedNames(ctx, env)).To(Succeed())
+
+		Expect(vmRootDiskName(env)).To(Equal(legacyRoot))
+		Expect(newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass).GetName()).To(Equal(legacyRoot))
+		Expect(vmCloudInitSecretName(env)).To(Equal(legacyCloudInit))
+		Expect(newCloudInitSecret(env, nil, "", nil, nil, nil, nil).Name).To(Equal(legacyCloudInit))
+		Expect(vmSSHClientKeySecretName(env)).To(Equal(legacyClientKey))
+		Expect(vmSSHPasswordSecretName(env)).To(Equal(legacyPassword))
+		Expect(vmDataDiskPVCName(env, vmTestDataDiskName)).To(Equal(legacyDataDisk))
+		Expect(vmGeneratedSecretNames(env)).To(HaveKey(legacyCloudInit))
+		Expect(vmGeneratedSecretNames(env)).To(HaveKey(legacyClientKey))
+		Expect(vmGeneratedSecretNames(env)).To(HaveKey(legacyPassword))
+
+		desired := env.DeepCopy()
+		keys, blocker, err := r.reconcileSSHKeyMaterial(ctx, env, desired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocker).To(BeNil())
+		Expect(keys).To(Equal([]string{testVMSSHKey}))
+		Expect(desired.Status.SSHClientKeySecret).NotTo(BeNil())
+		Expect(desired.Status.SSHClientKeySecret.Name).To(Equal(legacyClientKey))
+
+		passwordDesired := env.DeepCopy()
+		hash, blocker, err := r.reconcileSSHPassword(ctx, env, passwordDesired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(blocker).To(BeNil())
+		Expect(hash).NotTo(BeEmpty())
+		Expect(passwordDesired.Status.SSHPasswordSecret).NotTo(BeNil())
+		Expect(passwordDesired.Status.SSHPasswordSecret.Name).To(Equal(legacyPassword))
+
+		attachments, err := r.vmDataDiskAttachments(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(attachments).To(HaveLen(1))
+		Expect(attachments[0].PVCName).To(Equal(legacyDataDisk))
+		Expect(attachments[0].Exists).To(BeTrue())
+
+		Expect(r.collectVMDataDiskOrphans(ctx, env)).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(dataClaim), &corev1.PersistentVolumeClaim{})).To(Succeed(),
+			"the adopted legacy claim is in the spec's desired set and is not swept as an orphan")
+
+		for _, bounded := range []struct {
+			name string
+			into client.Object
+		}{
+			{derivedName(env.Name, vmCloudInitSuffix), &corev1.Secret{}},
+			{derivedName(env.Name, vmSSHClientKeySuffix), &corev1.Secret{}},
+			{derivedName(env.Name, vmSSHPasswordSuffix), &corev1.Secret{}},
+			{derivedName(env.Name, vmDataDiskInfix+vmTestDataDiskName), &corev1.PersistentVolumeClaim{}},
+		} {
+			err := c.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: bounded.name}, bounded.into)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), bounded.name)
+		}
+	})
+
+	It("uses the bounded name when no legacy object exists", func() {
+		env := longVMAdoptionEnvironment()
+		r, _, _ := newLifecycleReconciler(env)
+		Expect(r.resolveDerivedNames(ctx, env)).To(Succeed())
+
+		Expect(vmRootDiskName(env)).To(Equal(derivedName(env.Name, vmRootDiskSuffix)))
+		Expect(vmCloudInitSecretName(env)).To(Equal(derivedName(env.Name, vmCloudInitSuffix)))
+		Expect(vmSSHClientKeySecretName(env)).To(Equal(derivedName(env.Name, vmSSHClientKeySuffix)))
+		Expect(vmSSHPasswordSecretName(env)).To(Equal(derivedName(env.Name, vmSSHPasswordSuffix)))
+		Expect(vmDataDiskPVCName(env, vmTestDataDiskName)).To(Equal(derivedName(env.Name, vmDataDiskInfix+vmTestDataDiskName)))
+	})
+
+	It("removes the adopted legacy system disk and claim on deletion", func() {
+		env := deletingEnvironment("vm-" + strings.Repeat("b", 52))
+		legacyRoot := env.Name + vmRootDiskSuffix
+		Expect(derivedName(env.Name, vmRootDiskSuffix)).NotTo(Equal(legacyRoot))
+
+		disk := newSystemDiskDataVolume(env, goldenDataVolumeName(vmLoopImageName), testVMDiskStorageClass)
+		disk.SetName(legacyRoot)
+		disk.SetUID(types.UID("dv-" + env.Name))
+		ownedBy(disk, env)
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: legacyRoot, Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		cdiOwnsClaim(claim, disk)
+
+		r, c, _ := newLifecycleReconciler(env, disk, claim)
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(vmStopPollInterval))
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(disk), disk))).To(BeTrue())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(claim), claim))).To(BeTrue())
+	})
+})
+
+var _ = Describe("DevEnvironment derived-name adoption", func() {
+	It("adopts the legacy managed Secrets and removes them with the environment", func() {
+		name := "de-" + strings.Repeat("a", 52)
+		for _, suffix := range []string{
+			sshHostKeySecretSuffix, sshClientKeySecretSuffix, sshLegacySecretSuffix, jupyterTokenSecretSuffix,
+		} {
+			Expect(derivedName(name, suffix)).NotTo(Equal(name + suffix))
+		}
+
+		env := validDevEnvironment(name)
+		env.Spec.Type = aiv1alpha1.DevEnvironmentTypeVSCode
+		env.Spec.SSH = &aiv1alpha1.SSHSpec{Enabled: false}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		defer deleteEnv(name)
+
+		stored := &aiv1alpha1.DevEnvironment{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, envKey(name), stored)).To(Succeed())
+			g.Expect(stored.UID).NotTo(BeEmpty())
+		}, "15s", "200ms").Should(Succeed())
+
+		hostPriv, hostPub, err := generateSSHKeyPair()
+		Expect(err).NotTo(HaveOccurred())
+		hostKey := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + sshHostKeySecretSuffix, Namespace: testNamespace},
+			Data: map[string][]byte{
+				sshHostKeyKey:    hostPriv,
+				sshHostPubKeyKey: hostPub,
+			},
+		}
+		Expect(ctrl.SetControllerReference(stored, hostKey, testScheme)).To(Succeed())
+		Expect(k8sClient.Create(ctx, hostKey)).To(Succeed())
+
+		clientPriv, clientPub, err := generateSSHKeyPair()
+		Expect(err).NotTo(HaveOccurred())
+		clientKey := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + sshClientKeySecretSuffix, Namespace: testNamespace},
+			Data: map[string][]byte{
+				sshClientKeyKey:    clientPriv,
+				sshClientPubKeyKey: clientPub,
+			},
+		}
+		Expect(ctrl.SetControllerReference(stored, clientKey, testScheme)).To(Succeed())
+		Expect(k8sClient.Create(ctx, clientKey)).To(Succeed())
+
+		tokenSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + jupyterTokenSecretSuffix, Namespace: testNamespace},
+			Data:       map[string][]byte{jupyterTokenKey: []byte("legacy-token-value")},
+		}
+		Expect(ctrl.SetControllerReference(stored, tokenSecret, testScheme)).To(Succeed())
+		Expect(k8sClient.Create(ctx, tokenSecret)).To(Succeed())
+
+		updateEnvSpec(name, func(e *aiv1alpha1.DevEnvironment) {
+			e.Spec.Type = aiv1alpha1.DevEnvironmentTypeJupyter
+			e.Spec.SSH = &aiv1alpha1.SSHSpec{Enabled: true}
+		})
+
+		Eventually(func(g Gomega) {
+			observed := &aiv1alpha1.DevEnvironment{}
+			g.Expect(k8sClient.Get(ctx, envKey(name), observed)).To(Succeed())
+			g.Expect(observed.Status.SSHClientKeySecret).NotTo(BeNil())
+			g.Expect(observed.Status.SSHClientKeySecret.Name).To(Equal(name + sshClientKeySecretSuffix))
+			g.Expect(observed.Status.JupyterTokenSecret).NotTo(BeNil())
+			g.Expect(observed.Status.JupyterTokenSecret.Name).To(Equal(name + jupyterTokenSecretSuffix))
+		}, "15s", "200ms").Should(Succeed())
+
+		persisted := &aiv1alpha1.DevEnvironment{}
+		Expect(k8sClient.Get(ctx, envKey(name), persisted)).To(Succeed())
+		for _, annotation := range []string{
+			devEnvResolvedSSHHostKeyAnnotation, devEnvResolvedSSHClientKeyAnnotation,
+			devEnvResolvedSSHLegacyKeysAnnotation, devEnvResolvedJupyterTokenAnnotation,
+		} {
+			Expect(persisted.Annotations).NotTo(HaveKey(annotation), "the resolution is per-pass and never persisted")
+		}
+
+		liveHost := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hostKey), liveHost)).To(Succeed())
+		Expect(liveHost.Data[sshHostKeyKey]).To(Equal(hostPriv), "the adopted host identity is kept")
+		liveClient := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clientKey), liveClient)).To(Succeed())
+		Expect(liveClient.Data[sshClientKeyKey]).To(Equal(clientPriv), "the adopted client key is kept")
+		liveToken := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(tokenSecret), liveToken)).To(Succeed())
+		Expect(liveToken.Data[jupyterTokenKey]).To(Equal([]byte("legacy-token-value")), "the adopted token is kept")
+
+		for _, suffix := range []string{
+			sshHostKeySecretSuffix, sshClientKeySecretSuffix, sshLegacySecretSuffix, jupyterTokenSecretSuffix,
+		} {
+			bounded := derivedName(name, suffix)
+			err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bounded}, &corev1.Secret{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), bounded)
+		}
+
+		Expect(k8sClient.Delete(ctx, stored)).To(Succeed())
+		Eventually(func(g Gomega) {
+			for _, secret := range []*corev1.Secret{hostKey, clientKey, tokenSecret} {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), secret.Name)
+			}
+		}, "15s", "200ms").Should(Succeed())
+	})
+})

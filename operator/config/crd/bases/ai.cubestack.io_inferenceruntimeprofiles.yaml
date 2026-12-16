@@ -11,6 +11,8 @@ spec:
     kind: InferenceRuntimeProfile
     listKind: InferenceRuntimeProfileList
     plural: inferenceruntimeprofiles
+    shortNames:
+    - irp
     singular: inferenceruntimeprofile
   scope: Cluster
   versions:

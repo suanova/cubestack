@@ -296,7 +296,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("renders a VM whose root volume is the cloned claim and whose only network is the pod network", func() {
-		vm := newVirtualMachine(env, true, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 
 		Expect(vm.GetName()).To(Equal(vmTestEnvName))
 		Expect(vm.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, vmTestEnvName))
@@ -335,8 +335,8 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("records a spec hash that changes with the running state", func() {
-		running := newVirtualMachine(env, true, nil, nil, nil)
-		stopped := newVirtualMachine(env, false, nil, nil, nil)
+		running := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+		stopped := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		runningHash, _, _ := unstructured.NestedString(running.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		stoppedHash, _, _ := unstructured.NestedString(stopped.Object, metadataField, "annotations", vmSpecHashAnnotation)
 		Expect(runningHash).NotTo(BeEmpty())
@@ -344,10 +344,10 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("renders each authorized key as a YAML string", func() {
-		secret := newCloudInitSecret(env, []string{
+		secret := newCloudInitSecretWithRoCE(env, []string{
 			"ssh-ed25519 AAAA team: laptop",
 			"ssh-ed25519 BBBB",
-		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
+		}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		// A key's comment that reads as a mapping has to stay a string, or
@@ -364,7 +364,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("puts the netplan configuration and DNS in networkdata, not in userdata", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
+		secret := newCloudInitSecretWithRoCE(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 		networkData := string(secret.Data[vmCloudInitNetworkDataKey])
 
@@ -388,7 +388,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	})
 
 	It("writes the sshd drop-in with password authentication off by default", func() {
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
+		secret := newCloudInitSecretWithRoCE(env, []string{testVMSSHKey}, "", []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: false\n"))
@@ -405,7 +405,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 		hash, err := vmPasswordHash(env, []byte(plaintext))
 		Expect(err).NotTo(HaveOccurred())
 
-		secret := newCloudInitSecret(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil)
+		secret := newCloudInitSecretWithRoCE(env, []string{testVMSSHKey}, hash, []string{testVMDNSServer}, []string{testVMNTPServer}, nil, nil, nil)
 		userData := string(secret.Data[vmCloudInitUserDataKey])
 
 		Expect(userData).To(ContainSubstring("ssh_pwauth: true\n"))
@@ -454,7 +454,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	It("renders the SSH Service on the guest's sshd port", func() {
 		svc := newVMSSHService(env)
 		Expect(svc.GetName()).To(Equal(vmSSHServiceName(env)))
-		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vm.kubevirt.io/name": vmTestEnvName}))
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{"vmi.kubevirt.io/id": vmTestEnvName}))
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Name).To(Equal(sshPortName))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(vmSSHPort)))
@@ -511,7 +511,7 @@ var _ = Describe("VMEnvironment rendering", func() {
 	// understands; the OpenAPI schema that release generates is then applied
 	// on top, since required fields and value constraints live only there.
 	It("renders a VirtualMachine that passes KubeVirt v1.10.0's OpenAPI schema validation", func() {
-		rendered := newVirtualMachine(vmTestEnvironment(), true, nil, nil, nil)
+		rendered := newVirtualMachineWithRoCE(vmTestEnvironment(), true, nil, nil, nil, nil)
 		payload, err := json.Marshal(rendered.Object)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -801,7 +801,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 
 	vmWith := func(running bool, annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), running, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(vmTestEnvironment(), running, nil, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -923,7 +923,7 @@ var _ = Describe("VMEnvironment start, stop and restart decisions", func() {
 
 var _ = Describe("VMEnvironment VM annotation merge", func() {
 	vmWith := func(annotations map[string]string) *unstructured.Unstructured {
-		vm := newVirtualMachine(vmTestEnvironment(), false, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(vmTestEnvironment(), false, nil, nil, nil, nil)
 		vm.SetAnnotations(annotations)
 		return vm
 	}
@@ -1484,7 +1484,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env := vmTestEnvironment()
 		env.Name = vmTestEnvName + "-gate-refused-stop"
 		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
-		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
 		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
 		Expect(k8sClient.Create(ctx, vm)).To(Succeed())
@@ -1587,7 +1587,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{Name: vmTestDataDiskName, Size: &size}}
 		attached := []vmDataDiskAttachment{{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size}}
-		vm := newVirtualMachine(env, true, attached, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, true, attached, nil, nil, nil)
 
 		Expect(vmSpecFindings(env, image, nil, nil, vm, attached)).To(BeEmpty())
 
@@ -1614,7 +1614,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// The stored VM is stopped, so no guest is attached to a disk set: a
 		// change and the start can arrive in one edit, and the render pass
 		// writes the new template before it starts the VM.
-		stopped := newVirtualMachine(env, false, attached, nil, nil)
+		stopped := newVirtualMachineWithRoCE(env, false, attached, nil, nil, nil)
 		second := size.DeepCopy()
 		added := []vmDataDiskAttachment{
 			attached[0],
@@ -1643,7 +1643,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size,
 		}}
-		stoppingVM := newVirtualMachine(env, false, attached, nil, nil)
+		stoppingVM := newVirtualMachineWithRoCE(env, false, attached, nil, nil, nil)
 		second := size.DeepCopy()
 		changed := append(append([]vmDataDiskAttachment(nil), attached...), vmDataDiskAttachment{
 			Name: vmTestSecondDiskName, PVCName: vmDataDiskPVCName(env, vmTestSecondDiskName),
@@ -1690,7 +1690,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		// The refusal is only about the missing record: with the record back, a
 		// change under a running guest is refused as before.
-		stored := newVirtualMachine(env, true, disks, nil, nil)
+		stored := newVirtualMachineWithRoCE(env, true, disks, nil, nil, nil)
 		findings := vmSpecFindingsWithGuest(env, image, nil, nil, stored, changed, vmi)
 		Expect(findings).To(HaveLen(1))
 		Expect(findings[0].reason).To(Equal(reasonStopRequiredForDiskChange))
@@ -1745,7 +1745,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			{Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeFilesystem},
 			{Name: vmTestSecondDiskName, PVCName: vmTestMissingClaim, VolumeMode: corev1.PersistentVolumeBlock},
 		}
-		stored := newVirtualMachine(env, true, storedDisks, nil, nil)
+		stored := newVirtualMachineWithRoCE(env, true, storedDisks, nil, nil, nil)
 		annotations := stored.GetAnnotations()
 		annotations[vmDiskChangeRefusedAnnotation] = vmDiskChangeRefusedValue
 		stored.SetAnnotations(annotations)
@@ -1783,7 +1783,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 			{Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim},
 			{Name: vmTestSecondDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestMissingClaim},
 		}
-		unlatched := newVirtualMachine(env, true, storedDisks, nil, nil)
+		unlatched := newVirtualMachineWithRoCE(env, true, storedDisks, nil, nil, nil)
 		Expect(controllerutil.SetControllerReference(env, unlatched, testScheme)).To(Succeed())
 		control, controlClient, _ := newLifecycleReconciler(unlatched, drop, image)
 		controlDesired := collects.DeepCopy()
@@ -1795,7 +1795,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 	It("detects known added disks before deferring an unknown external mode", func() {
 		env := vmTestEnvironment()
-		stored := newVirtualMachine(env, true, nil, nil, nil)
+		stored := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 		env.Spec.DataDisks = []aiv1alpha1.VMDataDisk{{
 			Name: vmTestSharedDiskName, Type: aiv1alpha1.VMDataDiskShared, PVCName: vmTestSharedClaim,
 		}}
@@ -1808,19 +1808,19 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 		// The same unresolved claim, by itself, is not evidence of a shape change:
 		// its eventual volume mode remains unknown until it exists.
-		unchanged := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+		unchanged := newVirtualMachineWithRoCE(env, true, []vmDataDiskAttachment{{
 			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim, VolumeMode: corev1.PersistentVolumeBlock,
-		}}, nil, nil)
+		}}, nil, nil, nil)
 		finding, found = vmDiskChangeFinding(env, unchanged, disks)
 		Expect(found).To(BeFalse())
 	})
 
 	It("does not mistake a missing claim's provisional mode for a disk edit", func() {
 		env := vmTestEnvironment()
-		stored := newVirtualMachine(env, true, []vmDataDiskAttachment{{
+		stored := newVirtualMachineWithRoCE(env, true, []vmDataDiskAttachment{{
 			Name: vmTestSharedDiskName, PVCName: vmTestSharedClaim,
 			VolumeMode: corev1.PersistentVolumeBlock,
-		}}, nil, nil)
+		}}, nil, nil, nil)
 		// The claim has not been created yet, so the resolver can only guess
 		// Filesystem while the stored VM says Block: not a change the user made.
 		missing := []vmDataDiskAttachment{{
@@ -1862,7 +1862,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		size := resource.MustParse("100Gi")
 		disk := vmDataDiskAttachment{Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
 			VolumeMode: corev1.PersistentVolumeBlock, Owned: true, Size: &size, Requested: &size, MountPath: "/data/one"}
-		vm := newVirtualMachine(env, true, []vmDataDiskAttachment{disk}, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, true, []vmDataDiskAttachment{disk}, nil, nil, nil)
 		Expect(vmSpecFindings(env, image, nil, nil, vm, []vmDataDiskAttachment{disk})).To(BeEmpty())
 
 		// The mount path reaches the guest only through cloud-init, which a new
@@ -1947,15 +1947,22 @@ var _ = Describe("VMEnvironment spec gate", func() {
 	It("refuses the fields later stories own instead of silently dropping them", func() {
 		env := vmTestEnvironment()
 		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
-		// The underlay is implemented now and is no longer refused; RDMA and ports
+		// The underlay is implemented and RoCE is delivered; InfiniBand and ports
 		// still belong to later stories.
-		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"}}
+		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{
+			RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeInfiniBand,
+			Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"},
+		}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
 		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(3))
+		reasons := make([]string, 0, len(findings))
 		for _, finding := range findings {
-			Expect(finding.reason).To(Equal("NotSupported"))
+			reasons = append(reasons, finding.reason)
 		}
+		Expect(reasons).To(ContainElements("NotSupported", "NotSupported", reasonRdmaTypeNotSupported))
+		Expect(findings[0].reason).To(Equal(reasonRdmaTypeNotSupported))
+		Expect(findings[0].message).To(Equal("InfiniBand VF passthrough is not supported in P2; delivered in P3"))
 	})
 
 	It("accepts password authentication now that it is implemented", func() {
@@ -2711,7 +2718,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env.Spec.Running = false
 		completed := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 		requested := completed.Add(-2 * time.Minute).Format(time.RFC3339)
-		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmStopRequestedAnnotation:        requested,
 			vmStopCompletedAnnotation:        completed.Format(time.RFC3339),
@@ -2902,7 +2909,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = true
 		env.Name = vmTestEnvName + "-restart-kill"
-		vm := newVirtualMachine(env, false, nil, nil, nil)
+		vm := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 		vm.SetAnnotations(map[string]string{
 			vmForceStopRequestedAnnotation: requested,
 			vmForceStopAcceptedAnnotation:  requested,
@@ -3464,7 +3471,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 						Controller: ptrTo(true),
 					}},
 				},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "compute", Image: "test"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: launcherContainerName, Image: "test"}}},
 			}
 			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 			DeferCleanup(func() {
@@ -3483,7 +3490,7 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "virt-launcher-launcher-vm-a-stray", Namespace: testNamespace, Labels: labels,
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "compute", Image: "test"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: launcherContainerName, Image: "test"}}},
 		}
 		Expect(k8sClient.Create(ctx, stray)).To(Succeed())
 		DeferCleanup(func() {
@@ -3653,7 +3660,7 @@ func createStopFixture(name string, annotations map[string]string) (*aiv1alpha1.
 	env := vmTestEnvironment()
 	env.Name = name
 	env.Spec.Running = false
-	vm := newVirtualMachine(env, false, nil, nil, nil)
+	vm := newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil)
 	vm.SetAnnotations(annotations)
 	Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 	DeferCleanup(func() {

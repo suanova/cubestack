@@ -14,6 +14,12 @@ export type IconName =
   | "server"
   | "code"
   | "spark"
+  | "shield"
+  | "users"
+  | "org"
+  | "folder"
+  | "clock"
+  | "chevron"
   | "globe"
   | "help"
   | "close";
@@ -53,6 +59,38 @@ const ICONS: Record<IconName, ReactNode> = {
       <path d="M18.5 14.5l.9 2.3 2.1.7-2.1.7-.9 2.3-.9-2.3-2.1-.7 2.1-.7.9-2.3Z" />
     </>
   ),
+  shield: (
+    <>
+      <path d="M12 2.5 20 6v5c0 5-3.4 8-8 10-4.6-2-8-5-8-10V6l8-3.5Z" />
+      <path d="m9 12 2 2 4-4" />
+    </>
+  ),
+  users: (
+    <>
+      <path d="M16 20v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V20" />
+      <circle cx="9.5" cy="7" r="4" />
+      <path d="M17 4a4 4 0 0 1 0 7.8M21 20v-1.5a4 4 0 0 0-3-3.87" />
+    </>
+  ),
+  org: (
+    <>
+      <rect x="3" y="7" width="18" height="14" rx="2" />
+      <path d="M8 7V4h8v3M8 11v2m4-2v2m4-2v2M8 17v1m4-1v1m4-1v1" />
+    </>
+  ),
+  folder: (
+    <>
+      <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+      <path d="M3 10h18" />
+    </>
+  ),
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </>
+  ),
+  chevron: <path d="m9 18 6-6-6-6" />,
   globe: (
     <>
       <circle cx="12" cy="12" r="9" />

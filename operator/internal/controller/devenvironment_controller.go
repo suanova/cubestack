@@ -476,11 +476,8 @@ type DevEnvironmentReconciler struct {
 // and not only in the manager's log.
 func (r *DevEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var env aiv1alpha1.DevEnvironment
-	if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
+	if err := r.getAndResolve(ctx, req.NamespacedName, &env); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	if env.DeletionTimestamp != nil {
@@ -3868,10 +3865,82 @@ func sshHostKeyDigest(hostKeyPriv []byte) string {
 	return assetDataHash(map[string]string{sshHostKeyKey: string(hostKeyPriv)})
 }
 
+// The annotations below carry, in memory for one reconcile pass only, the names
+// a pass resolved for the managed Secrets that may still exist under the
+// unbounded pre-bound name (::lookupDerivedName). They are never persisted on
+// the environment: every pass resolves them afresh from the cluster objects.
+const (
+	sshHostKeySecretSuffix                = "-ssh-host-key"
+	sshClientKeySecretSuffix              = "-ssh-client-key"
+	sshLegacySecretSuffix                 = "-ssh-keys"
+	jupyterTokenSecretSuffix              = "-jupyter-token"
+	devEnvResolvedSSHHostKeyAnnotation    = "internal.cubestack.io/resolved-ssh-host-key"
+	devEnvResolvedSSHClientKeyAnnotation  = "internal.cubestack.io/resolved-ssh-client-key"
+	devEnvResolvedSSHLegacyKeysAnnotation = "internal.cubestack.io/resolved-ssh-keys"
+	devEnvResolvedJupyterTokenAnnotation  = "internal.cubestack.io/resolved-jupyter-token"
+)
+
+// devEnvResolvedSecretName returns the name resolved for env this pass, or the
+// bounded derivation when no resolution ran (unit tests and short names, where
+// the two agree).
+func devEnvResolvedSecretName(env *aiv1alpha1.DevEnvironment, annotation, suffix string) string {
+	if env != nil && env.Annotations != nil {
+		if name := env.Annotations[annotation]; name != "" {
+			return name
+		}
+	}
+	return derivedName(env.Name, suffix)
+}
+
+// getAndResolve reads the environment and resolves the names of the managed
+// Secrets that may still carry the unbounded pre-bound name
+// (::lookupDerivedName). The resolution lives on the in-memory copy only and is
+// re-read from the cluster on every pass; a deletion gets the same resolution
+// so cleanup removes the adopted Secrets too.
+func (r *DevEnvironmentReconciler) getAndResolve(ctx context.Context, key types.NamespacedName, env *aiv1alpha1.DevEnvironment) error {
+	if err := r.Get(ctx, key, env); err != nil {
+		return err
+	}
+	return r.resolveDerivedNames(ctx, env)
+}
+
+// resolveDerivedNames resolves, once per pass, the names of the managed Secrets
+// that may still exist under the unbounded pre-bound name
+// (::lookupDerivedName). The resolution is carried on the in-memory copy's
+// annotations, so status references, pod volumes and cleanup all name the
+// Secret the cluster already has; it is never persisted and every pass re-reads
+// the cluster.
+func (r *DevEnvironmentReconciler) resolveDerivedNames(ctx context.Context, env *aiv1alpha1.DevEnvironment) error {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	secretObj := func() client.Object { return &corev1.Secret{} }
+	for _, role := range []struct {
+		annotation string
+		suffix     string
+	}{
+		{devEnvResolvedSSHHostKeyAnnotation, sshHostKeySecretSuffix},
+		{devEnvResolvedSSHClientKeyAnnotation, sshClientKeySecretSuffix},
+		{devEnvResolvedSSHLegacyKeysAnnotation, sshLegacySecretSuffix},
+		{devEnvResolvedJupyterTokenAnnotation, jupyterTokenSecretSuffix},
+	} {
+		name, err := lookupDerivedName(ctx, reader, env.Namespace, env.Name, role.suffix, secretObj)
+		if err != nil {
+			return err
+		}
+		env.Annotations[role.annotation] = name
+	}
+	return nil
+}
+
 // sshHostKeySecretName is the managed Secret <env>-ssh-host-key, which holds the
 // environment's ed25519 host identity and nothing else.
 func sshHostKeySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return derivedName(env.Name, "-ssh-host-key")
+	return devEnvResolvedSecretName(env, devEnvResolvedSSHHostKeyAnnotation, sshHostKeySecretSuffix)
 }
 
 // sshClientKeySecretName is the managed Secret <env>-ssh-client-key, created only
@@ -3880,7 +3949,7 @@ func sshHostKeySecretName(env *aiv1alpha1.DevEnvironment) string {
 // for the key it holds rather than for the mount, which is the job
 // spec.ssh.authorizedKeysSecret names when the environment brings its own keys.
 func sshClientKeySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return derivedName(env.Name, "-ssh-client-key")
+	return devEnvResolvedSecretName(env, devEnvResolvedSSHClientKeyAnnotation, sshClientKeySecretSuffix)
 }
 
 // sshLegacySecretName is the pre-split Secret <env>-ssh-keys, which bundled the
@@ -3888,12 +3957,12 @@ func sshClientKeySecretName(env *aiv1alpha1.DevEnvironment) string {
 // more: it survives only as the host-key migration source and as a cleanup
 // target for environments created before the split.
 func sshLegacySecretName(env *aiv1alpha1.DevEnvironment) string {
-	return derivedName(env.Name, "-ssh-keys")
+	return devEnvResolvedSecretName(env, devEnvResolvedSSHLegacyKeysAnnotation, sshLegacySecretSuffix)
 }
 
 // jupyterTokenSecretName is the name of the managed Jupyter token Secret <env>-jupyter-token.
 func jupyterTokenSecretName(env *aiv1alpha1.DevEnvironment) string {
-	return derivedName(env.Name, "-jupyter-token")
+	return devEnvResolvedSecretName(env, devEnvResolvedJupyterTokenAnnotation, jupyterTokenSecretSuffix)
 }
 
 // reconcileJupyterTokenSecret creates or updates the managed Jupyter token Secret

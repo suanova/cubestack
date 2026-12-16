@@ -88,6 +88,18 @@ const (
 	// platform mints when password auth is on and the spec names no Secret.
 	vmSSHPasswordSuffix = "-ssh-password"
 
+	// The annotations below carry, in memory for one reconcile pass only, the
+	// names a pass resolved for derived objects that may still exist under the
+	// unbounded pre-bound name (::lookupDerivedName). They are never persisted on
+	// the environment: every pass resolves them afresh from the objects present,
+	// so the cluster is the record and deleting an annotation cannot strand a
+	// disk or identity.
+	vmResolvedRootDiskAnnotation       = "internal.cubestack.io/resolved-root-disk"
+	vmResolvedCloudInitAnnotation      = "internal.cubestack.io/resolved-cloud-init"
+	vmResolvedSSHClientKeyAnnotation   = "internal.cubestack.io/resolved-ssh-client-key"
+	vmResolvedSSHPasswordAnnotation    = "internal.cubestack.io/resolved-ssh-password"
+	vmResolvedDataDiskClaimsAnnotation = "internal.cubestack.io/resolved-data-disk-claims"
+
 	// vmSSHPasswordKey is the data key the minted password Secret holds the
 	// password under.
 	vmSSHPasswordKey = "password"
@@ -294,20 +306,32 @@ func vmLabels(name string) map[string]string {
 	}
 }
 
+// vmResolvedDerivedName returns the name resolved for env this pass, or the
+// bounded derivation when no resolution ran (unit tests and the unchanged short
+// names, where the two agree).
+func vmResolvedDerivedName(env *aiv1alpha1.VMEnvironment, annotation, suffix string) string {
+	if env != nil && env.Annotations != nil {
+		if name := env.Annotations[annotation]; name != "" {
+			return name
+		}
+	}
+	return derivedName(env.Name, suffix)
+}
+
 func vmRootDiskName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmRootDiskSuffix)
+	return vmResolvedDerivedName(env, vmResolvedRootDiskAnnotation, vmRootDiskSuffix)
 }
 
 func vmCloudInitSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmCloudInitSuffix)
+	return vmResolvedDerivedName(env, vmResolvedCloudInitAnnotation, vmCloudInitSuffix)
 }
 
 func vmSSHClientKeySecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmSSHClientKeySuffix)
+	return vmResolvedDerivedName(env, vmResolvedSSHClientKeyAnnotation, vmSSHClientKeySuffix)
 }
 
 func vmSSHPasswordSecretName(env *aiv1alpha1.VMEnvironment) string {
-	return derivedName(env.Name, vmSSHPasswordSuffix)
+	return vmResolvedDerivedName(env, vmResolvedSSHPasswordAnnotation, vmSSHPasswordSuffix)
 }
 
 // vmSSHServiceName is the DNS-1035 label of the Service in front of the guest's
@@ -384,13 +408,16 @@ func newSystemDiskDataVolume(env *aiv1alpha1.VMEnvironment, goldenPVC, storageCl
 	return dv
 }
 
-// newCloudInitSecret renders the Secret KubeVirt mounts as cloud-init's
+// newCloudInitSecretWithRoCE renders the Secret KubeVirt mounts as cloud-init's
 // userdata and networkdata. userdata creates the login account, installs its
-// keys and, when passwordHash is set, its password; netplan configuration goes
-// in networkdata, because userdata's network section only ever yields DHCP
-// without DNS (design §7.6).
-func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers, clusterCIDRs []string,
-	disks []vmDataDiskAttachment,
+// keys and, when passwordHash is set, its password; with roce attached it also
+// writes and runs the guest-side RoCE setup. A nil roce leaves the rendering
+// exactly as without RoCE; a non-nil one whose address is not assigned yet still
+// rotates the instance-id through the firmware UUID below, so the address is
+// picked up on a later boot. netplan configuration goes in networkdata, because
+// userdata's network section only ever yields DHCP without DNS (design §7.6).
+func newCloudInitSecretWithRoCE(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, dnsServers, ntpServers, clusterCIDRs []string,
+	disks []vmDataDiskAttachment, roce *vmRoCEAttachment,
 ) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -400,15 +427,16 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
-			vmCloudInitUserDataKey:    []byte(vmUserData(env, authorizedKeys, passwordHash, ntpServers, disks)),
-			vmCloudInitNetworkDataKey: []byte(vmNetworkData(env, dnsServers, clusterCIDRs)),
+			vmCloudInitUserDataKey:    []byte(vmUserDataWithRoCE(env, authorizedKeys, passwordHash, ntpServers, disks, roce)),
+			vmCloudInitNetworkDataKey: []byte(vmNetworkDataWithRoCE(env, dnsServers, clusterCIDRs, roce)),
 		},
 	}
 }
 
-// vmUserData renders cloud-config for the guest. cloud-init applies it once per
+// vmUserDataWithRoCE renders cloud-config for the guest, with the RoCE setup
+// when roce is attached. cloud-init applies it once per
 // instance, and KubeVirt derives the instance-id from the VM's firmware UUID;
-// ::vmFirmwareUUID changes that UUID whenever the disk boot script changes, so
+// ::vmFirmwareUUIDWithRoCE changes that UUID whenever the disk boot script changes, so
 // a disk added, removed or re-mounted while the environment is stopped is
 // picked up on the next boot while an unchanged spec keeps the guest's
 // identity.
@@ -417,8 +445,8 @@ func newCloudInitSecret(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, 
 // both independently: ssh_pwauth and chpasswd set the account up, while the
 // sshd drop-in decides whether sshd accepts it. The drop-in is written in both
 // states so the choice is the platform's, never the image's.
-func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, ntpServers []string,
-	disks []vmDataDiskAttachment,
+func vmUserDataWithRoCE(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, passwordHash string, ntpServers []string,
+	disks []vmDataDiskAttachment, roce *vmRoCEAttachment,
 ) string {
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
@@ -469,6 +497,19 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 		b.WriteString("      PasswordAuthentication no\n")
 	}
 	b.WriteString("      PermitRootLogin no\n")
+	if roce != nil && roce.Address != "" {
+		fmt.Fprintf(&b, "  - path: %s\n", vmRoCEUpScriptPath)
+		b.WriteString("    owner: root:root\n")
+		b.WriteString("    permissions: '0755'\n")
+		b.WriteString("    content: |\n")
+		for line := range strings.SplitSeq(vmRoCEUpScript(), "\n") {
+			if line == "" {
+				b.WriteString("\n")
+				continue
+			}
+			b.WriteString("      " + line + "\n")
+		}
+	}
 	if len(ntpServers) > 0 {
 		b.WriteString("ntp:\n")
 		b.WriteString("  enabled: true\n")
@@ -480,7 +521,7 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 	// The guest steps are idempotent and repeat on every boot, which is what
 	// bootcmd is for. The script that reaches the guest is the one cloud-init
 	// applied for its instance-id, so a changed disk set also changes that
-	// identity (::vmFirmwareUUID) and the new seed is read on the next boot.
+	// identity (::vmFirmwareUUIDWithRoCEWithRoCE) and the new seed is read on the next boot.
 	if boot := vmBootCommands(disks); len(boot) > 0 {
 		b.WriteString("bootcmd:\n")
 		for _, command := range boot {
@@ -494,6 +535,9 @@ func vmUserData(env *aiv1alpha1.VMEnvironment, authorizedKeys []string, password
 	// cloud_final_modules, after ssh, so runcmd is where the restore belongs.
 	b.WriteString("runcmd:\n")
 	writeYAMLBlockScalar(&b, vmSSHHostKeyCommand())
+	if roce != nil && roce.Address != "" {
+		writeYAMLBlockScalar(&b, vmRoCEUpCommand(roce))
+	}
 	return b.String()
 }
 
@@ -535,8 +579,9 @@ func vmDiskDevicePath(serial string) string {
 	return "/dev/disk/by-id/virtio-" + serial
 }
 
-// vmFirmwareUUID is the guest's SMBIOS UUID, which KubeVirt hands to cloud-init
-// as the instance-id. It must change whenever what cloud-init applies per
+// vmFirmwareUUIDWithRoCE is the guest's SMBIOS UUID, which KubeVirt hands to
+// cloud-init as the instance-id. It must change whenever what cloud-init
+// applies per
 // instance does: user-data and networkdata are each applied once per instance,
 // so without this a disk added, removed or re-mounted while the environment is
 // stopped would never reach the guest — and nor would an underlay attached to a
@@ -550,7 +595,9 @@ func vmDiskDevicePath(serial string) string {
 // instance-id is a change in what the guest is asked to apply, and hashing the
 // rendering would also make a cosmetic change to it — a reordered line, a
 // reworded comment — restart every guest's per-instance configuration.
-func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment, dnsServers, clusterCIDRs []string) string {
+func vmFirmwareUUIDWithRoCE(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment, dnsServers, clusterCIDRs []string,
+	roce *vmRoCEAttachment,
+) string {
 	// The interface set is part of the seed for the same reason the boot script
 	// is: the netplan is rendered from it, and cloud-init will not re-apply
 	// networkdata to an instance it has already configured. The MAC addresses
@@ -562,11 +609,23 @@ func vmFirmwareUUID(env *aiv1alpha1.VMEnvironment, disks []vmDataDiskAttachment,
 	}
 	seed := []string{string(env.UID), strings.Join(vmBootCommands(disks), "\n"), interfaces,
 		strings.Join(dnsServers, ","), strings.Join(clusterCIDRs, ",")}
+	if roce != nil {
+		// The RoCE attachment only extends the seed when it is present, so an
+		// environment without RoCE keeps the instance-id it already had.
+		seed = append(seed, vmRoCESeed(roce))
+	}
 	sum := sha256.Sum256([]byte(strings.Join(seed, "\n")))
 	// Mark the digest as a name-based UUID so it is a valid SMBIOS value.
 	sum[6] = (sum[6] & 0x0f) | 0x50
 	sum[8] = (sum[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+// vmRoCESeed is the part of the instance-id seed that makes a changed RoCE
+// attachment or guest address reach the guest: cloud-init applies user-data and
+// networkdata once per instance-id.
+func vmRoCESeed(roce *vmRoCEAttachment) string {
+	return fmt.Sprintf("%s,%s,%s,%s/%d,%d", vmRoCEInterfaceName, roce.NAD, roce.Resource, roce.Address, roce.PrefixLength, roce.MTU)
 }
 
 // vmBootCommands renders the per-boot guest steps: format an owned empty disk,
@@ -686,7 +745,7 @@ func vmDiskFstabCommand(disks []vmDataDiskAttachment) string {
 
 // vmSSHHostKeyCommand keeps the environment's own SSH host keys across a disk
 // change. cloud-init's ssh module deletes them whenever it applies user-data
-// for a new instance-id (::vmFirmwareUUID changes with the disk set). Under the
+// for a new instance-id (::vmFirmwareUUIDWithRoCE changes with the disk set). Under the
 // default cloud.cfg that module runs in cloud_init_modules, before scripts-user
 // executes the runcmd script in cloud_final_modules, where this step lives.
 // The first boot copies the keys the module generated aside, so two
@@ -715,8 +774,8 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 	return "auto"
 }
 
-// vmNetworkData renders netplan for the guest's interfaces. The interfaces are
-// matched by MAC address rather than by driver or name: the guest's kernel names
+// vmNetworkDataWithRoCE renders netplan for the guest's interfaces. The
+// interfaces are matched by MAC address rather than by driver or name: the guest's kernel names
 // a virtio NIC differently across images, a name that does not exist leaves the
 // guest with no configuration at all, and an underlay environment has two virtio
 // NICs that a driver match cannot tell apart. The MAC addresses are the ones the
@@ -726,7 +785,9 @@ func vmDiskFSType(disk vmDataDiskAttachment) string {
 // routes DHCP hands out are ordered by the metrics below rather than left to
 // whichever answer arrived last. clusterCIDRs are the cluster's own ranges
 // (::vmPodClusterRoutes).
-func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers, clusterCIDRs []string) string {
+func vmNetworkDataWithRoCE(env *aiv1alpha1.VMEnvironment, dnsServers, clusterCIDRs []string,
+	roce *vmRoCEAttachment,
+) string {
 	var b strings.Builder
 	b.WriteString("version: 2\n")
 	b.WriteString("ethernets:\n")
@@ -747,6 +808,20 @@ func vmNetworkData(env *aiv1alpha1.VMEnvironment, dnsServers, clusterCIDRs []str
 		// The answer carries the pool's gateway, which is the guest's second
 		// default route and the effective one that PlatformReady reports (§9.3).
 		vmNetworkEntry(&b, vmUnderlayInterfaceName, vmInterfaceMAC(env, vmUnderlayInterfaceName), nil, vmUnderlayRouteMetric, refuseDHCPDNS, nil)
+	}
+	if roce != nil && roce.Address != "" {
+		// The passthrough VF is matched by driver: it is the guest's only
+		// mlx5_core device, and KubeVirt gives a passthrough interface no MAC for
+		// netplan to key on. The address is static because the shared SR-IOV NAD
+		// carries no IPAM (design §7.6, §8.2).
+		fmt.Fprintf(&b, "  %s:\n", vmRoCEInterfaceName)
+		b.WriteString("    match:\n")
+		b.WriteString("      driver: mlx5_core\n")
+		b.WriteString("    dhcp4: false\n")
+		b.WriteString("    accept-ra: false\n")
+		b.WriteString("    addresses:\n")
+		fmt.Fprintf(&b, "      - %s/%d\n", roce.Address, roce.PrefixLength)
+		fmt.Fprintf(&b, "    mtu: %d\n", roce.MTU)
 	}
 	return b.String()
 }
@@ -809,7 +884,7 @@ const (
 // DHCP as the only address source, its default route ordered by routeMetric
 // against the other interface's, dnsServers written on it when the caller has
 // any to state for that interface, the answer's own servers refused when
-// refuseDHCPDNS says so (::vmNetworkData decides both, once, for every
+// refuseDHCPDNS says so (::vmNetworkDataWithRoCE decides both, once, for every
 // interface), and routes added on top of what the answer brings.
 func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, routeMetric int, refuseDHCPDNS bool,
 	routes []vmRoute,
@@ -842,21 +917,30 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 	}
 }
 
-// newVirtualMachine renders the VirtualMachine that runs the guest. Its system
-// disk is the DataVolume's claim; each data disk is attached from its claim and
+// newVirtualMachineWithRoCE renders the VirtualMachine that runs the guest. Its
+// system disk is the DataVolume's claim; each data disk is attached from its claim and
 // presented the way that claim's volume mode allows — a Block claim as a raw
 // virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
 // is always there; an underlay environment gets a second interface on the NAD
-// its IPClaim minted, and RDMA and passthrough devices belong to later stories
-// and are refused by the spec gate until then. dnsServers and clusterCIDRs are
-// the platform's own values for what the guest applies once per instance, and
-// reach no further than the guest's identity (::vmFirmwareUUID).
-func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
-	dnsServers, clusterCIDRs []string,
+// its IPClaim minted, and a RoCE VF is attached as a multus SR-IOV interface
+// with its extended resource request; InfiniBand and passthrough devices belong
+// to later stories and are refused by the spec gate until then. dnsServers and
+// clusterCIDRs are the platform's own values for what the guest applies once per
+// instance, and reach no further than the guest's identity
+// (::vmFirmwareUUIDWithRoCEWithRoCE).
+func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
+	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment,
 ) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
+	}
+	domainResources := map[string]any{requestsField: requests}
+	if roce != nil {
+		// An extended resource must be requested and limited in equal amount;
+		// KubeVirt passes a domain resource on to the virt-launcher pod.
+		requests[roce.Resource] = "1"
+		domainResources["limits"] = map[string]any{roce.Resource: "1"}
 	}
 
 	deviceDisks := []any{
@@ -935,6 +1019,19 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 			"multus":  map[string]any{"networkName": vmUnderlayNetworkName(env)},
 		})
 	}
+	if roce != nil {
+		// The passthrough VF comes last in the fixed interface order (design
+		// §9.1). It is the cluster's shared SR-IOV NAD; the resource request
+		// selects the device plugin pool backing it.
+		interfaces = append(interfaces, map[string]any{
+			nameField: vmRoCEInterfaceName,
+			"sriov":   map[string]any{},
+		})
+		networks = append(networks, map[string]any{
+			nameField: vmRoCEInterfaceName,
+			"multus":  map[string]any{"networkName": roce.NAD},
+		})
+	}
 
 	devices := map[string]any{
 		"disks":      deviceDisks,
@@ -956,9 +1053,9 @@ func newVirtualMachine(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDa
 		"domain": map[string]any{
 			// The firmware UUID is also the cloud-init instance-id. Deriving it
 			// from the disk boot script is what makes a changed script reach the
-			// guest on its next boot (::vmFirmwareUUID).
-			"firmware":     map[string]any{"uuid": vmFirmwareUUID(env, disks, dnsServers, clusterCIDRs)},
-			resourcesField: map[string]any{requestsField: requests},
+			// guest on its next boot (::vmFirmwareUUIDWithRoCEWithRoCE).
+			"firmware":     map[string]any{"uuid": vmFirmwareUUIDWithRoCE(env, disks, dnsServers, clusterCIDRs, roce)},
+			resourcesField: domainResources,
 			"devices":      devices,
 		},
 		"networks":         networks,
@@ -1024,8 +1121,11 @@ func stringMap(in map[string]string) map[string]any {
 }
 
 // newVMSSHService renders the Service the gateway and the guest's users reach
-// sshd through. KubeVirt 1.10 labels virt-launcher pods with vm.kubevirt.io/name
-// rather than kubevirt.io/domain, so the selector follows that label.
+// sshd through. KubeVirt's VirtualMachineInstanceIDLabel (vmi.kubevirt.io/id) is
+// the stable label on virt-launcher pods for Service selectors; kubevirt.io/domain
+// is an annotation and vm.kubevirt.io/name is deprecated. The CRD caps the
+// environment name at a DNS-1035 label, so the VMI name — and the label value —
+// is env.Name verbatim.
 func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1034,7 +1134,7 @@ func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 			Labels:    vmLabels(env.Name),
 		},
 		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"vm.kubevirt.io/name": env.Name},
+			Selector: map[string]string{"vmi.kubevirt.io/id": env.Name},
 			Ports: []corev1.ServicePort{{
 				Name:       sshPortName,
 				Protocol:   corev1.ProtocolTCP,

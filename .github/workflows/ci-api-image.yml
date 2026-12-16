@@ -41,7 +41,7 @@ jobs:
         with:
           filters: |
             api:
-              - 'fileservice/**'
+              - 'api/**'
               - '.github/**'
 
   build-push-image:
@@ -108,7 +108,7 @@ jobs:
 
           # Push the immutable, commit-addressed tag. Safe for any commit that
           # ever landed on main, even if a newer commit now exists.
-          docker build -t "${IMAGE}:${SHA_TAG}" ./fileservice
+          docker build -t "${IMAGE}:${SHA_TAG}" ./api
           docker push "${IMAGE}:${SHA_TAG}"
 
           # A release publishes the version it names; main publishes the
@@ -129,7 +129,7 @@ jobs:
           MOVE_LATEST=false
           if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
             git fetch --no-tags --depth=1 origin main
-            if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- fileservice .github; then
+            if git diff --quiet "${GITHUB_SHA}" FETCH_HEAD -- api .github; then
               MOVE_LATEST=true
             else
               echo "Skipping 'latest': a later commit changed what this image is built from"

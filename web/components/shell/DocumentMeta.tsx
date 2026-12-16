@@ -20,6 +20,7 @@ function pageKey(pathname: string): MessageKey | null {
   if (pathname === "/inference-services" || pathname.startsWith("/inference-services/")) return "nav.inference";
   if (pathname === "/dev-environments" || pathname.startsWith("/dev-environments/")) return "nav.devenv";
   if (pathname === "/cubepilot" || pathname.startsWith("/cubepilot/")) return "nav.cubepilot";
+  if (pathname === "/access-control" || pathname.startsWith("/access-control/")) return "nav.accessControl";
   if (pathname === "/settings") return "nav.settings";
   return null;
 }

@@ -67,6 +67,8 @@ spec:
         - --vm-dns-servers={{ join "," .Values.vm.dnsServers }}
         - --vm-ntp-servers={{ join "," .Values.vm.ntpServers }}
         - --vm-cluster-cidrs={{ join "," .Values.vm.clusterCIDRs }}
+        - --vm-roce-resource={{ .Values.vm.roceResource }}
+        - --vm-roce-nad={{ .Values.vm.roceNetwork }}
         - --console-proxy-namespace={{ .Release.Namespace }}
         command:
         - /manager

@@ -740,7 +740,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 	It("repairs a cloud-init Secret that lost the environment label", func() {
 		env := vmTestEnvironment()
 		r, c, _ := newLifecycleReconciler()
-		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config, nil)).To(Succeed())
+		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config, nil, nil)).To(Succeed())
 
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 			Name: vmCloudInitSecretName(env), Namespace: env.Namespace,
@@ -749,7 +749,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		secret.SetLabels(nil)
 		Expect(c.Update(ctx, secret)).To(Succeed())
 
-		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config, nil)).To(Succeed())
+		Expect(r.applyCloudInit(ctx, env, nil, "", r.Config, nil, nil)).To(Succeed())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
 		Expect(secret.GetLabels()).To(HaveKeyWithValue(vmEnvironmentLabelKey, env.Name))
 	})
@@ -765,7 +765,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		}})
 
 		r, _, _ := newLifecycleReconciler(foreign)
-		created, err := r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil, nil, nil),
+		created, err := r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil),
 			func() client.Object { return newVirtualMachineObject() })
 		Expect(created).To(BeFalse())
 		var conflict vmNameConflict
@@ -779,7 +779,7 @@ var _ = Describe("VMEnvironment convergence", func() {
 		owned.SetNamespace(env.Namespace)
 		ownedBy(owned, env)
 		r, _, _ = newLifecycleReconciler(owned)
-		created, err = r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachine(env, false, nil, nil, nil),
+		created, err = r.createVMObject(ctx, env, "VirtualMachine", newVirtualMachineWithRoCE(env, false, nil, nil, nil, nil),
 			func() client.Object { return newVirtualMachineObject() })
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created).To(BeFalse())
