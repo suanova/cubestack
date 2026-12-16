@@ -202,7 +202,7 @@ type ModelVersionStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:resource:scope=Cluster,shortName=mv
 // +kubebuilder:printcolumn:name="Model",type=string,JSONPath=".spec.model"
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=".spec.version"
 
