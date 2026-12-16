@@ -11,7 +11,7 @@ import (
 )
 
 func podSpecWithImage(image string) corev1.PodSpec {
-	return corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: image}}}
+	return corev1.PodSpec{Containers: []corev1.Container{{Name: modelKeyMain, Image: image}}}
 }
 
 var _ = Describe("templateHashAnnotations", func() {
@@ -50,6 +50,22 @@ var _ = Describe("templateHashAnnotations", func() {
 		a2 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, map[string]string{"mode": "normal"}, nil, nil, model(), true)
 		Expect(a1[templateHashAnnotationKey]).To(Equal(a2[templateHashAnnotationKey]))
 		Expect(a1[templateHashOverridesAnnotationKey]).NotTo(Equal(a2[templateHashOverridesAnnotationKey]))
+	})
+
+	It("hashes the storage of the role's own model", func() {
+		// The per-role hash carries the storage of that role's model: two
+		// models with different storage configurations hash differently, and
+		// the same model hashes identically (determinism).
+		other := model()
+		other.Spec.Storage.Dynamic.SubPath = "m/other"
+		other.Spec.Storage.Dynamic.Capacity = resource.MustParse("2Ti")
+		a1 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, model(), true)
+		a2 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, other, true)
+		Expect(a1[templateHashStorageAnnotationKey]).NotTo(Equal(a2[templateHashStorageAnnotationKey]))
+		Expect(a1[templateHashAnnotationKey]).NotTo(Equal(a2[templateHashAnnotationKey]))
+
+		a3 := templateHashAnnotations(podSpecWithImage("img:v1"), nil, nil, nil, nil, nil, model(), true)
+		Expect(a3).To(Equal(a1))
 	})
 
 	It("changes when asset content changes", func() {

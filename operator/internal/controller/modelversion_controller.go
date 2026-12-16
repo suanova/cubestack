@@ -148,7 +148,7 @@ func (r *ModelVersionReconciler) setStorageResolvedCondition(ctx context.Context
 // the given ModelVersion, using the spec.modelRef cache index.
 func (r *ModelVersionReconciler) referringServices(ctx context.Context, modelRef string) (*aiv1alpha1.InferenceServiceList, error) {
 	list := &aiv1alpha1.InferenceServiceList{}
-	if err := r.List(ctx, list, client.MatchingFields{modelRefIndexKey: modelRef}); err != nil {
+	if err := r.List(ctx, list, client.MatchingFields{modelRefsIndexKey: modelRef}); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -156,7 +156,7 @@ func (r *ModelVersionReconciler) referringServices(ctx context.Context, modelRef
 
 // SetupWithManager registers the ModelVersion watch and the InferenceService
 // watch mapped through spec.modelRef, and indexes InferenceServices by
-// spec.modelRef for the referring-services query.
+// the spec.modelRefs values for the referring-services query.
 func (r *ModelVersionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := registerSharedIndexes(mgr); err != nil {
 		return err
@@ -168,9 +168,16 @@ func (r *ModelVersionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// enqueueReferencingModelVersion maps an InferenceService to the ModelVersion
-// it references (cluster-scoped, so the key has no namespace).
+// enqueueReferencingModelVersion maps an InferenceService to every ModelVersion
+// it references through spec.modelRefs (cluster-scoped, so the keys have no
+// namespace). A change to the service re-runs the usedBy rebuild of each
+// referenced model.
 func (r *ModelVersionReconciler) enqueueReferencingModelVersion(_ context.Context, obj client.Object) []reconcile.Request {
 	isvc := obj.(*aiv1alpha1.InferenceService)
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: isvc.Spec.ModelRef}}}
+	refs := sortedModelRefs(isvc.Spec.ModelRefs)
+	requests := make([]reconcile.Request, 0, len(refs))
+	for _, ref := range refs {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: ref}})
+	}
+	return requests
 }

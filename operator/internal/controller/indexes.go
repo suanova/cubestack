@@ -14,8 +14,11 @@ import (
 // per manager by registerSharedIndexes; controllers must not call IndexField
 // with these names themselves.
 const (
-	// modelRefIndexKey is the cache index field for InferenceService.spec.modelRef.
-	modelRefIndexKey = "spec.modelRef"
+	// modelRefsIndexKey is the cache index field for the values of
+	// InferenceService.spec.modelRefs: every distinct ModelVersion the service
+	// references, so a ModelVersion's usedBy rebuild and watch find the
+	// service through any role entry.
+	modelRefsIndexKey = "spec.modelRefs"
 
 	// profileRefIndexKey is the cache index field for InferenceService.spec.profileRef.
 	profileRefIndexKey = "spec.profileRef"
@@ -33,6 +36,13 @@ const (
 	// credentialsRefIndexKey is the cache index field for
 	// ModelVersion storage.s3.credentialsRef.name.
 	credentialsRefIndexKey = "storage.s3.credentialsRef.name"
+
+	// credentialsCopySourceIndexKey is the cache index field for the source
+	// Secrets recorded in InferenceService status.credentialsCopies. It backs
+	// the source-Secret watch for retired copies: once a model leaves
+	// spec.modelRefs, the modelRefs index no longer finds the service, but its
+	// ledger still authorizes the copy that keeps rotating.
+	credentialsCopySourceIndexKey = "status.credentialsCopies[].source"
 
 	// aigatewayRouterIndexKey is the cache index field for
 	// InferenceService.spec.route.aigatewayRouter, holding the selected shared
@@ -61,9 +71,9 @@ func registerSharedIndexes(mgr ctrl.Manager) error {
 
 func registerAllIndexes(mgr ctrl.Manager) error {
 	ctx := context.Background()
-	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, modelRefIndexKey,
+	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, modelRefsIndexKey,
 		func(o client.Object) []string {
-			return []string{o.(*aiv1alpha1.InferenceService).Spec.ModelRef}
+			return sortedModelRefs(o.(*aiv1alpha1.InferenceService).Spec.ModelRefs)
 		}); err != nil {
 		return err
 	}
@@ -103,6 +113,25 @@ func registerAllIndexes(mgr ctrl.Manager) error {
 				}
 				seen[asset.Source] = struct{}{}
 				sources = append(sources, asset.Source)
+			}
+			return sources
+		}); err != nil {
+		return err
+	}
+	if err := mgr.GetCache().IndexField(ctx, &aiv1alpha1.InferenceService{}, credentialsCopySourceIndexKey,
+		func(o client.Object) []string {
+			isvc := o.(*aiv1alpha1.InferenceService)
+			sources := make([]string, 0, len(isvc.Status.CredentialsCopies))
+			seen := make(map[string]struct{}, len(isvc.Status.CredentialsCopies))
+			for _, copy := range isvc.Status.CredentialsCopies {
+				if copy.Source == "" {
+					continue
+				}
+				if _, ok := seen[copy.Source]; ok {
+					continue
+				}
+				seen[copy.Source] = struct{}{}
+				sources = append(sources, copy.Source)
 			}
 			return sources
 		}); err != nil {

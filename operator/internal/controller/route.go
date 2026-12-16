@@ -429,6 +429,10 @@ func (r *InferenceServiceReconciler) desiredSharedRuleSet(ctx context.Context, r
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
+	previousOverrides, err := r.existingModelNameOverrides(ctx, routeName)
+	if err != nil {
+		return nil, err
+	}
 	set := &sharedRuleSet{}
 	claimed := map[string]bool{}
 	for i := range list.Items {
@@ -455,9 +459,13 @@ func (r *InferenceServiceReconciler) desiredSharedRuleSet(ctx context.Context, r
 				continue
 			}
 		}
-		modelName := ""
-		if svc.Status.Model != nil {
-			modelName = svc.Status.Model.Name
+		previous := previousOverrides[aiServiceBackendName(svc)]
+		if previous == "" {
+			previous = previousOverrides[anthropicServiceBackendName(svc)]
+		}
+		modelName, err := r.peerModelName(ctx, svc, previous)
+		if err != nil {
+			return nil, err
 		}
 		if isCurrent && currentModelName != "" {
 			modelName = currentModelName
@@ -735,6 +743,79 @@ func (r *InferenceServiceReconciler) getCatalogRoute(name aiv1alpha1.AIGatewayRo
 // HTTPRoute paired with the named catalog route.
 func (r *InferenceServiceReconciler) getOpenAIPathsRoute(name aiv1alpha1.AIGatewayRouterName) *gatewayv1.HTTPRoute {
 	return &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: openAIPathsRouteName(name), Namespace: r.GatewayNamespace}}
+}
+
+// peerModelName returns the engine model name of a published service drawn
+// into the shared catalog rule set. A single distinct model echoes it in
+// status.model; a heterogeneous service leaves that echo empty by design
+// (§3.3), so read the model family from the ModelVersions its modelRefs point
+// at — only when every entry resolves and they agree on one spec.model (the L2
+// family rule). A rejected reference edit leaves the running workloads on the
+// last applied family, so fall back to the existing shared-route override, then
+// to the catalog alias when no rule has been applied yet.
+func (r *InferenceServiceReconciler) peerModelName(ctx context.Context, svc *aiv1alpha1.InferenceService, previous string) (string, error) {
+	// A rule already applied for this peer keeps its override until the peer's
+	// own route reconciliation publishes a replacement after its workloads are
+	// applied: resolution can succeed before provisioning/apply fails.
+	if previous != "" {
+		return previous, nil
+	}
+	if svc.Status.Model != nil {
+		return svc.Status.Model.Name, nil
+	}
+	// References that have not resolved successfully (or a spec newer than the
+	// last observed status) must not drive the override: the retained workloads
+	// still serve the last applied family.
+	if cond := meta.FindStatusCondition(svc.Status.Conditions, aiv1alpha1.ConditionResolved); cond != nil && cond.Status != metav1.ConditionTrue {
+		return previous, nil
+	}
+	if svc.Status.ObservedGeneration > 0 && svc.Status.ObservedGeneration != svc.Generation {
+		return previous, nil
+	}
+	var family string
+	resolved := 0
+	for _, ref := range sortedModelRefs(svc.Spec.ModelRefs) {
+		mv := &aiv1alpha1.ModelVersion{}
+		err := r.Get(ctx, client.ObjectKey{Name: ref}, mv)
+		if apierrors.IsNotFound(err) {
+			return previous, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if family == "" {
+			family = mv.Spec.Model
+		} else if mv.Spec.Model != family {
+			return previous, nil
+		}
+		resolved++
+	}
+	if resolved > 0 {
+		return family, nil
+	}
+	return previous, nil
+}
+
+// existingModelNameOverrides returns the modelNameOverride currently written
+// on the shared route, keyed by backendRef name, so a peer whose references
+// fail resolution can keep the served model its retained workloads use.
+func (r *InferenceServiceReconciler) existingModelNameOverrides(ctx context.Context, routeName aiv1alpha1.AIGatewayRouterName) (map[string]string, error) {
+	route := r.getCatalogRoute(routeName)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	overrides := map[string]string{}
+	for i := range route.Spec.Rules {
+		for _, ref := range route.Spec.Rules[i].BackendRefs {
+			if ref.ModelNameOverride != "" {
+				overrides[ref.Name] = ref.ModelNameOverride
+			}
+		}
+	}
+	return overrides, nil
 }
 
 // checkRoute applies the publish decision: an empty spec.route.aigatewayRouter
