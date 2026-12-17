@@ -508,6 +508,33 @@ func vmHasPassthroughDevices(env *aiv1alpha1.VMEnvironment, roce *vmRoCEAttachme
 	return vmGPUActive(env) || roce != nil
 }
 
+// vmInstanceHasPassthroughDevices reports whether the running instance carries
+// a device that cannot be live-migrated: a host device (GPU) or an SR-IOV
+// interface (RoCE VF). Removing it from the spec changes the template only, so
+// the running guest keeps the device until it restarts.
+func vmInstanceHasPassthroughDevices(vmi *unstructured.Unstructured) bool {
+	if vmi == nil {
+		return false
+	}
+	hostDevices, _, _ := unstructured.NestedSlice(vmi.Object,
+		specField, "domain", "devices", "hostDevices")
+	if len(hostDevices) > 0 {
+		return true
+	}
+	interfaces, _, _ := unstructured.NestedSlice(vmi.Object,
+		specField, "domain", "devices", "interfaces")
+	for _, raw := range interfaces {
+		iface, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := iface["sriov"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // vmLiveMigratable reports whether the guest can be live-migrated with its data
 // disks and passthrough devices. A virtiofs filesystem makes the guest
 // immovable, so does a Block claim that is not shared between nodes (design

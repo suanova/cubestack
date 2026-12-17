@@ -174,6 +174,17 @@ func vmGPUModelLabelKey(cfg VMEnvironmentControllerConfig) string {
 	return cfg.GPUModelLabel
 }
 
+// vmGPUModelCanonical returns a requested MetaX model in the support matrix's
+// spelling: a case variant of MXC500 is written MXC500 so the node label
+// selector and conflict reporting use the value the node label carries.
+func vmGPUModelCanonical(model string) string {
+	model = strings.TrimSpace(model)
+	if strings.EqualFold(model, vmMetaxMXC500Model) {
+		return vmMetaxMXC500Model
+	}
+	return model
+}
+
 // vmEffectiveNodeSelector is the selector the VMI pod is rendered with: the
 // spec's nodeSelector with the GPU model label added, overriding a conflicting
 // entry because the model is the more specific request (design §8.4).
@@ -181,11 +192,11 @@ func vmEffectiveNodeSelector(env *aiv1alpha1.VMEnvironment, modelLabel string) m
 	selector := make(map[string]string, len(env.Spec.NodeSelector)+1)
 	maps.Copy(selector, env.Spec.NodeSelector)
 	req := vmGPUSpec(env)
-	if req != nil && req.vendor == string(aiv1alpha1.AcceleratorVendorMetax) && req.model != "" {
+	if req != nil && req.vendor == string(aiv1alpha1.AcceleratorVendorMetax) && strings.TrimSpace(req.model) != "" {
 		if modelLabel == "" {
 			modelLabel = defaultVMGPUModelLabel
 		}
-		selector[modelLabel] = req.model
+		selector[modelLabel] = vmGPUModelCanonical(req.model)
 	}
 	return selector
 }
@@ -194,18 +205,19 @@ func vmEffectiveNodeSelector(env *aiv1alpha1.VMEnvironment, modelLabel string) m
 // overrides, or "" when there is no conflict.
 func vmGPUModelSelectorConflict(env *aiv1alpha1.VMEnvironment, modelLabel string) string {
 	req := vmGPUSpec(env)
-	if req == nil || req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) || req.model == "" {
+	if req == nil || req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) || strings.TrimSpace(req.model) == "" {
 		return ""
 	}
 	if modelLabel == "" {
 		modelLabel = defaultVMGPUModelLabel
 	}
+	model := vmGPUModelCanonical(req.model)
 	selected, ok := env.Spec.NodeSelector[modelLabel]
-	if !ok || selected == req.model {
+	if !ok || selected == model {
 		return ""
 	}
 	return fmt.Sprintf("spec.resources.gpu.model %q overrides spec.nodeSelector[%q]=%q; the model wins",
-		req.model, modelLabel, selected)
+		model, modelLabel, selected)
 }
 
 // vmAcceptedConditionMessage is the Accepted=True message: the as-written

@@ -34,6 +34,7 @@ import (
 const (
 	gpuTestNodeName      = "gpu-node-a"
 	gpuTestModel         = "MXC500"
+	gpuTestLowerModel    = "mxc500"
 	gpuTestOtherModel    = "other-model"
 	gpuTestHostnameLabel = "kubernetes.io/hostname"
 	gpuTestSelector      = "9999:4001"
@@ -164,6 +165,17 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			}))
 		})
 
+		It("writes a case-variant model as the canonical MXC500 selector value", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = gpuTestLowerModel
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+			selector, _, err := unstructured.NestedStringMap(vm.Object,
+				"spec", "template", "spec", "nodeSelector")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selector).To(Equal(map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+		})
+
 		It("honours a chart-configured model label key", func() {
 			env := gpuEnvironment()
 			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil, "example.com/gpu-model")
@@ -291,6 +303,22 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			Expect(vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})).To(Equal("The spec is applied as written"))
 		})
+
+		It("does not report a conflict between a case variant and the canonical selector value", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = gpuTestLowerModel
+			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
+			Expect(vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})).To(Equal("The spec is applied as written"))
+		})
+
+		It("reports the canonical model when overriding a case-variant selector value", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = gpuTestLowerModel
+			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: gpuTestLowerModel}
+			message := vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})
+			Expect(message).To(ContainSubstring(`spec.resources.gpu.model "MXC500" overrides`))
+			Expect(message).To(ContainSubstring("the model wins"))
+		})
 	})
 
 	Describe("diagnostics", func() {
@@ -354,6 +382,16 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = ""
 			node := gpuTestNode(1, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+		})
+
+		It("accepts a case-variant model against an MXC500 node label", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = gpuTestLowerModel
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env)
 			Expect(err).NotTo(HaveOccurred())
@@ -587,6 +625,23 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				"spec", "template", "spec", "evictionStrategy")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+		})
+
+		It("keeps a running guest that still holds its GPU not live-migratable after the spec drops it", func() {
+			env := vmTestEnvironment()
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+			ownedBy(vm, env)
+			vmi := instanceCarryingDisks(gpuEnvironment(), nil)
+			objs := append(gpuTestPlatform(gpuTestKubeVirt()), env, vm, vmi)
+			r, _ := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			migratable := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable)
+			Expect(migratable).NotTo(BeNil(), "status: %+v", desired.Status)
+			Expect(migratable.Status).To(Equal(metav1.ConditionFalse))
+			Expect(migratable.Reason).To(Equal(reasonPassthroughDevices))
 		})
 	})
 })

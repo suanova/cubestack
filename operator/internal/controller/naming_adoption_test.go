@@ -412,10 +412,15 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 			Name: name + "-0", Namespace: env.Namespace,
 			Labels: map[string]string{devEnvironmentLabelKey: name},
 		}}
+		Expect(ctrl.SetControllerReference(sts, pod, testScheme)).To(Succeed())
+		foreignPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-foreign", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
 
 		c := fake.NewClientBuilder().WithScheme(testScheme).
 			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
-			WithObjects(env, sts, np, pod).Build()
+			WithObjects(env, sts, np, pod, foreignPod).Build()
 		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
 
 		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
@@ -433,6 +438,45 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{}))).To(BeTrue())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(foreignPod), &corev1.Pod{})).To(Succeed(),
+			"a foreign pod carrying the environment label does not hold the deletion")
+	})
+
+	It("does not wait for pods of a same-name StatefulSet the environment does not control", func() {
+		name := "de-cleanup-foreign-sts"
+		now := metav1.Now()
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-foreign-sts-uid")
+		env.DeletionTimestamp = &now
+		env.Finalizers = []string{devEnvFinalizer}
+		foreignSTS := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("foreign-sts-uid"),
+		}}
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(foreignSTS, pod, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, foreignSTS, np, pod).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeZero())
+		stored := &aiv1alpha1.DevEnvironment{}
+		err = c.Get(ctx, client.ObjectKeyFromObject(env), stored)
+		if err != nil {
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		} else {
+			Expect(stored.Finalizers).NotTo(ContainElement(devEnvFinalizer))
+		}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(foreignSTS), &appsv1.StatefulSet{})).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
 	})
 
 	It("records Terminating and withdraws a VMEnvironment's routes before failing on Secret lookup", func() {

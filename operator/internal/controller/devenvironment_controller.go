@@ -805,8 +805,9 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 		return ctrl.Result{}, err
 	}
 	// A pod that is still terminating can remain network-active, so the
-	// NetworkPolicy must stay until every labeled pod is gone. The Pod watch
-	// wakes this cleanup as one is deleted; the requeue covers a missed event.
+	// NetworkPolicy must stay until every pod of the environment's StatefulSet
+	// is gone. The Pod watch wakes this cleanup as one is deleted; the requeue
+	// covers a missed event.
 	remaining, err := r.devEnvPodsRemain(ctx, env)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -848,20 +849,46 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	return ctrl.Result{}, r.Update(ctx, fresh)
 }
 
-// devEnvPodsRemain reports whether any pod labeled for env still exists. The
-// reader is the uncached one when available so a stale cache does not withdraw
-// the NetworkPolicy while a pod is still present.
+// devEnvPodsRemain reports whether a pod of the environment's managed
+// StatefulSet still exists. The pod's controller reference decides ownership —
+// a StatefulSet named for the environment — not the environment label: a
+// foreign workload may carry the same label or share the environment's name.
+// A same-name StatefulSet that the environment does not control is foreign, so
+// its pods never hold the environment's deletion. The managed StatefulSet is
+// deleted before this check runs, so its pods are still awaited after it is
+// gone. The reader is the uncached one when available so a stale cache does not
+// withdraw the NetworkPolicy while a pod is still present.
 func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *aiv1alpha1.DevEnvironment) (bool, error) {
 	var reader client.Reader = r.Client
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
 	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(env.Namespace),
-		client.MatchingLabels{devEnvironmentLabelKey: env.Name}); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(env.Namespace)); err != nil {
 		return false, err
 	}
-	return len(pods.Items) > 0, nil
+	var foreignUID types.UID
+	sts := &appsv1.StatefulSet{}
+	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, sts); {
+	case err == nil:
+		if ensureDevEnvOwned(sts, env) != nil {
+			foreignUID = sts.UID
+		}
+	case !apierrors.IsNotFound(err):
+		return false, err
+	}
+	for i := range pods.Items {
+		owner := metav1.GetControllerOf(&pods.Items[i])
+		if owner == nil || owner.APIVersion != appsv1.SchemeGroupVersion.String() ||
+			owner.Kind != "StatefulSet" || owner.Name != env.Name {
+			continue
+		}
+		if foreignUID != "" && owner.UID == foreignUID {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // deleteDevEnvObject deletes one derived object owned by env. A missing or

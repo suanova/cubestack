@@ -6532,10 +6532,19 @@ var _ = Describe("DevEnvironment controller", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, foreignTCP)).To(Succeed())
+			foreignPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: envName + "-foreign-pod", Namespace: testNamespace,
+					Labels: map[string]string{devEnvironmentLabelKey: envName},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "workload", Image: "registry.local/workload:1"}}},
+			}
+			Expect(k8sClient.Create(ctx, foreignPod)).To(Succeed())
 			defer func() {
 				_ = k8sClient.Delete(ctx, foreignSvc)
 				_ = k8sClient.Delete(ctx, foreignHTTP)
 				_ = k8sClient.Delete(ctx, foreignTCP)
+				_ = k8sClient.Delete(ctx, foreignPod)
 			}()
 
 			// The controller must not adopt the foreign Service: applying its
@@ -6558,10 +6567,11 @@ var _ = Describe("DevEnvironment controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 
 			// Cleanup deleted nothing it did not own: all three foreign
-			// resources survive.
+			// resources and the foreign-labeled pod survive.
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreignSvc), foreignSvc)).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreignHTTP), foreignHTTP)).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreignTCP), foreignTCP)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreignPod), foreignPod)).To(Succeed())
 		})
 	})
 
