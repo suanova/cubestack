@@ -811,14 +811,15 @@ cards passed through to its guest. Whole cards are exclusive: the request
 cannot be shared, and a card is released when the environment stops. The
 controller renders one `hostDevices` entry per card (`gpu0`, `gpu1`, ...,
 `deviceName: metax-tech.com/vfio-gpu`); KubeVirt has no count field. The
-supported matrix is Ubuntu 22.04 or 24.04 LTS Server, amd64, MetaX only. A
-request for `nvidia` (the API default when `vendor` is omitted) or a guest OS
-outside that matrix is rejected before creation with `Accepted=False`, reason
-`GuestDriverUnsupported`, and a message stating that the VM form currently
-supports `vendor: metax` only; the requested vendor is never rewritten.
-vGPU/MIG and NUMA placement are out of scope.
+supported matrix is Ubuntu 22.04 or 24.04 LTS Server, amd64, MetaX MXC500
+only. A request for `nvidia` (the API default when `vendor` is omitted), an
+unsupported MetaX model, or a guest OS outside that matrix is rejected before
+creation with `Accepted=False`, reason `GuestDriverUnsupported`, and a message
+naming the unsupported vendor, model or guest; the requested vendor is never
+rewritten. vGPU/MIG and NUMA placement are out of scope.
 
-`spec.resources.gpu.model` is matched against the node label named by
+`spec.resources.gpu.model` is optional; when set, it must be `MXC500`
+(case-insensitive). It is matched against the node label named by
 `vm.gpuModelLabel` (default `metax-tech.com/gpu.product`, the key the MetaX GPU
 operator writes). If `spec.nodeSelector` also sets that key to a different
 value, the model wins and the `Accepted` condition message says so; every
@@ -840,8 +841,8 @@ Unmet GPU prerequisites leave the environment `Pending` with
 `PlatformReady=False` and a diagnostic reason, never `Failed`:
 `InsufficientGpu` when the matching node's allocatable cards minus those
 already requested leave fewer than `count` free; `GpuNotReadyOnNode` when no
-node matches the node selector and model label or no matching node advertises
-the GPU resource; and `GpuUnavailable` when the KubeVirt permitted list lacks
+ready, schedulable node matches the node selector and model label or no
+matching node advertises the GPU resource; and `GpuUnavailable` when the KubeVirt permitted list lacks
 the external-provider entry or its PCI selector does not match the requested
 card (for MXC500, or a request that omits `model`, the selector must be
 `9999:4001`; a stale `9999:4000` entry is refused rather than silently keeping

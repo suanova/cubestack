@@ -227,6 +227,18 @@ func envKey(name string) client.ObjectKey {
 }
 
 func deleteEnv(name string) {
+	// envtest runs no StatefulSet controller, so the pods tests fabricate for
+	// the environment are not removed when the StatefulSet is deleted. Remove
+	// them here with a zero grace period, as deleting the StatefulSet would in
+	// a real cluster: a node-bound pod otherwise stays Terminating forever and
+	// keeps the environment's cleanup waiting for it to go.
+	var pods corev1.PodList
+	if err := k8sClient.List(ctx, &pods, client.InNamespace(testNamespace),
+		client.MatchingLabels{devEnvironmentLabelKey: name}); err == nil {
+		for i := range pods.Items {
+			_ = k8sClient.Delete(ctx, &pods.Items[i], client.GracePeriodSeconds(0))
+		}
+	}
 	env := &aiv1alpha1.DevEnvironment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
 	_ = k8sClient.Delete(ctx, env)
 }

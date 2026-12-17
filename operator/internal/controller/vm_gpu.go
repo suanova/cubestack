@@ -122,8 +122,8 @@ func vmGPUActive(env *aiv1alpha1.VMEnvironment) bool {
 	return req != nil && req.vendor == string(aiv1alpha1.AcceleratorVendorMetax)
 }
 
-// vmGPUFindings validates the supported guest-driver matrix: MetaX only, on
-// Ubuntu 22.04 or 24.04 amd64. A request outside the matrix is refused before
+// vmGPUFindings validates the supported guest-driver matrix: MetaX MXC500 only,
+// on Ubuntu 22.04 or 24.04 amd64. A request outside the matrix is refused before
 // creation with GuestDriverUnsupported; the vendor is never rewritten.
 func vmGPUFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage) []vmSpecFinding {
 	req := vmGPUSpec(env)
@@ -134,6 +134,9 @@ func vmGPUFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage) []v
 	if req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) {
 		findings = append(findings, vmSpecFinding{reason: reasonGuestDriverUnsupported,
 			message: fmt.Sprintf("spec.resources.gpu.vendor %q is unsupported: the VM form currently supports `vendor: metax` only", req.vendor)})
+	} else if model := strings.TrimSpace(req.model); model != "" && !strings.EqualFold(model, vmMetaxMXC500Model) {
+		findings = append(findings, vmSpecFinding{reason: reasonGuestDriverUnsupported,
+			message: fmt.Sprintf("spec.resources.gpu.model %q is unsupported: the VM form currently supports MetaX %s only", req.model, vmMetaxMXC500Model)})
 	}
 	if req.count > vmGPUMaxCount {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -338,9 +341,9 @@ func vmGPUPCISelectorIsMetaX(selector string) bool {
 }
 
 // vmGPUNodeCheck reports why a node cannot give the environment its cards, or
-// "" when one matching node has count free. A node without the device resource
-// is GpuNotReadyOnNode; a node whose cards are all allocated is
-// InsufficientGpu.
+// "" when one matching ready, schedulable node has count free. A node without
+// the device resource is GpuNotReadyOnNode; a node whose cards are all
+// allocated is InsufficientGpu.
 func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	cfg VMEnvironmentControllerConfig, req *vmGPURequest,
 ) (string, string, error) {
@@ -354,17 +357,30 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 	}
 	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(cfg))
 	var candidates []*corev1.Node
+	matched := false
 	for i := range nodes.Items {
-		if vmNodeMatchesSelector(&nodes.Items[i], selector) {
-			candidates = append(candidates, &nodes.Items[i])
+		node := &nodes.Items[i]
+		if !vmNodeMatchesSelector(node, selector) {
+			continue
+		}
+		matched = true
+		if vmNodeSchedulable(node) {
+			candidates = append(candidates, node)
 		}
 	}
-	if len(candidates) == 0 {
+	if !matched {
 		if len(selector) > 0 {
 			return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No node matches the environment's node selector %s, so no node can supply %s",
 				vmFormatNodeSelector(selector), vmGPUDeviceResource), nil
 		}
 		return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No node advertises %s; the node must enable IOMMU and bind the GPU to vfio-pci", vmGPUDeviceResource), nil
+	}
+	if len(candidates) == 0 {
+		if len(selector) > 0 {
+			return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node matches the environment's node selector %s, so no node can supply %s",
+				vmFormatNodeSelector(selector), vmGPUDeviceResource), nil
+		}
+		return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node advertises %s; the node must enable IOMMU and bind the GPU to vfio-pci", vmGPUDeviceResource), nil
 	}
 
 	free := map[string]int64{}
@@ -402,6 +418,21 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 			best, req.count, vmGPUDeviceResource), nil
 	}
 	return "", "", nil
+}
+
+// vmNodeSchedulable reports whether the scheduler can place a pod on the node:
+// the node is not cordoned and reports Ready. Taints and pod tolerations are
+// left to the scheduler.
+func vmNodeSchedulable(node *corev1.Node) bool {
+	if node.Spec.Unschedulable {
+		return false
+	}
+	for i := range node.Status.Conditions {
+		if node.Status.Conditions[i].Type == corev1.NodeReady {
+			return node.Status.Conditions[i].Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // vmNodeMatchesSelector reports whether a node carries every label in the

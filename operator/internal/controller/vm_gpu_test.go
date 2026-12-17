@@ -77,9 +77,12 @@ func gpuTestKubeVirt(entries ...map[string]any) *unstructured.Unstructured {
 func gpuTestNode(cards int64, labels map[string]string) *corev1.Node {
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: gpuTestNodeName, Labels: labels},
-		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
-			corev1.ResourceName(vmGPUDeviceResource): *resource.NewQuantity(cards, resource.DecimalSI),
-		}},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceName(vmGPUDeviceResource): *resource.NewQuantity(cards, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
 	}
 }
 
@@ -255,6 +258,15 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			}
 		})
 
+		It("refuses a MetaX model outside the supported matrix", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = testGPUModelMXC550
+			findings := vmGPUFindings(env, image)
+			Expect(findings).To(HaveLen(1))
+			Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
+			Expect(findings[0].message).To(ContainSubstring(testGPUModelMXC550))
+		})
+
 		It("refuses a GPU count above the supported maximum", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Count = ptrTo(vmGPUMaxCount + 1)
@@ -389,6 +401,28 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			state, err := r.reconcileVMGPU(ctx, env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+		})
+
+		It("reports GpuNotReadyOnNode when the matching node is not Ready", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+			Expect(state.message).To(ContainSubstring("ready, schedulable"))
+		})
+
+		It("reports GpuNotReadyOnNode when the matching node is cordoned", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Spec.Unschedulable = true
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+			Expect(state.message).To(ContainSubstring("ready, schedulable"))
 		})
 
 		It("reports InsufficientGpu when every card on the matching node is allocated", func() {
