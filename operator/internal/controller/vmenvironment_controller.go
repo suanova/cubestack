@@ -53,8 +53,11 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -3066,7 +3069,16 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret)).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim)).
-		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy))
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy)).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.enqueueGPUEnvironmentsForNode),
+			ctrlbuilder.WithPredicates(predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool {
+					oldNode, okOld := e.ObjectOld.(*corev1.Node)
+					newNode, okNew := e.ObjectNew.(*corev1.Node)
+					return okOld && okNew && vmGPUNodeChanged(oldNode, newNode)
+				},
+			})).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPod))
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
@@ -3077,10 +3089,6 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if virtualMachineInstanceKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newVMIObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
-		// The launcher pod is a status input (its waiting state is a fault this
-		// controller reports). The VMI owns it, not the environment, so a pod
-		// change is mapped back through that reference.
-		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
 	}
 	if ipClaimKindServed(mgr.GetRESTMapper()) {
 		// Owns: the claim is this environment's own child, and what it reports is

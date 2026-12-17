@@ -434,7 +434,7 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		stored := &aiv1alpha1.DevEnvironment{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
 		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
-		Expect(stored.Annotations[devEnvCleanupStatefulSetUIDAnnotation]).To(Equal(string(sts.UID)))
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(Equal(string(sts.UID)))
 
 		// The StatefulSet is gone now; its pods are still recognized through the
 		// UID cleanup recorded.
@@ -450,6 +450,103 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{}))).To(BeTrue())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(foreignPod), &corev1.Pod{})).To(Succeed(),
 			"a foreign pod carrying the environment label does not hold the deletion")
+	})
+
+	It("recognizes pods of a managed StatefulSet after it disappears before cleanup", func() {
+		name := "de-cleanup-recorded-uid"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-recorded-uid-env")
+		env.Finalizers = []string{devEnvFinalizer}
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-cleanup-recorded-sts-uid"),
+		}}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, sts).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		// Normal reconciliation records the managed StatefulSet's UID while it
+		// still exists.
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(Equal(string(sts.UID)))
+
+		// The StatefulSet disappears before cleanup runs; its pod is still
+		// recognized through the recorded UID.
+		Expect(c.Delete(ctx, sts)).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{})).To(Succeed())
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(sts, pod, testScheme)).To(Succeed())
+		Expect(c.Create(ctx, pod)).To(Succeed())
+		Expect(c.Delete(ctx, env)).To(Succeed())
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(devEnvCleanupPollInterval))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{})).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
+	})
+
+	It("keeps the earlier StatefulSet UID when the managed StatefulSet is recreated", func() {
+		name := "de-cleanup-recreated-sts"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-recreated-env")
+		env.Finalizers = []string{devEnvFinalizer}
+		first := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-cleanup-first-sts-uid"),
+		}}
+		Expect(ctrl.SetControllerReference(env, first, testScheme)).To(Succeed())
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, first).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Delete(ctx, first)).To(Succeed())
+		second := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-cleanup-second-sts-uid"),
+		}}
+		Expect(ctrl.SetControllerReference(env, second, testScheme)).To(Succeed())
+		Expect(c.Create(ctx, second)).To(Succeed())
+		_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(ContainSubstring(string(first.UID)))
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(ContainSubstring(string(second.UID)))
+
+		// A pod of the earlier StatefulSet still holds cleanup after the
+		// recreated one is gone.
+		Expect(c.Delete(ctx, second)).To(Succeed())
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(first, pod, testScheme)).To(Succeed())
+		Expect(c.Create(ctx, pod)).To(Succeed())
+		Expect(c.Delete(ctx, env)).To(Succeed())
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(devEnvCleanupPollInterval))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{})).To(Succeed())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
 	})
 
 	It("does not wait for pods of a same-name StatefulSet the environment does not control", func() {

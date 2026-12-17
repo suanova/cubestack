@@ -50,6 +50,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -216,11 +217,13 @@ const (
 	// StatefulSet is updated only when the template or replicas change.
 	stsSpecHashAnnotationKey = "ai.cubestack.io/sts-spec-hash"
 
-	// devEnvCleanupStatefulSetUIDAnnotation carries the UID of the managed
-	// StatefulSet into cleanup. The StatefulSet is deleted before its pods are
-	// awaited, so the UID has to be remembered to tell those pods from an
-	// orphan of a same-name StatefulSet the environment never controlled.
-	devEnvCleanupStatefulSetUIDAnnotation = "ai.cubestack.io/cleanup-statefulset-uid"
+	// devEnvStatefulSetUIDsAnnotation records the UIDs of every managed
+	// StatefulSet this environment has controlled, comma-separated, from normal
+	// reconciliation onward. Cleanup deletes the StatefulSet before awaiting its
+	// pods, so these UIDs tell those pods from an orphan of a same-name
+	// StatefulSet the environment never controlled, including pods of an earlier
+	// StatefulSet that was recreated with a new UID.
+	devEnvStatefulSetUIDsAnnotation = "ai.cubestack.io/managed-statefulset-uids"
 
 	// Gateway API well-known names used in route specs. listenerSetKind is the
 	// parent an L4 route attaches to: the environment contributes its own L4
@@ -654,7 +657,7 @@ func (r *DevEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.applyNetworkPolicy(ctx, &env); err != nil {
 		return r.recordStepFailure(ctx, &env, desired, err)
 	}
-	if err := r.applyStatefulSet(ctx, render); err != nil {
+	if err := r.applyStatefulSetAndRecord(ctx, render, &env, desired); err != nil {
 		return r.recordStepFailure(ctx, &env, desired, err)
 	}
 
@@ -800,7 +803,7 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 		return ctrl.Result{}, err
 	}
 
-	statefulSetUID, err := r.devEnvCleanupStatefulSetUID(ctx, env)
+	statefulSetUIDs, err := r.devEnvCleanupStatefulSetUIDs(ctx, env)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -818,7 +821,7 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	// NetworkPolicy must stay until every pod of the environment's StatefulSet
 	// is gone. The Pod watch wakes this cleanup as one is deleted; the requeue
 	// covers a missed event.
-	remaining, err := r.devEnvPodsRemain(ctx, env, statefulSetUID)
+	remaining, err := r.devEnvPodsRemain(ctx, env, statefulSetUIDs)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -859,44 +862,112 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	return ctrl.Result{}, r.Update(ctx, fresh)
 }
 
-// devEnvCleanupStatefulSetUID returns the UID of the StatefulSet this
-// environment controls, recording it on the environment while the object still
-// exists so a later pass can recognize its pods after the StatefulSet is gone.
-// A same-name StatefulSet the environment does not control is ignored; when no
-// UID was recorded its pods never hold the environment's deletion.
-func (r *DevEnvironmentReconciler) devEnvCleanupStatefulSetUID(ctx context.Context, env *aiv1alpha1.DevEnvironment) (types.UID, error) {
+// devEnvCleanupStatefulSetUIDs returns the UIDs of the StatefulSets this
+// environment controlled. Normal reconciliation records each managed UID before
+// the StatefulSet can disappear; cleanup adds the UID of a StatefulSet still
+// present, so an environment deleted before that recording still recognizes its
+// pods. A same-name StatefulSet the environment does not control is ignored.
+func (r *DevEnvironmentReconciler) devEnvCleanupStatefulSetUIDs(ctx context.Context, env *aiv1alpha1.DevEnvironment) ([]types.UID, error) {
 	var reader client.Reader = r.Client
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
+	uids := parseDevEnvStatefulSetUIDs(env.Annotations[devEnvStatefulSetUIDsAnnotation])
+	fresh := &aiv1alpha1.DevEnvironment{}
+	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, fresh); {
+	case err == nil:
+		for _, uid := range parseDevEnvStatefulSetUIDs(fresh.Annotations[devEnvStatefulSetUIDsAnnotation]) {
+			if !slices.Contains(uids, uid) {
+				uids = append(uids, uid)
+			}
+		}
+	case !apierrors.IsNotFound(err):
+		return nil, err
+	}
 	sts := &appsv1.StatefulSet{}
 	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, sts); {
 	case err == nil:
-		if ensureDevEnvOwned(sts, env) == nil {
-			if env.Annotations[devEnvCleanupStatefulSetUIDAnnotation] == string(sts.UID) {
-				return sts.UID, nil
+		if ensureDevEnvOwned(sts, env) == nil && !slices.Contains(uids, sts.UID) {
+			uids = append(uids, sts.UID)
+			if err := r.recordDevEnvStatefulSetUIDs(ctx, env, uids); err != nil {
+				return nil, err
 			}
-			patch := env.DeepCopy()
-			if patch.Annotations == nil {
-				patch.Annotations = map[string]string{}
-			}
-			patch.Annotations[devEnvCleanupStatefulSetUIDAnnotation] = string(sts.UID)
-			if err := r.Patch(ctx, patch, client.MergeFrom(env)); err != nil {
-				return "", err
-			}
-			return sts.UID, nil
 		}
 	case !apierrors.IsNotFound(err):
-		return "", err
+		return nil, err
 	}
-	if uid := env.Annotations[devEnvCleanupStatefulSetUIDAnnotation]; uid != "" {
-		return types.UID(uid), nil
+	return uids, nil
+}
+
+// recordDevEnvStatefulSetUID records a managed StatefulSet UID on the
+// environment once. The patch carries only that annotation, so the in-memory
+// revision annotations a reconcile adds for the pod template never persist.
+func (r *DevEnvironmentReconciler) recordDevEnvStatefulSetUID(ctx context.Context, env *aiv1alpha1.DevEnvironment, uid types.UID) error {
+	if uid == "" {
+		return nil
+	}
+	uids := parseDevEnvStatefulSetUIDs(env.Annotations[devEnvStatefulSetUIDsAnnotation])
+	if slices.Contains(uids, uid) {
+		return nil
+	}
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
 	}
 	fresh := &aiv1alpha1.DevEnvironment{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, fresh); err != nil {
-		return "", client.IgnoreNotFound(err)
+	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, fresh); {
+	case err == nil:
+		for _, stored := range parseDevEnvStatefulSetUIDs(fresh.Annotations[devEnvStatefulSetUIDsAnnotation]) {
+			if !slices.Contains(uids, stored) {
+				uids = append(uids, stored)
+			}
+		}
+	case !apierrors.IsNotFound(err):
+		return err
 	}
-	return types.UID(fresh.Annotations[devEnvCleanupStatefulSetUIDAnnotation]), nil
+	if slices.Contains(uids, uid) {
+		return nil
+	}
+	return r.recordDevEnvStatefulSetUIDs(ctx, env, append(uids, uid))
+}
+
+func (r *DevEnvironmentReconciler) recordDevEnvStatefulSetUIDs(ctx context.Context, env *aiv1alpha1.DevEnvironment, uids []types.UID) error {
+	values := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		values = append(values, string(uid))
+	}
+	encoded, err := json.Marshal(map[string]any{
+		metadataField: map[string]any{
+			annotationsField: map[string]string{
+				devEnvStatefulSetUIDsAnnotation: strings.Join(values, ","),
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, env, client.RawPatch(types.MergePatchType, encoded)); err != nil {
+		return err
+	}
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	env.Annotations[devEnvStatefulSetUIDsAnnotation] = strings.Join(values, ",")
+	return nil
+}
+
+func parseDevEnvStatefulSetUIDs(value string) []types.UID {
+	if value == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	uids := make([]types.UID, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			uids = append(uids, types.UID(part))
+		}
+	}
+	return uids
 }
 
 // devEnvPodsRemain reports whether a pod of the environment's managed
@@ -906,9 +977,9 @@ func (r *DevEnvironmentReconciler) devEnvCleanupStatefulSetUID(ctx context.Conte
 // may share. The reader is the uncached one when available so a stale cache does
 // not withdraw the NetworkPolicy while a pod is still present.
 func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *aiv1alpha1.DevEnvironment,
-	managedUID types.UID,
+	managedUIDs []types.UID,
 ) (bool, error) {
-	if managedUID == "" {
+	if len(managedUIDs) == 0 {
 		return false, nil
 	}
 	var reader client.Reader = r.Client
@@ -922,7 +993,7 @@ func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *ai
 	for i := range pods.Items {
 		owner := metav1.GetControllerOf(&pods.Items[i])
 		if owner == nil || owner.APIVersion != appsv1.SchemeGroupVersion.String() ||
-			owner.Kind != "StatefulSet" || owner.Name != env.Name || owner.UID != managedUID {
+			owner.Kind != "StatefulSet" || owner.Name != env.Name || !slices.Contains(managedUIDs, owner.UID) {
 			continue
 		}
 		return true, nil
@@ -3474,26 +3545,49 @@ func (r *DevEnvironmentReconciler) removeOwnedObject(ctx context.Context, env *a
 	return r.Delete(ctx, obj)
 }
 
+// applyStatefulSetAndRecord applies the StatefulSet and records its UID on the
+// environment. Recording patches the environment's metadata, so the desired
+// status object follows the new resource version before the status write.
+func (r *DevEnvironmentReconciler) applyStatefulSetAndRecord(ctx context.Context,
+	render, env, desired *aiv1alpha1.DevEnvironment,
+) error {
+	uid, err := r.applyStatefulSet(ctx, render)
+	if err != nil {
+		return err
+	}
+	rvBefore := env.ResourceVersion
+	if err := r.recordDevEnvStatefulSetUID(ctx, env, uid); err != nil {
+		return err
+	}
+	if env.ResourceVersion != rvBefore {
+		desired.ResourceVersion = env.ResourceVersion
+	}
+	return nil
+}
+
 // applyStatefulSet creates or updates the StatefulSet. The pod template is
 // compared by the stsSpecHash annotation rather than DeepEqual because the
 // API server defaults many template fields; an update is only needed when the
 // desired template or the replicas change.
-func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *aiv1alpha1.DevEnvironment) error {
+func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *aiv1alpha1.DevEnvironment) (types.UID, error) {
 	sts := r.desiredStatefulSet(env)
 	sts.Annotations = map[string]string{stsSpecHashAnnotationKey: r.stsSpecHash(env)}
 	if err := ctrl.SetControllerReference(env, sts, r.Scheme); err != nil {
-		return err
+		return "", err
 	}
 	existing := &appsv1.StatefulSet{}
 	err := r.Get(ctx, client.ObjectKey{Name: sts.Name, Namespace: sts.Namespace}, existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, sts)
+		if err := r.Create(ctx, sts); err != nil {
+			return "", err
+		}
+		return sts.UID, nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := ensureDevEnvOwned(existing, env); err != nil {
-		return err
+		return "", err
 	}
 	// The retention policy is a mutable field the controller owns now, but it is
 	// derived from spec.storage, which stsSpecHash already covers — so a
@@ -3504,7 +3598,7 @@ func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *ai
 		existing.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled == sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled
 	if existing.Annotations[stsSpecHashAnnotationKey] == sts.Annotations[stsSpecHashAnnotationKey] &&
 		existing.Spec.Replicas != nil && *existing.Spec.Replicas == *sts.Spec.Replicas && sameRetention {
-		return nil
+		return existing.UID, nil
 	}
 	// spec.volumeClaimTemplates is immutable once the StatefulSet exists, so an
 	// update must keep the templates already stored on the object. A StatefulSet
@@ -3514,7 +3608,10 @@ func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *ai
 	// environments get the platform-fixed claim template.
 	sts.Spec.VolumeClaimTemplates = existing.Spec.VolumeClaimTemplates
 	sts.ResourceVersion = existing.ResourceVersion
-	return r.Update(ctx, sts)
+	if err := r.Update(ctx, sts); err != nil {
+		return "", err
+	}
+	return existing.UID, nil
 }
 
 // stsSpecHash hashes the pod-template-affecting fields so applyStatefulSet can

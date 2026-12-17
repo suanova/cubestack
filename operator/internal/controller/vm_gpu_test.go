@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -567,6 +568,64 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeTrue())
+		})
+	})
+
+	Describe("watch mapping", func() {
+		It("enqueues every GPU environment when a node's GPU scheduling inputs change", func() {
+			gpu := gpuEnvironment()
+			gpu.Name = "gpu-watch-env"
+			other := vmTestEnvironment()
+			other.Name = "cpu-watch-env"
+			other.UID = "cpu-watch-uid"
+			c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(gpu, other).Build()
+			r := &VMEnvironmentReconciler{Client: c}
+
+			reqs := r.enqueueGPUEnvironmentsForNode(ctx, gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			Expect(reqs).To(HaveLen(1))
+			Expect(reqs[0].Name).To(Equal(gpu.Name))
+			Expect(reqs[0].Namespace).To(Equal(gpu.Namespace))
+		})
+
+		It("ignores node updates that cannot change GPU scheduling", func() {
+			oldNode := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			heartbeat := oldNode.DeepCopy()
+			heartbeat.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}
+			Expect(vmGPUNodeChanged(oldNode, heartbeat)).To(BeFalse())
+
+			relabelled := oldNode.DeepCopy()
+			relabelled.Labels["metax-tech.com/sku"] = "gpu-node-relabelled"
+			Expect(vmGPUNodeChanged(oldNode, relabelled)).To(BeTrue())
+
+			cordined := oldNode.DeepCopy()
+			cordined.Spec.Unschedulable = true
+			Expect(vmGPUNodeChanged(oldNode, cordined)).To(BeTrue())
+
+			notReady := oldNode.DeepCopy()
+			notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+			Expect(vmGPUNodeChanged(oldNode, notReady)).To(BeTrue())
+
+			resized := oldNode.DeepCopy()
+			resized.Status.Allocatable[corev1.ResourceName(vmGPUDeviceResource)] = resource.MustParse("2")
+			Expect(vmGPUNodeChanged(oldNode, resized)).To(BeTrue())
+		})
+
+		It("maps an ordinary GPU-holding pod to every GPU environment and ignores other pods", func() {
+			gpu := gpuEnvironment()
+			gpu.Name = "gpu-watch-env"
+			other := vmTestEnvironment()
+			other.Name = "cpu-watch-env"
+			other.UID = "cpu-watch-uid"
+			c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(gpu, other).Build()
+			r := &VMEnvironmentReconciler{Client: c}
+
+			reqs := r.enqueueForVMPod(ctx, gpuTestPod("occupant", "other", nil))
+			Expect(reqs).To(HaveLen(1))
+			Expect(reqs[0].Name).To(Equal(gpu.Name))
+
+			cpuPod := gpuTestPod("cpu", "other", nil)
+			cpuPod.Spec.Containers[0].Resources.Requests = nil
+			Expect(r.enqueueForVMPod(ctx, cpuPod)).To(BeEmpty())
 		})
 	})
 

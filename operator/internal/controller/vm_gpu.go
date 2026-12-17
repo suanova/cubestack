@@ -25,11 +25,14 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
 )
@@ -436,15 +439,90 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 // the node is not cordoned and reports Ready. Taints and pod tolerations are
 // left to the scheduler.
 func vmNodeSchedulable(node *corev1.Node) bool {
-	if node.Spec.Unschedulable {
-		return false
-	}
+	return !node.Spec.Unschedulable && vmNodeReady(node)
+}
+
+// vmNodeReady reports whether the node's Ready condition is true.
+func vmNodeReady(node *corev1.Node) bool {
 	for i := range node.Status.Conditions {
 		if node.Status.Conditions[i].Type == corev1.NodeReady {
 			return node.Status.Conditions[i].Status == corev1.ConditionTrue
 		}
 	}
 	return false
+}
+
+// vmNodeGPUAllocatable is the node's advertised whole-GPU capacity.
+func vmNodeGPUAllocatable(node *corev1.Node) int64 {
+	quantity, ok := node.Status.Allocatable[corev1.ResourceName(vmGPUDeviceResource)]
+	if !ok {
+		return 0
+	}
+	return quantity.Value()
+}
+
+// vmGPUNodeChanged reports whether a node update can change a GPU
+// environment's scheduling verdict: its labels, cordon state, readiness, or
+// advertised GPU capacity. Node heartbeat updates leave these unchanged and do
+// not wake the environments.
+func vmGPUNodeChanged(oldNode, newNode *corev1.Node) bool {
+	return !apiequality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
+		oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
+		vmNodeReady(oldNode) != vmNodeReady(newNode) ||
+		vmNodeGPUAllocatable(oldNode) != vmNodeGPUAllocatable(newNode)
+}
+
+// enqueueGPUEnvironmentsForNode maps a relevant node change to every
+// environment that requests a GPU: a node becoming ready, schedulable, matching
+// a selector, or advertising cards can satisfy one, and the reverse can break
+// another.
+func (r *VMEnvironmentReconciler) enqueueGPUEnvironmentsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
+	return r.enqueueGPUEnvironments(ctx)
+}
+
+// enqueueForVMPod maps a pod change to the environments it affects: a
+// virt-launcher pod wakes its own environment through its VMI reference, and an
+// ordinary pod that requests GPU device resources wakes every GPU environment
+// because creating, finishing or deleting it can free cards another environment
+// is waiting for.
+func (r *VMEnvironmentReconciler) enqueueForVMPod(ctx context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	reqs := vmEnqueueForLauncherPod(ctx, obj)
+	if vmPodGPURequest(pod) <= 0 {
+		return reqs
+	}
+	seen := make(map[types.NamespacedName]struct{}, len(reqs))
+	for _, req := range reqs {
+		seen[req.NamespacedName] = struct{}{}
+	}
+	for _, req := range r.enqueueGPUEnvironments(ctx) {
+		if _, ok := seen[req.NamespacedName]; ok {
+			continue
+		}
+		seen[req.NamespacedName] = struct{}{}
+		reqs = append(reqs, req)
+	}
+	return reqs
+}
+
+// enqueueGPUEnvironments lists the environments whose spec requests a GPU.
+func (r *VMEnvironmentReconciler) enqueueGPUEnvironments(ctx context.Context) []reconcile.Request {
+	list := &aiv1alpha1.VMEnvironmentList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		if !vmGPUActive(&list.Items[i]) {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+	}
+	return reqs
 }
 
 // vmNodeMatchesSelector reports whether a node carries every label in the
