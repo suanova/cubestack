@@ -202,15 +202,13 @@ func Render(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRunt
 		var roleSelector nodeSelection
 		roleSelector, res.Errors = resolveNodeSelector(ctx, role.Name, role.NodeSelector, res.Errors)
 		selector := mergeNodeSelections(serviceSelector, roleSelector)
-		res.Errors = injectModelSelector(&rr, rt.ProductLabel, rt.GPUType, selector, res.Errors)
+		res.Errors = injectModelSelector(&rr, rt, selector, res.Errors)
 		// A multi-value selection replaces any podTemplate entry for the same
 		// key: keeping it would AND an equality with the In term, which no node
 		// can satisfy. The gpuType pin is the exception — it is what keeps the
 		// role on its GPU type when the selection spans several.
 		modelPinLabel := ""
-		if rr.PodTemplate.Resources != nil &&
-			rr.PodTemplate.Resources.GPUPerPod != nil &&
-			rt.GPUType != "" {
+		if roleRequestsGPU(&rr, rt) {
 			modelPinLabel = rt.ProductLabel
 		}
 		for label, values := range selector {
@@ -415,6 +413,21 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 	}
 }
 
+// roleRequestsGPU reports whether the role requests GPUs, and so must be
+// constrained to its model's nodes: through gpuPerPod, or through the GPU
+// resource its runtime resolved (an sGPU profile declaring its slice in
+// extendedResources). A CPU-only role — no resolved GPU type, hence no
+// resolved resource either — stays unconstrained.
+func roleRequestsGPU(rr *RenderedRole, rt RoleRuntime) bool {
+	if rt.GPUType == "" {
+		return false
+	}
+	if rr.PodTemplate.Resources != nil && rr.PodTemplate.Resources.GPUPerPod != nil {
+		return true
+	}
+	return rt.Resource != ""
+}
+
 // injectModelSelector pins the role's scheduling to its resolved GPU type
 // (design §3.2/§5.2: the gpuType is the single product value the catalog
 // resolved): it merges a nodeSelector entry on the catalog entry's product
@@ -424,19 +437,14 @@ func finalizeNodeSelector(rr *RenderedRole, sel nodeSelection) {
 // stage. The pin may be the role's own podTemplate.nodeSelector, the
 // service-level or role-level nodeSelector template (single value or a
 // multi-value selection, whose In term is AND-combined with the pin). A
-// CPU-only role (no gpuPerPod or no resolved GPU type) is left unconstrained.
-func injectModelSelector(rr *RenderedRole, productLabel, gpuType string, sel nodeSelection, errs []Error) []Error {
-	if gpuType == "" {
+// role that requests no GPUs (no gpuPerPod and no resolved GPU resource, or no
+// resolved GPU type) is left unconstrained.
+func injectModelSelector(rr *RenderedRole, rt RoleRuntime, sel nodeSelection, errs []Error) []Error {
+	if !roleRequestsGPU(rr, rt) {
 		return errs
 	}
-	// Only roles that request GPUs are constrained to GPU-model nodes. A
-	// CPU-only auxiliary role (e.g. a router) must be able to run on any node
-	// — pinning it to GPU-model nodes would strand it on clusters without
-	// GPU nodes (or with no model label on non-GPU nodes).
-	if rr.PodTemplate.Resources == nil || rr.PodTemplate.Resources.GPUPerPod == nil {
-		return errs
-	}
-	label := productLabel
+	label := rt.ProductLabel
+	gpuType := rt.GPUType
 
 	if pinned, ok := rr.PodTemplate.NodeSelector[label]; ok && pinned != gpuType {
 		return append(errs, Error{
