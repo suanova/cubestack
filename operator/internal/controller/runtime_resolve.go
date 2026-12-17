@@ -54,6 +54,27 @@ const customEngine = "custom"
 // image rather than part of an engine build (design §4.4 rule 8).
 const routerRole = "router"
 
+// routerImageFor returns the platform-injected router image when the role is
+// the router role of a profile that has GPU roles; empty means "resolve as
+// usual". An all-CPU profile keeps its fully-explicit rule (design §4.4), and
+// an unset ::routerImage leaves the role inheriting a build image.
+func routerImageFor(role *aiv1alpha1.Role, hasGPURoles bool) string {
+	if !hasGPURoles || role.Name != routerRole {
+		return ""
+	}
+	return routerImage
+}
+
+// roleNeedsBuildImage reports whether a CPU role that is not fully explicit
+// still has to inherit an image from a GPU role's build. The PD router does
+// not: the platform may inject its image.
+func roleNeedsBuildImage(role *aiv1alpha1.Role, hasGPURoles bool) bool {
+	if roleRequestsGPU(role) || role.PodTemplate.Image != "" {
+		return false
+	}
+	return routerImageFor(role, hasGPURoles) == ""
+}
+
 // runtimeResolution is the outcome of resolving isvc.spec.gpuTypes through the
 // GPU catalog: the per-role runtime facts, the extended resource name of every
 // catalog GPU type, the source ConfigMap of every asset, and the failures to
@@ -200,18 +221,10 @@ func resolveRuntimes(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.Infe
 	allAssetsExplicit := allAssetSourcesExplicit(profile)
 	cpuImageMissing := false
 	for i := range profile.Spec.Roles {
-		role := &profile.Spec.Roles[i]
-		if roleRequestsGPU(role) || role.PodTemplate.Image != "" {
-			continue
+		if roleNeedsBuildImage(&profile.Spec.Roles[i], len(targets) > 0) {
+			cpuImageMissing = true
+			break
 		}
-		// The router role gets ::routerImage when the platform sets one; it
-		// does not need a GPU role's build resolved just to inherit an image.
-		// Only a profile that has GPU roles may take it: an all-CPU profile
-		// stays fully explicit (design §4.4).
-		if role.Name == routerRole && routerImage != "" && len(targets) > 0 {
-			continue
-		}
-		cpuImageMissing = true
 	}
 
 	// Rule 6: resolve a build for every GPU role that needs one. A fully
@@ -466,8 +479,8 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 		// only an unset ::routerImage falls back to inheriting a build image.
 		// An all-CPU profile keeps its explicit-image rule: with no GPU role
 		// there is no PD router to supply, so the injection cannot apply.
-		if image == "" && role.Name == routerRole && routerImage != "" && len(targets) > 0 {
-			image = routerImage
+		if image == "" {
+			image = routerImageFor(role, len(targets) > 0)
 		}
 		if image == "" {
 			switch len(builds) {
