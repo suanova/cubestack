@@ -457,14 +457,21 @@ func vmNodeSchedulable(node *corev1.Node) bool {
 	return !node.Spec.Unschedulable && vmNodeReady(node) && vmNodeTaintsTolerated(node)
 }
 
-// vmNodeTaintsTolerated reports whether the rendered VM pod tolerates the node's
-// taints. The VM pod declares no tolerations, so any NoSchedule or NoExecute
-// taint keeps the scheduler away. PreferNoSchedule is only a preference and
-// does not block placement.
+// vmNodeTaintsTolerated reports whether the scheduler can place the rendered VM
+// pod on the node. The VMI declares no tolerations, but the admitted launcher
+// pod can gain some: the ExtendedResourceToleration admission plugin adds an
+// Exists/NoSchedule toleration for each extended resource the pod requests, and
+// KubeVirt requests vmGPUDeviceResource for each passed-through card. A
+// NoSchedule taint on that key is therefore tolerated; any other NoSchedule or
+// NoExecute taint keeps the scheduler away. PreferNoSchedule is only a
+// preference and does not block placement.
 func vmNodeTaintsTolerated(node *corev1.Node) bool {
 	for i := range node.Spec.Taints {
-		effect := node.Spec.Taints[i].Effect
-		if effect == corev1.TaintEffectNoSchedule || effect == corev1.TaintEffectNoExecute {
+		taint := node.Spec.Taints[i]
+		if taint.Effect == corev1.TaintEffectNoSchedule && taint.Key == vmGPUDeviceResource {
+			continue
+		}
+		if taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute {
 			return false
 		}
 	}

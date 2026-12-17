@@ -953,13 +953,19 @@ func (r *DevEnvironmentReconciler) recordDevEnvStatefulSetUIDs(ctx context.Conte
 	if err != nil {
 		return err
 	}
-	if err := r.Patch(ctx, env, client.RawPatch(types.MergePatchType, encoded)); err != nil {
+	// Patch a copy so a newer spec stored on the server is not decoded back into
+	// the reconciliation snapshot: the render and route wiring in this pass must
+	// keep using the spec the applied Service was built from. Only the metadata
+	// this pass needs afterwards is copied back.
+	patched := env.DeepCopy()
+	if err := r.Patch(ctx, patched, client.RawPatch(types.MergePatchType, encoded)); err != nil {
 		return err
 	}
 	if env.Annotations == nil {
 		env.Annotations = map[string]string{}
 	}
 	env.Annotations[devEnvStatefulSetUIDsAnnotation] = strings.Join(values, ",")
+	env.ResourceVersion = patched.ResourceVersion
 	return nil
 }
 
@@ -1031,8 +1037,12 @@ func (r *DevEnvironmentReconciler) deleteDevEnvObject(ctx context.Context, env *
 // the workload and, per its retention policy, disposes of the workspace claim. A
 // missing or foreign StatefulSet is left alone.
 func (r *DevEnvironmentReconciler) deleteStatefulSet(ctx context.Context, env *aiv1alpha1.DevEnvironment) error {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
 	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, client.ObjectKey{Name: env.Name, Namespace: env.Namespace}, sts); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Name: env.Name, Namespace: env.Namespace}, sts); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	if err := ensureDevEnvOwned(sts, env); err != nil {
@@ -1051,7 +1061,10 @@ func (r *DevEnvironmentReconciler) deleteStatefulSet(ctx context.Context, env *a
 			return client.IgnoreNotFound(err)
 		}
 	}
-	return client.IgnoreNotFound(r.Delete(ctx, sts))
+	// Guard the delete with the UID the ownership check verified: removing the
+	// last finalizer may have deleted the object, and a same-name replacement
+	// created in between must not be deleted by this pass.
+	return client.IgnoreNotFound(r.Delete(ctx, sts, client.Preconditions{UID: &sts.UID}))
 }
 
 // detachWorkspaceClaims makes the environment's workspace claims independent of
@@ -3653,10 +3666,22 @@ func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *ai
 	sameRetention := existing.Spec.PersistentVolumeClaimRetentionPolicy != nil &&
 		existing.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted == sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted &&
 		existing.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled == sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled
-	if existing.Annotations[stsSpecHashAnnotationKey] == sts.Annotations[stsSpecHashAnnotationKey] &&
-		existing.Spec.Replicas != nil && *existing.Spec.Replicas == *sts.Spec.Replicas && sameRetention &&
-		!needsGuard {
-		return existing.UID, holdsFinalizer, nil
+	specMatches := existing.Annotations[stsSpecHashAnnotationKey] == sts.Annotations[stsSpecHashAnnotationKey] &&
+		existing.Spec.Replicas != nil && *existing.Spec.Replicas == *sts.Spec.Replicas && sameRetention
+	if specMatches {
+		if !needsGuard {
+			return existing.UID, holdsFinalizer, nil
+		}
+		// Only the UID-record guard is missing: patch the finalizers with an
+		// optimistic lock instead of replacing the object, so annotations written
+		// by other actors survive.
+		original := existing.DeepCopy()
+		existing.Finalizers = append(slices.Clone(existing.Finalizers), devEnvStatefulSetUIDFinalizer)
+		if err := r.Patch(ctx, existing,
+			client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+			return "", false, err
+		}
+		return existing.UID, true, nil
 	}
 	// spec.volumeClaimTemplates is immutable once the StatefulSet exists, so an
 	// update must keep the templates already stored on the object. A StatefulSet

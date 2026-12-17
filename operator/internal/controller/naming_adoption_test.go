@@ -754,4 +754,118 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseTerminating))
 		Expect(stored.Finalizers).To(ContainElement(vmFinalizer))
 	})
+
+	It("records a StatefulSet UID without overwriting the pass's spec snapshot", func() {
+		name := "de-uid-record-snapshot"
+		snapshot := validDevEnvironment(name)
+		snapshot.UID = types.UID("de-uid-record-snapshot-env")
+		newer := snapshot.DeepCopy()
+		newer.Spec.Image = "registry.local/newer-image:1"
+		c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(newer).Build()
+		r := &DevEnvironmentReconciler{Client: c, Scheme: testScheme}
+
+		Expect(r.recordDevEnvStatefulSetUIDs(ctx, snapshot,
+			[]types.UID{types.UID("de-uid-record-snapshot-sts")})).To(Succeed())
+		Expect(snapshot.Spec.Image).To(Equal(testDevImage))
+		Expect(snapshot.Annotations[devEnvStatefulSetUIDsAnnotation]).To(Equal("de-uid-record-snapshot-sts"))
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(snapshot), stored)).To(Succeed())
+		Expect(stored.Spec.Image).To(Equal("registry.local/newer-image:1"))
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(Equal("de-uid-record-snapshot-sts"))
+	})
+
+	It("removes the UID guard even when the cached StatefulSet predates it", func() {
+		name := "de-delete-stale-guard"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-delete-stale-guard-env")
+		env.Spec.Storage.PVCRetention = aiv1alpha1.PVCRetentionDelete
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-delete-stale-guard-sts"),
+		}}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		stale := sts.DeepCopy()
+		c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(env, sts).Build()
+		stored := &appsv1.StatefulSet{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(sts), stored)).To(Succeed())
+		stored.Finalizers = append(stored.Finalizers, devEnvStatefulSetUIDFinalizer)
+		Expect(c.Update(ctx, stored)).To(Succeed())
+		r := &DevEnvironmentReconciler{
+			Client: staleStatefulSetClient{Client: c, stale: stale}, APIReader: c, Scheme: testScheme,
+		}
+
+		Expect(r.deleteStatefulSet(ctx, env)).To(Succeed())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))).To(BeTrue())
+	})
+
+	It("deletes the StatefulSet only with the UID precondition it verified", func() {
+		name := "de-delete-uid-precondition"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-delete-uid-precondition-env")
+		env.Spec.Storage.PVCRetention = aiv1alpha1.PVCRetentionDelete
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-delete-uid-precondition-sts"),
+		}}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		var precondition *metav1.Preconditions
+		c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(env, sts).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object,
+					opts ...client.DeleteOption) error {
+					delOpts := (&client.DeleteOptions{}).ApplyOptions(opts)
+					precondition = delOpts.Preconditions
+					return cl.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		Expect(r.deleteStatefulSet(ctx, env)).To(Succeed())
+		Expect(precondition).NotTo(BeNil())
+		Expect(precondition.UID).NotTo(BeNil())
+		Expect(*precondition.UID).To(Equal(sts.UID))
+	})
+
+	It("adds the UID guard to a matching StatefulSet without dropping its annotations", func() {
+		name := "de-uid-guard-annotations"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-uid-guard-annotations-env")
+		r := &DevEnvironmentReconciler{Scheme: testScheme}
+		sts := r.desiredStatefulSet(env)
+		sts.UID = types.UID("de-uid-guard-annotations-sts")
+		sts.Annotations = map[string]string{
+			stsSpecHashAnnotationKey:    r.stsSpecHash(env),
+			"example.com/operator-note": "keep",
+		}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(env, sts).Build()
+		r.Client = c
+		r.APIReader = c
+
+		uid, holds, err := r.applyStatefulSet(ctx, env)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(uid).To(Equal(sts.UID))
+		Expect(holds).To(BeTrue())
+		got := &appsv1.StatefulSet{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(sts), got)).To(Succeed())
+		Expect(got.Annotations).To(HaveKeyWithValue("example.com/operator-note", "keep"))
+		Expect(got.Annotations).To(HaveKeyWithValue(stsSpecHashAnnotationKey, r.stsSpecHash(env)))
+		Expect(got.Finalizers).To(ContainElement(devEnvStatefulSetUIDFinalizer))
+	})
 })
+
+// staleStatefulSetClient serves a StatefulSet snapshot that predates the UID
+// guard from Get, modeling an informer cache that has not observed the guard
+// write yet.
+type staleStatefulSetClient struct {
+	client.Client
+	stale *appsv1.StatefulSet
+}
+
+func (c staleStatefulSetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption,
+) error {
+	if sts, ok := obj.(*appsv1.StatefulSet); ok {
+		c.stale.DeepCopyInto(sts)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}

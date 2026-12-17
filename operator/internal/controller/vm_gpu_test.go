@@ -464,6 +464,22 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(state.ready).To(BeTrue())
 		})
 
+		It("accepts a NoSchedule taint on the GPU resource the launcher requests", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+
+			node.Spec.Taints[0].Effect = corev1.TaintEffectNoExecute
+			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err = r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+		})
+
 		It("accepts a case-variant model against an MXC500 node label", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
