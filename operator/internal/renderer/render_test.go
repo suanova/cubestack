@@ -471,7 +471,7 @@ var _ = Describe("Render", func() {
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {Resource: nvidiaResource, ProductLabel: nvidiaProductLabel, GPUType: nvidiaModelH200},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		res := Render(renderISVC(), p, roleModels(p, renderModel()), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonInvalidOverride))
 		Expect(res.Errors[0].Msg).To(ContainSubstring(nvidiaResource))
@@ -485,7 +485,7 @@ var _ = Describe("Render", func() {
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		res := Render(renderISVC(), p, roleModels(p, renderModel()), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].ExtendedResources).To(Equal(map[string]int64{sgpuResource: 1, "metax-tech.com/vcore": 50}))
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
@@ -499,7 +499,7 @@ var _ = Describe("Render", func() {
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
 		}
-		res := Render(renderISVC(), p, renderModel(), nil, runtimes, nil, nil)
+		res := Render(renderISVC(), p, roleModels(p, renderModel()), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(HaveLen(1))
 		Expect(res.Errors[0].Reason).To(Equal(ReasonModelSchedulingConflict))
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC900}))
@@ -894,7 +894,7 @@ var _ = Describe("Render", func() {
 		runtimes := map[string]RoleRuntime{
 			prefillRole: {Resource: metaxResource, ProductLabel: metaxProductLabel, GPUType: metaxModelC500},
 		}
-		res := Render(isvc, p, renderModel(), nil, runtimes, nil, nil)
+		res := Render(isvc, p, roleModels(p, renderModel()), nil, runtimes, nil, nil)
 		Expect(res.Errors).To(BeEmpty())
 		Expect(res.Roles[1].PodTemplate.NodeSelector).To(Equal(map[string]string{metaxProductLabel: metaxModelC500}))
 	})
