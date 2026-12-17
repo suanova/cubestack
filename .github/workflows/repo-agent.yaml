@@ -1,0 +1,36 @@
+# Comment-driven repo agent: /cherrypick | /cherry-pick <branch>..., @suanova-bot <instruction>.
+# Implementation lives in suanova/ci-toolkit.
+
+name: repo-agent
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: repo-agent-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+  # Workflow-level concurrency also sees ordinary comments (including the bot's
+  # own summary); the default single pending slot would let a later one cancel a queued run.
+  queue: max
+
+jobs:
+  repo-agent:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+    uses: suanova/ci-toolkit/.github/workflows/repo-agent.yaml@main
+    secrets:
+      SUANOVA_BOT_APP_PRIVATE_KEY: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+      AGENT_LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
+    with:
+      runner_labels: ${{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
+      bot_client_id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
+      llm_base_url: ${{ vars.AGENT_LLM_BASE_URL }}
+      llm_model: ${{ vars.AGENT_LLM_MODEL }}
