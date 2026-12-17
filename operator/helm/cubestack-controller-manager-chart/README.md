@@ -732,7 +732,7 @@ The kustomize deployment (`make deploy`) carries the same two args in
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Eight flags carry that, fed by `vm.*` values — these always render:
+Nine flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
@@ -744,6 +744,7 @@ Eight flags carry that, fed by `vm.*` values — these always render:
 | `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
 | `vm.roceResource` | `--vm-roce-resource` | `mellanox.com/roce_vf` |
 | `vm.roceNetwork` | `--vm-roce-nad` | `cubestack-system/vm-roce-network` |
+| `vm.gpuModelLabel` | `--vm-gpu-model-label` | `metax-tech.com/gpu.product` |
 
 `diskStorageClass` must name the storage class the platform's KubeVirt and CDI
 install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
@@ -803,6 +804,73 @@ mirror; and a resource name that the nodes do not advertise leaves the request
 unmatched (`No node advertises the extended resource ...`) until
 `vm.roceResource`, the NAD's `resourceName` annotation and the node policy agree.
 
+#### GPU passthrough
+
+An environment requesting `spec.resources.gpu.vendor: metax` gets whole MXC500
+cards passed through to its guest. Whole cards are exclusive: the request
+cannot be shared, and a card is released when the environment stops. The
+controller renders one `hostDevices` entry per card (`gpu0`, `gpu1`, ...,
+`deviceName: metax-tech.com/vfio-gpu`); KubeVirt has no count field. The
+supported matrix is Ubuntu 22.04 or 24.04 LTS Server, amd64, MetaX only. A
+request for `nvidia` (the API default when `vendor` is omitted) or a guest OS
+outside that matrix is rejected before creation with `Accepted=False`, reason
+`GuestDriverUnsupported`, and a message stating that the VM form currently
+supports `vendor: metax` only; the requested vendor is never rewritten.
+vGPU/MIG and NUMA placement are out of scope.
+
+`spec.resources.gpu.model` is matched against the node label named by
+`vm.gpuModelLabel` (default `metax-tech.com/gpu.product`, the key the MetaX GPU
+operator writes). If `spec.nodeSelector` also sets that key to a different
+value, the model wins and the `Accepted` condition message says so; every
+other selector is kept as written. Set `vm.gpuModelLabel` if your cluster's GPU
+operator advertises models under another key (Q-VM6; the default follows the
+MetaX GPU operator's label key and is recorded with V-3 below).
+
+Before a GPU environment can start, an administrator must provision:
+
+- Host GPU binding: the MetaX GPU operator binds the cards to `vfio-pci` and
+  the device plugin advertises each card as the extended resource
+  `metax-tech.com/vfio-gpu` on its node.
+- KubeVirt `spec.configuration.permittedHostDevices.pciHostDevices` must carry
+  an entry with `resourceName: metax-tech.com/vfio-gpu`,
+  `externalResourceProvider: true`, and a MetaX PCI selector — vendor `9999`
+  (or `0x9999`) and the four-hex product id, e.g. `9999:4001` for MXC500.
+
+Unmet GPU prerequisites leave the environment `Pending` with
+`PlatformReady=False` and a diagnostic reason, never `Failed`:
+`InsufficientGpu` when the matching node's allocatable cards minus those
+already requested leave fewer than `count` free; `GpuNotReadyOnNode` when no
+node matching the selector is ready or advertises the GPU resource; and
+`GpuUnavailable` when the KubeVirt permitted list lacks the external-provider
+entry or its PCI selector does not match the requested card (for MXC500 the
+selector must be `9999:4001`; a stale `9999:4000` entry is refused rather than
+silently keeping the card away from the guest). Free capacity is computed per
+node against the scheduler's view of allocated cards, so the scheduler stays
+authoritative.
+
+The guest driver is **not baked into any golden image**. The compatibility
+matrix is **Guest OS × vendor × version**: this release accepts Ubuntu 22.04 or
+24.04 LTS Server (amd64) with MetaX MXC500 whole-card passthrough only, and the
+matching MetaX MACA driver packages (`metax-driver-<version>-deb-x86_64.run`,
+e.g. MACA 3.9.6 on the reference cluster) ship offline with the installer /
+internal repository alongside the host payload. Install the package in each
+GPU guest:
+
+```bash
+sudo ./metax-driver-<version>-deb-x86_64.run -- -f   # DKMS builds the metax module
+sudo modprobe metax
+mx-smi
+```
+
+DKMS compiles the module for the running guest kernel, so a guest kernel
+upgrade requires reinstalling the driver once. Acceptance is proven in the
+guest by `lspci -nn | grep -i 9999` (PCI passthrough succeeded) **and**
+`mx-smi` showing the attached cards (driver ready); `lspci` alone is not
+enough. Record of V-3/Q-VM6: `hostDevices` rendering and model-label mapping
+are covered by controller unit tests; the label key default is configurable
+through `vm.gpuModelLabel`, and live `lspci` + `mx-smi` verification against a
+GPU cluster remains an operational acceptance step.
+
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
 shared Gateway provides (the `gateway.*` and `l4PortRange.*` values above).
@@ -812,7 +880,7 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set vm.diskStorageClass=my-rbd-class
 ```
 
-The kustomize deployment (`make deploy`) carries the same eight args in
+The kustomize deployment (`make deploy`) carries the same nine args in
 `operator/config/manager/manager.yaml`.
 
 ## Uninstall

@@ -160,6 +160,8 @@ type VMEnvironmentControllerConfig struct {
 	// those VFs back.
 	RoCEResource string
 	RoCENetwork  string
+	// GPUModelLabel is the node label key the GPU model is matched against.
+	GPUModelLabel string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -212,6 +214,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.RoCENetwork == "" {
 		c.RoCENetwork = defaultVMRoCENetwork
+	}
+	if c.GPUModelLabel == "" {
+		c.GPUModelLabel = defaultVMGPUModelLabel
 	}
 	return c
 }
@@ -427,7 +432,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachineWithRoCE(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment)
+	vmDesired := newVirtualMachineWithRoCE(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment, cfg.GPUModelLabel)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -513,7 +518,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	}
 	if len(findings) == 0 && !conflicted {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
-			"Accepted", "The spec is applied as written")
+			"Accepted", vmAcceptedConditionMessage(env, cfg))
 		// The refusal no longer applies — the disks were reverted or the
 		// environment stopped — and this pass applies the template that lifts
 		// it. Clearing the latch here keeps it from refusing a later
@@ -905,6 +910,10 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
 	}
+	gpu, err := r.reconcileVMGPU(ctx, env)
+	if err != nil {
+		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
+	}
 
 	// PlatformReady carries one composed verdict, and is written once: the
 	// platform the environment needs is the platform the cluster serves, or the
@@ -914,22 +923,18 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	// status change — and the pass then stores a status whose only difference
 	// from the stored one is a timestamp: a status write, which through this
 	// controller's own watch is another pass.
-	ready, reason, message := vmNetworkVerdict(platform, underlay, roce)
+	ready, reason, message := vmNetworkVerdict(platform, underlay, roce, gpu)
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
 
-	failedUnderlay := underlay.requested && !underlay.ready
-	failedRoCE := roce.requested && !roce.ready
-	if (failedUnderlay || failedRoCE) && startWanted {
-		failureReason, failureMessage := underlay.reason, underlay.message
-		if !failedUnderlay {
-			failureReason, failureMessage = roce.reason, roce.message
-		}
+	attachmentFailed := (underlay.requested && !underlay.ready) ||
+		(roce.requested && !roce.ready) || (gpu.requested && !gpu.ready)
+	if attachmentFailed && startWanted {
 		// The platform's resources for this environment are not in place, so
 		// nothing below is rendered — an existing VM is left as it is, and a VM
 		// that is running keeps the address it already holds: a claim that broke
 		// after binding keeps its address (§10.4). The phase stays Pending, never
 		// Failed (§12.2).
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, failureReason, failureMessage)
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reason, message)
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
@@ -956,28 +961,29 @@ func (r *VMEnvironmentReconciler) networkStepFailure(desired *aiv1alpha1.VMEnvir
 
 // vmNetworkVerdict composes the platform's verdict with the requested
 // attachments' into the one PlatformReady verdict the pass writes.
-func vmNetworkVerdict(platform vmPlatformState, underlay vmUnderlayState, roce vmRoCEState) (bool, string, string) {
+func vmNetworkVerdict(platform vmPlatformState, underlay vmUnderlayState, roce vmRoCEState, gpu vmGPUState) (bool, string, string) {
 	ready, reason, message := platform.ready, platform.reason, platform.message
 	if underlay.requested {
 		ready, reason, message = underlay.ready, underlay.reason, underlay.message
 	}
-	if !roce.requested {
-		return ready, reason, message
+	if roce.requested {
+		if !underlay.requested {
+			ready, reason, message = roce.ready, roce.reason, roce.message
+		} else if underlay.ready && (!roce.ready || message == platform.message) {
+			// The underlay is ready and RoCE was requested too: a RoCE failure
+			// is the composed verdict, and with both ready the underlay's gateway
+			// sentence is the more informative one unless it is the generic ready
+			// sentence, in which case the RoCE sentence (address, pool, duplicate
+			// finding) is.
+			ready, reason, message = roce.ready, roce.reason, roce.message
+		}
 	}
-	if !underlay.requested {
-		return roce.ready, roce.reason, roce.message
-	}
-	if !underlay.ready {
-		// Both attachments are requested and the underlay is not ready: its
-		// verdict stands, and the gate reports it below.
-		return ready, reason, message
-	}
-	// The underlay is ready and RoCE was requested too: a RoCE failure is the
-	// composed verdict, and with both ready the underlay's gateway sentence is
-	// the more informative one unless it is the generic ready sentence, in
-	// which case the RoCE sentence (address, pool, duplicate finding) is.
-	if !roce.ready || message == platform.message {
-		ready, reason, message = roce.ready, roce.reason, roce.message
+	if gpu.requested {
+		switch {
+		case !ready:
+		case !gpu.ready, message == platform.message:
+			ready, reason, message = gpu.ready, gpu.reason, gpu.message
+		}
 	}
 	return ready, reason, message
 }
@@ -1858,6 +1864,7 @@ func vmSpecFindingsWithGuest(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VM
 		}
 	}
 	findings = append(findings, vmReservedFieldFindings(env)...)
+	findings = append(findings, vmGPUFindings(env, image)...)
 	return findings
 }
 
@@ -2018,10 +2025,6 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	}
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled && env.Spec.Network.RDMAType == aiv1alpha1.RDMATypeInfiniBand {
 		findings = append(findings, vmSpecFinding{reason: reasonRdmaTypeNotSupported, message: vmRDMAInfiniBandMessage})
-	}
-	if env.Spec.Resources.GPU != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.resources.gpu is not supported yet"})
 	}
 	if len(env.Spec.Ports) > 0 {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -3036,6 +3039,9 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("the L4 port range %d-%d is not a usable range", cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
 	}
 	if err := validateVMRoCEConfig(cfg); err != nil {
+		return err
+	}
+	if err := validateVMGPUConfig(cfg); err != nil {
 		return err
 	}
 	if r.Recorder == nil {

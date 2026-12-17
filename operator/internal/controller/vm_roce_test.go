@@ -694,7 +694,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		platformFailed := vmPlatformState{ready: false, reason: "PlatformNotReady", message: "no KubeVirt"}
 
 		It("keeps the platform verdict when RoCE is not requested", func() {
-			ready, reason, message := vmNetworkVerdict(platformFailed, vmUnderlayState{}, vmRoCEState{})
+			ready, reason, message := vmNetworkVerdict(platformFailed, vmUnderlayState{}, vmRoCEState{}, vmGPUState{})
 			Expect(ready).To(BeFalse())
 			Expect(reason).To(Equal("PlatformNotReady"))
 			Expect(message).To(Equal("no KubeVirt"))
@@ -702,7 +702,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 
 		It("uses the RoCE verdict when RoCE is the only attachment", func() {
 			roce := vmRoCEState{requested: true, ready: false, reason: vmReasonRoCEUnavailable, message: vmTestRoCEMissingMessage}
-			ready, reason, message := vmNetworkVerdict(platformReady, vmUnderlayState{}, roce)
+			ready, reason, message := vmNetworkVerdict(platformReady, vmUnderlayState{}, roce, vmGPUState{})
 			Expect(ready).To(BeFalse())
 			Expect(reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(message).To(Equal(vmTestRoCEMissingMessage))
@@ -711,7 +711,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		It("keeps a failed underlay as the verdict when both are requested", func() {
 			underlay := vmUnderlayState{requested: true, ready: false, reason: vmReasonUnderlayUnavailable, message: "no underlay pool"}
 			roce := vmRoCEState{requested: true, ready: false, reason: vmReasonRoCEUnavailable, message: vmTestRoCEMissingMessage}
-			ready, reason, message := vmNetworkVerdict(platformReady, underlay, roce)
+			ready, reason, message := vmNetworkVerdict(platformReady, underlay, roce, vmGPUState{})
 			Expect(ready).To(BeFalse())
 			Expect(reason).To(Equal(vmReasonUnderlayUnavailable))
 			Expect(message).To(Equal("no underlay pool"))
@@ -720,7 +720,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		It("reports a RoCE failure when the underlay is ready", func() {
 			underlay := vmUnderlayState{requested: true, ready: true, reason: reasonReady, message: "underlay ready"}
 			roce := vmRoCEState{requested: true, ready: false, reason: vmReasonRoCEUnavailable, message: vmTestRoCEMissingMessage}
-			ready, reason, message := vmNetworkVerdict(platformReady, underlay, roce)
+			ready, reason, message := vmNetworkVerdict(platformReady, underlay, roce, vmGPUState{})
 			Expect(ready).To(BeFalse())
 			Expect(reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(message).To(Equal(vmTestRoCEMissingMessage))

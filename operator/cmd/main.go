@@ -125,7 +125,7 @@ func main() {
 	var activityAgentImage, permissionInitImage string
 	var vmStopGrace, vmBootTimeout time.Duration
 	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
-	var vmRoCEResource, vmRoCENetwork string
+	var vmRoCEResource, vmRoCENetwork, vmGPUModelLabel string
 	var consoleProxyNamespace string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -204,6 +204,10 @@ func main() {
 	flag.StringVar(&vmRoCENetwork, "vm-roce-nad", "cubestack-system/vm-roce-network",
 		"Namespace/name of the shared SR-IOV NetworkAttachmentDefinition backing the RoCE VFs. "+
 			"A VMEnvironment asking for RoCE passes it in its multus network.")
+	flag.StringVar(&vmGPUModelLabel, "vm-gpu-model-label", "metax-tech.com/gpu.product",
+		"Node label key a VMEnvironment's spec.resources.gpu.model is matched against. "+
+			"The GPU operator writes a card's model to this label; an install whose operator uses "+
+			"another key overrides it here.")
 	flag.StringVar(&consoleProxyNamespace, "console-proxy-namespace", "cubestack-system",
 		"Namespace of the vm-console-proxy Deployment and Service the VMEnvironment controller "+
 			"publishes console HTTPRoutes into and points them at. The helm chart renders it from "+
@@ -469,6 +473,7 @@ func main() {
 			ConsoleProxyNamespace:  consoleProxyNamespace,
 			RoCEResource:           vmRoCEResource,
 			RoCENetwork:            vmRoCENetwork,
+			GPUModelLabel:          vmGPUModelLabel,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VMEnvironment")

@@ -233,6 +233,12 @@ awk '
   print ind "- --vm-roce-nad={{ .Values.vm.roceNetwork }}"
   next
 }
+/^[[:space:]]*- --vm-gpu-model-label=metax-tech\.com\/gpu\.product$/ {
+  if (vm_gpu_model_label++) { print "duplicate --vm-gpu-model-label line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-gpu-model-label={{ .Values.vm.gpuModelLabel }}"
+  next
+}
 /^[[:space:]]*- --console-proxy-namespace=cubestack-system$/ {
   if (console_proxy_ns++) { print "duplicate --console-proxy-namespace line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
@@ -261,7 +267,7 @@ END {
     print "rdma resource args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
-  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1) {
+  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1 || vm_gpu_model_label != 1) {
     print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
@@ -607,8 +613,10 @@ expect_render proxy-replicas-set present '^  replicas: 3$' --set consoleProxy.re
 # release namespace the chart installed the proxy Service into.
 expect_render defaults present '^[[:space:]]*- --vm-roce-resource=mellanox\.com/roce_vf$'
 expect_render defaults present '^[[:space:]]*- --vm-roce-nad=cubestack-system/vm-roce-network$'
+expect_render defaults present '^[[:space:]]*- --vm-gpu-model-label=metax-tech\.com/gpu\.product$'
 expect_render roce-custom present '^[[:space:]]*- --vm-roce-resource=example\.com/vf$' --set vm.roceResource=example.com/vf
 expect_render roce-custom present '^[[:space:]]*- --vm-roce-nad=roce/sriov-net$' --set vm.roceNetwork=roce/sriov-net
+expect_render gpu-custom present '^[[:space:]]*- --vm-gpu-model-label=example\.com/gpu-model$' --set vm.gpuModelLabel=example.com/gpu-model
 expect_render defaults present '^[[:space:]]*- --console-proxy-namespace=cubestack-system$' --namespace cubestack-system
 expect_render ns-release present '^[[:space:]]*- --console-proxy-namespace=cubestack-prod$' --namespace cubestack-prod
 # The metrics patch must target the manager Deployment by name only: a second

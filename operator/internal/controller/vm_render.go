@@ -923,13 +923,14 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 // virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
 // is always there; an underlay environment gets a second interface on the NAD
 // its IPClaim minted, and a RoCE VF is attached as a multus SR-IOV interface
-// with its extended resource request; InfiniBand and passthrough devices belong
-// to later stories and are refused by the spec gate until then. dnsServers and
+// with its extended resource request. A MetaX GPU request renders one
+// hostDevices entry per whole card and pins the model's node label; InfiniBand
+// and other accelerators are refused by the spec gate. dnsServers and
 // clusterCIDRs are the platform's own values for what the guest applies once per
 // instance, and reach no further than the guest's identity
 // (::vmFirmwareUUIDWithRoCEWithRoCE).
 func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
-	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment,
+	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment, gpuModelLabel ...string,
 ) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
@@ -1037,6 +1038,10 @@ func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disk
 		"disks":      deviceDisks,
 		"interfaces": interfaces,
 	}
+	if vmGPUActive(env) {
+		req := vmGPUSpec(env)
+		devices["hostDevices"] = vmGPUHostDevices(req.count)
+	}
 	if len(filesystems) > 0 {
 		devices["filesystems"] = filesystems
 	}
@@ -1062,8 +1067,12 @@ func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disk
 		"volumes":          volumes,
 		"evictionStrategy": eviction,
 	}
-	if len(env.Spec.NodeSelector) > 0 {
-		templateSpec["nodeSelector"] = stringMap(env.Spec.NodeSelector)
+	modelLabel := defaultVMGPUModelLabel
+	if len(gpuModelLabel) > 0 && gpuModelLabel[0] != "" {
+		modelLabel = gpuModelLabel[0]
+	}
+	if selector := vmEffectiveNodeSelector(env, modelLabel); len(selector) > 0 {
+		templateSpec["nodeSelector"] = stringMap(selector)
 	}
 	if env.Spec.SchedulerName != "" {
 		templateSpec["schedulerName"] = env.Spec.SchedulerName

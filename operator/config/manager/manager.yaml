@@ -111,6 +111,10 @@ spec:
           # vm.roceNetwork values.
           - --vm-roce-resource=mellanox.com/roce_vf
           - --vm-roce-nad=cubestack-system/vm-roce-network
+          # Node label key a VMEnvironment's GPU model (spec.resources.gpu.model)
+          # is matched against. The helm chart renders this flag from its
+          # vm.gpuModelLabel value.
+          - --vm-gpu-model-label=metax-tech.com/gpu.product
           # Namespace of the vm-console-proxy Service the VMEnvironment
           # controller publishes console HTTPRoutes to. The helm chart renders
           # this flag from the release namespace.
