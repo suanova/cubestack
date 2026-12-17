@@ -104,6 +104,19 @@ func gpuTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
 	}
 }
 
+func gpuTestLauncherPod(name, namespace, envName string) *corev1.Pod {
+	pod := gpuTestPod(name, namespace, vmLabels(envName))
+	pod.Labels[virtLauncherLabel] = virtLauncherLabelValue
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
+		Kind:       virtualMachineInstanceGVK.Kind,
+		Name:       envName,
+		UID:        "vmi-uid",
+		Controller: ptrTo(true),
+	}}
+	return pod
+}
+
 func gpuTestPlatform(kv *unstructured.Unstructured) []client.Object {
 	platform := underlayPlatform()
 	platform[1] = kv
@@ -169,6 +182,17 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("writes a case-variant model as the canonical MXC500 selector value", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+			selector, _, err := unstructured.NestedStringMap(vm.Object,
+				"spec", "template", "spec", "nodeSelector")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selector).To(Equal(map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+		})
+
+		It("pins an omitted model to the default MXC500 selector value", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = ""
 			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 
 			selector, _, err := unstructured.NestedStringMap(vm.Object,
@@ -330,6 +354,15 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(message).To(ContainSubstring(`spec.resources.gpu.model "MXC500" overrides`))
 			Expect(message).To(ContainSubstring("the model wins"))
 		})
+
+		It("reports the default MXC500 override when the model is omitted", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = ""
+			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: testGPUModelMXC550}
+			message := vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})
+			Expect(message).To(ContainSubstring(gpuTestModel))
+			Expect(message).To(ContainSubstring("the model wins"))
+		})
 	})
 
 	Describe("diagnostics", func() {
@@ -392,9 +425,41 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("accepts a model-less request with the MXC500 PCI selector and node", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = ""
-			node := gpuTestNode(1, nil)
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+		})
+
+		It("rejects a model-less request on a node labelled with another model", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = ""
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+		})
+
+		It("reports GpuNotReadyOnNode when the matching node has a blocking taint", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "metax", Effect: corev1.TaintEffectNoSchedule}}
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+
+			node.Spec.Taints[0].Effect = corev1.TaintEffectNoExecute
+			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err = r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+
+			node.Spec.Taints[0].Effect = corev1.TaintEffectPreferNoSchedule
+			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err = r.reconcileVMGPU(ctx, env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
@@ -559,15 +624,25 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
 
-		It("reports Ready when the node has free cards and excludes the environment's own pod", func() {
+		It("reports Ready when the node has free cards and excludes the environment's own launcher pod", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
-			own := gpuTestPod("own", env.Namespace, vmLabels(env.Name))
+			own := gpuTestLauncherPod("own", env.Namespace, env.Name)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
 			state, err := r.reconcileVMGPU(ctx, env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeTrue())
+		})
+
+		It("counts a pod that carries the environment label without being its launcher", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			foreign := gpuTestPod("foreign", env.Namespace, vmLabels(env.Name))
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, foreign)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
 	})
 
@@ -600,6 +675,10 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			cordined := oldNode.DeepCopy()
 			cordined.Spec.Unschedulable = true
 			Expect(vmGPUNodeChanged(oldNode, cordined)).To(BeTrue())
+
+			tainted := oldNode.DeepCopy()
+			tainted.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "metax", Effect: corev1.TaintEffectNoSchedule}}
+			Expect(vmGPUNodeChanged(oldNode, tainted)).To(BeTrue())
 
 			notReady := oldNode.DeepCopy()
 			notReady.Status.Conditions[0].Status = corev1.ConditionFalse

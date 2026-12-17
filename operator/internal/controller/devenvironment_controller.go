@@ -225,6 +225,13 @@ const (
 	// StatefulSet that was recreated with a new UID.
 	devEnvStatefulSetUIDsAnnotation = "ai.cubestack.io/managed-statefulset-uids"
 
+	// devEnvStatefulSetUIDFinalizer holds a managed StatefulSet until its UID
+	// is recorded on the environment. Without it, a StatefulSet deleted after
+	// creation but before the record would take its UID with it, leaving any
+	// pod it created unrecognizable to cleanup. The environment's cleanup and
+	// normal reconciliation remove the finalizer once the UID is persisted.
+	devEnvStatefulSetUIDFinalizer = "ai.cubestack.io/statefulset-uid-recorded"
+
 	// Gateway API well-known names used in route specs. listenerSetKind is the
 	// parent an L4 route attaches to: the environment contributes its own L4
 	// listeners through a ListenerSet rather than a Gateway listener someone
@@ -1034,6 +1041,14 @@ func (r *DevEnvironmentReconciler) deleteStatefulSet(ctx context.Context, env *a
 	if desiredWhenDeleted(env) == appsv1.RetainPersistentVolumeClaimRetentionPolicyType {
 		if err := r.detachWorkspaceClaims(ctx, env, sts); err != nil {
 			return err
+		}
+	}
+	if slices.Contains(sts.Finalizers, devEnvStatefulSetUIDFinalizer) {
+		sts.Finalizers = slices.DeleteFunc(sts.Finalizers, func(f string) bool {
+			return f == devEnvStatefulSetUIDFinalizer
+		})
+		if err := r.Update(ctx, sts); err != nil {
+			return client.IgnoreNotFound(err)
 		}
 	}
 	return client.IgnoreNotFound(r.Delete(ctx, sts))
@@ -3551,7 +3566,7 @@ func (r *DevEnvironmentReconciler) removeOwnedObject(ctx context.Context, env *a
 func (r *DevEnvironmentReconciler) applyStatefulSetAndRecord(ctx context.Context,
 	render, env, desired *aiv1alpha1.DevEnvironment,
 ) error {
-	uid, err := r.applyStatefulSet(ctx, render)
+	uid, holdsFinalizer, err := r.applyStatefulSet(ctx, render)
 	if err != nil {
 		return err
 	}
@@ -3562,33 +3577,75 @@ func (r *DevEnvironmentReconciler) applyStatefulSetAndRecord(ctx context.Context
 	if env.ResourceVersion != rvBefore {
 		desired.ResourceVersion = env.ResourceVersion
 	}
+	if holdsFinalizer {
+		return r.releaseDevEnvStatefulSetUIDFinalizer(ctx, env, uid)
+	}
+	return nil
+}
+
+// releaseDevEnvStatefulSetUIDFinalizer removes the UID-record guard from the
+// managed StatefulSet once the environment holds its UID, so a later delete is
+// not delayed.
+func (r *DevEnvironmentReconciler) releaseDevEnvStatefulSetUIDFinalizer(ctx context.Context,
+	env *aiv1alpha1.DevEnvironment, uid types.UID,
+) error {
+	if uid == "" {
+		return nil
+	}
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	sts := &appsv1.StatefulSet{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, sts); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if sts.UID != uid || !slices.Contains(sts.Finalizers, devEnvStatefulSetUIDFinalizer) {
+		return nil
+	}
+	sts.Finalizers = slices.DeleteFunc(sts.Finalizers, func(f string) bool {
+		return f == devEnvStatefulSetUIDFinalizer
+	})
+	// The StatefulSet may already be terminating: removing a finalizer is
+	// allowed on a deleting object. If the delete completed concurrently, the
+	// update returns NotFound and needs no retry.
+	if err := r.Update(ctx, sts); err != nil {
+		return client.IgnoreNotFound(err)
+	}
 	return nil
 }
 
 // applyStatefulSet creates or updates the StatefulSet. The pod template is
 // compared by the stsSpecHash annotation rather than DeepEqual because the
 // API server defaults many template fields; an update is only needed when the
-// desired template or the replicas change.
-func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *aiv1alpha1.DevEnvironment) (types.UID, error) {
+// desired template or the replicas change. It reports whether the StatefulSet
+// still carries the UID-record finalizer.
+func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *aiv1alpha1.DevEnvironment) (types.UID, bool, error) {
 	sts := r.desiredStatefulSet(env)
 	sts.Annotations = map[string]string{stsSpecHashAnnotationKey: r.stsSpecHash(env)}
 	if err := ctrl.SetControllerReference(env, sts, r.Scheme); err != nil {
-		return "", err
+		return "", false, err
 	}
 	existing := &appsv1.StatefulSet{}
 	err := r.Get(ctx, client.ObjectKey{Name: sts.Name, Namespace: sts.Namespace}, existing)
 	if apierrors.IsNotFound(err) {
+		sts.Finalizers = append(sts.Finalizers, devEnvStatefulSetUIDFinalizer)
 		if err := r.Create(ctx, sts); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return sts.UID, nil
+		return sts.UID, true, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := ensureDevEnvOwned(existing, env); err != nil {
-		return "", err
+		return "", false, err
 	}
+	holdsFinalizer := slices.Contains(existing.Finalizers, devEnvStatefulSetUIDFinalizer)
+	recorded := slices.Contains(parseDevEnvStatefulSetUIDs(env.Annotations[devEnvStatefulSetUIDsAnnotation]), existing.UID)
+	// A StatefulSet already being deleted cannot gain a finalizer; its UID is
+	// still recorded from the object before it disappears.
+	needsGuard := !holdsFinalizer && !recorded && existing.DeletionTimestamp.IsZero()
 	// The retention policy is a mutable field the controller owns now, but it is
 	// derived from spec.storage, which stsSpecHash already covers — so a
 	// StatefulSet stored by a controller that hardcoded Retain hashes identically
@@ -3597,8 +3654,9 @@ func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *ai
 		existing.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted == sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted &&
 		existing.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled == sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled
 	if existing.Annotations[stsSpecHashAnnotationKey] == sts.Annotations[stsSpecHashAnnotationKey] &&
-		existing.Spec.Replicas != nil && *existing.Spec.Replicas == *sts.Spec.Replicas && sameRetention {
-		return existing.UID, nil
+		existing.Spec.Replicas != nil && *existing.Spec.Replicas == *sts.Spec.Replicas && sameRetention &&
+		!needsGuard {
+		return existing.UID, holdsFinalizer, nil
 	}
 	// spec.volumeClaimTemplates is immutable once the StatefulSet exists, so an
 	// update must keep the templates already stored on the object. A StatefulSet
@@ -3607,11 +3665,16 @@ func (r *DevEnvironmentReconciler) applyStatefulSet(ctx context.Context, env *ai
 	// wedging on an immutability error on the first drift; only newly created
 	// environments get the platform-fixed claim template.
 	sts.Spec.VolumeClaimTemplates = existing.Spec.VolumeClaimTemplates
+	sts.Finalizers = slices.Clone(existing.Finalizers)
+	if needsGuard {
+		sts.Finalizers = append(sts.Finalizers, devEnvStatefulSetUIDFinalizer)
+	}
+	sts.UID = existing.UID
 	sts.ResourceVersion = existing.ResourceVersion
 	if err := r.Update(ctx, sts); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return existing.UID, nil
+	return existing.UID, slices.Contains(sts.Finalizers, devEnvStatefulSetUIDFinalizer), nil
 }
 
 // stsSpecHash hashes the pod-template-affecting fields so applyStatefulSet can

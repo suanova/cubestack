@@ -28,6 +28,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -188,18 +189,32 @@ func vmGPUModelCanonical(model string) string {
 	return model
 }
 
+// vmGPURequestedModel is the MetaX model a request resolves to: an omitted model
+// asks for the only supported card, MXC500, exactly as validation and the PCI
+// selector check treat it. A case variant is canonicalised to the spelling the
+// node label carries.
+func vmGPURequestedModel(req *vmGPURequest) string {
+	model := vmGPUModelCanonical(req.model)
+	if model == "" {
+		return vmMetaxMXC500Model
+	}
+	return model
+}
+
 // vmEffectiveNodeSelector is the selector the VMI pod is rendered with: the
 // spec's nodeSelector with the GPU model label added, overriding a conflicting
-// entry because the model is the more specific request (design §8.4).
+// entry because the model is the more specific request (design §8.4). An omitted
+// model resolves to MXC500, so it is pinned to MXC500 nodes like an explicit
+// request.
 func vmEffectiveNodeSelector(env *aiv1alpha1.VMEnvironment, modelLabel string) map[string]string {
 	selector := make(map[string]string, len(env.Spec.NodeSelector)+1)
 	maps.Copy(selector, env.Spec.NodeSelector)
 	req := vmGPUSpec(env)
-	if req != nil && req.vendor == string(aiv1alpha1.AcceleratorVendorMetax) && strings.TrimSpace(req.model) != "" {
+	if req != nil && req.vendor == string(aiv1alpha1.AcceleratorVendorMetax) {
 		if modelLabel == "" {
 			modelLabel = defaultVMGPUModelLabel
 		}
-		selector[modelLabel] = vmGPUModelCanonical(req.model)
+		selector[modelLabel] = vmGPURequestedModel(req)
 	}
 	return selector
 }
@@ -208,13 +223,13 @@ func vmEffectiveNodeSelector(env *aiv1alpha1.VMEnvironment, modelLabel string) m
 // overrides, or "" when there is no conflict.
 func vmGPUModelSelectorConflict(env *aiv1alpha1.VMEnvironment, modelLabel string) string {
 	req := vmGPUSpec(env)
-	if req == nil || req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) || strings.TrimSpace(req.model) == "" {
+	if req == nil || req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) {
 		return ""
 	}
 	if modelLabel == "" {
 		modelLabel = defaultVMGPUModelLabel
 	}
-	model := vmGPUModelCanonical(req.model)
+	model := vmGPURequestedModel(req)
 	selected, ok := env.Spec.NodeSelector[modelLabel]
 	if !ok || selected == model {
 		return ""
@@ -392,10 +407,10 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 	}
 	if len(candidates) == 0 {
 		if len(selector) > 0 {
-			return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node matches the environment's node selector %s, so no node can supply %s",
+			return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node whose taints the VM pod tolerates matches the environment's node selector %s, so no node can supply %s",
 				vmFormatNodeSelector(selector), vmGPUDeviceResource), nil
 		}
-		return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node advertises %s; the node must enable IOMMU and bind the GPU to vfio-pci", vmGPUDeviceResource), nil
+		return vmReasonGpuNotReadyOnNode, fmt.Sprintf("No ready, schedulable node whose taints the VM pod tolerates advertises %s; the node must enable IOMMU and bind the GPU to vfio-pci", vmGPUDeviceResource), nil
 	}
 
 	free := map[string]int64{}
@@ -435,11 +450,25 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 	return "", "", nil
 }
 
-// vmNodeSchedulable reports whether the scheduler can place a pod on the node:
-// the node is not cordoned and reports Ready. Taints and pod tolerations are
-// left to the scheduler.
+// vmNodeSchedulable reports whether the scheduler can place the rendered VM pod
+// on the node: the node is not cordoned, reports Ready, and carries no
+// NoSchedule or NoExecute taint the pod would need a toleration for.
 func vmNodeSchedulable(node *corev1.Node) bool {
-	return !node.Spec.Unschedulable && vmNodeReady(node)
+	return !node.Spec.Unschedulable && vmNodeReady(node) && vmNodeTaintsTolerated(node)
+}
+
+// vmNodeTaintsTolerated reports whether the rendered VM pod tolerates the node's
+// taints. The VM pod declares no tolerations, so any NoSchedule or NoExecute
+// taint keeps the scheduler away. PreferNoSchedule is only a preference and
+// does not block placement.
+func vmNodeTaintsTolerated(node *corev1.Node) bool {
+	for i := range node.Spec.Taints {
+		effect := node.Spec.Taints[i].Effect
+		if effect == corev1.TaintEffectNoSchedule || effect == corev1.TaintEffectNoExecute {
+			return false
+		}
+	}
+	return true
 }
 
 // vmNodeReady reports whether the node's Ready condition is true.
@@ -462,12 +491,13 @@ func vmNodeGPUAllocatable(node *corev1.Node) int64 {
 }
 
 // vmGPUNodeChanged reports whether a node update can change a GPU
-// environment's scheduling verdict: its labels, cordon state, readiness, or
-// advertised GPU capacity. Node heartbeat updates leave these unchanged and do
-// not wake the environments.
+// environment's scheduling verdict: its labels, cordon state, readiness, GPU
+// capacity, or taints. Node heartbeat updates leave these unchanged and do not
+// wake the environments.
 func vmGPUNodeChanged(oldNode, newNode *corev1.Node) bool {
 	return !apiequality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
 		oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
+		!apiequality.Semantic.DeepEqual(oldNode.Spec.Taints, newNode.Spec.Taints) ||
 		vmNodeReady(oldNode) != vmNodeReady(newNode) ||
 		vmNodeGPUAllocatable(oldNode) != vmNodeGPUAllocatable(newNode)
 }
@@ -549,10 +579,10 @@ func vmFormatNodeSelector(selector map[string]string) string {
 }
 
 // vmGPUAllocatedOnNode sums the GPU resource requested by pods that can still
-// hold a card on the node: completed, unbound and this environment's own pods
-// are excluded. A terminating pod is counted until its object is gone, because
-// the device is released only when the pod terminates; its deletion timestamp
-// alone does not free the card.
+// hold a card on the node: completed, unbound and this environment's own
+// virt-launcher pods are excluded. A terminating pod is counted until its object
+// is gone, because the device is released only when the pod terminates; its
+// deletion timestamp alone does not free the card.
 func vmGPUAllocatedOnNode(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, nodeName string) int64 {
 	var used int64
 	for i := range pods.Items {
@@ -563,12 +593,25 @@ func vmGPUAllocatedOnNode(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, n
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {
+		if vmPodIsEnvironmentLauncher(pod, env) {
 			continue
 		}
 		used += vmPodGPURequest(pod)
 	}
 	return used
+}
+
+// vmPodIsEnvironmentLauncher reports whether the pod is the virt-launcher pod
+// of this environment's VMI. The environment label alone is not proof: an
+// unrelated pod may carry the same label and still hold a card that must count.
+// The VMI controller reference identifies the launcher exactly, as it does in
+// the watch that maps a launcher back to its environment.
+func vmPodIsEnvironmentLauncher(pod *corev1.Pod, env *aiv1alpha1.VMEnvironment) bool {
+	if pod.Namespace != env.Namespace || pod.Labels[virtLauncherLabel] != virtLauncherLabelValue {
+		return false
+	}
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.Kind == virtualMachineInstanceGVK.Kind && owner.Name == env.Name
 }
 
 // vmPodGPURequest computes the GPU resource a pod requests with Kubernetes'

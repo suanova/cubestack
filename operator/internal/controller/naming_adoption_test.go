@@ -549,6 +549,113 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
 	})
 
+	It("retains isolation when the StatefulSet is deleted before its UID is recorded", func() {
+		name := "de-cleanup-interrupted"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-interrupted-env")
+		env.Finalizers = []string{devEnvFinalizer}
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-cleanup-interrupted-sts-uid"),
+			Finalizers: []string{devEnvStatefulSetUIDFinalizer},
+		}}
+		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(sts, pod, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, sts, np, pod).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		// The UID-record finalizer holds the StatefulSet after an external delete
+		// that lands between its creation and the environment annotation.
+		Expect(c.Delete(ctx, sts)).To(Succeed())
+		held := &appsv1.StatefulSet{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(sts), held)).To(Succeed())
+		Expect(held.DeletionTimestamp).NotTo(BeNil())
+		Expect(c.Delete(ctx, env)).To(Succeed())
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(devEnvCleanupPollInterval))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{})).To(Succeed())
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(ContainSubstring(string(sts.UID)))
+
+		Expect(c.Delete(ctx, pod)).To(Succeed())
+		result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeZero())
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{}))).To(BeTrue())
+	})
+
+	It("holds a newly created StatefulSet until its UID is recorded", func() {
+		name := "de-cleanup-create-interrupted"
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-create-interrupted-env")
+		env.Finalizers = []string{devEnvFinalizer}
+		interrupted := false
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if sts, ok := obj.(*appsv1.StatefulSet); ok && sts.UID == "" {
+						sts.UID = types.UID("de-cleanup-create-interrupted-sts-uid")
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object,
+					patch client.Patch, opts ...client.PatchOption,
+				) error {
+					data, err := patch.Data(obj)
+					if err == nil && strings.Contains(string(data), devEnvStatefulSetUIDsAnnotation) && !interrupted {
+						interrupted = true
+						return errors.New("uid record interrupted")
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			WithObjects(env).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		// The UID record is interrupted right after the StatefulSet is created.
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).To(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(c.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: name}, sts)).To(Succeed())
+		Expect(sts.Finalizers).To(ContainElement(devEnvStatefulSetUIDFinalizer))
+
+		// An external delete before the next pass is held by the finalizer, and
+		// cleanup still recognizes the pod through the recorded UID.
+		Expect(c.Delete(ctx, sts)).To(Succeed())
+		held := &appsv1.StatefulSet{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(sts), held)).To(Succeed())
+		Expect(held.DeletionTimestamp).NotTo(BeNil())
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(sts, pod, testScheme)).To(Succeed())
+		Expect(c.Create(ctx, pod)).To(Succeed())
+		Expect(c.Delete(ctx, env)).To(Succeed())
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(devEnvCleanupPollInterval))
+		Expect(c.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: name}, &networkingv1.NetworkPolicy{})).To(Succeed())
+		stored := &aiv1alpha1.DevEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
+		Expect(stored.Annotations[devEnvStatefulSetUIDsAnnotation]).To(ContainSubstring(string(sts.UID)))
+	})
+
 	It("does not wait for pods of a same-name StatefulSet the environment does not control", func() {
 		name := "de-cleanup-foreign-sts"
 		now := metav1.Now()
