@@ -54,10 +54,17 @@ const (
 	// way.
 	vmMetaxPCIVendorID = "9999"
 
-	// vmMetaxMXC500PCIProduct is the PCI product id an MXC500 reports. The
-	// permittedHostDevices selector must carry it: a stale product id silently
-	// keeps the card away from the guest, so it is GpuUnavailable, not ready.
+	// vmMetaxMXC500Model and vmMetaxMXC500PCIProduct name the only card in the
+	// support matrix and the PCI product id it reports. The permittedHostDevices
+	// selector must carry that product id: a stale product id silently keeps the
+	// card away from the guest, so it is GpuUnavailable, not ready.
+	vmMetaxMXC500Model      = "MXC500"
 	vmMetaxMXC500PCIProduct = "4001"
+
+	// vmGPUMaxCount bounds the whole cards one environment may request. The
+	// spec gate refuses anything larger before a render expands the hostDevices
+	// list; vmGPUHostDevices clamps defensively for callers that bypass the gate.
+	vmGPUMaxCount int32 = 8
 
 	// reasonGuestDriverUnsupported refuses a GPU request the guest-driver matrix
 	// does not cover. It is a spec error, never silently rewritten.
@@ -127,6 +134,10 @@ func vmGPUFindings(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VMImage) []v
 	if req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) {
 		findings = append(findings, vmSpecFinding{reason: reasonGuestDriverUnsupported,
 			message: fmt.Sprintf("spec.resources.gpu.vendor %q is unsupported: the VM form currently supports `vendor: metax` only", req.vendor)})
+	}
+	if req.count > vmGPUMaxCount {
+		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
+			message: fmt.Sprintf("spec.resources.gpu.count %d exceeds the supported maximum of %d whole cards", req.count, vmGPUMaxCount)})
 	}
 	if image == nil {
 		return findings
@@ -209,6 +220,11 @@ func vmGPUHostDevices(count int32) []any {
 	if count < 1 {
 		count = 1
 	}
+	// Defensive bound: the spec gate refuses a larger count, but this helper
+	// must never expand an unbounded list when called directly.
+	if count > vmGPUMaxCount {
+		count = vmGPUMaxCount
+	}
 	devices := make([]any, 0, count)
 	for i := int32(0); i < count; i++ {
 		devices = append(devices, map[string]any{
@@ -268,17 +284,24 @@ func (r *VMEnvironmentReconciler) vmGPUKubeVirtCheck(ctx context.Context, cfg VM
 		return "", nil
 	}
 	if slices.ContainsFunc(selectors, vmGPUPCISelectorIsMetaX) {
+		model := strings.TrimSpace(req.model)
+		if model == "" {
+			model = vmMetaxMXC500Model
+		}
 		return fmt.Sprintf("KubeVirt permittedHostDevices entry for %s has PCI selector(s) %s, which do not match the requested MetaX %s hardware (expected %s:%s); correct pciVendorSelector to the card's PCI ID",
-			vmGPUDeviceResource, strings.Join(selectors, ", "), req.model, vmMetaxPCIVendorID, expectedProduct), nil
+			vmGPUDeviceResource, strings.Join(selectors, ", "), model, vmMetaxPCIVendorID, expectedProduct), nil
 	}
 	return fmt.Sprintf("KubeVirt permittedHostDevices entry for %s has PCI selector(s) %s, which do not match a MetaX device (vendor 0x%s); correct pciVendorSelector to the card's PCI ID",
 		vmGPUDeviceResource, strings.Join(selectors, ", "), vmMetaxPCIVendorID), nil
 }
 
 // vmGPUExpectedPCIProduct returns the PCI product id the requested model
-// reports, or "" when the model has none in the support matrix.
+// reports, or "" when the model has none in the support matrix. An omitted
+// model takes the only supported card, MXC500, so it is validated the same way
+// as a request that names it.
 func vmGPUExpectedPCIProduct(model string) string {
-	if strings.EqualFold(strings.TrimSpace(model), "MXC500") {
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, vmMetaxMXC500Model) {
 		return vmMetaxMXC500PCIProduct
 	}
 	return ""
@@ -382,10 +405,12 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 }
 
 // vmNodeMatchesSelector reports whether a node carries every label in the
-// selector.
+// selector. An absent label never matches, even when the selector asks for the
+// empty string; an explicitly present empty value does.
 func vmNodeMatchesSelector(node *corev1.Node, selector map[string]string) bool {
 	for key, value := range selector {
-		if node.Labels[key] != value {
+		got, ok := node.Labels[key]
+		if !ok || got != value {
 			return false
 		}
 	}
@@ -403,13 +428,15 @@ func vmFormatNodeSelector(selector map[string]string) string {
 }
 
 // vmGPUAllocatedOnNode sums the GPU resource requested by pods that can still
-// hold a card on the node: completed, terminating, unbound and this
-// environment's own pods are excluded.
+// hold a card on the node: completed, unbound and this environment's own pods
+// are excluded. A terminating pod is counted until its object is gone, because
+// the device is released only when the pod terminates; its deletion timestamp
+// alone does not free the card.
 func vmGPUAllocatedOnNode(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, nodeName string) int64 {
 	var used int64
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Spec.NodeName != nodeName || pod.DeletionTimestamp != nil {
+		if pod.Spec.NodeName != nodeName {
 			continue
 		}
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
@@ -418,13 +445,46 @@ func vmGPUAllocatedOnNode(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, n
 		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {
 			continue
 		}
-		for j := range pod.Spec.Containers {
-			if quantity, ok := pod.Spec.Containers[j].Resources.Requests[corev1.ResourceName(vmGPUDeviceResource)]; ok {
-				used += quantity.Value()
-			}
-		}
+		used += vmPodGPURequest(pod)
 	}
 	return used
+}
+
+// vmPodGPURequest computes the GPU resource a pod requests with Kubernetes'
+// scheduling semantics (KEP-753): the sum of regular containers and restartable
+// init sidecars, and for each non-restartable init container its own request
+// plus the restartable sidecars started before it, taking the larger of that
+// peak and the steady-state total. Pod overhead is added as the scheduler does.
+func vmPodGPURequest(pod *corev1.Pod) int64 {
+	var regular, restartableInit, initPeak int64
+	for j := range pod.Spec.Containers {
+		regular += vmContainerGPURequest(&pod.Spec.Containers[j])
+	}
+	for j := range pod.Spec.InitContainers {
+		init := &pod.Spec.InitContainers[j]
+		request := vmContainerGPURequest(init)
+		if init.RestartPolicy != nil && *init.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			regular += request
+			restartableInit += request
+			continue
+		}
+		if peak := restartableInit + request; peak > initPeak {
+			initPeak = peak
+		}
+	}
+	request := max(regular, initPeak)
+	if overhead, ok := pod.Spec.Overhead[corev1.ResourceName(vmGPUDeviceResource)]; ok {
+		request += overhead.Value()
+	}
+	return request
+}
+
+// vmContainerGPURequest is one container's GPU resource request.
+func vmContainerGPURequest(container *corev1.Container) int64 {
+	if quantity, ok := container.Resources.Requests[corev1.ResourceName(vmGPUDeviceResource)]; ok {
+		return quantity.Value()
+	}
+	return 0
 }
 
 // reconcileVMGPU converges the environment's whole-card GPU availability. Every

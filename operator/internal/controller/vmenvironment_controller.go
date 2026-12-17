@@ -476,7 +476,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
 
 	// Observation and aggregation.
-	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks)
+	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks, vmHasPassthroughDevices(env, roceAttachment))
 	state := vmRuntimeState{
 		vmi:                   vmi,
 		launcher:              launcher,

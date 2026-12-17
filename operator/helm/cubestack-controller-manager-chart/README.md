@@ -840,13 +840,16 @@ Unmet GPU prerequisites leave the environment `Pending` with
 `PlatformReady=False` and a diagnostic reason, never `Failed`:
 `InsufficientGpu` when the matching node's allocatable cards minus those
 already requested leave fewer than `count` free; `GpuNotReadyOnNode` when no
-node matching the selector is ready or advertises the GPU resource; and
-`GpuUnavailable` when the KubeVirt permitted list lacks the external-provider
-entry or its PCI selector does not match the requested card (for MXC500 the
-selector must be `9999:4001`; a stale `9999:4000` entry is refused rather than
-silently keeping the card away from the guest). Free capacity is computed per
-node against the scheduler's view of allocated cards, so the scheduler stays
-authoritative.
+node matches the node selector and model label or no matching node advertises
+the GPU resource; and `GpuUnavailable` when the KubeVirt permitted list lacks
+the external-provider entry or its PCI selector does not match the requested
+card (for MXC500, or a request that omits `model`, the selector must be
+`9999:4001`; a stale `9999:4000` entry is refused rather than silently keeping
+the card away from the guest). Free capacity is computed per node against the
+scheduler's view of allocated cards, so the scheduler stays authoritative. A
+passthrough GPU guest is not live-migratable: the controller renders
+`evictionStrategy: LiveMigrateIfPossible` and sets `LiveMigratable=False` with
+reason `PassthroughDevices`.
 
 The guest driver is **not baked into any golden image**. The compatibility
 matrix is **Guest OS × vendor × version**: this release accepts Ubuntu 22.04 or

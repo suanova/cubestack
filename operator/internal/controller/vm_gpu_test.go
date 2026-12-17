@@ -191,6 +191,20 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(found).To(BeFalse())
 		})
+
+		It("bounds host-device expansion defensively", func() {
+			Expect(vmGPUHostDevices(1_000_000_000)).To(HaveLen(int(vmGPUMaxCount)))
+		})
+
+		It("renders LiveMigrateIfPossible for a passthrough GPU guest", func() {
+			env := gpuEnvironment()
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+			strategy, _, err := unstructured.NestedString(vm.Object,
+				"spec", "template", "spec", "evictionStrategy")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+		})
 	})
 
 	Describe("guest driver support matrix", func() {
@@ -239,6 +253,15 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				Expect(findings).To(HaveLen(1))
 				Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
 			}
+		})
+
+		It("refuses a GPU count above the supported maximum", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Count = ptrTo(vmGPUMaxCount + 1)
+			findings := vmGPUFindings(env, image)
+			Expect(findings).To(HaveLen(1))
+			Expect(findings[0].reason).To(Equal(reasonNotSupported))
+			Expect(findings[0].message).To(ContainSubstring("supported maximum"))
 		})
 	})
 
@@ -304,6 +327,43 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
 		})
 
+		It("validates the MXC500 PCI selector when the model is omitted", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = ""
+			node := gpuTestNode(1, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("9999:4000", true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
+			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
+		})
+
+		It("accepts a model-less request with the MXC500 PCI selector and node", func() {
+			env := gpuEnvironment()
+			env.Spec.Resources.GPU.Model = ""
+			node := gpuTestNode(1, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+		})
+
+		It("requires a selector label to exist even when the requested value is empty", func() {
+			env := gpuEnvironment()
+			env.Spec.NodeSelector = map[string]string{"example.com/zone": ""}
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+
+			node.Labels["example.com/zone"] = ""
+			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
+			state, err = r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+		})
+
 		It("accepts the 0x-prefixed PCI selector form", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
@@ -339,6 +399,70 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			state, err := r.reconcileVMGPU(ctx, env)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
+		})
+
+		It("counts a terminating pod that still holds a card", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			occupant := gpuTestPod("occupant", "other", nil)
+			now := metav1.Now()
+			occupant.DeletionTimestamp = &now
+			occupant.Finalizers = []string{"keep-for-test"}
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
+		})
+
+		It("counts init-container and restartable-sidecar GPU requests", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			occupant := gpuTestPod("occupant", "other", nil)
+			occupant.Spec.Containers = nil
+			occupant.Spec.InitContainers = []corev1.Container{{
+				Name: "loader",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+				}},
+			}}
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
+			state, err := r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
+
+			Always := corev1.ContainerRestartPolicyAlways
+			occupant.Spec.InitContainers = []corev1.Container{{
+				Name:          "sidecar",
+				RestartPolicy: &Always,
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+				}},
+			}}
+			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
+			state, err = r.reconcileVMGPU(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
+		})
+
+		It("does not sum sequential init containers into one pod's request", func() {
+			pod := gpuTestPod("sequential", "other", nil)
+			pod.Spec.Containers = nil
+			pod.Spec.InitContainers = []corev1.Container{
+				{Name: "first", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+				}}},
+				{Name: "second", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+				}}},
+			}
+			Expect(vmPodGPURequest(pod)).To(Equal(int64(1)))
+
+			pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{
+				Name: "third", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+				}},
+			})
+			Expect(vmPodGPURequest(pod)).To(Equal(int64(1)))
 		})
 
 		It("reports InsufficientGpu when count exceeds the free cards on one node", func() {
@@ -386,6 +510,49 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			stored := newVirtualMachineObject()
 			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue(),
 				"nothing is rendered while the GPU prerequisite is unmet")
+		})
+
+		It("refuses an excessive GPU count on a stopped environment and renders no VM", func() {
+			env := gpuEnvironment()
+			env.Spec.Running = false
+			env.Spec.Resources.GPU.Count = ptrTo(vmGPUMaxCount + 1)
+			objs := append(gpuTestPlatform(gpuTestKubeVirt()), env)
+			r, c := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+			Expect(accepted).NotTo(BeNil())
+			Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+			Expect(accepted.Reason).To(Equal(reasonNotSupported))
+			Expect(accepted.Message).To(ContainSubstring("supported maximum"))
+
+			stored := newVirtualMachineObject()
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
+		})
+
+		It("reports a ready GPU guest as not live-migratable and renders LiveMigrateIfPossible", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			kv := gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true))
+			objs := append(gpuTestPlatform(kv), env, node)
+			r, c := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			migratable := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable)
+			Expect(migratable).NotTo(BeNil())
+			Expect(migratable.Status).To(Equal(metav1.ConditionFalse))
+			Expect(migratable.Reason).To(Equal(reasonPassthroughDevices))
+
+			stored := newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+			strategy, _, err := unstructured.NestedString(stored.Object,
+				"spec", "template", "spec", "evictionStrategy")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
 		})
 	})
 })

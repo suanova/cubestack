@@ -1046,12 +1046,13 @@ func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disk
 		devices["filesystems"] = filesystems
 	}
 
-	// A guest a data disk makes immovable must not hold a node that is being
-	// drained: the migration is attempted, and the guest is shut down instead.
-	// With no such disk the system disk's ReadWriteMany claim keeps the guest
-	// movable, and a drain migrates it.
+	// A guest with a disk or passthrough device that makes it immovable must not
+	// hold a node that is being drained: the migration is attempted, and the
+	// guest is shut down instead. With no such blocker the system disk's
+	// ReadWriteMany claim keeps the guest movable, and a drain migrates it. The
+	// same verdict drives the LiveMigratable condition (::vmLiveMigratable).
 	eviction := "LiveMigrate"
-	if migratable, _, _ := vmLiveMigratable(disks); !migratable {
+	if migratable, _, _ := vmLiveMigratable(disks, vmHasPassthroughDevices(env, roce)); !migratable {
 		eviction = "LiveMigrateIfPossible"
 	}
 	templateSpec := map[string]any{

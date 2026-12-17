@@ -59,6 +59,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -481,7 +482,7 @@ func (r *DevEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if env.DeletionTimestamp != nil {
-		return ctrl.Result{}, r.cleanup(ctx, &env)
+		return r.cleanup(ctx, &env)
 	}
 
 	if !slices.Contains(env.Finalizers, devEnvFinalizer) {
@@ -777,36 +778,51 @@ func (r *DevEnvironmentReconciler) stopCompute(ctx context.Context, env *aiv1alp
 	return r.Update(ctx, sts)
 }
 
+// devEnvCleanupPollInterval is how often a deletion re-checks whether the
+// environment's pods have finished terminating before withdrawing the
+// NetworkPolicy and finalizer.
+const devEnvCleanupPollInterval = 5 * time.Second
+
 // cleanup runs when the environment is being deleted: it reports the
 // Terminating phase, deletes the managed resources (the StatefulSet deletion
-// carries the workspace PVC's own retention policy, design §7), and drops the
-// finalizer.
-func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.DevEnvironment) error {
+// carries the workspace PVC's own retention policy, design §7), waits for its
+// pods to be gone before withdrawing network isolation, and drops the finalizer.
+func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.DevEnvironment) (ctrl.Result, error) {
 	desired := env.DeepCopy()
 	setPhase(&desired.Status, aiv1alpha1.PhaseTerminating, reasonDeleting)
 	if err := r.updateStatusIfChanged(ctx, env, desired); err != nil {
-		return err
+		return ctrl.Result{}, err
 	}
 
 	if err := r.deleteStatefulSet(ctx, env); err != nil {
-		return err
+		return ctrl.Result{}, err
 	}
-	for _, obj := range []client.Object{
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}},
-		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}},
-	} {
-		if err := r.deleteDevEnvObject(ctx, env, obj); err != nil {
-			return err
-		}
+	if err := r.deleteDevEnvObject(ctx, env,
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}}); err != nil {
+		return ctrl.Result{}, err
 	}
 	if err := r.deleteRoutes(ctx, env); err != nil {
-		return err
+		return ctrl.Result{}, err
+	}
+	// A pod that is still terminating can remain network-active, so the
+	// NetworkPolicy must stay until every labeled pod is gone. The Pod watch
+	// wakes this cleanup as one is deleted; the requeue covers a missed event.
+	remaining, err := r.devEnvPodsRemain(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if remaining {
+		return ctrl.Result{RequeueAfter: devEnvCleanupPollInterval}, nil
 	}
 	// Resolve the managed Secrets' names only after the workload is gone and
 	// the routes are withdrawn: a lookup error must not keep compute or access
 	// alive while the teardown retries.
 	if err := r.resolveDerivedNames(ctx, env); err != nil {
-		return err
+		return ctrl.Result{}, err
+	}
+	if err := r.deleteDevEnvObject(ctx, env,
+		&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: env.Name, Namespace: env.Namespace}}); err != nil {
+		return ctrl.Result{}, err
 	}
 	for _, obj := range []client.Object{
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: sshHostKeySecretName(env), Namespace: env.Namespace}},
@@ -817,7 +833,7 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: jupyterTokenSecretName(env), Namespace: env.Namespace}},
 	} {
 		if err := r.deleteDevEnvObject(ctx, env, obj); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -826,10 +842,26 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	// force a retry reconcile.
 	fresh := &aiv1alpha1.DevEnvironment{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: env.Namespace, Name: env.Name}, fresh); err != nil {
-		return client.IgnoreNotFound(err)
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	fresh.Finalizers = slices.DeleteFunc(fresh.Finalizers, func(f string) bool { return f == devEnvFinalizer })
-	return r.Update(ctx, fresh)
+	return ctrl.Result{}, r.Update(ctx, fresh)
+}
+
+// devEnvPodsRemain reports whether any pod labeled for env still exists. The
+// reader is the uncached one when available so a stale cache does not withdraw
+// the NetworkPolicy while a pod is still present.
+func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *aiv1alpha1.DevEnvironment) (bool, error) {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(env.Namespace),
+		client.MatchingLabels{devEnvironmentLabelKey: env.Name}); err != nil {
+		return false, err
+	}
+	return len(pods.Items) > 0, nil
 }
 
 // deleteDevEnvObject deletes one derived object owned by env. A missing or
