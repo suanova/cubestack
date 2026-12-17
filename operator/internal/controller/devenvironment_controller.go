@@ -216,6 +216,12 @@ const (
 	// StatefulSet is updated only when the template or replicas change.
 	stsSpecHashAnnotationKey = "ai.cubestack.io/sts-spec-hash"
 
+	// devEnvCleanupStatefulSetUIDAnnotation carries the UID of the managed
+	// StatefulSet into cleanup. The StatefulSet is deleted before its pods are
+	// awaited, so the UID has to be remembered to tell those pods from an
+	// orphan of a same-name StatefulSet the environment never controlled.
+	devEnvCleanupStatefulSetUIDAnnotation = "ai.cubestack.io/cleanup-statefulset-uid"
+
 	// Gateway API well-known names used in route specs. listenerSetKind is the
 	// parent an L4 route attaches to: the environment contributes its own L4
 	// listeners through a ListenerSet rather than a Gateway listener someone
@@ -794,6 +800,10 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 		return ctrl.Result{}, err
 	}
 
+	statefulSetUID, err := r.devEnvCleanupStatefulSetUID(ctx, env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.deleteStatefulSet(ctx, env); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -808,7 +818,7 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	// NetworkPolicy must stay until every pod of the environment's StatefulSet
 	// is gone. The Pod watch wakes this cleanup as one is deleted; the requeue
 	// covers a missed event.
-	remaining, err := r.devEnvPodsRemain(ctx, env)
+	remaining, err := r.devEnvPodsRemain(ctx, env, statefulSetUID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -849,16 +859,58 @@ func (r *DevEnvironmentReconciler) cleanup(ctx context.Context, env *aiv1alpha1.
 	return ctrl.Result{}, r.Update(ctx, fresh)
 }
 
+// devEnvCleanupStatefulSetUID returns the UID of the StatefulSet this
+// environment controls, recording it on the environment while the object still
+// exists so a later pass can recognize its pods after the StatefulSet is gone.
+// A same-name StatefulSet the environment does not control is ignored; when no
+// UID was recorded its pods never hold the environment's deletion.
+func (r *DevEnvironmentReconciler) devEnvCleanupStatefulSetUID(ctx context.Context, env *aiv1alpha1.DevEnvironment) (types.UID, error) {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	sts := &appsv1.StatefulSet{}
+	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, sts); {
+	case err == nil:
+		if ensureDevEnvOwned(sts, env) == nil {
+			if env.Annotations[devEnvCleanupStatefulSetUIDAnnotation] == string(sts.UID) {
+				return sts.UID, nil
+			}
+			patch := env.DeepCopy()
+			if patch.Annotations == nil {
+				patch.Annotations = map[string]string{}
+			}
+			patch.Annotations[devEnvCleanupStatefulSetUIDAnnotation] = string(sts.UID)
+			if err := r.Patch(ctx, patch, client.MergeFrom(env)); err != nil {
+				return "", err
+			}
+			return sts.UID, nil
+		}
+	case !apierrors.IsNotFound(err):
+		return "", err
+	}
+	if uid := env.Annotations[devEnvCleanupStatefulSetUIDAnnotation]; uid != "" {
+		return types.UID(uid), nil
+	}
+	fresh := &aiv1alpha1.DevEnvironment{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, fresh); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	return types.UID(fresh.Annotations[devEnvCleanupStatefulSetUIDAnnotation]), nil
+}
+
 // devEnvPodsRemain reports whether a pod of the environment's managed
-// StatefulSet still exists. The pod's controller reference decides ownership —
-// a StatefulSet named for the environment — not the environment label: a
-// foreign workload may carry the same label or share the environment's name.
-// A same-name StatefulSet that the environment does not control is foreign, so
-// its pods never hold the environment's deletion. The managed StatefulSet is
-// deleted before this check runs, so its pods are still awaited after it is
-// gone. The reader is the uncached one when available so a stale cache does not
-// withdraw the NetworkPolicy while a pod is still present.
-func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *aiv1alpha1.DevEnvironment) (bool, error) {
+// StatefulSet still exists. The pod's controller reference to the StatefulSet
+// UID recorded by cleanup decides ownership — not the label, which a foreign
+// workload may carry, and not the StatefulSet name, which a foreign orphan pod
+// may share. The reader is the uncached one when available so a stale cache does
+// not withdraw the NetworkPolicy while a pod is still present.
+func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *aiv1alpha1.DevEnvironment,
+	managedUID types.UID,
+) (bool, error) {
+	if managedUID == "" {
+		return false, nil
+	}
 	var reader client.Reader = r.Client
 	if r.APIReader != nil {
 		reader = r.APIReader
@@ -867,23 +919,10 @@ func (r *DevEnvironmentReconciler) devEnvPodsRemain(ctx context.Context, env *ai
 	if err := reader.List(ctx, &pods, client.InNamespace(env.Namespace)); err != nil {
 		return false, err
 	}
-	var foreignUID types.UID
-	sts := &appsv1.StatefulSet{}
-	switch err := reader.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, sts); {
-	case err == nil:
-		if ensureDevEnvOwned(sts, env) != nil {
-			foreignUID = sts.UID
-		}
-	case !apierrors.IsNotFound(err):
-		return false, err
-	}
 	for i := range pods.Items {
 		owner := metav1.GetControllerOf(&pods.Items[i])
 		if owner == nil || owner.APIVersion != appsv1.SchemeGroupVersion.String() ||
-			owner.Kind != "StatefulSet" || owner.Name != env.Name {
-			continue
-		}
-		if foreignUID != "" && owner.UID == foreignUID {
+			owner.Kind != "StatefulSet" || owner.Name != env.Name || owner.UID != managedUID {
 			continue
 		}
 		return true, nil

@@ -220,6 +220,16 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
 		})
+
+		It("keeps LiveMigrateIfPossible while a running guest still holds a passthrough device", func() {
+			env := vmTestEnvironment()
+			vm := newVirtualMachineForGuest(env, true, nil, nil, nil, nil, true)
+
+			strategy, _, err := unstructured.NestedString(vm.Object,
+				"spec", "template", "spec", "evictionStrategy")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+		})
 	})
 
 	Describe("guest driver support matrix", func() {

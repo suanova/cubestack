@@ -404,7 +404,9 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		env.UID = types.UID("de-cleanup-uid")
 		env.DeletionTimestamp = &now
 		env.Finalizers = []string{devEnvFinalizer}
-		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("de-cleanup-sts-uid"),
+		}}
 		Expect(ctrl.SetControllerReference(env, sts, testScheme)).To(Succeed())
 		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
 		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
@@ -432,6 +434,14 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		stored := &aiv1alpha1.DevEnvironment{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
 		Expect(stored.Finalizers).To(ContainElement(devEnvFinalizer))
+		Expect(stored.Annotations[devEnvCleanupStatefulSetUIDAnnotation]).To(Equal(string(sts.UID)))
+
+		// The StatefulSet is gone now; its pods are still recognized through the
+		// UID cleanup recorded.
+		result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(devEnvCleanupPollInterval))
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(np), &networkingv1.NetworkPolicy{})).To(Succeed())
 
 		Expect(c.Delete(ctx, pod)).To(Succeed())
 		result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
@@ -477,6 +487,42 @@ var _ = Describe("derived-name resolution errors during deletion", func() {
 		}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(foreignSTS), &appsv1.StatefulSet{})).To(Succeed())
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
+	})
+
+	It("does not wait for an orphan pod left by a same-name StatefulSet that is gone", func() {
+		name := "de-cleanup-orphan-sts"
+		now := metav1.Now()
+		env := validDevEnvironment(name)
+		env.UID = types.UID("de-cleanup-orphan-sts-uid")
+		env.DeletionTimestamp = &now
+		env.Finalizers = []string{devEnvFinalizer}
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}}
+		Expect(ctrl.SetControllerReference(env, np, testScheme)).To(Succeed())
+		goneSTS := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: env.Namespace, UID: types.UID("gone-foreign-sts-uid"),
+		}}
+		orphan := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-0", Namespace: env.Namespace,
+			Labels: map[string]string{devEnvironmentLabelKey: name},
+		}}
+		Expect(ctrl.SetControllerReference(goneSTS, orphan, testScheme)).To(Succeed())
+
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.DevEnvironment{}).
+			WithObjects(env, np, orphan).Build()
+		r := &DevEnvironmentReconciler{Client: c, APIReader: c, Scheme: testScheme}
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeZero())
+		stored := &aiv1alpha1.DevEnvironment{}
+		err = c.Get(ctx, client.ObjectKeyFromObject(env), stored)
+		if err != nil {
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		} else {
+			Expect(stored.Finalizers).NotTo(ContainElement(devEnvFinalizer))
+		}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(orphan), &corev1.Pod{})).To(Succeed())
 	})
 
 	It("records Terminating and withdraws a VMEnvironment's routes before failing on Secret lookup", func() {

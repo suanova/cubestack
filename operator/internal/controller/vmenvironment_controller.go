@@ -432,7 +432,8 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachineWithRoCE(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment, cfg.GPUModelLabel)
+	vmDesired := newVirtualMachineForGuest(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment,
+		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cfg.GPUModelLabel)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {

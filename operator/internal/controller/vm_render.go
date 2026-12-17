@@ -932,6 +932,17 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
 	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment, gpuModelLabel ...string,
 ) *unstructured.Unstructured {
+	return newVirtualMachineForGuest(env, running, disks, dnsServers, clusterCIDRs, roce,
+		vmHasPassthroughDevices(env, roce), gpuModelLabel...)
+}
+
+// newVirtualMachineForGuest renders the VirtualMachine with an explicit
+// passthrough verdict. The controller passes the running instance's observed
+// verdict when it still carries a removed GPU or RoCE VF, so the eviction
+// strategy matches the device the guest actually holds until it restarts.
+func newVirtualMachineForGuest(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
+	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment, passthrough bool, gpuModelLabel ...string,
+) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
@@ -1052,7 +1063,7 @@ func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disk
 	// ReadWriteMany claim keeps the guest movable, and a drain migrates it. The
 	// same verdict drives the LiveMigratable condition (::vmLiveMigratable).
 	eviction := "LiveMigrate"
-	if migratable, _, _ := vmLiveMigratable(disks, vmHasPassthroughDevices(env, roce)); !migratable {
+	if migratable, _, _ := vmLiveMigratable(disks, passthrough); !migratable {
 		eviction = "LiveMigrateIfPossible"
 	}
 	templateSpec := map[string]any{
