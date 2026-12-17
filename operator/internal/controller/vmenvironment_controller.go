@@ -262,21 +262,19 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Resolve the names of the objects that may still carry the unbounded
-	// pre-bound name once, before any lookup in the pass reads them. The
-	// resolution lives on the in-memory copy only; a deletion gets the same
-	// resolution so cleanup finds the adopted system disk, data disks and
-	// Secrets too.
-	if err := r.resolveDerivedNames(ctx, &env); err != nil {
-		return ctrl.Result{}, err
-	}
-
 	// A deleting environment gets its own pass: the cleanup order, the
 	// Terminating status and the finalizer removal are driven by
 	// ::finalizeVMEnvironment, and nothing downstream may render or stop
 	// anything for a doomed object.
 	if env.DeletionTimestamp != nil {
 		return r.finalizeVMEnvironment(ctx, &env)
+	}
+
+	// Resolve the names of the objects that may still carry the unbounded
+	// pre-bound name once, before any lookup in the pass reads them. The
+	// resolution lives on the in-memory copy only and is re-read on every pass.
+	if err := r.resolveDerivedNames(ctx, &env); err != nil {
+		return ctrl.Result{}, err
 	}
 	// The finalizer goes on before any derived object exists, so a delete that
 	// lands mid-pass cannot race the cleanup away.
