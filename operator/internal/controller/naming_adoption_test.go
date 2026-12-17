@@ -158,7 +158,7 @@ var _ = Describe("VMEnvironment derived-name adoption", func() {
 		Expect(vmRootDiskName(env)).To(Equal(legacyRoot))
 		Expect(newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass).GetName()).To(Equal(legacyRoot))
 		Expect(vmCloudInitSecretName(env)).To(Equal(legacyCloudInit))
-		Expect(newCloudInitSecret(env, nil, "", nil, nil, nil, nil).Name).To(Equal(legacyCloudInit))
+		Expect(newCloudInitSecretWithRoCE(env, nil, "", nil, nil, nil, nil, nil).Name).To(Equal(legacyCloudInit))
 		Expect(vmSSHClientKeySecretName(env)).To(Equal(legacyClientKey))
 		Expect(vmSSHPasswordSecretName(env)).To(Equal(legacyPassword))
 		Expect(vmDataDiskPVCName(env, vmTestDataDiskName)).To(Equal(legacyDataDisk))
