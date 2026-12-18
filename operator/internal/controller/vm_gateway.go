@@ -203,9 +203,29 @@ func vmUDPRouteName(env *aiv1alpha1.VMEnvironment, port int32) string {
 	return fmt.Sprintf("%s-udp-%d", env.Name, port)
 }
 
+// vmPublishedL4Route is one allocated L4 listener's route after publication.
+// err holds the error that kept the route from being created at all; route is
+// the stored object's published state otherwise.
+type vmPublishedL4Route struct {
+	name  string
+	port  int32
+	route publishedRoute
+	err   error
+}
+
+// vmL4Failure is the first L4 listener failure that decides RouteReady. The
+// other listeners keep their addresses even when one fails.
+type vmL4Failure struct {
+	reason  string
+	message string
+}
+
 // reconcileVML4Routes publishes every L4 surface: ssh when it is enabled and
 // each tcp/udp entry of spec.ports. It runs while the environment is stopped
-// too, so the port a user was given does not move across a stop/start.
+// too, so the port a user was given does not move across a stop/start. A
+// listener whose route or external mapping is not ready stays out of the
+// published addresses while the ready listeners keep theirs; RouteReady is
+// false so the failing surface remains visible.
 func (r *VMEnvironmentReconciler) reconcileVML4Routes(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	cfg VMEnvironmentControllerConfig,
 ) (vmRouteState, error) {
@@ -226,7 +246,7 @@ func (r *VMEnvironmentReconciler) reconcileVML4Routes(ctx context.Context, env *
 	var (
 		ports     map[string]int32
 		set       *gatewayv1.ListenerSet
-		published []publishedRoute
+		published []vmPublishedL4Route
 	)
 	// The pool has no object of its own: taking a port is a read of the ledger
 	// followed by the write that claims it, and the allocator is held across
@@ -237,43 +257,160 @@ func (r *VMEnvironmentReconciler) reconcileVML4Routes(ctx context.Context, env *
 		return err
 	})
 	if err != nil {
-		return vmRouteState{reason: reasonRouteCreateFailed, message: err.Error()}, nil
+		return vmRouteState{reason: vmRouteErrorReason(err), message: err.Error()}, nil
 	}
 
 	gwIP := vmGatewayIP(gw, cfg.GatewayIP)
 	if gwIP == "" {
 		return vmRouteState{reason: reasonGatewayNotReady, message: vmGatewayNoAddressMessage}, nil
 	}
-	if rejection := listenerSetRejection(set); rejection != "" {
-		return vmRouteState{reason: reasonListenerNotAccepted, message: rejection}, nil
+	setFailure, conflicts := vmListenerSetFailures(set)
+	if setFailure != "" {
+		return vmRouteState{reason: reasonListenerNotAccepted, message: setFailure}, nil
 	}
-	for i := range published {
-		if rejection := published[i].rejection(); rejection != "" {
-			return vmRouteState{reason: reasonGatewayNotAccepted, message: rejection}, nil
-		}
-	}
-	wanted := make(map[int32]corev1.Protocol, len(ports))
-	for _, name := range vmListenerPortsSorted(ports) {
+	return r.vmL4RouteState(ctx, env, cfg, gw, gwIP, ports, conflicts, published, allocator)
+}
+
+// vmL4RouteState assembles the published L4 addresses for the listeners whose
+// route, ListenerSet entry and external mapping are all ready, and reports the
+// first failing listener on RouteReady.
+func (r *VMEnvironmentReconciler) vmL4RouteState(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	cfg VMEnvironmentControllerConfig, gw *gatewayv1.Gateway, gwIP string, ports map[string]int32,
+	conflicts map[string]string, published []vmPublishedL4Route, allocator *portAllocator,
+) (vmRouteState, error) {
+	ready, first := vmL4ListenerStates(published, conflicts)
+	wanted := make(map[int32]corev1.Protocol, len(ready))
+	for name := range ready {
 		wanted[ports[name]] = vmL4Protocol(env, name)
 	}
-	external, err := allocator.externalPorts(ctx, r.routeReader(), cfg.portPool(), gw, wanted)
+	external, missing, err := allocator.externalPortsPartial(ctx, r.routeReader(), cfg.portPool(), gw, wanted)
 	if err != nil {
-		return vmRouteState{reason: reasonGatewayNotReady, message: err.Error()}, nil
+		return vmRouteState{reason: reasonGatewayNotReady, message: err.Error(), gatewayIP: gwIP}, nil
+	}
+	for _, name := range vmListenerPortsSorted(ports) {
+		if !ready[name] {
+			continue
+		}
+		if msg, failed := missing[ports[name]]; failed {
+			delete(ready, name)
+			if first == nil {
+				first = &vmL4Failure{reason: reasonGatewayNotReady, message: msg}
+			}
+		}
 	}
 	state := vmRouteState{
-		ready:     true,
+		ready:     first == nil,
 		reason:    reasonPublished,
 		message:   "The application ports are published on the gateway",
 		gatewayIP: gwIP,
-		ports:     ports,
-		external:  external,
+	}
+	if first != nil {
+		state.reason, state.message = first.reason, first.message
+	}
+	state.ports = make(map[string]int32, len(ready))
+	state.external = make(map[int32]int32, len(ready))
+	for _, name := range vmListenerPortsSorted(ports) {
+		if !ready[name] {
+			continue
+		}
+		p := ports[name]
+		state.ports[name] = p
+		state.external[p] = external[p]
 	}
 	if vmSSHEnabled(env) {
-		state.address = fmt.Sprintf("ssh://%s@%s", vmGuestUser, net.JoinHostPort(gwIP, strconv.Itoa(int(external[ports[sshPortName]]))))
-		state.listenerPort = ports[sshPortName]
-		state.message = "The SSH route is published on the gateway"
+		if p, ok := state.ports[sshPortName]; ok {
+			state.address = fmt.Sprintf("ssh://%s@%s", vmGuestUser, net.JoinHostPort(gwIP, strconv.Itoa(int(state.external[p]))))
+			state.listenerPort = p
+		}
+		if first == nil {
+			state.message = "The SSH route is published on the gateway"
+		}
 	}
 	return state, nil
+}
+
+// vmListenerSetFailures splits the ListenerSet verdict into a set-level failure
+// and per-listener conflicts keyed by endpoint name. A conflict names the
+// listener entry; the set being unaccepted fails every listener.
+func vmListenerSetFailures(ls *gatewayv1.ListenerSet) (string, map[string]string) {
+	if ls == nil {
+		return "", nil
+	}
+	name := fmt.Sprintf("%s %s/%s", listenerSetKind, ls.Namespace, ls.Name)
+	reported := false
+	for _, cond := range ls.Status.Conditions {
+		if cond.Type != string(gatewayv1.ListenerSetConditionAccepted) {
+			continue
+		}
+		if cond.ObservedGeneration != 0 && cond.ObservedGeneration != ls.Generation {
+			continue // stale status from a previous generation
+		}
+		reported = true
+		if cond.Status != metav1.ConditionTrue {
+			return fmt.Sprintf("%s is not accepted by the gateway: %s: %s", name, cond.Reason, cond.Message), nil
+		}
+	}
+	if !reported {
+		return name + " has not been accepted by the gateway", nil
+	}
+	conflicts := map[string]string{}
+	for _, l := range ls.Status.Listeners {
+		for _, cond := range l.Conditions {
+			if cond.Type == string(gatewayv1.ListenerEntryConditionConflicted) && cond.Status == metav1.ConditionTrue {
+				conflicts[l4ListenerEndpoint(l.Name)] = fmt.Sprintf("%s listener %s is conflicted: %s", name, l.Name, cond.Message)
+			}
+		}
+	}
+	return "", conflicts
+}
+
+// vmL4ListenerStates marks each listener ready unless its ListenerSet entry is
+// conflicted, its route was not created, or its route is not accepted. It
+// returns the first failure in listener order for RouteReady.
+func vmL4ListenerStates(published []vmPublishedL4Route, conflicts map[string]string) (map[string]bool, *vmL4Failure) {
+	ready := make(map[string]bool, len(published))
+	var first *vmL4Failure
+	for _, entry := range published {
+		if msg := conflicts[entry.name]; msg != "" {
+			if first == nil {
+				first = &vmL4Failure{reason: reasonListenerNotAccepted, message: msg}
+			}
+			continue
+		}
+		ready[entry.name] = true
+	}
+	for _, entry := range published {
+		if !ready[entry.name] {
+			continue
+		}
+		reason, message := "", ""
+		switch {
+		case entry.err != nil:
+			reason, message = vmRouteErrorReason(entry.err), entry.err.Error()
+		default:
+			if rejection := entry.route.rejection(); rejection != "" {
+				reason, message = reasonGatewayNotAccepted, rejection
+			}
+		}
+		if message == "" {
+			continue
+		}
+		delete(ready, entry.name)
+		if first == nil {
+			first = &vmL4Failure{reason: reason, message: message}
+		}
+	}
+	return ready, first
+}
+
+// vmRouteErrorReason maps a route apply error to the RouteReady reason: an
+// absent Gateway API kind is reported as not installed, any other error as a
+// failed route creation.
+func vmRouteErrorReason(err error) string {
+	if meta.IsNoMatchError(err) {
+		return reasonGatewayAPINotInstalled
+	}
+	return reasonRouteCreateFailed
 }
 
 // publishVML4Routes allocates the L4 ports, declares them as the environment's
@@ -281,7 +418,7 @@ func (r *VMEnvironmentReconciler) reconcileVML4Routes(ctx context.Context, env *
 // hold the allocator.
 func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	gw *gatewayv1.Gateway, cfg VMEnvironmentControllerConfig,
-) (map[string]int32, *gatewayv1.ListenerSet, []publishedRoute, error) {
+) (map[string]int32, *gatewayv1.ListenerSet, []vmPublishedL4Route, error) {
 	pool := cfg.portPool()
 	names := vmL4PortNames(env)
 	selector := client.MatchingLabels{vmEnvironmentLabelKey: env.Name}
@@ -331,7 +468,7 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	published := make([]publishedRoute, 0, len(ports))
+	published := make([]vmPublishedL4Route, 0, len(ports))
 	for _, name := range vmListenerPortsSorted(ports) {
 		port := ports[name]
 		if vmL4Protocol(env, name) == corev1.ProtocolUDP {
@@ -339,19 +476,33 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			published = append(published, publishedRoute{
-				kind: udpRouteKind, name: route.Name, generation: route.Generation, parents: route.Status.Parents,
-				parentKind: listenerSetKind, parentName: vmListenerSetName(env), parentNamespace: env.Namespace,
+			published = append(published, vmPublishedL4Route{
+				name: name, port: port,
+				route: publishedRoute{
+					kind: udpRouteKind, name: route.Name, generation: route.Generation, parents: route.Status.Parents,
+					parentKind: listenerSetKind, parentName: vmListenerSetName(env), parentNamespace: env.Namespace,
+				},
 			})
 			continue
 		}
 		route, err := r.applyVMTCPRoute(ctx, env, name, port)
 		if err != nil {
+			if name == sshPortName && meta.IsNoMatchError(err) {
+				// SSH is optional: a cluster that serves ListenerSet and UDP
+				// without TCPRoute still starts the guest and publishes its
+				// UDP application routes. The missing kind is reported on
+				// RouteReady; an explicit TCP application port still fails.
+				published = append(published, vmPublishedL4Route{name: name, port: port, err: err})
+				continue
+			}
 			return nil, nil, nil, err
 		}
-		published = append(published, publishedRoute{
-			kind: tcpRouteKind, name: route.Name, generation: route.Generation, parents: route.Status.Parents,
-			parentKind: listenerSetKind, parentName: vmListenerSetName(env), parentNamespace: env.Namespace,
+		published = append(published, vmPublishedL4Route{
+			name: name, port: port,
+			route: publishedRoute{
+				kind: tcpRouteKind, name: route.Name, generation: route.Generation, parents: route.Status.Parents,
+				parentKind: listenerSetKind, parentName: vmListenerSetName(env), parentNamespace: env.Namespace,
+			},
 		})
 	}
 	return ports, set, published, nil

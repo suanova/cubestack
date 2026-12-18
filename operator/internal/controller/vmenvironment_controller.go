@@ -37,6 +37,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GehirnInc/crypt/sha512_crypt"
 
@@ -450,11 +451,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		r.recordVMRestarted(env)
 	}
 
-	if vmServiceNeeded(env) {
-		if err := r.applyVMSSHService(ctx, env); err != nil {
-			return r.recordVMStepFailure(desired, err)
-		}
-	}
+	serviceErr := r.applyVMGuestService(ctx, env)
 
 	// The guest's own state is observed after the lifecycle write, so a stop
 	// applied this pass is reflected at once.
@@ -465,6 +462,9 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	vmi, stopRecorded, err := r.reconcileStop(ctx, env, desired, vm, vmi, running, stopRequested, cfg, now)
 	if err != nil {
 		return r.recordVMStepFailure(desired, err)
+	}
+	if serviceErr != nil {
+		return vmServiceApplyFailure(desired, running, serviceErr)
 	}
 	launcher, err := r.vmLauncherFaultState(ctx, env, vmi)
 	if err != nil {
@@ -521,12 +521,12 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
 	if conflictErr != nil && !conflicted {
-		return false, conflictErr
+		return r.vmConflictReadFailure(ctx, env, desired, vm, vmi, cfg, now, conflictErr)
 	}
 	if len(findings) == 0 && !conflicted {
 		poolFindings, err := r.vmPortPoolFindings(ctx, env, cfg)
 		if err != nil {
-			if env.Spec.Running {
+			if running, _, _ := vmRunningDecision(env, vm, vmi, now); running {
 				return false, err
 			}
 			// A stop must not wait on a port-pool read: the rest of the pass
@@ -584,6 +584,53 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		}
 	}
 	return true, nil
+}
+
+// vmConflictReadFailure handles a name-conflict check that could not read one
+// of the environment's objects. A start reports the read error, because the
+// conflict check must pass before anything is applied. A stop must not wait on
+// the read: the guest is withdrawn and its stop deadline enforced, and the
+// error is still returned so the pass retries and applies nothing meanwhile.
+func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time, readErr error,
+) (bool, error) {
+	if running, _, _ := vmRunningDecision(env, vm, vmi, now); running {
+		return false, readErr
+	}
+	if !env.Spec.Running {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
+	}
+	desired.Status.Endpoints = nil
+	if err := r.quarantineVM(ctx, env, vm, false, now); err != nil {
+		return false, err
+	}
+	if err := r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now); err != nil {
+		return false, err
+	}
+	return false, readErr
+}
+
+// applyVMGuestService writes the guest Service when the spec needs one. The
+// stop deadline is enforced even when this write fails: the caller keeps the
+// error, runs reconcileStop, and returns it afterwards.
+func (r *VMEnvironmentReconciler) applyVMGuestService(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
+	if !vmServiceNeeded(env) {
+		return nil
+	}
+	return r.applyVMSSHService(ctx, env)
+}
+
+// vmServiceApplyFailure records a failed guest Service write once stop
+// enforcement has run. A stopped environment withholds its published addresses;
+// the Service error is returned so the write retries.
+func vmServiceApplyFailure(desired *aiv1alpha1.VMEnvironment, running bool, err error) (ctrl.Result, error) {
+	if !running {
+		desired.Status.Endpoints = nil
+	}
+	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ReconcileFailed", err.Error())
+	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	return ctrl.Result{}, err
 }
 
 // refuseVMFindings records a refused spec on the environment, withdraws its
@@ -2104,12 +2151,63 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	return findings
 }
 
+// vmFindingsMessageLimit bounds the condition message well below the CRD's
+// 32768-character limit for metav1.Condition.Message. spec.ports has no item
+// limit and each name has no length limit, so an unbounded join would make the
+// Accepted status write fail.
+const vmFindingsMessageLimit = 8192
+
+// vmFindingsOmittedReserve leaves room for the suffix naming the omitted
+// findings, so the bounded message never crosses the limit.
+const vmFindingsOmittedReserve = 24
+
+// vmFindingsMessage joins the finding messages under vmFindingsMessageLimit and
+// names how many findings were omitted. The first finding's reason is recorded
+// separately, so a message that starts past the limit keeps a truncated first
+// message rather than dropping every detail.
 func vmFindingsMessage(findings []vmSpecFinding) string {
-	messages := make([]string, 0, len(findings))
-	for _, finding := range findings {
-		messages = append(messages, finding.message)
+	if len(findings) == 0 {
+		return ""
 	}
-	return strings.Join(messages, "; ")
+	var b strings.Builder
+	kept := 0
+	for i, finding := range findings {
+		separator := ""
+		if i > 0 {
+			separator = "; "
+		}
+		if b.Len()+len(separator)+len(finding.message) > vmFindingsMessageLimit-vmFindingsOmittedReserve {
+			break
+		}
+		b.WriteString(separator)
+		b.WriteString(finding.message)
+		kept++
+	}
+	if kept == 0 {
+		suffix := ""
+		if len(findings) > 1 {
+			suffix = fmt.Sprintf("; and %d more", len(findings)-1)
+		}
+		return vmTruncateUTF8(findings[0].message, vmFindingsMessageLimit-len(suffix)) + suffix
+	}
+	if omitted := len(findings) - kept; omitted > 0 {
+		fmt.Fprintf(&b, "; and %d more", omitted)
+	}
+	return b.String()
+}
+
+// vmTruncateUTF8 cuts s to at most max bytes without splitting a UTF-8 rune.
+func vmTruncateUTF8(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
 }
 
 // vmPlatformState is the result of the platform preflight.

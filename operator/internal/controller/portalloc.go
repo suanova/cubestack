@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -310,19 +311,42 @@ func (a *portAllocator) allocatePort(cfg portPoolConfig, name string, used map[i
 // passed through as its own port, so an endpoint is either known-reachable or
 // withheld — never silently dead.
 func (a *portAllocator) externalPorts(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, error) {
+	external, missing, err := a.externalPortsPartial(ctx, reader, cfg, gw, ports)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		port := int32(0)
+		for p := range missing {
+			if port == 0 || p < port {
+				port = p
+			}
+		}
+		return nil, errors.New(missing[port])
+	}
+	return external, nil
+}
+
+// externalPortsPartial resolves the external port for each listener and reports
+// the listeners the dataplane does not expose yet in missing. A missing entry is
+// per listener, so a caller that publishes several surfaces can withhold only
+// the listener whose mapping is unknown while keeping the others. A failure to
+// read the dataplane Service itself is returned as an error and withholds every
+// mapping.
+func (a *portAllocator) externalPortsPartial(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, map[int32]string, error) {
 	external := make(map[int32]int32, len(ports))
 	for p := range ports {
 		external[p] = p
 	}
 	if cfg.GatewayDataplaneNamespace == "" {
-		return external, nil
+		return external, nil, nil
 	}
 	var svcs corev1.ServiceList
 	if err := reader.List(ctx, &svcs, client.InNamespace(cfg.GatewayDataplaneNamespace), client.MatchingLabels{
 		gatewayDataplaneNameLabel:      gw.Name,
 		gatewayDataplaneNamespaceLabel: gw.Namespace,
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var dataplane *corev1.Service
 	for i := range svcs.Items {
@@ -332,8 +356,9 @@ func (a *portAllocator) externalPorts(ctx context.Context, reader client.Reader,
 		}
 	}
 	if dataplane == nil {
-		return external, nil
+		return external, nil, nil
 	}
+	missing := map[int32]string{}
 	for p, protocol := range ports {
 		nodePort := int32(0)
 		for _, sp := range dataplane.Spec.Ports {
@@ -348,9 +373,10 @@ func (a *portAllocator) externalPorts(ctx context.Context, reader client.Reader,
 			}
 		}
 		if nodePort == 0 {
-			return nil, fmt.Errorf("dataplane Service %s/%s exposes no nodePort for the %s listener port %d", dataplane.Namespace, dataplane.Name, protocol, p)
+			missing[p] = fmt.Sprintf("dataplane Service %s/%s exposes no nodePort for the %s listener port %d", dataplane.Namespace, dataplane.Name, protocol, p)
+			continue
 		}
 		external[p] = nodePort
 	}
-	return external, nil
+	return external, missing, nil
 }

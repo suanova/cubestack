@@ -443,9 +443,13 @@ func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, ro
 			if !ok {
 				continue
 			}
+			external, ok := route.external[port]
+			if !ok {
+				continue
+			}
 			endpoints = append(endpoints, aiv1alpha1.Endpoint{
 				Name:         p.Name,
-				Address:      net.JoinHostPort(route.gatewayIP, strconv.Itoa(int(route.external[port]))),
+				Address:      net.JoinHostPort(route.gatewayIP, strconv.Itoa(int(external))),
 				ListenerPort: port,
 			})
 		}

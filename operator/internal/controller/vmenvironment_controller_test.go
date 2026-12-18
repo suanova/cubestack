@@ -1508,6 +1508,145 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		handled, err = r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil, cfg, time.Now())
 		Expect(err).To(MatchError(readErr))
 		Expect(handled).To(BeFalse())
+
+		// The stop half of a restart is also a stop: the pool read must not hold
+		// it either.
+		restarting := env.DeepCopy()
+		restarting.Annotations = map[string]string{
+			vmRestartRequestedAnnotation: time.Now().UTC().Format(time.RFC3339),
+		}
+		storedVM := newVirtualMachineForGuest(restarting, true, nil, nil, nil, nil, false)
+		desired = restarting.DeepCopy()
+		handled, err = r.vmSpecGate(ctx, restarting, desired, image, storedVM, nil, nil, nil, nil, cfg, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeFalse(), "the stop half of a restart is left to the lifecycle")
+		accepted = meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("does not let a probe read block a stop, but blocks a start on it", func() {
+		probeErr := errors.New("the Secret probe could not be read")
+		newReader := func(objs ...client.Object) client.Client {
+			return fake.NewClientBuilder().WithScheme(testScheme).WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+						opts ...client.GetOption,
+					) error {
+						if _, ok := obj.(*corev1.Secret); ok {
+							return probeErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+		}
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+
+		// A start reports the probe error: the conflict check must pass before
+		// anything is applied.
+		starting := vmTestEnvironment()
+		starting.Status.Endpoints = []aiv1alpha1.Endpoint{{
+			Name: sshPortName, Address: "ssh://user@10.66.3.100:31000", ListenerPort: 20000,
+		}}
+		vm := newVirtualMachineForGuest(starting, true, nil, nil, nil, nil, false)
+		Expect(controllerutil.SetControllerReference(starting, vm, testScheme)).To(Succeed())
+		vmi := newVMIObject()
+		vmi.SetName(starting.Name)
+		vmi.SetNamespace(starting.Namespace)
+		vmi.SetLabels(vmLabels(starting.Name))
+		vmi.SetUID(types.UID("vm-probe-read-vmi"))
+		ownVMI(vmi)
+		r := &VMEnvironmentReconciler{Client: newReader(vm, vmi)}
+		desired := starting.DeepCopy()
+		handled, err := r.vmSpecGate(ctx, starting, desired, image, vm, nil, vmi, nil, nil, r.Config.defaulted(), time.Now())
+		Expect(err).To(MatchError(probeErr))
+		Expect(handled).To(BeFalse())
+		Expect(desired.Status.Endpoints).To(Equal(starting.Status.Endpoints),
+			"a start blocked on the read leaves what was published alone")
+
+		// A stop still withdraws the guest, enforces its force-stop deadline and
+		// clears its endpoints, then returns the read error so nothing is applied.
+		stopping := vmTestEnvironment()
+		stopping.Spec.Running = false
+		stopping.Status.Endpoints = starting.Status.Endpoints
+		stoppedVM := newVirtualMachineForGuest(stopping, false, nil, nil, nil, nil, false)
+		stoppedVM.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
+		Expect(controllerutil.SetControllerReference(stopping, stoppedVM, testScheme)).To(Succeed())
+		stoppedVMI := newVMIObject()
+		stoppedVMI.SetName(stopping.Name)
+		stoppedVMI.SetNamespace(stopping.Namespace)
+		stoppedVMI.SetLabels(vmLabels(stopping.Name))
+		stoppedVMI.SetUID(types.UID("vm-probe-read-stopped-vmi"))
+		ownVMI(stoppedVMI)
+		reader := newReader(stoppedVM, stoppedVMI)
+		r = &VMEnvironmentReconciler{Client: reader}
+		desired = stopping.DeepCopy()
+		cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+		handled, err = r.vmSpecGate(ctx, stopping, desired, image, stoppedVM, nil, stoppedVMI, nil, nil, cfg, time.Now())
+		Expect(err).To(MatchError(probeErr))
+		Expect(handled).To(BeFalse())
+		Expect(desired.Status.Endpoints).To(BeEmpty())
+		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseStopped))
+		Expect(apierrors.IsNotFound(reader.Get(ctx, client.ObjectKeyFromObject(stoppedVMI), newVMIObject()))).
+			To(BeTrue(), "the force-stop deadline was enforced despite the failed probe read")
+	})
+
+	It("enforces the stop before returning a guest Service write failure", func() {
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		env := vmTestEnvironment()
+		env.Spec.Running = false
+		env.Status.Endpoints = []aiv1alpha1.Endpoint{{
+			Name: sshPortName, Address: "ssh://user@10.66.3.100:31000", ListenerPort: 20000,
+		}}
+		vm := newVirtualMachineForGuest(env, false, nil, nil, nil, nil, false)
+		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
+		Expect(controllerutil.SetControllerReference(env, vm, testScheme)).To(Succeed())
+		vmi := newVMIObject()
+		vmi.SetName(env.Name)
+		vmi.SetNamespace(env.Namespace)
+		vmi.SetLabels(vmLabels(env.Name))
+		vmi.SetUID(types.UID("vm-service-failure-vmi"))
+		ownVMI(vmi)
+
+		readyImage := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&readyImage.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		svcErr := errors.New("the Service could not be written")
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+			WithObjects(readyImage, testKubeVirtInstallation(), vmi,
+				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}}, vm).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						return svcErr
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).Build()
+		mapper := meta.NewDefaultRESTMapper(nil)
+		mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+		mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+		r := &VMEnvironmentReconciler{
+			Client: c, APIReader: c, Scheme: testScheme, Recorder: events.NewFakeRecorder(20),
+			Config: VMEnvironmentControllerConfig{
+				DiskStorageClass:  testVMDiskStorageClass,
+				StopGrace:         time.Second,
+				KubeVirtNamespace: testKubeVirtNamespace,
+				KubeVirtName:      testKubeVirtName,
+			},
+		}
+		r.RESTMapper = mapper
+
+		desired := env.DeepCopy()
+		_, err := r.reconcile(ctx, env, desired)
+		Expect(err).To(MatchError(svcErr))
+		Expect(desired.Status.Endpoints).To(BeEmpty(),
+			"a stopped environment keeps no published address when the Service write fails")
+		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).
+			To(BeTrue(), "the force-stop deadline was enforced before the Service error returned")
 	})
 
 	It("finishes the stop a refused disk change asks for", func() {
@@ -1990,11 +2129,6 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		}
 		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
 		Expect(findings).To(HaveLen(1))
-		reasons := make([]string, 0, len(findings))
-		for _, finding := range findings {
-			reasons = append(reasons, finding.reason)
-		}
-		Expect(reasons).To(ContainElements("NotSupported", reasonRdmaTypeNotSupported))
 		Expect(findings[0].reason).To(Equal(reasonRdmaTypeNotSupported))
 		Expect(findings[0].message).To(Equal("InfiniBand VF passthrough is not supported in P2; delivered in P3"))
 	})

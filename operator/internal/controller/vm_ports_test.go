@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -52,6 +54,9 @@ func vmPortsTestScheme(t *testing.T) *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	if err := aiv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add ai scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
 	}
 	if err := gatewayv1.Install(scheme); err != nil {
 		t.Fatalf("add gateway scheme: %v", err)
@@ -150,6 +155,10 @@ func TestVMPortFindings(t *testing.T) {
 			ports:       []aiv1alpha1.PortSpec{{Name: "web_metrics", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
 			wantReasons: []string{reasonPortNameInvalid},
 			wantMessage: "not a valid Service port name",
+		},
+		{
+			name:  "long DNS-1123 label is a valid Service port name",
+			ports: []aiv1alpha1.PortSpec{{Name: "http-metrics-exporter", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
 		},
 		{
 			name:        "http on the guest SSH port",
@@ -410,7 +419,7 @@ func TestVMEndpointsAssemblyAndWithdrawal(t *testing.T) {
 		ready:        true,
 		address:      "ssh://user@1.2.3.4:31000",
 		listenerPort: 30000,
-		gatewayIP:    "1.2.3.4",
+		gatewayIP:    testGatewayIP,
 		ports:        map[string]int32{sshPortName: 30000, vmTestPortPostgres: 30001, vmTestPortDNS: 30002},
 		external:     map[int32]int32{30000: 31000, 30001: 31001, 30002: 31002},
 		httpHost:     vmTestHTTPHost,
@@ -461,7 +470,7 @@ func TestVMEndpointsWithholdSurfacesSeparately(t *testing.T) {
 	// L4 is published while the application HTTP route is not ready yet.
 	route := vmRouteState{
 		address: "ssh://user@1.2.3.4:20000", listenerPort: 20000,
-		gatewayIP: "1.2.3.4",
+		gatewayIP: testGatewayIP,
 		ports:     map[string]int32{vmTestPortDNS: 20001},
 		external:  map[int32]int32{20000: 20000, 20001: 20001},
 	}
@@ -483,6 +492,16 @@ func TestVMEndpointsWithholdSurfacesSeparately(t *testing.T) {
 	})
 	if len(onlyHTTP) != 1 || onlyHTTP[0].Name != vmTestPortWeb {
 		t.Errorf("HTTP-only endpoints = %+v, want the web endpoint", onlyHTTP)
+	}
+
+	// A port whose external mapping is unknown publishes no endpoint.
+	unmapped := vmEndpoints(env, aiv1alpha1.VMPhaseRunning, vmRouteState{
+		gatewayIP: testGatewayIP,
+		ports:     map[string]int32{vmTestPortDNS: 20001},
+		external:  map[int32]int32{},
+	})
+	if len(unmapped) != 0 {
+		t.Errorf("endpoints with no external mapping = %+v, want none", unmapped)
 	}
 }
 
@@ -828,5 +847,245 @@ func TestVMPublishRoutesFailsWhenPoolIsFull(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "no free port") {
 		t.Fatalf("publishVML4Routes err = %v, want no free port", err)
+	}
+}
+
+func TestVMFindingsMessageBoundsLargeInput(t *testing.T) {
+	if got := vmFindingsMessage(nil); got != "" {
+		t.Fatalf("vmFindingsMessage(nil) = %q, want empty", got)
+	}
+
+	findings := make([]vmSpecFinding, 0, 200)
+	for i := range 200 {
+		findings = append(findings, vmSpecFinding{
+			reason:  reasonPortNameInvalid,
+			message: fmt.Sprintf("%s finding %d", strings.Repeat("x", 100), i),
+		})
+	}
+	got := vmFindingsMessage(findings)
+	if len(got) > vmFindingsMessageLimit {
+		t.Fatalf("message length = %d, want at most %d", len(got), vmFindingsMessageLimit)
+	}
+	if !strings.HasPrefix(got, findings[0].message) {
+		t.Errorf("message does not start with the first finding: %.80q", got)
+	}
+	if !strings.Contains(got, "; and ") {
+		t.Errorf("message does not name the omitted findings: %.80q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("message is not valid UTF-8")
+	}
+
+	// A single finding larger than the limit is cut on a rune boundary.
+	huge := vmSpecFinding{reason: reasonPortNameInvalid, message: strings.Repeat("界", vmFindingsMessageLimit)}
+	got = vmFindingsMessage([]vmSpecFinding{huge})
+	if len(got) > vmFindingsMessageLimit {
+		t.Fatalf("truncated message length = %d, want at most %d", len(got), vmFindingsMessageLimit)
+	}
+	if !utf8.ValidString(got) || got == "" || !strings.HasPrefix(huge.message, got) {
+		t.Errorf("truncated message is invalid: len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+
+	got = vmFindingsMessage([]vmSpecFinding{huge, {reason: reasonPortNameInvalid, message: "second"}})
+	if len(got) > vmFindingsMessageLimit {
+		t.Fatalf("truncated message with suffix length = %d, want at most %d", len(got), vmFindingsMessageLimit)
+	}
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "; and 1 more") {
+		t.Errorf("truncated message suffix missing: %.30q", got)
+	}
+}
+
+// vmPublishedL4RouteFor builds one published route entry carrying the gateway's
+// verdict for its listener.
+func vmPublishedL4RouteFor(env *aiv1alpha1.VMEnvironment, name string, port int32, kind string,
+	accepted bool, reason, message string,
+) vmPublishedL4Route {
+	ref := gatewayv1.ParentReference{
+		Group:       ptr(gatewayv1.Group(gatewayAPIGroup)),
+		Kind:        ptr(gatewayv1.Kind(listenerSetKind)),
+		Namespace:   ptr(gatewayv1.Namespace(env.Namespace)),
+		Name:        gatewayv1.ObjectName(vmListenerSetName(env)),
+		SectionName: ptr(gatewayv1.SectionName(l4ListenerName(name, gatewayv1.TCPProtocolType, port))),
+	}
+	routeName := vmTCPRouteName(env, port)
+	if kind == udpRouteKind {
+		routeName = vmUDPRouteName(env, port)
+	}
+	return vmPublishedL4Route{
+		name: name, port: port,
+		route: publishedRoute{
+			kind: kind, name: routeName, generation: 1,
+			parents:         gatewayRouteParents(ref, 1, accepted, reason, message),
+			parentKind:      listenerSetKind,
+			parentName:      vmListenerSetName(env),
+			parentNamespace: env.Namespace,
+		},
+	}
+}
+
+func TestVML4RouteStatePublishesReadyListenersOnly(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.GatewayDataplaneNamespace = "gateway-system"
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Value: "10.66.3.100"}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53}}
+	dataplane := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gateway-dataplane", Namespace: cfg.GatewayDataplaneNamespace,
+			Labels: map[string]string{
+				gatewayDataplaneNameLabel:      cfg.GatewayName,
+				gatewayDataplaneNamespaceLabel: cfg.GatewayNamespace,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeNodePort,
+			Ports: []corev1.ServicePort{
+				{Name: "ssh", Protocol: corev1.ProtocolTCP, Port: 20000, NodePort: 31000},
+			},
+		},
+	}
+	r, _ := newVMPortsTestReconciler(t, cfg, gw, dataplane)
+	ports := map[string]int32{sshPortName: 20000, vmTestPortDNS: 20001}
+	wantSSH := "ssh://" + vmGuestUser + "@10.66.3.100:31000"
+
+	// SSH is accepted while UDP still awaits acceptance: SSH keeps its address
+	// and RouteReady reports the UDP route.
+	published := []vmPublishedL4Route{
+		vmPublishedL4RouteFor(env, sshPortName, 20000, tcpRouteKind, true, "", ""),
+		vmPublishedL4RouteFor(env, vmTestPortDNS, 20001, udpRouteKind, false, "Pending", "waiting for acceptance"),
+	}
+	state, err := r.vmL4RouteState(context.Background(), env, cfg, gw, "10.66.3.100", ports, nil, published, r.ports)
+	if err != nil {
+		t.Fatalf("vmL4RouteState: %v", err)
+	}
+	if state.ready || state.reason != reasonGatewayNotAccepted {
+		t.Fatalf("state ready=%v reason=%q, want false/%s", state.ready, state.reason, reasonGatewayNotAccepted)
+	}
+	if state.address != wantSSH || state.listenerPort != 20000 {
+		t.Errorf("SSH address = %q/%d, want %q/20000", state.address, state.listenerPort, wantSSH)
+	}
+	if got, ok := state.ports[sshPortName]; !ok || got != 20000 {
+		t.Errorf("published ports = %v, want ssh 20000", state.ports)
+	}
+	if _, ok := state.ports[vmTestPortDNS]; ok {
+		t.Errorf("unaccepted UDP listener was published: %v", state.ports)
+	}
+	if _, ok := state.external[20001]; ok {
+		t.Errorf("unaccepted UDP listener has an external port: %v", state.external)
+	}
+
+	// Both routes accepted, but the dataplane Service has no nodePort for UDP
+	// yet: UDP is withheld and SSH still publishes.
+	published = []vmPublishedL4Route{
+		vmPublishedL4RouteFor(env, sshPortName, 20000, tcpRouteKind, true, "", ""),
+		vmPublishedL4RouteFor(env, vmTestPortDNS, 20001, udpRouteKind, true, "", ""),
+	}
+	state, err = r.vmL4RouteState(context.Background(), env, cfg, gw, "10.66.3.100", ports, nil, published, r.ports)
+	if err != nil {
+		t.Fatalf("vmL4RouteState with missing nodePort: %v", err)
+	}
+	if state.ready || state.reason != reasonGatewayNotReady || !strings.Contains(state.message, "exposes no nodePort") {
+		t.Fatalf("state ready=%v reason=%q message=%q, want false/%s with nodePort message",
+			state.ready, state.reason, state.message, reasonGatewayNotReady)
+	}
+	if state.address != wantSSH {
+		t.Errorf("SSH address = %q, want %q", state.address, wantSSH)
+	}
+	if _, ok := state.ports[vmTestPortDNS]; ok {
+		t.Errorf("listener without a nodePort was published: %v", state.ports)
+	}
+	if state.external[20000] != 31000 {
+		t.Errorf("SSH external port = %d, want 31000", state.external[20000])
+	}
+}
+
+func TestVMPublishRoutesToleratesMissingTCPRouteForOptionalSSH(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53},
+	}
+	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: gatewayv1.GroupName, Kind: tcpRouteKind}}
+	isTCPRoute := func(obj client.Object) bool {
+		_, ok := obj.(*gatewayv1.TCPRoute)
+		return ok
+	}
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if isTCPRoute(obj) {
+				return noMatch
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if isTCPRoute(obj) {
+				return noMatch
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*gatewayv1.TCPRouteList); ok {
+				return noMatch
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+
+	var (
+		ports     map[string]int32
+		published []vmPublishedL4Route
+	)
+	err := r.ports.locked(func() error {
+		var err error
+		ports, _, published, err = r.publishVML4Routes(context.Background(), env, gw, cfg)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("publish without TCPRoute: %v", err)
+	}
+	for i := range published {
+		if published[i].name == sshPortName {
+			if published[i].err == nil || !meta.IsNoMatchError(published[i].err) {
+				t.Fatalf("ssh route entry err = %v, want NoKindMatch", published[i].err)
+			}
+			continue
+		}
+		// The fake client runs no gateway controller, so stamp the verdict the
+		// gateway would write for the UDP route that was published.
+		published[i].route = vmPublishedL4RouteFor(env, published[i].name,
+			ports[published[i].name], udpRouteKind, true, "", "").route
+	}
+	ready, first := vmL4ListenerStates(published, nil)
+	if !ready[vmTestPortDNS] || ready[sshPortName] {
+		t.Fatalf("ready listeners = %v, want dns only", ready)
+	}
+	if first == nil || first.reason != reasonGatewayAPINotInstalled {
+		t.Fatalf("first failure = %+v, want %s", first, reasonGatewayAPINotInstalled)
+	}
+	udpRoute := &gatewayv1.UDPRoute{}
+	if err := c.Get(context.Background(), client.ObjectKey{
+		Namespace: env.Namespace, Name: vmUDPRouteName(env, ports[vmTestPortDNS]),
+	}, udpRoute); err != nil {
+		t.Fatalf("get UDPRoute: %v", err)
+	}
+
+	// An explicit TCP application port still fails on the missing kind.
+	explicit := vmTestEnvironment()
+	explicit.Spec.SSH = disabledVMSSH()
+	explicit.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
+	}
+	err = r.ports.locked(func() error {
+		_, _, _, err := r.publishVML4Routes(context.Background(), explicit, gw, cfg)
+		return err
+	})
+	if !meta.IsNoMatchError(err) {
+		t.Fatalf("publish with explicit TCP port err = %v, want NoKindMatch", err)
 	}
 }

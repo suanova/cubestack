@@ -186,7 +186,7 @@ func vmPortFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 			})
 		}
 		seen[p.Name] = true
-		if msgs := validation.IsValidPortName(p.Name); len(msgs) > 0 {
+		if msgs := validation.IsDNS1123Label(p.Name); len(msgs) > 0 {
 			findings = append(findings, vmSpecFinding{
 				reason:  reasonPortNameInvalid,
 				message: fmt.Sprintf("%s.name %q is not a valid Service port name: %s", field, p.Name, strings.Join(msgs, "; ")),
