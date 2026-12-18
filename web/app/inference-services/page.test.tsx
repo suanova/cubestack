@@ -2032,10 +2032,16 @@ describe("deploy wizard", () => {
     };
   }
 
-  const rdmaNode = (name: string, gpu: number, roce: number, infiniband: number) => ({
+  const rdmaNode = (
+    name: string,
+    gpu: number,
+    roce: number,
+    infiniband: number,
+    other: string[] = [],
+  ) => ({
     name,
     gpuModels: { metax: "MXC500" },
-    allocatable: { gpu: { metax: gpu }, rdma: { roce, infiniband } },
+    allocatable: { gpu: { metax: gpu }, rdma: { roce, infiniband, other } },
   });
 
   it("auto-injects the only RDMA fabric into extendedResources", async () => {
@@ -2157,9 +2163,9 @@ describe("deploy wizard", () => {
     act(() => root.unmount());
   });
 
-  it("leaves extendedResources empty when no node advertises RDMA", async () => {
-    // With nothing to offer there is no picker and no value: the field stays
-    // empty and out of the request.
+  it("disables extendedResources when no node advertises RDMA", async () => {
+    // With nothing to offer there is no picker, no value, and no hand-typed
+    // resource: the field is disabled and stays out of the request.
     const { container, root, calls } = renderWithBoth(
       extendedResourcesOptions([rdmaNode("worker-a", 8, 0, 0)], 8),
     );
@@ -2173,7 +2179,111 @@ describe("deploy wizard", () => {
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     const field = step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement;
     expect(field.querySelector('[role="combobox"]')).toBeNull();
-    expect((field.querySelector("input") as HTMLInputElement).value).toBe("");
+    const input = field.querySelector("input") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe("无可用RDMA设备");
+    expect(input.disabled).toBe(true);
+
+    await pickModelAndCreate();
+    expect((calls.find((c) => c.method === "POST")?.body as { overrides?: unknown }).overrides).toEqual({});
+
+    act(() => root.unmount());
+  });
+
+  it("keeps manual entry when nodes advertise a renamed RDMA resource", async () => {
+    // A site that renamed the operator's RDMA resource flags still has RDMA:
+    // the picker cannot name the resource, so the field stays editable.
+    const { container, root } = renderWithBoth(
+      extendedResourcesOptions(
+        [rdmaNode("worker-a", 8, 0, 0, ["example.com/ib"])],
+        8,
+      ),
+    );
+    await act(async () => {});
+    await act(async () => {
+      (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const field = step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement;
+    expect(field.querySelector('[role="combobox"]')).toBeNull();
+    const input = field.querySelector("input") as HTMLInputElement;
+    expect(input.disabled).toBe(false);
+    expect(input.placeholder).toBe("");
+
+    act(() => root.unmount());
+  });
+
+  it("drops a retained extendedResources value when the GPU type has no RDMA", async () => {
+    // Switching to a GPU type whose nodes advertise no RDMA disables the
+    // field; a value typed for the previous type must not still be submitted.
+    const opts = {
+      ...OPTIONS,
+      nodes: [
+        {
+          name: "metax-node",
+          gpuModels: { metax: "MXC500" },
+          allocatable: {
+            gpu: { metax: 8 },
+            rdma: { roce: 0, infiniband: 0, other: ["example.com/ib"] },
+          },
+        },
+        {
+          name: "nvidia-node",
+          gpuModels: { nvidia: "H200" },
+          allocatable: { gpu: { nvidia: 8 }, rdma: { roce: 0, infiniband: 0, other: [] } },
+        },
+      ],
+      gpuTypes: [
+        { vendor: "metax", model: "MXC500" },
+        { vendor: "nvidia", model: "H200" },
+      ],
+      profiles: [
+        {
+          ...OPTIONS.profiles[0],
+          servingMode: "standard",
+          roles: [{ name: "vllm", gpu: true, gpuPerPod: 8, envNames: [] }],
+          overrides: [
+            { name: "extendedResources", type: "stringList", min: null, max: null, enum: null, default: [], description: null },
+          ],
+        },
+      ],
+    };
+    const { container, root, calls } = renderWithBoth(opts);
+    await act(async () => {});
+    await act(async () => {
+      (container.querySelector('[data-od-id="deploy-btn"]') as HTMLElement).click();
+    });
+    await act(async () => {});
+    await fillNameAndGoToStep2();
+
+    const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
+    const chooseGpu = async (label: string) => {
+      await act(async () => {
+        (step2.querySelector('[data-od-id="wizard-gpu"] [role="combobox"]') as HTMLElement).dispatchEvent(
+          new MouseEvent("mousedown", { bubbles: true }),
+        );
+      });
+      const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+        (o) => o.textContent === label,
+      ) as HTMLElement;
+      await act(async () => {
+        option.click();
+      });
+      await act(async () => {});
+    };
+
+    await chooseGpu("metax / MXC500");
+    const field = () => step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement;
+    await typeInto(field().querySelector("input") as HTMLInputElement, "example.com/ib=2");
+    expect((field().querySelector("input") as HTMLInputElement).value).toBe("example.com/ib=2");
+
+    await chooseGpu("nvidia / H200");
+    const input = field().querySelector("input") as HTMLInputElement;
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe("");
 
     await pickModelAndCreate();
     expect((calls.find((c) => c.method === "POST")?.body as { overrides?: unknown }).overrides).toEqual({});
