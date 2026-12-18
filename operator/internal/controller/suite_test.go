@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -148,6 +149,41 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testKubeVirtNamespace, Name: testKubeVirtName}, kubeVirt)).To(Succeed())
 	kubeVirt.Object[statusField] = map[string]any{observedKubeVirtVersionField: testKubeVirtVersion}
 	Expect(k8sClient.Status().Update(ctx, kubeVirt)).To(Succeed())
+
+	// The VM test Gateway's dataplane Service. Envoy Gateway would own it in a
+	// real cluster; envtest runs no gateway, and the controller reads it to map
+	// each listener to its external port. A LoadBalancer dataplane serves each
+	// listener on the listener's own port, which keeps the VM endpoints at the
+	// listener port the specs expect. It mirrors every port in the L4 pool on
+	// both protocols, as the gateway programs a Service port per listener.
+	dataplanePorts := []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}}
+	for port := int32(testL4PortRangeStart); port <= 20100; port++ {
+		dataplanePorts = append(dataplanePorts,
+			corev1.ServicePort{Name: fmt.Sprintf("tcp-%d", port), Port: port, Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Name: fmt.Sprintf("udp-%d", port), Port: port, Protocol: corev1.ProtocolUDP},
+		)
+	}
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: testGatewayDataplaneNamespace},
+	}))).To(Succeed())
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vm-test-gateway-dataplane",
+			Namespace: testGatewayDataplaneNamespace,
+			Labels: map[string]string{
+				gatewayDataplaneNameLabel:      vmTestGatewayName,
+				gatewayDataplaneNamespaceLabel: testNamespace,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeLoadBalancer,
+			// Do not let the apiserver auto-allocate a nodePort for this
+			// Service: the DevEnvironment specs allocate fixed nodePorts from
+			// 31000 upward and an auto-assigned one can collide with them.
+			AllocateLoadBalancerNodePorts: ptr(false),
+			Ports:                         dataplanePorts,
+		},
+	}))).To(Succeed())
 
 	// The console proxy Deployment the VMEnvironment controller checks before it
 	// reports RouteReady=True. envtest runs no deployment controller, so the spec

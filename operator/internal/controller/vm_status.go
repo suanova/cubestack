@@ -18,6 +18,8 @@ package controller
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -424,6 +426,33 @@ func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, ro
 			aiv1alpha1.Endpoint{Name: consoleVNCEndpointName, Address: "vnc://" + base + "/vnc"},
 			aiv1alpha1.Endpoint{Name: consoleSerialEndpointName, Address: "serial://" + base + "/serial"},
 		)
+	}
+	for _, p := range env.Spec.Ports {
+		switch vmPortType(p) {
+		case aiv1alpha1.PortTypeHTTP:
+			if route.httpHost == "" {
+				continue
+			}
+			endpoints = append(endpoints, aiv1alpha1.Endpoint{
+				Name:         p.Name,
+				Address:      "http://" + route.httpHost + vmAppPortPath(env, p.Name),
+				ListenerPort: route.httpPort,
+			})
+		case aiv1alpha1.PortTypeTCP, aiv1alpha1.PortTypeUDP:
+			port, ok := route.ports[p.Name]
+			if !ok {
+				continue
+			}
+			external, ok := route.external[port]
+			if !ok {
+				continue
+			}
+			endpoints = append(endpoints, aiv1alpha1.Endpoint{
+				Name:         p.Name,
+				Address:      net.JoinHostPort(route.gatewayIP, strconv.Itoa(int(external))),
+				ListenerPort: port,
+			})
+		}
 	}
 	if len(endpoints) == 0 {
 		return nil

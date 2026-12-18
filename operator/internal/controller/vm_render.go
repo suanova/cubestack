@@ -1155,12 +1155,39 @@ func stringMap(in map[string]string) map[string]any {
 }
 
 // newVMSSHService renders the Service the gateway and the guest's users reach
-// sshd through. KubeVirt's VirtualMachineInstanceIDLabel (vmi.kubevirt.io/id) is
-// the stable label on virt-launcher pods for Service selectors; kubevirt.io/domain
-// is an annotation and vm.kubevirt.io/name is deprecated. The CRD caps the
-// environment name at a DNS-1035 label, so the VMI name — and the label value —
-// is env.Name verbatim.
+// the guest through: ssh when it is enabled, plus every spec.ports entry with
+// its declared guest port as both Service port and targetPort. KubeVirt's
+// VirtualMachineInstanceIDLabel (vmi.kubevirt.io/id) is the stable label on
+// virt-launcher pods for Service selectors; kubevirt.io/domain is an annotation
+// and vm.kubevirt.io/name is deprecated. The CRD caps the environment name at a
+// DNS-1035 label, so the VMI name — and the label value — is env.Name verbatim.
 func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
+	var ports []corev1.ServicePort
+	seen := map[string]bool{}
+	add := func(sp corev1.ServicePort) {
+		key := servicePortKey(sp.Port, sp.Protocol)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		ports = append(ports, sp)
+	}
+	if vmSSHEnabled(env) {
+		add(corev1.ServicePort{
+			Name:       sshPortName,
+			Protocol:   corev1.ProtocolTCP,
+			Port:       vmSSHPort,
+			TargetPort: intstr.FromInt(vmSSHPort),
+		})
+	}
+	for _, p := range env.Spec.Ports {
+		add(corev1.ServicePort{
+			Name:       p.Name,
+			Protocol:   portProtocol(p),
+			Port:       p.ContainerPort,
+			TargetPort: intstr.FromInt32(p.ContainerPort),
+		})
+	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      vmSSHServiceName(env),
@@ -1169,12 +1196,7 @@ func newVMSSHService(env *aiv1alpha1.VMEnvironment) *corev1.Service {
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"vmi.kubevirt.io/id": env.Name},
-			Ports: []corev1.ServicePort{{
-				Name:       sshPortName,
-				Protocol:   corev1.ProtocolTCP,
-				Port:       vmSSHPort,
-				TargetPort: intstr.FromInt(vmSSHPort),
-			}},
+			Ports:    ports,
 		},
 	}
 }

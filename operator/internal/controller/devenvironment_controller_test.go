@@ -8003,6 +8003,10 @@ var _ = Describe("published endpoint ports", func() {
 	programListenerSet := func(envName string) {
 		ls := &gatewayv1.ListenerSet{}
 		Expect(testMgr.GetAPIReader().Get(ctx, client.ObjectKey{Name: envName + l4ListenerSetSuffix, Namespace: testNamespace}, ls)).To(Succeed())
+		// The ListenerSet CRD defaults status.conditions to Accepted and
+		// Programmed as Unknown/Pending, so the conditions are set by type rather
+		// than appended: the list is a map keyed by type, and a second Programmed
+		// entry is rejected.
 		meta.SetStatusCondition(&ls.Status.Conditions, metav1.Condition{
 			Type:               string(gatewayv1.ListenerSetConditionAccepted),
 			Status:             metav1.ConditionTrue,

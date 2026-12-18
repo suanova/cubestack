@@ -142,11 +142,14 @@ func (r *VMEnvironmentReconciler) releaseVMFinalizer(ctx context.Context, env *a
 	return r.Update(ctx, fresh)
 }
 
-// removeVMAccessRoutes withdraws both published routes: the SSH route and the
-// console HTTPRoute, which lives in the proxy namespace and therefore has no
-// owner reference to cascade from.
+// removeVMAccessRoutes withdraws every published route: the L4 listeners and
+// routes, the application HTTPRoute, and the console HTTPRoute (which lives in
+// the proxy namespace and therefore has no owner reference to cascade from).
 func (r *VMEnvironmentReconciler) removeVMAccessRoutes(ctx context.Context, env *aiv1alpha1.VMEnvironment) error {
-	if err := r.removeSSHRoute(ctx, env); err != nil {
+	if err := r.removeVML4Routes(ctx, env); err != nil {
+		return err
+	}
+	if err := r.removeVMAppHTTPRoute(ctx, env); err != nil {
 		return err
 	}
 	return r.removeVMConsoleRoute(ctx, env)
@@ -709,6 +712,28 @@ func (r *VMEnvironmentReconciler) vmCleanupPending(ctx context.Context, env *aiv
 			return true, nil
 		}
 	}
+
+	var udpRoutes gatewayv1.UDPRouteList
+	if err := r.List(ctx, &udpRoutes, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
+		return false, err
+	}
+	for i := range udpRoutes.Items {
+		if vmOwnedBy(&udpRoutes.Items[i], env) {
+			return true, nil
+		}
+	}
+
+	var httpRoutes gatewayv1.HTTPRouteList
+	if err := r.List(ctx, &httpRoutes, client.InNamespace(env.Namespace),
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
+		return false, err
+	}
+	for i := range httpRoutes.Items {
+		if vmOwnedBy(&httpRoutes.Items[i], env) {
+			return true, nil
+		}
+	}
 	return false, nil
 }
 
@@ -746,7 +771,7 @@ func (r *VMEnvironmentReconciler) collectVMOrphans(ctx context.Context, env *aiv
 		}
 	}
 
-	if vmSSHEnabled(env) {
+	if vmServiceNeeded(env) {
 		return nil
 	}
 	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
