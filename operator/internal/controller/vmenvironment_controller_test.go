@@ -120,6 +120,9 @@ const (
 	vmiConditionAgentConnected = "AgentConnected"
 	// dvPhaseSucceeded is CDI's terminal phase for a completed import.
 	dvPhaseSucceeded = "Succeeded"
+	// observedKubeVirtVersionField is the status field carrying the version the
+	// platform preflight compares with its floor.
+	observedKubeVirtVersionField = "observedKubeVirtVersion"
 	// testLoopMemory is the guest memory the minimal-loop specs ask for.
 	testLoopMemory = "2Gi"
 
@@ -167,7 +170,7 @@ func testKubeVirtInstallation() *unstructured.Unstructured {
 		kindField:       kubeVirtGVK.Kind,
 		metadataField: map[string]any{
 			nameField: testKubeVirtName, namespaceField: testKubeVirtNamespace},
-		statusField: map[string]any{"observedKubeVirtVersion": testKubeVirtVersion},
+		statusField: map[string]any{observedKubeVirtVersionField: testKubeVirtVersion},
 	}}
 }
 
@@ -2107,6 +2110,118 @@ var _ = Describe("KubeVirt version floor", func() {
 	})
 })
 
+var _ = Describe("VMEnvironment platform preflight", func() {
+	BeforeEach(registerVMGPUKind)
+
+	mapperFor := func(withKubeVirt, withCDI bool) meta.RESTMapper {
+		mapper := meta.NewDefaultRESTMapper(nil)
+		if withKubeVirt {
+			mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+		}
+		if withCDI {
+			mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+		}
+		return mapper
+	}
+
+	check := func(mapper meta.RESTMapper, objs ...client.Object) vmPlatformState {
+		r, _, _ := newLifecycleReconciler(objs...)
+		r.RESTMapper = mapper
+		return r.vmPlatformCheck(ctx, r.Config.defaulted())
+	}
+
+	storageClass := func() *storagev1.StorageClass {
+		return &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}}
+	}
+
+	It("names the component whose kind the cluster does not serve", func() {
+		const (
+			missingKubeVirt = "The cluster does not serve KubeVirt VirtualMachines; install KubeVirt to run VM environments"
+			missingCDI      = "The cluster does not serve CDI DataVolumes; install CDI to clone VM images"
+		)
+		cases := []struct {
+			mapper meta.RESTMapper
+			want   string
+		}{
+			{mapperFor(false, false), missingKubeVirt},
+			{mapperFor(false, true), missingKubeVirt},
+			{mapperFor(true, false), missingCDI},
+		}
+		for _, tc := range cases {
+			state := check(tc.mapper)
+			Expect(state.ready).To(BeFalse(), tc.want)
+			Expect(state.fatal).To(BeFalse(), tc.want)
+			Expect(state.reason).To(Equal(reasonPlatformNotReady), tc.want)
+			Expect(state.message).To(Equal(tc.want))
+		}
+	})
+
+	It("reports the missing component on the PlatformReady condition", func() {
+		cases := []struct {
+			name   string
+			mapper meta.RESTMapper
+			want   string
+		}{
+			{"KubeVirt absent", mapperFor(false, true),
+				"The cluster does not serve KubeVirt VirtualMachines; install KubeVirt to run VM environments"},
+			{"CDI absent", mapperFor(true, false),
+				"The cluster does not serve CDI DataVolumes; install CDI to clone VM images"},
+		}
+		for _, tc := range cases {
+			r, _, _ := newLifecycleReconciler()
+			r.RESTMapper = tc.mapper
+			env := vmTestEnvironment()
+			desired := env.DeepCopy()
+			_, _, _, _, _, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired,
+				nil, nil, nil, r.Config.defaulted(), nil, nil, time.Now())
+			Expect(err).NotTo(HaveOccurred(), tc.name)
+			Expect(handled).To(BeTrue(), tc.name)
+
+			cond := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			Expect(cond).NotTo(BeNil(), tc.name)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse), tc.name)
+			Expect(cond.Reason).To(Equal(reasonPlatformNotReady), tc.name)
+			Expect(cond.Message).To(Equal(tc.want), tc.name)
+		}
+	})
+
+	It("reports a missing KubeVirt installation, version and storage class", func() {
+		mapper := mapperFor(true, true)
+
+		state := check(mapper)
+		Expect(state.reason).To(Equal(reasonPlatformNotReady))
+		Expect(state.message).To(Equal("KubeVirt is not deployed in kubevirt"))
+
+		noVersion := testKubeVirtInstallation()
+		delete(noVersion.Object, statusField)
+		state = check(mapper, noVersion, storageClass())
+		Expect(state.reason).To(Equal(reasonPlatformNotReady))
+		Expect(state.message).To(Equal("KubeVirt has not reported its version yet"))
+
+		old := testKubeVirtInstallation()
+		old.Object[statusField] = map[string]any{observedKubeVirtVersionField: "v1.9.1"}
+		state = check(mapper, old, storageClass())
+		Expect(state.reason).To(Equal(reasonPlatformNotReady))
+		Expect(state.message).To(Equal("KubeVirt v1.9.1 is below the required 1.10.0"))
+
+		state = check(mapper, testKubeVirtInstallation())
+		Expect(state).To(Equal(vmPlatformState{
+			fatal:   true,
+			reason:  "StorageUnavailable",
+			message: `StorageClass "test-vm-rbd" does not exist`,
+		}))
+	})
+
+	It("is ready with both kinds, a supported KubeVirt installation and the storage class", func() {
+		state := check(mapperFor(true, true), testKubeVirtInstallation(), storageClass())
+		Expect(state).To(Equal(vmPlatformState{
+			ready:   true,
+			reason:  reasonReady,
+			message: "The virtualization platform is ready",
+		}))
+	})
+})
+
 var _ = Describe("VMEnvironment minimal loop", func() {
 	// The platform the controller expects: the suite creates the storage class
 	// and the KubeVirt object; the Gateway is this spec's own.
@@ -2229,6 +2344,11 @@ var _ = Describe("VMEnvironment minimal loop", func() {
 			g.Expect(got.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseRunning),
 				"phase reason %s: %s; conditions: %+v", got.Status.Phase.Reason, got.Status.Phase.Message, got.Status.Conditions)
 			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
+			platform := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			g.Expect(platform).NotTo(BeNil())
+			g.Expect(platform.Status).To(Equal(metav1.ConditionTrue),
+				"PlatformReady must clear with the suite's KubeVirt and CDI fixtures: %s: %s", platform.Reason, platform.Message)
+			g.Expect(platform.Reason).To(Equal(reasonReady))
 			for _, conditionType := range []aiv1alpha1.ConditionType{
 				aiv1alpha1.ConditionAccepted, aiv1alpha1.ConditionPlatformReady,
 				aiv1alpha1.ConditionAssetsReady, aiv1alpha1.ConditionStorageReady,
