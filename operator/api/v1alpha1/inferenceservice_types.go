@@ -263,6 +263,7 @@ const (
 // RolloutStatus tracks an in-flight line-change sequence of a PD service.
 type RolloutStatus struct {
 	// Phase is the current step.
+	// +kubebuilder:validation:Enum=Draining;Upgrading;Restoring
 	Phase RolloutPhase `json:"phase"`
 
 	// TargetLine is the build line the sequence is converging to; it follows

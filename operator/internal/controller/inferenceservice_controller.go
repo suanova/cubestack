@@ -261,12 +261,17 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// A PD service whose resolved build line differs from the applied one
 		// enters a drain → upgrade → restore sequence instead of a normal
 		// rollout (design §7.1); the gate restricts this pass to that step.
-		gate := prepareLineChange(&isvc, desired, resolved.profile, resolved.line)
+		// An empty applied line is not proof of a first apply: inspect what is
+		// already running before accepting the resolved line as a baseline.
+		gate, err := r.prepareLineChangeForReconcile(ctx, &isvc, desired, resolved)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		rolesStatus, applyRes, err := r.applyWorkloadsGated(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes, gate)
 		if err != nil {
 			return r.handleWorkloadApplyError(desired, err, writeStatus)
 		}
-		if err := r.finishLineChange(ctx, &isvc, desired, resolved.profile, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0, resolved.line); err != nil {
+		if err := r.finishLineChange(ctx, &isvc, desired, resolved, &rendered, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0); err != nil {
 			return ctrl.Result{}, err
 		}
 		desired.Status.Roles = rolesStatus
@@ -332,12 +337,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			desired.Status.Endpoint.Public = "https://" + r.CatalogHostname
 		}
 
-		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
-		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
-		// An active line-change sequence overrides the aggregates: the service
-		// is deliberately down until Restore, and the phase transitions need a
-		// poll even when every owned object is quiet.
-		setLineChangeConditions(desired, problems)
+		setReconcileConditions(desired, rolesStatus, applyRes.Progressing, problems)
 		res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 	} else {
 		markRenderFailed(desired, resolved.profile, &res)

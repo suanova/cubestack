@@ -153,6 +153,11 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 		if build.Engine == "" || build.Version == "" || build.Image == "" {
 			return nil, fmt.Errorf("GPU catalog build %q must set engine, version and image", id)
 		}
+		if errs := validation.IsValidLabelValue(build.Version); len(errs) > 0 {
+			return nil, fmt.Errorf(
+				"GPU catalog build %q has invalid version %q: the version line must be a valid Kubernetes label value (%s)",
+				id, build.Version, strings.Join(errs, "; "))
+		}
 		for slot, cm := range build.Entrypoints {
 			if slot == "" {
 				return nil, fmt.Errorf("GPU catalog build %q has an entrypoint with an empty slot name", id)
@@ -317,6 +322,30 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string, slo
 	}
 
 	return id, &resolved, "", ""
+}
+
+// buildLineForImage resolves a container image to the engine version line of
+// the catalog build it names. ok is false when no build carries the image or
+// when several builds with different lines share it (the image cannot identify
+// one line).
+func (c *gpuCatalog) buildLineForImage(image string) (string, bool) {
+	if c == nil || image == "" {
+		return "", false
+	}
+	line := ""
+	for _, build := range c.Builds {
+		if build.Image != image {
+			continue
+		}
+		if line == "" {
+			line = build.Version
+			continue
+		}
+		if line != build.Version {
+			return "", false
+		}
+	}
+	return line, line != ""
 }
 
 // linesDeclaringSlots returns, sorted, the version lines whose build declares

@@ -19,9 +19,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +31,7 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
+	"github.com/suanova/cubestack/internal/renderer"
 )
 
 // applyGate constrains one apply pass during a line-change sequence.
@@ -40,31 +43,53 @@ type applyGate struct {
 	replicas map[string]int64
 }
 
+// lineBaseline describes the GPU workloads already present for a PD service
+// whose appliedEngineVersion baseline is empty (design §5.6, §7.1). present is
+// true when any GPU role has a workload object or a non-terminal Pod; line is
+// the engine build line they resolve to, or "" when they disagree or cannot be
+// resolved.
+type lineBaseline struct {
+	present bool
+	line    string
+}
+
 // nextLineChange decides whether this reconcile enters or continues a PD
-// line-change sequence (design §7.1). It triggers only once the service has a
-// recorded applied line and the resolved line differs from it; an empty
-// applied line means the service has never been applied and a first apply must
-// not drain. While a sequence is active, TargetLine follows the current
-// resolution, so a profileRef rollback retargets the same sequence.
-func nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string) *aiv1alpha1.RolloutStatus {
-	if !pd || line == "" {
-		return nil
-	}
+// line-change sequence (design §7.1). A recorded applied line is compared with
+// the resolved line; an empty applied line uses the live baseline so a
+// pre-upgrade service with running workloads is not mistaken for a first
+// apply. While a sequence is active it survives a lost PD classification or an
+// unresolved line, and TargetLine follows the current resolution when there is
+// one, so a profileRef rollback retargets the same sequence.
+func nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string, live lineBaseline) *aiv1alpha1.RolloutStatus {
 	if current := isvc.Status.Rollout; current != nil {
 		next := *current
 		// A line change arriving while the router is being restored must drain
 		// again: applying the new backends with the router up would serve both
 		// lines. Draining/Upgrading already hold the router at zero, so there a
 		// retarget simply updates the target.
-		if current.Phase == aiv1alpha1.RolloutPhaseRestoring && line != current.TargetLine {
-			next.Phase = aiv1alpha1.RolloutPhaseDraining
-			next.StartedAt = metav1.Now()
+		if line != "" {
+			if current.Phase == aiv1alpha1.RolloutPhaseRestoring && line != current.TargetLine {
+				next.Phase = aiv1alpha1.RolloutPhaseDraining
+				next.StartedAt = metav1.Now()
+			}
+			next.TargetLine = line
 		}
-		next.TargetLine = line
 		return &next
 	}
+	if !pd || line == "" {
+		return nil
+	}
 	applied := isvc.Status.AppliedEngineVersion
-	if applied == "" || applied == line {
+	switch applied {
+	case "":
+		// No recorded baseline: a first create has no workloads to protect,
+		// and an existing live set already on the target line can be applied
+		// normally (the baseline is seeded on success). Anything else must
+		// drain before backends move to the new line.
+		if !live.present || live.line == line {
+			return nil
+		}
+	case line:
 		return nil
 	}
 	return &aiv1alpha1.RolloutStatus{
@@ -75,13 +100,15 @@ func nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string) *ai
 }
 
 // advanceLineChange moves a sequence to its next phase from the observed role
-// statuses and what the apply pass changed. The transitions are the gates of
-// design §7.1: Draining waits until the endpoint has no replicas left,
-// Upgrading until every backend role is ready and was not updated this pass
-// (so its old generation has exited), and Restoring until every role is ready
-// and the endpoint was not just scaled. It returns nil when the sequence is
-// complete.
-func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated map[string]bool, endpointRole string) *aiv1alpha1.RolloutStatus {
+// statuses, target-template readiness, what the apply pass changed, and the
+// endpoint Pod count. The transitions are the gates of design §7.1: Draining
+// waits until the endpoint has no replicas left and no non-terminal Pods
+// (including terminating Pods) remain; Upgrading until every backend role has
+// adopted its target template and is ready and was not updated this pass; and
+// Restoring until every role (including the endpoint) has adopted its target
+// template, is ready, and the endpoint was not just scaled. It returns nil when
+// the sequence is complete.
+func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated, targetReady map[string]bool, endpointPods int, endpointRole string) *aiv1alpha1.RolloutStatus {
 	if current == nil {
 		return nil
 	}
@@ -92,7 +119,7 @@ func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.Rol
 			if role.Name != endpointRole {
 				continue
 			}
-			if role.Replicas == 0 && role.ReadyReplicas == 0 {
+			if role.Replicas == 0 && role.ReadyReplicas == 0 && endpointPods == 0 {
 				next.Phase = aiv1alpha1.RolloutPhaseUpgrading
 				return &next
 			}
@@ -103,7 +130,7 @@ func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.Rol
 			if role.Name == endpointRole {
 				continue
 			}
-			if !role.Ready || updated[role.Name] {
+			if !targetReady[role.Name] || updated[role.Name] {
 				return &next
 			}
 		}
@@ -114,7 +141,7 @@ func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.Rol
 			return &next
 		}
 		for _, role := range roles {
-			if !role.Ready {
+			if !targetReady[role.Name] {
 				return &next
 			}
 		}
@@ -145,79 +172,286 @@ func lineChangeGate(status *aiv1alpha1.RolloutStatus, endpointRole string) *appl
 // prepareLineChange starts or continues the service's line-change sequence
 // from the current resolution and returns the apply gate of the resulting
 // phase. It is the only writer of status.rollout before the apply pass.
-func prepareLineChange(isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, line string) *applyGate {
-	desired.Status.Rollout = nextLineChange(isvc, profileHasPDRoles(profile), line)
+func prepareLineChange(isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, line string, live lineBaseline) *applyGate {
+	desired.Status.Rollout = nextLineChange(isvc, profileHasPDRoles(profile), line, live)
 	return lineChangeGate(desired.Status.Rollout, profile.Spec.Endpoint.Role)
 }
 
+// prepareLineChangeForReconcile inspects the live baseline when an applied
+// line must be recovered, then starts or continues the sequence and returns
+// its apply gate.
+func (r *InferenceServiceReconciler) prepareLineChangeForReconcile(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, resolved *resolveResult) (*applyGate, error) {
+	var live lineBaseline
+	if isvc.Status.Rollout == nil && isvc.Status.AppliedEngineVersion == "" &&
+		profileHasPDRoles(resolved.profile) && resolved.line != "" {
+		var err error
+		live, err = r.inspectLiveLine(ctx, isvc, resolved.profile, resolved.catalog)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return prepareLineChange(isvc, desired, resolved.profile, resolved.line, live), nil
+}
+
+// inspectLiveLine inspects existing GPU workloads and Pods to recover the
+// line a pre-upgrade PD service is actually running (design §5.6): the
+// role Service engine-version label wins when present, otherwise the workload
+// template image and every non-terminal Pod image are resolved through the
+// catalog. Mixed images, disagreements between roles, or an unresolvable image
+// all yield line "".
+func (r *InferenceServiceReconciler) inspectLiveLine(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, catalog *gpuCatalog) (lineBaseline, error) {
+	var live lineBaseline
+	lines := map[string]bool{}
+	unresolved := false
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if !roleRequestsGPU(role) {
+			continue
+		}
+		workload, found, err := r.liveWorkload(ctx, isvc, role)
+		if err != nil {
+			return lineBaseline{}, err
+		}
+		pods, err := r.activeRolePods(ctx, isvc, role.Name)
+		if err != nil {
+			return lineBaseline{}, err
+		}
+		if !found && len(pods) == 0 {
+			continue
+		}
+		live.present = true
+		line, ok, err := r.liveRoleLine(ctx, isvc, role, workload, found, pods, catalog)
+		if err != nil {
+			return lineBaseline{}, err
+		}
+		if !ok {
+			unresolved = true
+			continue
+		}
+		lines[line] = true
+	}
+	if !live.present || unresolved || len(lines) != 1 {
+		return live, nil
+	}
+	for line := range lines {
+		live.line = line
+	}
+	return live, nil
+}
+
+// liveRoleLine resolves one GPU role's live line from its Service label (when
+// present) or its workload template and non-terminal Pod images.
+func (r *InferenceServiceReconciler) liveRoleLine(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, workload client.Object, workloadExists bool, pods []corev1.Pod, catalog *gpuCatalog) (string, bool, error) {
+	labelLine := ""
+	if role.Service != nil {
+		svc := &corev1.Service{}
+		err := r.reader().Get(ctx, client.ObjectKey{Name: fmt.Sprintf("%s-%s", isvc.Name, role.Name), Namespace: isvc.Namespace}, svc)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", false, err
+		}
+		if err == nil {
+			labelLine = svc.Labels[engineVersionLabelKey]
+		}
+	}
+	images := make([]string, 0, 1+len(pods))
+	if workloadExists {
+		if pt, ok := workloadPodTemplate(workload); ok {
+			images = append(images, containerImage(pt.Spec.Containers))
+		} else {
+			images = append(images, "")
+		}
+	}
+	for i := range pods {
+		images = append(images, containerImage(pods[i].Spec.Containers))
+	}
+	if labelLine != "" {
+		// The Service label is authoritative, but an image that still
+		// resolves to another line means a mixed live state: do not accept
+		// the label as a clean baseline.
+		for _, image := range images {
+			if line, ok := catalog.buildLineForImage(image); ok && line != labelLine {
+				return "", false, nil
+			}
+		}
+		return labelLine, true, nil
+	}
+	if len(images) == 0 {
+		return "", false, nil
+	}
+	line := ""
+	for _, image := range images {
+		resolved, ok := catalog.buildLineForImage(image)
+		if !ok {
+			return "", false, nil
+		}
+		if line == "" {
+			line = resolved
+			continue
+		}
+		if line != resolved {
+			return "", false, nil
+		}
+	}
+	if line == "" {
+		return "", false, nil
+	}
+	return line, true, nil
+}
+
+// liveWorkload reads one role's workload straight from the API server.
+func (r *InferenceServiceReconciler) liveWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role) (client.Object, bool, error) {
+	var obj client.Object
+	switch role.Workload.Kind {
+	case aiv1alpha1.WorkloadKindLeaderWorkerSet:
+		obj = &leaderworkersetv1.LeaderWorkerSet{}
+	default:
+		obj = &appsv1.Deployment{}
+	}
+	err := r.reader().Get(ctx, client.ObjectKey{Name: fmt.Sprintf("%s-%s", isvc.Name, role.Name), Namespace: isvc.Namespace}, obj)
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return obj, true, nil
+}
+
+// activeRolePods lists the role's Pods that have not reached a terminal phase,
+// including Pods with a deletion timestamp.
+func (r *InferenceServiceReconciler) activeRolePods(ctx context.Context, isvc *aiv1alpha1.InferenceService, roleName string) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, client.InNamespace(isvc.Namespace), client.MatchingLabels{
+		inferenceServiceLabelKey: isvc.Name,
+		roleLabelKey:             roleName,
+	}); err != nil {
+		return nil, err
+	}
+	active := make([]corev1.Pod, 0, len(pods.Items))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		active = append(active, *pod)
+	}
+	return active, nil
+}
+
+// containerImage returns the main container image from a pod spec.
+func containerImage(containers []corev1.Container) string {
+	for i := range containers {
+		if containers[i].Name == mainContainerName {
+			return containers[i].Image
+		}
+	}
+	if len(containers) > 0 {
+		return containers[0].Image
+	}
+	return ""
+}
+
 // finishLineChange advances the sequence from the observed role statuses and
-// records the applied line once the sequence completes or a PD service has
-// fully applied outside a sequence. It returns a transient read error.
-func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, roles []aiv1alpha1.RoleStatus, updated map[string]bool, applied bool, line string) error {
+// target-template readiness, and records the applied line once the sequence
+// completes or a PD service has fully applied outside a sequence. It clears the
+// applied line after a completed transition to a non-PD profile. It returns a
+// transient read error.
+func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, roles []aiv1alpha1.RoleStatus, updated map[string]bool, applied bool) error {
+	profile := resolved.profile
 	endpointRole := profile.Spec.Endpoint.Role
 	if desired.Status.Rollout != nil {
-		// Both phases must see backends that actually adopted the current
-		// generation: Upgrading before the router may be restored, and
-		// Restoring so a stale ready count cannot complete the sequence.
-		switch desired.Status.Rollout.Phase {
-		case aiv1alpha1.RolloutPhaseUpgrading, aiv1alpha1.RolloutPhaseRestoring:
-			marked, err := r.markUnconvergedBackends(ctx, isvc, profile, roles, endpointRole)
+		endpointPods, err := r.activeRolePodCount(ctx, isvc, endpointRole)
+		if err != nil {
+			return err
+		}
+		renderedByName := make(map[string]*renderer.RenderedRole, len(rendered.Roles))
+		for i := range rendered.Roles {
+			renderedByName[rendered.Roles[i].Name] = &rendered.Roles[i]
+		}
+		multiModel := len(distinctModels(resolved.models)) > 1
+		targetReady := make(map[string]bool, len(profile.Spec.Roles))
+		for i := range profile.Spec.Roles {
+			role := &profile.Spec.Roles[i]
+			rr := renderedByName[role.Name]
+			if rr == nil {
+				targetReady[role.Name] = false
+				continue
+			}
+			ready, err := r.roleTargetReady(ctx, isvc, profile, role, rr, rendered, resolved.models, multiModel, resolved.runtimes)
 			if err != nil {
 				return err
 			}
-			roles = marked
+			targetReady[role.Name] = ready
 		}
-	}
-	if desired.Status.Rollout != nil {
-		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, endpointRole)
+		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, targetReady, endpointPods, endpointRole)
 		if advanced == nil {
 			desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
 		}
 		desired.Status.Rollout = advanced
 		return nil
 	}
-	if applied && line != "" && profileHasPDRoles(profile) {
-		desired.Status.AppliedEngineVersion = line
+	if !applied {
+		return nil
 	}
+	if profileHasPDRoles(profile) {
+		if resolved.line != "" {
+			desired.Status.AppliedEngineVersion = resolved.line
+		}
+		return nil
+	}
+	desired.Status.AppliedEngineVersion = ""
 	return nil
 }
 
-// markUnconvergedBackends clears Ready on every backend role whose workload
-// has not fully adopted the desired generation. The Upgrading gate must wait
-// for the old generation to exit (design §7.1), and readyReplicas alone cannot
-// prove that: a rolling Deployment keeps its ready count satisfied while it
-// replaces pods one by one.
-func (r *InferenceServiceReconciler) markUnconvergedBackends(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, roles []aiv1alpha1.RoleStatus, endpointRole string) ([]aiv1alpha1.RoleStatus, error) {
-	rolesByName := make(map[string]*aiv1alpha1.Role, len(profile.Spec.Roles))
-	for i := range profile.Spec.Roles {
-		rolesByName[profile.Spec.Roles[i].Name] = &profile.Spec.Roles[i]
+// roleTargetReady reports whether the role's workload has adopted the target
+// template and generation, has no terminating Pods, and is ready (including
+// its PVC gate). It is the arbiter of the Upgrading and Restoring gates.
+func (r *InferenceServiceReconciler) roleTargetReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) (bool, error) {
+	existing, found, err := r.liveWorkload(ctx, isvc, role)
+	if err != nil || !found {
+		return false, err
 	}
-	for i := range roles {
-		if roles[i].Name == endpointRole {
-			continue
-		}
-		existing, err := r.getWorkload(ctx, isvc, rolesByName[roles[i].Name])
-		if apierrors.IsNotFound(err) {
-			roles[i].Ready = false
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		roles[i].Ready = roles[i].Ready && workloadAdopted(existing, roles[i].Replicas)
+	desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
+	if hash := existingHash(existing); hash == "" || hash != existingHash(desired) {
+		return false, nil
 	}
-	return roles, nil
+	if !workloadAdopted(existing, rr.Replicas) {
+		return false, nil
+	}
+	pods, err := r.activeRolePods(ctx, isvc, role.Name)
+	if err != nil {
+		return false, err
+	}
+	for i := range pods {
+		if pods[i].DeletionTimestamp != nil {
+			return false, nil
+		}
+	}
+	return r.roleReady(ctx, isvc, role, rr.Replicas, models[role.Name], multiModel)
+}
+
+// activeRolePodCount counts a role's non-terminal Pods, including terminating
+// ones.
+func (r *InferenceServiceReconciler) activeRolePodCount(ctx context.Context, isvc *aiv1alpha1.InferenceService, roleName string) (int, error) {
+	pods, err := r.activeRolePods(ctx, isvc, roleName)
+	if err != nil {
+		return 0, err
+	}
+	return len(pods), nil
 }
 
 // workloadAdopted reports whether the workload has fully rolled to its current
 // generation: the status observed it, every desired replica is updated and
-// ready, and no surplus pod remains. The surplus check is what proves the old
-// generation exited: with maxSurge > 0 the new pod is counted as updated and
-// ready while the old one is still running, so UpdatedReplicas/ReadyReplicas
-// alone can be satisfied by a mixed set.
+// ready, no surplus pod remains, and no Pod is terminating. The surplus check
+// is what proves the old generation exited: with maxSurge > 0 the new pod is
+// counted as updated and ready while the old one is still running, so
+// UpdatedReplicas/ReadyReplicas alone can be satisfied by a mixed set.
 func workloadAdopted(obj client.Object, replicas int64) bool {
 	switch w := obj.(type) {
 	case *appsv1.Deployment:
+		if w.Status.TerminatingReplicas != nil && *w.Status.TerminatingReplicas > 0 {
+			return false
+		}
 		return w.Status.ObservedGeneration >= w.Generation &&
 			int64(w.Status.Replicas) <= replicas &&
 			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
@@ -227,6 +461,18 @@ func workloadAdopted(obj client.Object, replicas int64) bool {
 			int64(w.Status.UpdatedReplicas) >= replicas && int64(w.Status.ReadyReplicas) >= replicas
 	}
 	return false
+}
+
+// setReconcileConditions writes either the line-change conditions or the
+// normal Ready/Progressing aggregates. Choosing before writing keeps an active
+// rollout from flipping LastTransitionTime on every reconcile.
+func setReconcileConditions(desired *aiv1alpha1.InferenceService, roles []aiv1alpha1.RoleStatus, progressing ProgressingReason, problems map[string]*workloadPodProblem) {
+	if desired.Status.Rollout != nil {
+		setLineChangeConditions(desired, problems)
+		return
+	}
+	setReadyCondition(&desired.Status.Conditions, roles, problems)
+	setProgressingCondition(&desired.Status.Conditions, roles, progressing)
 }
 
 // setLineChangeConditions reports an active sequence: the service is down by
@@ -241,8 +487,13 @@ func setLineChangeConditions(desired *aiv1alpha1.InferenceService, problems map[
 	reason, message := "PDLineChange", fmt.Sprintf("Engine line change to %s is %s", rollout.TargetLine, rollout.Phase)
 	if len(problems) > 0 {
 		reason = "PDLineChangeFailed"
-		for _, problem := range problems {
-			message += "; " + problem.String()
+		roles := make([]string, 0, len(problems))
+		for role := range problems {
+			roles = append(roles, role)
+		}
+		slices.Sort(roles)
+		for _, role := range roles {
+			message += "; " + problems[role].String()
 		}
 	}
 	meta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{

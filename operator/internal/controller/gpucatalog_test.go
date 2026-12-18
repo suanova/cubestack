@@ -441,6 +441,25 @@ gpuTypes:
 		Expect(msg).To(ContainSubstring(`declared as engine "sglang" version "0.5.12-h3-patch"`))
 	})
 
+	It("resolves a container image back to its build line", func() {
+		catalog := parse(gpuCatalogExample)
+
+		line, ok := catalog.buildLineForImage("harbor.isuanova.com/suanova/sglang:0.5.14-maca.ai3.8.2.122-torch2.10-py312-ubuntu22.04-amd64")
+		Expect(ok).To(BeTrue())
+		Expect(line).To(Equal("0.5.14"))
+		_, ok = catalog.buildLineForImage("registry.example/unknown:1")
+		Expect(ok).To(BeFalse())
+		_, ok = catalog.buildLineForImage("")
+		Expect(ok).To(BeFalse())
+
+		ambiguous := &gpuCatalog{Builds: map[string]gpuCatalogBuild{
+			"a": {Version: "0.5.14", Image: "registry/shared:1"},
+			"b": {Version: "0.5.15", Image: "registry/shared:1"},
+		}}
+		_, ok = ambiguous.buildLineForImage("registry/shared:1")
+		Expect(ok).To(BeFalse())
+	})
+
 	It("classifies parse errors apart from transient read errors", func() {
 		Expect(isCatalogParseError(&catalogParseError{err: errors.New("bad catalog")})).To(BeTrue())
 		Expect(isCatalogParseError(errors.New("connection refused"))).To(BeFalse())
@@ -553,6 +572,13 @@ builds:
     engine: sglang
     version: "0.5.14"
 `}, `build "sglang-0.5.14"`),
+		Entry("a version line that is not a valid label value", map[string]string{gpuCatalogKey: `
+builds:
+  sglang-long:
+    engine: sglang
+    version: "0.5.14-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    image: registry/sglang:long
+`}, `valid Kubernetes label value`),
 		Entry("an empty entrypoint value", map[string]string{gpuCatalogKey: `
 builds:
   sglang-0.5.14:

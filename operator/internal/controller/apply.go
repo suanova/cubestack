@@ -160,7 +160,7 @@ func (r *InferenceServiceReconciler) applyWorkloadsGated(ctx context.Context, is
 			return statuses, nil, serviceApplyErr{err}
 		}
 
-		existing, updated, waiting, gated, progressing, err := r.applyRoleWorkload(ctx, isvc, profile, role, &effective, rendered, models, multiModel, runtimes, rolesByName, renderedByName)
+		existing, updated, waiting, gated, progressing, err := r.applyRoleWorkload(ctx, isvc, profile, role, &effective, rendered, models, multiModel, runtimes, rolesByName, renderedByName, gate)
 		if err != nil {
 			return statuses, nil, err
 		}
@@ -449,8 +449,13 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 // workload created and ready. Every DependsOn name is a declared role
 // (topoOrder fails the apply on unknown dependencies), so it appears in the
 // ordered loop whose rendered-lookup guard already validated the RenderedRole.
-func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, models map[string]*aiv1alpha1.ModelVersion, multiModel bool) (bool, error) {
+func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, gate *applyGate) (bool, error) {
 	for _, dep := range role.DependsOn {
+		if gate != nil && gate.replicas[dep] == 0 {
+			// A dependency the line-change gate holds at zero cannot become
+			// ready while the gate is active; it must not block the dependant.
+			continue
+		}
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
 		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, models[dep], multiModel)
@@ -469,8 +474,14 @@ func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc
 // — and is ready (design §5.1 update order: a role's rollout starts only after
 // its dependencies updated and converged). A dependency still on the old
 // template, or mid-rollout (not enough ready replicas), blocks the dependant.
-func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime) (bool, error) {
+func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, gate *applyGate) (bool, error) {
 	for _, dep := range role.DependsOn {
+		if gate != nil && gate.replicas[dep] == 0 {
+			// The gate holds this dependency at zero for a line-change step
+			// (the endpoint during Upgrading); it has no target rollout to
+			// wait for and cannot report ready.
+			continue
+		}
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
 		if depRole == nil || depRR == nil {
@@ -791,16 +802,18 @@ func workloadKindOf(obj client.Object) (aiv1alpha1.WorkloadKind, bool) {
 // the role is waiting on its dependencies, whether creation is gated on them
 // (the caller then reports an unready status instead of reading the workload),
 // the progressing reason, and the existing workload for the status echo.
-func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole) (client.Object, bool, bool, bool, ProgressingReason, error) {
+func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, gate *applyGate) (client.Object, bool, bool, bool, ProgressingReason, error) {
 	existing, err := r.getWorkload(ctx, isvc, role)
 	switch {
 	case apierrors.IsNotFound(err):
-		ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel)
-		if err != nil {
-			return nil, false, false, false, "", err
-		}
-		if !ready {
-			return nil, false, true, true, ProgressingReconciling, nil
+		if rr.Replicas != 0 {
+			ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel, gate)
+			if err != nil {
+				return nil, false, false, false, "", err
+			}
+			if !ready {
+				return nil, false, true, true, ProgressingReconciling, nil
+			}
 		}
 		if err := r.applyWorkload(ctx, isvc, profile, role, rr, rendered, models, multiModel, runtimes); err != nil {
 			return nil, false, false, false, "", err
@@ -826,7 +839,7 @@ func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc
 		// Scaling to zero is the exception: nothing will run, and a drain must
 		// not wait for backends it is about to replace.
 		if desiredReplicas(desired) != 0 {
-			converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
+			converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes, gate)
 			if err != nil {
 				return nil, false, false, false, "", err
 			}

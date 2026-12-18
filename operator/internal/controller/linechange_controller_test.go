@@ -18,6 +18,7 @@ package controller
 
 import (
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -197,6 +198,72 @@ var _ = Describe("PD line-change orchestration", func() {
 			g.Expect(got.Status.AppliedEngineVersion).To(Equal(testLineChangeNewLine))
 			g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, aiv1alpha1.ConditionReady)).To(BeTrue())
 		}, "15s", "200ms").Should(Succeed())
+	})
+
+	It("recovers the live line from existing GPU workloads and Pods", func() {
+		name := "linechange-live"
+		profile := lineChangeProfile("linechange-live-prof", testLineChangeNewLine)
+		isvc := &aiv1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		}
+		catalog := mustGPUCatalog(runtimeCatalogYAML)
+		imageFor := func(line string) string {
+			GinkgoHelper()
+			for _, build := range catalog.Builds {
+				if build.Version == line {
+					return build.Image
+				}
+			}
+			Fail("catalog has no build for line " + line)
+			return ""
+		}
+
+		r := &InferenceServiceReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		live, err := r.inspectLiveLine(ctx, isvc, profile, catalog)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.present).To(BeFalse())
+
+		workload := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-" + runtimePrefillRole, Namespace: testNamespace},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testForeignLabelKey: "x"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testForeignLabelKey: "x"}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{
+						Name: mainContainerName, Image: imageFor(testLineChangeOldLine),
+					}}},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, workload)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, workload) })
+
+		live, err = r.inspectLiveLine(ctx, isvc, profile, catalog)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.present).To(BeTrue())
+		Expect(live.line).To(Equal(testLineChangeOldLine))
+
+		// A serving Pod of another line makes the live baseline mixed.
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name + "-" + runtimeDecodeRole + "-pod",
+				Namespace: testNamespace,
+				Labels: map[string]string{
+					inferenceServiceLabelKey: name,
+					roleLabelKey:             runtimeDecodeRole,
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: mainContainerName, Image: imageFor(testLineChangeNewLine),
+			}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+
+		live, err = r.inspectLiveLine(ctx, isvc, profile, catalog)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.present).To(BeTrue())
+		Expect(live.line).To(BeEmpty())
 	})
 
 	It("keeps a non-PD service out of the sequence", func() {

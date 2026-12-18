@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -47,30 +49,69 @@ func lineChangeRoleStatus(name string, replicas, ready int64) aiv1alpha1.RoleSta
 	return aiv1alpha1.RoleStatus{Name: name, Replicas: replicas, ReadyReplicas: ready, Ready: true}
 }
 
+func targetReadyFor(names ...string) map[string]bool {
+	ready := make(map[string]bool, len(names))
+	for _, name := range names {
+		ready[name] = true
+	}
+	return ready
+}
+
 var _ = Describe("PD line-change helpers", func() {
 	Describe("nextLineChange", func() {
 		It("does not trigger for a non-PD profile", func() {
-			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), false, testLineTo)).To(BeNil())
+			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), false, testLineTo, lineBaseline{})).To(BeNil())
 		})
 
 		It("does not trigger without a resolved line", func() {
-			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), true, "")).To(BeNil())
+			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), true, "", lineBaseline{})).To(BeNil())
 		})
 
-		It("does not trigger before the first successful apply", func() {
-			Expect(nextLineChange(lineChangeISVC("", nil), true, testLineTo)).To(BeNil())
+		It("does not trigger before the first successful apply when no workloads exist", func() {
+			Expect(nextLineChange(lineChangeISVC("", nil), true, testLineTo, lineBaseline{})).To(BeNil())
+		})
+
+		It("accepts a matching live line as the baseline for an empty applied line", func() {
+			live := lineBaseline{present: true, line: testLineTo}
+			Expect(nextLineChange(lineChangeISVC("", nil), true, testLineTo, live)).To(BeNil())
+		})
+
+		It("drains an empty applied line when the live workloads run another line", func() {
+			live := lineBaseline{present: true, line: testLineFrom}
+			got := nextLineChange(lineChangeISVC("", nil), true, testLineTo, live)
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
+			Expect(got.TargetLine).To(Equal(testLineTo))
+		})
+
+		It("drains an empty applied line when the live line is mixed or unresolvable", func() {
+			live := lineBaseline{present: true, line: ""}
+			got := nextLineChange(lineChangeISVC("", nil), true, testLineTo, live)
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 		})
 
 		It("does not trigger when the line is unchanged", func() {
-			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), true, testLineFrom)).To(BeNil())
+			Expect(nextLineChange(lineChangeISVC(testLineFrom, nil), true, testLineFrom, lineBaseline{})).To(BeNil())
 		})
 
 		It("enters Draining when the resolved line differs", func() {
-			got := nextLineChange(lineChangeISVC(testLineFrom, nil), true, testLineTo)
+			got := nextLineChange(lineChangeISVC(testLineFrom, nil), true, testLineTo, lineBaseline{})
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 			Expect(got.TargetLine).To(Equal(testLineTo))
 			Expect(got.StartedAt.IsZero()).To(BeFalse())
+		})
+
+		It("keeps an active sequence when the PD classification disappears", func() {
+			current := &aiv1alpha1.RolloutStatus{
+				Phase: aiv1alpha1.RolloutPhaseUpgrading, TargetLine: testLineTo,
+				StartedAt: metav1.Now(),
+			}
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), false, "", lineBaseline{})
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
+			Expect(got.TargetLine).To(Equal(testLineTo))
 		})
 
 		It("restarts at Draining when the line changes again during Restoring", func() {
@@ -78,7 +119,7 @@ var _ = Describe("PD line-change helpers", func() {
 				Phase: aiv1alpha1.RolloutPhaseRestoring, TargetLine: testLineTo,
 				StartedAt: metav1.Now(),
 			}
-			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineThird)
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineThird, lineBaseline{})
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 			Expect(got.TargetLine).To(Equal(testLineThird))
@@ -89,7 +130,7 @@ var _ = Describe("PD line-change helpers", func() {
 				Phase: aiv1alpha1.RolloutPhaseRestoring, TargetLine: testLineTo,
 				StartedAt: metav1.Now(),
 			}
-			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineTo)
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineTo, lineBaseline{})
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})
 
@@ -98,7 +139,7 @@ var _ = Describe("PD line-change helpers", func() {
 				Phase: aiv1alpha1.RolloutPhaseUpgrading, TargetLine: testLineTo,
 				StartedAt: metav1.Now(),
 			}
-			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineThird)
+			got := nextLineChange(lineChangeISVC(testLineFrom, current), true, testLineThird, lineBaseline{})
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 			Expect(got.TargetLine).To(Equal(testLineThird))
@@ -123,51 +164,58 @@ var _ = Describe("PD line-change helpers", func() {
 				lineChangeRoleStatus(testEndpointRole, 1, 1),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(draining(), roles, nil, testEndpointRole)
+			got := advanceLineChange(draining(), roles, nil, nil, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 		})
 
-		It("advances to Upgrading once the endpoint has no replicas left", func() {
+		It("keeps Draining while endpoint Pods are still terminating", func() {
 			roles := []aiv1alpha1.RoleStatus{
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(draining(), roles, nil, testEndpointRole)
+			got := advanceLineChange(draining(), roles, nil, nil, 1, testEndpointRole)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
+
+			got = advanceLineChange(draining(), roles, nil, nil, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 		})
 
-		It("keeps Upgrading while a backend role is still rolling or unready", func() {
+		It("keeps Upgrading while a backend role has not adopted its target or was updated", func() {
 			roles := []aiv1alpha1.RoleStatus{
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(upgrading(), roles, map[string]bool{testOtherRole: true}, testEndpointRole)
+			got := advanceLineChange(upgrading(), roles, map[string]bool{testOtherRole: true}, targetReadyFor(testOtherRole), 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 
-			roles[1].Ready = false
-			got = advanceLineChange(upgrading(), roles, nil, testEndpointRole)
+			got = advanceLineChange(upgrading(), roles, nil, targetReadyFor(), 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 		})
 
-		It("advances to Restoring when every backend role has adopted and is ready", func() {
+		It("advances to Restoring when every backend role has adopted its target and is ready", func() {
 			roles := []aiv1alpha1.RoleStatus{
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(upgrading(), roles, map[string]bool{testEndpointRole: true}, testEndpointRole)
+			got := advanceLineChange(upgrading(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testOtherRole), 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})
 
-		It("completes the sequence once every role is ready and the endpoint settled", func() {
+		It("completes the sequence once every role adopted its target and the endpoint settled", func() {
 			roles := []aiv1alpha1.RoleStatus{
 				lineChangeRoleStatus(testEndpointRole, 1, 1),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			Expect(advanceLineChange(restoring(), roles, nil, testEndpointRole)).To(BeNil())
+			Expect(advanceLineChange(restoring(), roles, nil, targetReadyFor(testEndpointRole, testOtherRole), 0, testEndpointRole)).To(BeNil())
 
 			// The endpoint was just scaled back this pass: wait for its
 			// readiness before clearing the sequence.
-			got := advanceLineChange(restoring(), roles, map[string]bool{testEndpointRole: true}, testEndpointRole)
+			got := advanceLineChange(restoring(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testEndpointRole, testOtherRole), 0, testEndpointRole)
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
+
+			// The endpoint template is still rolling: wait for adoption too.
+			got = advanceLineChange(restoring(), roles, nil, targetReadyFor(testOtherRole), 0, testEndpointRole)
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})
@@ -198,14 +246,26 @@ var _ = Describe("PD line-change helpers", func() {
 	})
 })
 
+var _ = Describe("finishLineChange", func() {
+	It("clears the applied line after a completed transition to a non-PD profile", func() {
+		profile := validRenderProfile("finish-nonpd-prof")
+		desired := lineChangeISVC(testLineFrom, nil)
+		resolved := &resolveResult{profile: profile}
+
+		err := (&InferenceServiceReconciler{}).finishLineChange(context.Background(), nil, desired, resolved, nil, nil, nil, true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(desired.Status.AppliedEngineVersion).To(BeEmpty())
+	})
+})
+
 var _ = Describe("workload adoption", func() {
-	deployment := func(observed, generation int64, replicas, updated, ready int32) *appsv1.Deployment {
+	deployment := func(observed int64, replicas, ready int32) *appsv1.Deployment {
 		return &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Generation: generation},
+			ObjectMeta: metav1.ObjectMeta{Generation: 2},
 			Status: appsv1.DeploymentStatus{
 				ObservedGeneration: observed,
 				Replicas:           replicas,
-				UpdatedReplicas:    updated,
+				UpdatedReplicas:    1,
 				ReadyReplicas:      ready,
 			},
 		}
@@ -213,14 +273,20 @@ var _ = Describe("workload adoption", func() {
 
 	It("is not adopted while surge replicas keep the total above the desired count", func() {
 		// maxSurge=1: the new pod is ready while the old one still runs.
-		Expect(workloadAdopted(deployment(2, 2, 2, 1, 2), 1)).To(BeFalse())
+		Expect(workloadAdopted(deployment(2, 2, 2), 1)).To(BeFalse())
+	})
+
+	It("is not adopted while old-generation Pods are still terminating", func() {
+		dep := deployment(2, 1, 1)
+		dep.Status.TerminatingReplicas = ptrTo(int32(1))
+		Expect(workloadAdopted(dep, 1)).To(BeFalse())
 	})
 
 	It("is adopted only when the old generation has exited", func() {
-		Expect(workloadAdopted(deployment(2, 2, 1, 1, 1), 1)).To(BeTrue())
+		Expect(workloadAdopted(deployment(2, 1, 1), 1)).To(BeTrue())
 	})
 
 	It("is not adopted before the new generation is observed", func() {
-		Expect(workloadAdopted(deployment(1, 2, 1, 1, 1), 1)).To(BeFalse())
+		Expect(workloadAdopted(deployment(1, 1, 1), 1)).To(BeFalse())
 	})
 })

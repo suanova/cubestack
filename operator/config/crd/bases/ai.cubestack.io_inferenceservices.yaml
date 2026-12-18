@@ -524,6 +524,10 @@ spec:
                 properties:
                   phase:
                     description: Phase is the current step.
+                    enum:
+                    - Draining
+                    - Upgrading
+                    - Restoring
                     type: string
                   startedAt:
                     description: StartedAt is when the sequence entered Draining.
