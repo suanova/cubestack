@@ -37,6 +37,8 @@ const (
 	ProgressingRollout ProgressingReason = "Rollout"
 	// ProgressingScaling marks a replicas-only change.
 	ProgressingScaling ProgressingReason = "Scaling"
+	// ProgressingLineChange marks an active PD line-change sequence.
+	ProgressingLineChange ProgressingReason = "LineChange"
 )
 
 // allRolesReady reports whether every role's workload is ready
@@ -119,9 +121,15 @@ func setProgressingCondition(conditions *[]metav1.Condition, roles []aiv1alpha1.
 
 // reasonWaitingForDependencies is the WorkloadsApplied reason for a role whose
 // creation is gated on a not-yet-ready dependency (apply.go:
-// applyResult.WaitingDependencies, design §3.3). It is the one WorkloadsApplied
-// reason that is not a failure — see derivePhase, which has to read it back.
+// applyResult.WaitingDependencies, design §3.3). It is one of the
+// WorkloadsApplied reasons that are not a failure — see derivePhase, which has
+// to read it back.
 const reasonWaitingForDependencies = "WaitingForDependencies"
+
+// reasonWaitingForLineChange is the WorkloadsApplied reason while a line-change
+// phase gate defers roles (apply.go: applyResult.Gated). Like a dependency
+// wait, it is progress, not a failure.
+const reasonWaitingForLineChange = "WaitingForLineChange"
 
 // setInferenceServicePhase derives the phase from the conditions and records
 // it, bumping LastTransitionTime only when the phase name changes.
@@ -173,7 +181,7 @@ func derivePhase(conditions []metav1.Condition) (aiv1alpha1.InferenceServicePhas
 		if c == nil || c.Status != metav1.ConditionFalse {
 			continue
 		}
-		if c.Reason == reasonWaitingForDependencies {
+		if c.Reason == reasonWaitingForDependencies || c.Reason == reasonWaitingForLineChange {
 			continue
 		}
 		return aiv1alpha1.InferenceServicePhaseFailed, c.Reason

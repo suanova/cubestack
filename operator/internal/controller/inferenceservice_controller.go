@@ -210,19 +210,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if !resolved.resolved() {
-		// A stale Rendered from a previous spec must not persist, and the
-		// convergence conditions whose checks need the resolved references
-		// (endpoint role, route profile) cannot be verified — they are removed
-		// alongside the Status.Endpoint echo (line 104). Ready is kept: it
-		// reflects the running deployment (design §3.3).
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRendered)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-		// Nothing is being applied: a stale True/Rollout must not linger.
-		setProgressingCondition(&desired.Status.Conditions, nil, "")
+		setUnresolvedConditions(desired)
 		result := unresolvedRequeue(resolved)
+		result.RequeueAfter = lineChangeRequeueAfter(result.RequeueAfter, desired.Status.Rollout)
 		if credSyncErr != nil && result.RequeueAfter == 0 {
 			result.RequeueAfter = credentialsCopyRetryInterval
 		}
@@ -257,28 +247,25 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
-		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes)
+
+		// A PD service whose resolved build line differs from the applied one
+		// enters a drain → upgrade → restore sequence instead of a normal
+		// rollout (design §7.1); the gate restricts this pass to that step.
+		// An empty applied line is not proof of a first apply: inspect what is
+		// already running before accepting the resolved line as a baseline.
+		gate, err := r.prepareLineChangeForReconcile(ctx, &isvc, desired, resolved, &rendered)
 		if err != nil {
-			var svcErr serviceApplyErr
-			if errors.As(err, &svcErr) {
-				setWorkloadsAppliedCondition(&desired.Status.Conditions, "ServiceApplyFailed", err)
-			} else {
-				setWorkloadsAppliedCondition(&desired.Status.Conditions, "WorkloadApplyFailed", err)
-			}
-			statusErr := writeStatus()
-			if statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
+			return ctrl.Result{}, err
+		}
+		rolesStatus, applyRes, err := r.applyWorkloadsGated(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes, gate)
+		if err != nil {
+			return r.handleWorkloadApplyError(desired, err, writeStatus)
+		}
+		if err := r.finishLineChange(ctx, &isvc, desired, resolved, &rendered, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0 && len(applyRes.Gated) == 0); err != nil {
 			return ctrl.Result{}, err
 		}
 		desired.Status.Roles = rolesStatus
-		if len(applyRes.WaitingDependencies) > 0 {
-			setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForDependencies, fmt.Errorf("waiting for roles: %s", strings.Join(applyRes.WaitingDependencies, ", ")))
-		} else {
-			// Fully applied: adopt the revision and report WorkloadsApplied.
-			desired.Status.Profile.Revision = rev
-			setWorkloadsAppliedCondition(&desired.Status.Conditions, "", nil)
-		}
+		setWorkloadsAppliedState(desired, applyRes, rev)
 		// The ServiceMonitor could not be applied because the cluster does not
 		// serve its CRD: retry on a timer, since no object event announces the
 		// later install. A shorter workload-readiness requeue set below still
@@ -334,8 +321,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			desired.Status.Endpoint.Public = "https://" + r.CatalogHostname
 		}
 
-		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
-		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
+		setReconcileConditions(desired, rolesStatus, applyRes.Progressing, problems)
+		res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 	} else {
 		markRenderFailed(desired, resolved.profile, &res)
 	}
@@ -344,6 +331,40 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		res.RequeueAfter = credentialsCopyRetryInterval
 	}
 	return res, writeStatus()
+}
+
+// setWorkloadsAppliedState reports the apply pass outcome: dependency waits
+// and line-change phase gates both leave the revision unadopted until every
+// desired Service and workload has actually been written.
+func setWorkloadsAppliedState(desired *aiv1alpha1.InferenceService, applyRes *applyResult, rev string) {
+	switch {
+	case len(applyRes.WaitingDependencies) > 0:
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForDependencies, fmt.Errorf("waiting for roles: %s", strings.Join(applyRes.WaitingDependencies, ", ")))
+	case len(applyRes.Gated) > 0:
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForLineChange, fmt.Errorf("waiting for line-change phases: %s", strings.Join(applyRes.Gated, ", ")))
+	default:
+		// Fully applied: adopt the revision and report WorkloadsApplied.
+		desired.Status.Profile.Revision = rev
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, "", nil)
+	}
+}
+
+// handleWorkloadApplyError reports a failed apply pass on the WorkloadsApplied
+// condition (and on the line-change failure condition when a sequence is
+// active), writes the status, and returns the apply error unchanged.
+func (r *InferenceServiceReconciler) handleWorkloadApplyError(desired *aiv1alpha1.InferenceService, err error, writeStatus func() error) (ctrl.Result, error) {
+	markLineChangeFailed(desired, err)
+	var svcErr serviceApplyErr
+	if errors.As(err, &svcErr) {
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, "ServiceApplyFailed", err)
+	} else {
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, "WorkloadApplyFailed", err)
+	}
+	statusErr := writeStatus()
+	if statusErr != nil {
+		return ctrl.Result{}, statusErr
+	}
+	return ctrl.Result{}, err
 }
 
 // persistCredentialsLedger writes status when provisioning changed the
@@ -423,10 +444,15 @@ func markRenderFailed(desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-	setProgressingCondition(&desired.Status.Conditions, nil, "")
+	if desired.Status.Rollout != nil {
+		setLineChangeConditions(desired, nil)
+	} else {
+		setProgressingCondition(&desired.Status.Conditions, nil, "")
+	}
 	if hasCatalogSlot(profile) {
 		res.RequeueAfter = slotSourceRetryInterval
 	}
+	res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 }
 
 // hasCatalogSlot reports whether the profile declares an asset whose source is
@@ -444,6 +470,30 @@ func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 // ServiceAccount is polled for the same reason — nothing this controller
 // watches changes when the account is created. Every other unresolved failure
 // is re-checked by its own object's watch and needs no timer.
+// setUnresolvedConditions clears the conditions that need resolved references
+// and stops normal aggregates; an active line-change sequence keeps its own
+// conditions across a transient resolve failure.
+func setUnresolvedConditions(desired *aiv1alpha1.InferenceService) {
+	// A stale Rendered from a previous spec must not persist, and the
+	// convergence conditions whose checks need the resolved references
+	// (endpoint role, route profile) cannot be verified — they are removed
+	// alongside the Status.Endpoint echo (line 104). Ready is kept: it
+	// reflects the running deployment (design §3.3).
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRendered)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	// Nothing is being applied: a stale True/Rollout must not linger —
+	// unless a line-change sequence is active, whose conditions and poll
+	// must survive a transient resolve failure.
+	if desired.Status.Rollout != nil {
+		setLineChangeConditions(desired, nil)
+		return
+	}
+	setProgressingCondition(&desired.Status.Conditions, nil, "")
+}
+
 func unresolvedRequeue(rr *resolveResult) ctrl.Result {
 	if rr.slotSourceMissing {
 		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}

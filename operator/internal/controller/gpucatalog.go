@@ -162,6 +162,27 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 			}
 		}
 	}
+	// A build's version line is written to the role Service label, but only
+	// builds an engine versions map actually references can be resolved onto
+	// one; an unreferenced build must not make the whole catalog unusable.
+	for i := range catalog.GPUTypes {
+		engines := catalog.GPUTypes[i].Engines
+		for _, engine := range slices.Sorted(maps.Keys(engines)) {
+			entry := engines[engine]
+			for _, line := range slices.Sorted(maps.Keys(entry.Versions)) {
+				id := entry.Versions[line]
+				build, ok := catalog.Builds[id]
+				if !ok {
+					continue // resolveBuild reports the missing build as CatalogInvalid
+				}
+				if errs := validation.IsValidLabelValue(build.Version); len(errs) > 0 {
+					return nil, fmt.Errorf(
+						"GPU catalog build %q (engine %q, version line %q) has invalid version %q: the version line must be a valid Kubernetes label value (%s)",
+						id, engine, line, build.Version, strings.Join(errs, "; "))
+				}
+			}
+		}
+	}
 
 	return catalog, nil
 }
@@ -317,6 +338,30 @@ func (c *gpuCatalog) resolveBuild(t *gpuCatalogType, engine, version string, slo
 	}
 
 	return id, &resolved, "", ""
+}
+
+// buildLineForImage resolves a container image to the engine version line of
+// the catalog build it names. ok is false when no build carries the image or
+// when several builds with different lines share it (the image cannot identify
+// one line).
+func (c *gpuCatalog) buildLineForImage(image string) (string, bool) {
+	if c == nil || image == "" {
+		return "", false
+	}
+	line := ""
+	for _, build := range c.Builds {
+		if build.Image != image {
+			continue
+		}
+		if line == "" {
+			line = build.Version
+			continue
+		}
+		if line != build.Version {
+			return "", false
+		}
+	}
+	return line, line != ""
 }
 
 // linesDeclaringSlots returns, sorted, the version lines whose build declares

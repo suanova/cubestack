@@ -115,7 +115,7 @@ var _ = Describe("applyWorkloads", func() {
 		}
 		rr[1].GroupSize = 1
 		r := applyReconciler()
-		statuses, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		statuses, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(statuses).To(HaveLen(2))
 		Expect(res.WaitingDependencies).To(BeEmpty())
@@ -144,7 +144,7 @@ var _ = Describe("applyWorkloads", func() {
 		roles := prof.Spec.Roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
@@ -153,7 +153,7 @@ var _ = Describe("applyWorkloads", func() {
 		hash := before.Spec.Template.Annotations[templateHashAnnotationKey]
 
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 3)}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		after := &appsv1.Deployment{}
@@ -170,7 +170,7 @@ var _ = Describe("applyWorkloads", func() {
 		roles := prof.Spec.Roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
@@ -179,7 +179,7 @@ var _ = Describe("applyWorkloads", func() {
 
 		roles[0].PodTemplate.Image = testEngineImageV2 // template change
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		after := &appsv1.Deployment{}
@@ -199,7 +199,7 @@ var _ = Describe("applyWorkloads", func() {
 			MaxSurge:       ptrTo(intstr.FromInt(1)),
 			MaxUnavailable: ptrTo(intstr.FromInt(0)),
 		}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
@@ -215,7 +215,7 @@ var _ = Describe("applyWorkloads", func() {
 			MaxSurge:       ptrTo(intstr.FromInt(2)),
 			MaxUnavailable: ptrTo(intstr.FromInt(0)),
 		}
-		_, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.Progressing).To(BeEmpty())
 
@@ -234,7 +234,7 @@ var _ = Describe("applyWorkloads", func() {
 		roles := prof.Spec.Roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
@@ -246,7 +246,7 @@ var _ = Describe("applyWorkloads", func() {
 			MaxSurge:       ptrTo(intstr.FromInt(1)),
 			MaxUnavailable: ptrTo(intstr.FromInt(0)),
 		}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		after := &appsv1.Deployment{}
@@ -270,7 +270,7 @@ var _ = Describe("applyWorkloads", func() {
 			MaxSurge:       ptrTo(intstr.FromInt(1)),
 			MaxUnavailable: ptrTo(intstr.FromInt(0)),
 		}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &leaderworkersetv1.LeaderWorkerSet{}
@@ -283,7 +283,7 @@ var _ = Describe("applyWorkloads", func() {
 			MaxSurge:       ptrTo(intstr.FromInt(2)),
 			MaxUnavailable: ptrTo(intstr.FromInt(0)),
 		}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		after := &leaderworkersetv1.LeaderWorkerSet{}
@@ -299,14 +299,14 @@ var _ = Describe("applyWorkloads", func() {
 		roles := prof.Spec.Roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, before)).To(Succeed())
 		beforeRV := before.ResourceVersion
 
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		after := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
@@ -322,7 +322,7 @@ var _ = Describe("applyWorkloads", func() {
 		}
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(prof.Spec.Roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &corev1.Service{}
@@ -332,7 +332,7 @@ var _ = Describe("applyWorkloads", func() {
 		// A second apply with identical content must not update the Service:
 		// bumping its resourceVersion would re-enqueue this service through
 		// the Owns(Service) watch into an unbounded reconcile loop.
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		after := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
@@ -354,7 +354,7 @@ var _ = Describe("applyWorkloads", func() {
 			roleResult(roles[0], 1),
 			roleResult(roles[1], 1),
 		}
-		_, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
 
@@ -367,7 +367,7 @@ var _ = Describe("applyWorkloads", func() {
 		// Mark prefill ready; the next apply creates router.
 		lws.Status.ReadyReplicas = 1
 		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, dep)).To(Succeed())
@@ -408,7 +408,7 @@ var _ = Describe("applyWorkloads", func() {
 		}
 		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
-		_, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil)
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
 
@@ -422,7 +422,7 @@ var _ = Describe("applyWorkloads", func() {
 		// gated: this is the PVC readiness leg, not the replica readiness leg.
 		lws.Status.ReadyReplicas = 1
 		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, dep))).To(BeTrue())
@@ -431,7 +431,7 @@ var _ = Describe("applyWorkloads", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-model-main", Namespace: testNamespace}, pvc)).To(Succeed())
 		pvc.Status.Phase = corev1.ClaimBound
 		Expect(k8sClient.Status().Update(ctx, pvc)).To(Succeed())
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, mv), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, dep)).To(Succeed())
@@ -454,7 +454,7 @@ var _ = Describe("applyWorkloads", func() {
 		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(prof.Spec.Roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(apierrors.IsConflict(err)).To(BeTrue())
 	})
@@ -470,13 +470,13 @@ var _ = Describe("applyWorkloads", func() {
 		prof.Spec.Roles = roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1), roleResult(roles[1], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		// Drop the prefill role; only router remains.
 		prof.Spec.Roles = roles[:1]
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyPrefillSuffix, Namespace: testNamespace}, lws))).To(BeTrue())
@@ -489,7 +489,7 @@ var _ = Describe("applyWorkloads", func() {
 		roles := prof.Spec.Roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		before := &appsv1.Deployment{}
@@ -499,7 +499,7 @@ var _ = Describe("applyWorkloads", func() {
 		// Only podTemplate.labels change; the pod spec is untouched.
 		roles[0].PodTemplate.Labels = map[string]string{testForeignLabelKey: "marked"}
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		after := &appsv1.Deployment{}
@@ -526,7 +526,7 @@ var _ = Describe("applyWorkloads", func() {
 
 		// The first apply creates prefill only: router's creation is gated on
 		// its dependency being ready (the Phase 3 creation gate).
-		_, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
 
@@ -535,7 +535,7 @@ var _ = Describe("applyWorkloads", func() {
 		// prefill converges; router is created.
 		lws.Status.ReadyReplicas = 1
 		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(BeEmpty())
 		dep := &appsv1.Deployment{}
@@ -552,7 +552,7 @@ var _ = Describe("applyWorkloads", func() {
 		prof.Spec.Roles[1].PodTemplate.Image = testEngineImageV2
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1), roleResult(roles[1], 1)}
 		rr2[0].GroupSize = 1
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
 
@@ -561,9 +561,23 @@ var _ = Describe("applyWorkloads", func() {
 		Expect(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-router", Namespace: testNamespace}, dep)).To(Succeed())
 		Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal(testRouterImage))
+
+		// Ready replicas alone are not enough: the new generation must also be
+		// observed and updated before the dependency counts as adopted.
 		lws.Status.ReadyReplicas = 1
 		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
-		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyRouterRole}))
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-router", Namespace: testNamespace}, dep)).To(Succeed())
+		Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal(testRouterImage))
+
+		lws.Status.Replicas = 1
+		lws.Status.UpdatedReplicas = 1
+		lws.Status.ReadyReplicas = 1
+		lws.Status.ObservedGeneration = lws.Generation
+		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.WaitingDependencies).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-router", Namespace: testNamespace}, dep)).To(Succeed())
@@ -581,7 +595,7 @@ var _ = Describe("applyWorkloads", func() {
 		prof.Spec.Roles = roles
 		r := applyReconciler()
 		rr := []renderer.RenderedRole{roleResult(roles[0], 1), roleResult(roles[1], 1)}
-		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		lws := &leaderworkersetv1.LeaderWorkerSet{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyPrefillSuffix, Namespace: testNamespace}, lws)).To(Succeed())
@@ -589,10 +603,273 @@ var _ = Describe("applyWorkloads", func() {
 		// The prefill role switches to a Deployment; the old LWS must go.
 		roles[1].Workload.Kind = aiv1alpha1.WorkloadKindDeployment
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1), roleResult(roles[1], 1)}
-		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyPrefillSuffix, Namespace: testNamespace}, lws))).To(BeTrue())
 		dep := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyPrefillSuffix, Namespace: testNamespace}, dep)).To(Succeed())
+	})
+})
+
+var _ = Describe("applyWorkloads gate", func() {
+	model := func() *aiv1alpha1.ModelVersion {
+		return &aiv1alpha1.ModelVersion{Spec: aiv1alpha1.ModelVersionSpec{
+			Model: "m", Version: "v1",
+			Storage: aiv1alpha1.ModelStorage{
+				Strategy: aiv1alpha1.StorageStrategyHostPath,
+				HostPath: &aiv1alpha1.HostPathStorage{Path: testApplyModelPath},
+			},
+		}}
+	}
+	build := func(name string) (*aiv1alpha1.InferenceRuntimeProfile, []renderer.RenderedRole) {
+		prof := validRenderProfile(name + "-prof")
+		prof.Spec.Roles[0].Service = &aiv1alpha1.RoleService{
+			Ports: []aiv1alpha1.ServicePort{{Name: testPortName, Port: 8001, TargetPort: ptrTo(intstr.FromString(testPortName))}},
+		}
+		roles := []aiv1alpha1.Role{
+			prof.Spec.Roles[0],
+			{Name: testApplyPrefillRole, Workload: aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment}, PodTemplate: prof.Spec.Roles[0].PodTemplate},
+		}
+		prof.Spec.Roles = roles
+		return prof, []renderer.RenderedRole{roleResult(roles[0], 1), roleResult(roles[1], 1)}
+	}
+
+	It("applies only the gated role during a drain", func() {
+		name := "apply-drain-gate"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		r := applyReconciler()
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		// A template change on the backend must not be applied while draining.
+		backend := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, backend)).To(Succeed())
+		backendHash := backend.Spec.Template.Annotations[templateHashAnnotationKey]
+
+		rr[1].PodTemplate.Image = testEngineImageV2
+		statuses, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil,
+			&applyGate{onlyRole: testApplyRouterRole, replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(statuses).To(HaveLen(2))
+		Expect(res.Updated).To(HaveKeyWithValue(testApplyRouterRole, true))
+		Expect(res.Updated).NotTo(HaveKey(testApplyPrefillRole))
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(*router.Spec.Replicas).To(BeZero())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, backend)).To(Succeed())
+		Expect(backend.Spec.Template.Annotations[templateHashAnnotationKey]).To(Equal(backendHash))
+		Expect(backend.Spec.Template.Spec.Containers[0].Image).NotTo(Equal(testEngineImageV2))
+	})
+
+	It("scales the gated endpoint to zero without waiting for dependencies", func() {
+		name := "apply-drain-deps"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles[0].DependsOn = []string{testApplyPrefillRole}
+		r := applyReconciler()
+
+		// The router is created only after its dependency is ready.
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		setDeploymentStatus(name+"-"+testApplyPrefillRole, 1, 1, 1)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		// A line change changes both templates; the drain must scale the router
+		// down instead of waiting for its backends to converge.
+		rr[0].PodTemplate.Image = testEngineImageV2
+		rr[1].PodTemplate.Image = testEngineImageV2
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil,
+			&applyGate{onlyRole: testApplyRouterRole, replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(*router.Spec.Replicas).To(BeZero())
+	})
+
+	It("applies a rollout-strategy-only change", func() {
+		name := "apply-rollout-only"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		r := applyReconciler()
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		rr[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Updated).To(HaveKeyWithValue(testApplyRouterRole, true))
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(router.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt(1))))
+		Expect(router.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(0))))
+	})
+
+	It("applies the backends while holding the endpoint at zero", func() {
+		name := "apply-upgrade-gate"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		r := applyReconciler()
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil,
+			&applyGate{onlyRole: testApplyRouterRole, replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+
+		rr[1].PodTemplate.Image = testEngineImageV2
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil,
+			&applyGate{replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Updated).To(HaveKeyWithValue(testApplyPrefillRole, true))
+
+		backend := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, backend)).To(Succeed())
+		Expect(backend.Spec.Template.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
+
+		router := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyRouterRole, Namespace: testNamespace}, router)).To(Succeed())
+		Expect(*router.Spec.Replicas).To(BeZero())
+	})
+
+	It("updates a backend whose dependency the gate holds at zero", func() {
+		name := "apply-upgrade-dep"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles[1].DependsOn = []string{testApplyRouterRole}
+		r := applyReconciler()
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		setDeploymentStatus(name+"-"+testApplyRouterRole, 1, 1, 1)
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		rr[1].PodTemplate.Image = testEngineImageV2
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil,
+			&applyGate{replicas: map[string]int64{testApplyRouterRole: 0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Updated).To(HaveKeyWithValue(testApplyPrefillRole, true))
+
+		backend := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, backend)).To(Succeed())
+		Expect(backend.Spec.Template.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
+	})
+
+	It("keeps dependency gating for roles the gate does not hold at zero", func() {
+		name := "apply-gate-dep"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles = append(prof.Spec.Roles, aiv1alpha1.Role{
+			Name:        testApplyDecodeRole,
+			Workload:    aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment},
+			PodTemplate: prof.Spec.Roles[0].PodTemplate,
+		})
+		rr = append(rr, roleResult(prof.Spec.Roles[2], 1))
+		prof.Spec.Roles[1].DependsOn = []string{testApplyDecodeRole}
+		r := applyReconciler()
+		gate := &applyGate{replicas: map[string]int64{testApplyRouterRole: 0}}
+
+		// decode is not held at zero by the gate; prefill must wait for it.
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+		prefill := &appsv1.Deployment{}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill))).To(BeTrue())
+
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+
+		// Rollout: decode's template changes, so prefill waits until decode's
+		// new generation is observed and updated.
+		rr[1].PodTemplate.Image = testEngineImageV2
+		rr[2].PodTemplate.Image = testEngineImageV2
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill)).To(Succeed())
+		Expect(prefill.Spec.Template.Spec.Containers[0].Image).NotTo(Equal(testEngineImageV2))
+
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill)).To(Succeed())
+		Expect(prefill.Spec.Template.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
+	})
+
+	It("waits for a dependency's target adoption when creating a dependent during a line change", func() {
+		name := "apply-create-dep-target"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles = append(prof.Spec.Roles, aiv1alpha1.Role{
+			Name:        testApplyDecodeRole,
+			Workload:    aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment},
+			PodTemplate: prof.Spec.Roles[0].PodTemplate,
+		})
+		rr = append(rr, roleResult(prof.Spec.Roles[2], 1))
+		prof.Spec.Roles[1].DependsOn = []string{testApplyDecodeRole}
+		r := applyReconciler()
+		gate := &applyGate{replicas: map[string]int64{testApplyRouterRole: 0}}
+
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+
+		// The dependency's old generation reports ready, but its template is
+		// being updated in this pass: the new dependent must still wait.
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		rr[2].PodTemplate.Image = testEngineImageV2
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+		prefill := &appsv1.Deployment{}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill))).To(BeTrue())
+
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill)).To(Succeed())
+	})
+
+	It("preserves the Service engine-version label during a gated phase", func() {
+		name := "apply-gate-label"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		Eventually(func() error {
+			isvc := &aiv1alpha1.InferenceService{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, isvc); err != nil {
+				return err
+			}
+			isvc.Status.AppliedEngineVersion = testLineChangeOldLine
+			return k8sClient.Status().Update(ctx, isvc)
+		}, "15s", "200ms").Should(Succeed())
+
+		prof, rr := build(name)
+		prof.Spec.Roles[1].Service = &aiv1alpha1.RoleService{
+			Ports: []aiv1alpha1.ServicePort{{Name: testPortName, Port: 8001, TargetPort: ptrTo(intstr.FromString(testPortName))}},
+		}
+		runtimes := map[string]renderer.RoleRuntime{
+			testApplyPrefillRole: {Line: testLineChangeNewLine},
+		}
+		r := applyReconciler()
+		gate := &applyGate{replicas: map[string]int64{testApplyRouterRole: 0}}
+		_, _, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), runtimes, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, svc)).To(Succeed())
+		Expect(svc.Labels).To(HaveKeyWithValue(engineVersionLabelKey, testLineChangeOldLine))
+
+		_, _, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), runtimes, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, svc)).To(Succeed())
+		Expect(svc.Labels).To(HaveKeyWithValue(engineVersionLabelKey, testLineChangeNewLine))
 	})
 })
