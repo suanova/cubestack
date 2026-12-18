@@ -2195,7 +2195,7 @@ describe("deploy wizard", () => {
     // the picker cannot name the resource, so the field stays editable.
     const { container, root } = renderWithBoth(
       extendedResourcesOptions(
-        [rdmaNode("worker-a", 8, 0, 0, ["example.com/roce_shared_devices"])],
+        [rdmaNode("worker-a", 8, 0, 0, ["example.com/ib"])],
         8,
       ),
     );
@@ -2227,7 +2227,7 @@ describe("deploy wizard", () => {
           gpuModels: { metax: "MXC500" },
           allocatable: {
             gpu: { metax: 8 },
-            rdma: { roce: 0, infiniband: 0, other: ["example.com/roce_shared_devices"] },
+            rdma: { roce: 0, infiniband: 0, other: ["example.com/ib"] },
           },
         },
         {
@@ -2277,8 +2277,8 @@ describe("deploy wizard", () => {
 
     await chooseGpu("metax / MXC500");
     const field = () => step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement;
-    await typeInto(field().querySelector("input") as HTMLInputElement, "example.com/roce_shared_devices=2");
-    expect((field().querySelector("input") as HTMLInputElement).value).toBe("example.com/roce_shared_devices=2");
+    await typeInto(field().querySelector("input") as HTMLInputElement, "example.com/ib=2");
+    expect((field().querySelector("input") as HTMLInputElement).value).toBe("example.com/ib=2");
 
     await chooseGpu("nvidia / H200");
     const input = field().querySelector("input") as HTMLInputElement;

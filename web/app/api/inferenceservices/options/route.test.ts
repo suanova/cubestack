@@ -228,7 +228,7 @@ describe("inference services create options route", () => {
     }
   });
 
-  it("reports RDMA resources advertised under non-default names", async () => {
+  it("reports extended resources advertised under non-default names", async () => {
     listNode.mockResolvedValue({
       items: [
         {
@@ -237,9 +237,10 @@ describe("inference services create options route", () => {
             conditions: [{ type: "Ready", status: "True" }],
             allocatable: {
               "metax-tech.com/gpu": "8",
-              "example.com/roce_shared_devices": "25",
-              "rdma/custom_shared_devices": "4",
-              "example.com/other": "2",
+              "example.com/ib": "4",
+              "example.com/roce": "25",
+              cpu: "64",
+              "hugepages-2Mi": "0",
             },
           },
         },
@@ -249,8 +250,8 @@ describe("inference services create options route", () => {
     const res = await GET(await authedGet(), undefined);
     const body = await res.json();
     expect(body.nodes[0].allocatable.rdma.other).toEqual([
-      "example.com/roce_shared_devices",
-      "rdma/custom_shared_devices",
+      "example.com/ib",
+      "example.com/roce",
     ]);
   });
 
