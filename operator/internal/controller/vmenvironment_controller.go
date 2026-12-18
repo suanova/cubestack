@@ -464,7 +464,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		return r.recordVMStepFailure(desired, err)
 	}
 	if serviceErr != nil {
-		return vmServiceApplyFailure(desired, running, serviceErr)
+		return r.recordVMStepFailure(desired, serviceErr)
 	}
 	launcher, err := r.vmLauncherFaultState(ctx, env, vmi)
 	if err != nil {
@@ -521,7 +521,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	var conflict vmNameConflict
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
 	if conflictErr != nil && !conflicted {
-		return r.vmConflictReadFailure(ctx, env, desired, vm, vmi, cfg, now, conflictErr)
+		return r.vmConflictReadFailure(ctx, env, desired, vm, vmi, disks, cfg, now, conflictErr)
 	}
 	if len(findings) == 0 && !conflicted {
 		poolFindings, err := r.vmPortPoolFindings(ctx, env, cfg)
@@ -570,8 +570,10 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	// The pass stops here, before the lifecycle, so a guest still marked running
 	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
 	// this environment does not own is left alone — the conflict path is what
-	// reports it.
-	if !env.Spec.Running {
+	// reports it. The effective running decision is used rather than the spec,
+	// because the stop half of a restart still says running while the guest is
+	// meant to halt this pass.
+	if running, _, _ := vmRunningDecision(env, vm, vmi, now); !running {
 		if err := r.quarantineVM(ctx, env, vm, false, now); err != nil {
 			return false, err
 		}
@@ -591,8 +593,12 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 // conflict check must pass before anything is applied. A stop must not wait on
 // the read: the guest is withdrawn and its stop deadline enforced, and the
 // error is still returned so the pass retries and applies nothing meanwhile.
+// When the VM record is gone while its instance survives, the stopped record
+// that dates the deadline is written here, since the lifecycle that would
+// normally recreate it never runs on this path.
 func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
-	vm, vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time, readErr error,
+	vm, vmi *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, now time.Time,
+	readErr error,
 ) (bool, error) {
 	if running, _, _ := vmRunningDecision(env, vm, vmi, now); running {
 		return false, readErr
@@ -602,6 +608,9 @@ func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
 	}
 	desired.Status.Endpoints = nil
+	if err := r.writeStoppedVMRecord(ctx, env, vm, vmi, disks, cfg, now); err != nil {
+		return false, err
+	}
 	if err := r.quarantineVM(ctx, env, vm, false, now); err != nil {
 		return false, err
 	}
@@ -609,6 +618,28 @@ func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env
 		return false, err
 	}
 	return false, readErr
+}
+
+// writeStoppedVMRecord recreates the stopped VirtualMachine record of an owned
+// instance whose record disappeared. It carries the stop clock and, when the
+// instance ran different disks than the spec, the instance's recorded set, so
+// the stop deadline can be enforced and the unrecorded change is kept.
+func (r *VMEnvironmentReconciler) writeStoppedVMRecord(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, now time.Time,
+) error {
+	if vm != nil || !vmInstanceOwned(vmi) {
+		return nil
+	}
+	running, processed, stopRequested := vmRunningDecision(env, vm, vmi, now)
+	if running {
+		return nil
+	}
+	unrecorded, _, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
+	desiredVM := newVirtualMachineForGuest(env, false, disks, cfg.DNSServers, cfg.ClusterCIDRs, nil,
+		vmHasPassthroughDevices(env, nil) || vmInstanceHasPassthroughDevices(vmi), cfg.GPUModelLabel)
+	annotations := vmControllerAnnotations(desiredVM.GetAnnotations(), processed, stopRequested)
+	desiredVM.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
+	return r.applyVirtualMachine(ctx, env, nil, desiredVM)
 }
 
 // applyVMGuestService writes the guest Service when the spec needs one. The
@@ -619,18 +650,6 @@ func (r *VMEnvironmentReconciler) applyVMGuestService(ctx context.Context, env *
 		return nil
 	}
 	return r.applyVMSSHService(ctx, env)
-}
-
-// vmServiceApplyFailure records a failed guest Service write once stop
-// enforcement has run. A stopped environment withholds its published addresses;
-// the Service error is returned so the write retries.
-func vmServiceApplyFailure(desired *aiv1alpha1.VMEnvironment, running bool, err error) (ctrl.Result, error) {
-	if !running {
-		desired.Status.Endpoints = nil
-	}
-	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ReconcileFailed", err.Error())
-	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
-	return ctrl.Result{}, err
 }
 
 // refuseVMFindings records a refused spec on the environment, withdraws its
@@ -1042,19 +1061,41 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	// environment between preflight and route publication. This also covers a
 	// running environment that adds a listener.
 	if startWanted && vmHasAppL4Ports(env) {
-		portFindings, err := r.reserveVML4Ports(ctx, env, cfg)
-		if err != nil {
-			result, err := r.recordVMStepFailure(desired, err)
+		result, handled, err := r.gateVMAppL4Ports(ctx, env, desired, vm, vmi, cfg, now)
+		if handled || err != nil {
 			return roce, result, true, err
-		}
-		if len(portFindings) > 0 {
-			if err := r.refuseVMFindings(ctx, env, desired, vm, vmi, portFindings, cfg, now); err != nil {
-				return roce, ctrl.Result{}, true, err
-			}
-			return roce, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
 		}
 	}
 	return roce, ctrl.Result{}, false, nil
+}
+
+// gateVMAppL4Ports reserves the application L4 listeners before the VM is
+// written. A refused port becomes a finding; a Gateway that is unavailable
+// keeps the environment Pending and requeues without writing the VM as
+// running, so two starts cannot race for a port no ListenerSet claims; any
+// other failure is recorded as a step failure.
+func (r *VMEnvironmentReconciler) gateVMAppL4Ports(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time,
+) (ctrl.Result, bool, error) {
+	portFindings, unavailable, err := r.reserveVML4Ports(ctx, env, cfg)
+	if err != nil {
+		result, err := r.recordVMStepFailure(desired, err)
+		return result, true, err
+	}
+	if unavailable.message != "" {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, unavailable.reason, unavailable.message)
+		desired.Status.Endpoints = nil
+		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, unavailable.reason, unavailable.message)
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
+		return ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+	}
+	if len(portFindings) > 0 {
+		if err := r.refuseVMFindings(ctx, env, desired, vm, vmi, portFindings, cfg, now); err != nil {
+			return ctrl.Result{}, true, err
+		}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+	}
+	return ctrl.Result{}, false, nil
 }
 
 // networkStepFailure records a network step that could not be run at all. A
@@ -1469,10 +1510,15 @@ func (r *VMEnvironmentReconciler) recordVMAutoStop(env *aiv1alpha1.VMEnvironment
 }
 
 // recordVMStepFailure records a step's error on the status before returning it,
-// so the error reaches backoff while its cause is visible on the object.
+// so the error reaches backoff while its cause is visible on the object. The
+// phase leaves Running, and an endpoint is a promise that something answers:
+// the published addresses and the route verdict are withdrawn too, so a later
+// successful pass publishes fresh ones instead of a stale surface.
 func (r *VMEnvironmentReconciler) recordVMStepFailure(desired *aiv1alpha1.VMEnvironment, err error) (ctrl.Result, error) {
-	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, "ReconcileFailed", err.Error())
+	setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, reasonReconcileFailed, err.Error())
 	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	desired.Status.Endpoints = nil
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonReconcileFailed, err.Error())
 	// The status write is in Reconcile; this pass returns the error so the
 	// manager retries with backoff.
 	return ctrl.Result{}, err

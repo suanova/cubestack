@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -42,6 +44,8 @@ import (
 
 const (
 	vmTestGatewayNamespace = "gateway-system"
+	vmTestGatewayIP        = "10.66.3.100"
+	vmTestSSHEndpoint      = "ssh://user@10.66.3.100:31000"
 	vmTestPortWeb          = "web"
 	vmTestPortPostgres     = "postgres"
 	vmTestPortDNS          = "dns"
@@ -926,9 +930,9 @@ func vmPublishedL4RouteFor(env *aiv1alpha1.VMEnvironment, name string, port int3
 
 func TestVML4RouteStatePublishesReadyListenersOnly(t *testing.T) {
 	cfg := vmPortsTestConfig()
-	cfg.GatewayDataplaneNamespace = "gateway-system"
+	cfg.GatewayDataplaneNamespace = vmTestGatewayNamespace
 	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
-	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Value: "10.66.3.100"}}
+	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Value: vmTestGatewayIP}}
 	env := vmTestEnvironment()
 	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53}}
 	dataplane := &corev1.Service{
@@ -942,7 +946,7 @@ func TestVML4RouteStatePublishesReadyListenersOnly(t *testing.T) {
 		Spec: corev1.ServiceSpec{
 			Type: corev1.ServiceTypeNodePort,
 			Ports: []corev1.ServicePort{
-				{Name: "ssh", Protocol: corev1.ProtocolTCP, Port: 20000, NodePort: 31000},
+				{Name: sshPortName, Protocol: corev1.ProtocolTCP, Port: 20000, NodePort: 31000},
 			},
 		},
 	}
@@ -956,7 +960,7 @@ func TestVML4RouteStatePublishesReadyListenersOnly(t *testing.T) {
 		vmPublishedL4RouteFor(env, sshPortName, 20000, tcpRouteKind, true, "", ""),
 		vmPublishedL4RouteFor(env, vmTestPortDNS, 20001, udpRouteKind, false, "Pending", "waiting for acceptance"),
 	}
-	state, err := r.vmL4RouteState(context.Background(), env, cfg, gw, "10.66.3.100", ports, nil, published, r.ports)
+	state, err := r.vmL4RouteState(context.Background(), env, cfg, gw, vmTestGatewayIP, ports, nil, published, r.ports)
 	if err != nil {
 		t.Fatalf("vmL4RouteState: %v", err)
 	}
@@ -982,7 +986,7 @@ func TestVML4RouteStatePublishesReadyListenersOnly(t *testing.T) {
 		vmPublishedL4RouteFor(env, sshPortName, 20000, tcpRouteKind, true, "", ""),
 		vmPublishedL4RouteFor(env, vmTestPortDNS, 20001, udpRouteKind, true, "", ""),
 	}
-	state, err = r.vmL4RouteState(context.Background(), env, cfg, gw, "10.66.3.100", ports, nil, published, r.ports)
+	state, err = r.vmL4RouteState(context.Background(), env, cfg, gw, vmTestGatewayIP, ports, nil, published, r.ports)
 	if err != nil {
 		t.Fatalf("vmL4RouteState with missing nodePort: %v", err)
 	}
@@ -1158,5 +1162,430 @@ func TestVMPublishRoutesKeepsOtherListenersWhenRouteWriteFails(t *testing.T) {
 		Namespace: env.Namespace, Name: vmTCPRouteName(env, ports[vmTestPortPostgres]),
 	}, tcpRoute); err != nil {
 		t.Fatalf("get TCPRoute: %v", err)
+	}
+}
+
+func vmTestDataplaneService(cfg VMEnvironmentControllerConfig, svcType corev1.ServiceType, ports []corev1.ServicePort) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "vm-gateway-dataplane", Namespace: cfg.GatewayDataplaneNamespace,
+			Labels: map[string]string{
+				gatewayDataplaneNameLabel:      cfg.GatewayName,
+				gatewayDataplaneNamespaceLabel: cfg.GatewayNamespace,
+			},
+		},
+		Spec: corev1.ServiceSpec{Type: svcType, Ports: ports},
+	}
+}
+
+func TestVML4ListenerStatesReportsFirstFailureInListenerOrder(t *testing.T) {
+	env := vmTestEnvironment()
+	writeErr := errors.New("TCPRoute write failed")
+	published := []vmPublishedL4Route{
+		{name: sshPortName, port: 20000, err: writeErr},
+		vmPublishedL4RouteFor(env, vmTestPortPostgres, 20001, tcpRouteKind, true, "", ""),
+	}
+	ready, first := vmL4ListenerStates(published, map[string]string{vmTestPortPostgres: "listener conflict"})
+	if len(ready) != 0 {
+		t.Fatalf("ready listeners = %v, want none", ready)
+	}
+	if first == nil || first.reason != reasonRouteCreateFailed || !strings.Contains(first.message, writeErr.Error()) {
+		t.Fatalf("first failure = %+v, want %s with the write error", first, reasonRouteCreateFailed)
+	}
+}
+
+func TestVMExternalPortsStrictRequiresKnownDataplane(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.GatewayDataplaneNamespace = vmTestGatewayNamespace
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	ports := map[int32]corev1.Protocol{20001: corev1.ProtocolTCP}
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	allocator := &portAllocator{}
+
+	if _, err := allocator.externalPortsStrict(context.Background(), c, cfg.portPool(), gw, ports); err == nil || !strings.Contains(err.Error(), "no dataplane Service") {
+		t.Fatalf("strict mapping with no dataplane Service: err = %v, want no-dataplane error", err)
+	}
+	_, missing, err := allocator.externalPortsPartialStrict(context.Background(), c, cfg.portPool(), gw, ports)
+	if err != nil || len(missing) != 1 || !strings.Contains(missing[20001], "no dataplane Service") {
+		t.Fatalf("strict partial with no dataplane Service: missing = %v err = %v", missing, err)
+	}
+	external, err := allocator.externalPorts(context.Background(), c, cfg.portPool(), gw, ports)
+	if err != nil || external[20001] != 20001 {
+		t.Fatalf("non-strict mapping with no dataplane Service: external = %v err = %v, want identity", external, err)
+	}
+	unconfigured := cfg
+	unconfigured.GatewayDataplaneNamespace = ""
+	external, err = allocator.externalPortsStrict(context.Background(), c, unconfigured.portPool(), gw, ports)
+	if err != nil || external[20001] != 20001 {
+		t.Fatalf("strict mapping without dataplane discovery: external = %v err = %v, want identity", external, err)
+	}
+
+	if err := c.Create(context.Background(), vmTestDataplaneService(cfg, corev1.ServiceTypeLoadBalancer,
+		[]corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}})); err != nil {
+		t.Fatalf("create LoadBalancer dataplane: %v", err)
+	}
+	external, err = allocator.externalPortsStrict(context.Background(), c, cfg.portPool(), gw, ports)
+	if err != nil || external[20001] != 20001 {
+		t.Fatalf("strict mapping with a LoadBalancer dataplane: external = %v err = %v, want identity", external, err)
+	}
+}
+
+func TestVML4RouteStateWithholdsListenerUntilDataplaneIsKnown(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.GatewayDataplaneNamespace = vmTestGatewayNamespace
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Value: vmTestGatewayIP}}
+	env := vmTestEnvironment()
+	r, c := newVMPortsTestReconciler(t, cfg, gw)
+	ports := map[string]int32{sshPortName: 20000}
+	published := []vmPublishedL4Route{
+		vmPublishedL4RouteFor(env, sshPortName, 20000, tcpRouteKind, true, "", ""),
+	}
+	state, err := r.vmL4RouteState(context.Background(), env, cfg, gw, vmTestGatewayIP, ports, nil, published, r.ports)
+	if err != nil {
+		t.Fatalf("vmL4RouteState without dataplane: %v", err)
+	}
+	if state.ready || state.reason != reasonGatewayNotReady || !strings.Contains(state.message, "no dataplane Service") {
+		t.Fatalf("state ready=%v reason=%q message=%q, want false/%s with no-dataplane message",
+			state.ready, state.reason, state.message, reasonGatewayNotReady)
+	}
+	if state.address != "" || len(state.ports) != 0 || len(state.external) != 0 {
+		t.Fatalf("withheld listener was published: address=%q ports=%v external=%v",
+			state.address, state.ports, state.external)
+	}
+
+	if err := c.Create(context.Background(), vmTestDataplaneService(cfg, corev1.ServiceTypeLoadBalancer,
+		[]corev1.ServicePort{{Name: sshPortName, Port: 20000, Protocol: corev1.ProtocolTCP}})); err != nil {
+		t.Fatalf("create LoadBalancer dataplane: %v", err)
+	}
+	state, err = r.vmL4RouteState(context.Background(), env, cfg, gw, vmTestGatewayIP, ports, nil, published, r.ports)
+	if err != nil {
+		t.Fatalf("vmL4RouteState with dataplane: %v", err)
+	}
+	want := "ssh://" + vmGuestUser + "@10.66.3.100:20000"
+	if !state.ready || state.reason != reasonPublished || state.address != want || state.external[20000] != 20000 {
+		t.Fatalf("state ready=%v reason=%q address=%q external=%v, want ready with %q",
+			state.ready, state.reason, state.address, state.external, want)
+	}
+}
+
+func TestVMAppHTTPRouteWithholdsAddressUntilDataplaneIsKnown(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.GatewayDataplaneNamespace = vmTestGatewayNamespace
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Value: vmTestGatewayIP}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	scheme := vmPortsTestScheme(t)
+	route := desiredVMAppHTTPRoute(env, gw)
+	route.Generation = 1
+	route.Status.Parents = gatewayRouteParents(gatewayParentRef(gw), 1, true, "", "")
+	if err := controllerutil.SetControllerReference(env, route, scheme); err != nil {
+		t.Fatalf("set route owner: %v", err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, route).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+
+	state, err := r.reconcileVMAppHTTPRoute(context.Background(), env, cfg)
+	if err != nil {
+		t.Fatalf("reconcileVMAppHTTPRoute without dataplane: %v", err)
+	}
+	if state.ready || state.reason != reasonGatewayNotReady || !strings.Contains(state.message, "no dataplane Service") {
+		t.Fatalf("state ready=%v reason=%q message=%q, want false/%s with no-dataplane message",
+			state.ready, state.reason, state.message, reasonGatewayNotReady)
+	}
+	if state.httpHost != "" {
+		t.Fatalf("withheld HTTP route published host %q", state.httpHost)
+	}
+
+	if err := c.Create(context.Background(), vmTestDataplaneService(cfg, corev1.ServiceTypeLoadBalancer,
+		[]corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}})); err != nil {
+		t.Fatalf("create LoadBalancer dataplane: %v", err)
+	}
+	state, err = r.reconcileVMAppHTTPRoute(context.Background(), env, cfg)
+	if err != nil {
+		t.Fatalf("reconcileVMAppHTTPRoute with dataplane: %v", err)
+	}
+	wantHost := fmt.Sprintf("10.66.3.100:%d", cfg.HTTPPort)
+	if !state.ready || state.reason != reasonPublished || state.httpHost != wantHost || state.httpPort != cfg.HTTPPort {
+		t.Fatalf("state ready=%v reason=%q host=%q port=%d, want ready with %q",
+			state.ready, state.reason, state.httpHost, state.httpPort, wantHost)
+	}
+}
+
+func TestVMReserveL4PortsBlocksStartOnRouteWriteFailure(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.SSH = disabledVMSSH()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432}}
+	writeErr := errors.New("TCPRoute write failed")
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*gatewayv1.TCPRoute); ok {
+				return writeErr
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+
+	findings, unavailable, err := r.reserveVML4Ports(context.Background(), env, cfg)
+	if !errors.Is(err, writeErr) || len(findings) != 0 || unavailable.message != "" {
+		t.Fatalf("reserve with failed route write: findings=%v unavailable=%+v err=%v, want the write error",
+			findings, unavailable, err)
+	}
+
+	desired := env.DeepCopy()
+	desired.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: vmTestPortPostgres, Address: "10.66.3.100:20000", ListenerPort: 20000,
+	}}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, true, reasonPublished, "published")
+	result, handled, gateErr := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, cfg, time.Now())
+	if !handled || !errors.Is(gateErr, writeErr) || result.RequeueAfter != 0 {
+		t.Fatalf("gate: handled=%v err=%v result=%+v, want the write error", handled, gateErr, result)
+	}
+	if len(desired.Status.Endpoints) != 0 {
+		t.Fatalf("step failure kept endpoints: %v", desired.Status.Endpoints)
+	}
+	route := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	if route == nil || route.Status != metav1.ConditionFalse || route.Reason != reasonReconcileFailed {
+		t.Fatalf("RouteReady = %+v, want False/%s", route, reasonReconcileFailed)
+	}
+}
+
+func TestVMReserveL4PortsExemptsOptionalSSHWithoutTCPRouteKind(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53}}
+	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: gatewayv1.GroupName, Kind: tcpRouteKind}}
+	isTCPRoute := func(obj client.Object) bool {
+		_, ok := obj.(*gatewayv1.TCPRoute)
+		return ok
+	}
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if isTCPRoute(obj) {
+				return noMatch
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if isTCPRoute(obj) {
+				return noMatch
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*gatewayv1.TCPRouteList); ok {
+				return noMatch
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+
+	findings, unavailable, err := r.reserveVML4Ports(context.Background(), env, cfg)
+	if err != nil || len(findings) != 0 || unavailable.message != "" {
+		t.Fatalf("reserve with optional SSH on missing TCPRoute: findings=%v unavailable=%+v err=%v, want success",
+			findings, unavailable, err)
+	}
+}
+
+func TestVMGateAppL4PortsRequeuesPendingWhenGatewayUnavailable(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432}}
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+	desired := env.DeepCopy()
+	desired.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhaseRunning}
+	desired.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: sshPortName, Address: "ssh://user@10.66.3.100:20000", ListenerPort: 20000,
+	}}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, true, reasonPublished, "published")
+
+	result, handled, err := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, cfg, time.Now())
+	if err != nil || !handled || result.RequeueAfter != vmPollInterval {
+		t.Fatalf("gate without Gateway: result=%+v handled=%v err=%v, want requeue without error",
+			result, handled, err)
+	}
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhasePending ||
+		desired.Status.Phase.Reason != reasonGatewayNotFound {
+		t.Fatalf("phase = %+v, want Pending/%s", desired.Status.Phase, reasonGatewayNotFound)
+	}
+	if len(desired.Status.Endpoints) != 0 {
+		t.Fatalf("unavailable Gateway kept endpoints: %v", desired.Status.Endpoints)
+	}
+	route := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	if route == nil || route.Status != metav1.ConditionFalse || route.Reason != reasonGatewayNotFound {
+		t.Fatalf("RouteReady = %+v, want False/%s", route, reasonGatewayNotFound)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, newVirtualMachineObject()); !apierrors.IsNotFound(err) {
+		t.Fatalf("gate wrote a VM while the Gateway was unavailable: err=%v", err)
+	}
+}
+
+func TestVMConflictQuarantinesRestartStopHalf(t *testing.T) {
+	scheme := vmPortsTestScheme(t)
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested.Format(time.RFC3339)}
+	env.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: sshPortName, Address: vmTestSSHEndpoint, ListenerPort: 20000,
+	}}
+	vm := newVirtualMachineForGuest(env, true, nil, nil, nil, nil, false)
+	if err := controllerutil.SetControllerReference(env, vm, scheme); err != nil {
+		t.Fatalf("set VM owner: %v", err)
+	}
+	foreign := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: vmHTTPRouteName(env), Namespace: env.Namespace,
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vm, foreign).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme}
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	desired := env.DeepCopy()
+	now := time.Now()
+	handled, err := r.vmSpecGate(context.Background(), env, desired, image, vm, nil, nil, nil, nil,
+		VMEnvironmentControllerConfig{StopGrace: time.Second}, now)
+	if err != nil || !handled {
+		t.Fatalf("vmSpecGate: handled=%v err=%v, want the conflict to stop the pass", handled, err)
+	}
+	accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+	if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != vmReasonNameConflict {
+		t.Fatalf("Accepted = %+v, want False/%s", accepted, vmReasonNameConflict)
+	}
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhaseFailed {
+		t.Fatalf("phase = %+v, want Failed", desired.Status.Phase)
+	}
+	stored := newVirtualMachineObject()
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored); err != nil {
+		t.Fatalf("get VM: %v", err)
+	}
+	if vmStoredRunning(stored) {
+		t.Fatal("conflict during the restart stop half left the VM marked running")
+	}
+	if got := stored.GetAnnotations()[vmStopRequestedAnnotation]; got != now.UTC().Format(time.RFC3339) {
+		t.Fatalf("stop clock = %q, want %q", got, now.UTC().Format(time.RFC3339))
+	}
+}
+
+func TestVMProbeFailureWithMissingRecordRecoversStoppedVM(t *testing.T) {
+	scheme := vmPortsTestScheme(t)
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	probeErr := errors.New("the HTTPRoute probe could not be read")
+	newReader := func(objs ...client.Object) client.Client {
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+					return probeErr
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	}
+	stopping := vmTestEnvironment()
+	stopping.Spec.Running = false
+	stopping.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	stopping.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: vmTestPortWeb, Address: "10.66.3.100:20000", ListenerPort: 20000,
+	}}
+	vmi := newVMIObject()
+	vmi.SetName(stopping.Name)
+	vmi.SetNamespace(stopping.Namespace)
+	vmi.SetLabels(vmLabels(stopping.Name))
+	vmi.SetUID(types.UID("vm-probe-recovery-vmi"))
+	ownVMI(vmi)
+	reader := newReader(vmi)
+	r := &VMEnvironmentReconciler{Client: reader, APIReader: reader, Scheme: scheme}
+	cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	desired := stopping.DeepCopy()
+	handled, err := r.vmSpecGate(context.Background(), stopping, desired, image, nil, nil, vmi, nil, nil, cfg, now)
+	if !errors.Is(err, probeErr) || handled {
+		t.Fatalf("stop with failed probe: handled=%v err=%v, want retryable probe error", handled, err)
+	}
+	if len(desired.Status.Endpoints) != 0 {
+		t.Fatalf("stop kept endpoints: %v", desired.Status.Endpoints)
+	}
+	stored := newVirtualMachineObject()
+	if err := reader.Get(context.Background(), client.ObjectKey{Namespace: stopping.Namespace, Name: stopping.Name}, stored); err != nil {
+		t.Fatalf("stopped record was not recovered: %v", err)
+	}
+	if vmStoredRunning(stored) {
+		t.Fatal("recovered record must be stopped")
+	}
+	if got := stored.GetAnnotations()[vmStopRequestedAnnotation]; got != now.Format(time.RFC3339) {
+		t.Fatalf("recovered stop clock = %q, want %q", got, now.Format(time.RFC3339))
+	}
+	if err := reader.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); err != nil {
+		t.Fatalf("instance removed before the graceful window: %v", err)
+	}
+
+	later := now.Add(testVMStopGrace + time.Second)
+	desired = stopping.DeepCopy()
+	handled, err = r.vmSpecGate(context.Background(), stopping, desired, image, stored, nil, vmi, nil, nil, cfg, later)
+	if !errors.Is(err, probeErr) || handled {
+		t.Fatalf("later stop pass: handled=%v err=%v, want retryable probe error", handled, err)
+	}
+	if err := reader.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); !apierrors.IsNotFound(err) {
+		t.Fatalf("deadline was not enforced on the recovered record: err=%v", err)
+	}
+
+	starting := vmTestEnvironment()
+	starting.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	startingVMI := newVMIObject()
+	startingVMI.SetName(starting.Name)
+	startingVMI.SetNamespace(starting.Namespace)
+	startingVMI.SetLabels(vmLabels(starting.Name))
+	startingVMI.SetUID(types.UID("vm-probe-recovery-starting-vmi"))
+	ownVMI(startingVMI)
+	startReader := newReader(startingVMI)
+	startR := &VMEnvironmentReconciler{Client: startReader, APIReader: startReader, Scheme: scheme}
+	startDesired := starting.DeepCopy()
+	handled, err = startR.vmSpecGate(context.Background(), starting, startDesired, image, nil, nil, startingVMI, nil, nil, cfg, now)
+	if !errors.Is(err, probeErr) || handled {
+		t.Fatalf("start with failed probe: handled=%v err=%v, want retryable probe error", handled, err)
+	}
+	if err := startReader.Get(context.Background(), client.ObjectKey{Namespace: starting.Namespace, Name: starting.Name}, newVirtualMachineObject()); !apierrors.IsNotFound(err) {
+		t.Fatalf("start wrote a VM record despite the probe failure: err=%v", err)
+	}
+}
+
+func TestVMStepFailureWithdrawsEndpointsAndRouteStatus(t *testing.T) {
+	desired := vmTestEnvironment()
+	desired.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhaseRunning}
+	desired.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: sshPortName, Address: vmTestSSHEndpoint, ListenerPort: 20000,
+	}}
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, true, reasonPublished, "published")
+	stepErr := errors.New("step failed")
+	r := &VMEnvironmentReconciler{}
+	result, err := r.recordVMStepFailure(desired, stepErr)
+	if !errors.Is(err, stepErr) || result.RequeueAfter != 0 {
+		t.Fatalf("recordVMStepFailure: result=%+v err=%v, want the step error", result, err)
+	}
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhaseFailed ||
+		desired.Status.Phase.Reason != reasonReconcileFailed {
+		t.Fatalf("phase = %+v, want Failed/%s", desired.Status.Phase, reasonReconcileFailed)
+	}
+	if len(desired.Status.Endpoints) != 0 {
+		t.Fatalf("step failure kept endpoints: %v", desired.Status.Endpoints)
+	}
+	route := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	if route == nil || route.Status != metav1.ConditionFalse || route.Reason != reasonReconcileFailed ||
+		!strings.Contains(route.Message, stepErr.Error()) {
+		t.Fatalf("RouteReady = %+v, want False/%s with the step error", route, reasonReconcileFailed)
 	}
 }

@@ -149,6 +149,29 @@ var _ = BeforeSuite(func() {
 	kubeVirt.Object[statusField] = map[string]any{observedKubeVirtVersionField: testKubeVirtVersion}
 	Expect(k8sClient.Status().Update(ctx, kubeVirt)).To(Succeed())
 
+	// The VM test Gateway's dataplane Service. Envoy Gateway would own it in a
+	// real cluster; envtest runs no gateway, and the controller reads it to map
+	// each listener to its external port. A LoadBalancer dataplane serves each
+	// listener on the listener's own port, which keeps the VM endpoints at the
+	// listener port the specs expect.
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: testGatewayDataplaneNamespace},
+	}))).To(Succeed())
+	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vm-test-gateway-dataplane",
+			Namespace: testGatewayDataplaneNamespace,
+			Labels: map[string]string{
+				gatewayDataplaneNameLabel:      vmTestGatewayName,
+				gatewayDataplaneNamespaceLabel: testNamespace,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:  corev1.ServiceTypeLoadBalancer,
+			Ports: []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}},
+		},
+	}))).To(Succeed())
+
 	// The console proxy Deployment the VMEnvironment controller checks before it
 	// reports RouteReady=True. envtest runs no deployment controller, so the spec
 	// writes the status the controller reads. It lives in the test namespace,

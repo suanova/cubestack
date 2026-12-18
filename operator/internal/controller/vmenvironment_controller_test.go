@@ -1455,7 +1455,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env := vmTestEnvironment()
 		env.Name = vmTestEnvName + "-gate-endpoints"
 		env.Status.Endpoints = []aiv1alpha1.Endpoint{{
-			Name: sshPortName, Address: "10.66.3.100", ListenerPort: 30022,
+			Name: sshPortName, Address: vmTestGatewayIP, ListenerPort: 30022,
 		}}
 		foreign := newVMIObject()
 		foreign.SetName(env.Name)
@@ -1546,7 +1546,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		// anything is applied.
 		starting := vmTestEnvironment()
 		starting.Status.Endpoints = []aiv1alpha1.Endpoint{{
-			Name: sshPortName, Address: "ssh://user@10.66.3.100:31000", ListenerPort: 20000,
+			Name: sshPortName, Address: vmTestSSHEndpoint, ListenerPort: 20000,
 		}}
 		vm := newVirtualMachineForGuest(starting, true, nil, nil, nil, nil, false)
 		Expect(controllerutil.SetControllerReference(starting, vm, testScheme)).To(Succeed())
@@ -1596,7 +1596,7 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		env := vmTestEnvironment()
 		env.Spec.Running = false
 		env.Status.Endpoints = []aiv1alpha1.Endpoint{{
-			Name: sshPortName, Address: "ssh://user@10.66.3.100:31000", ListenerPort: 20000,
+			Name: sshPortName, Address: vmTestSSHEndpoint, ListenerPort: 20000,
 		}}
 		vm := newVirtualMachineForGuest(env, false, nil, nil, nil, nil, false)
 		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})

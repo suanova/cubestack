@@ -283,7 +283,7 @@ func (r *VMEnvironmentReconciler) vmL4RouteState(ctx context.Context, env *aiv1a
 	for name := range ready {
 		wanted[ports[name]] = vmL4Protocol(env, name)
 	}
-	external, missing, err := allocator.externalPortsPartial(ctx, r.routeReader(), cfg.portPool(), gw, wanted)
+	external, missing, err := allocator.externalPortsPartialStrict(ctx, r.routeReader(), cfg.portPool(), gw, wanted)
 	if err != nil {
 		return vmRouteState{reason: reasonGatewayNotReady, message: err.Error(), gatewayIP: gwIP}, nil
 	}
@@ -371,34 +371,24 @@ func vmL4ListenerStates(published []vmPublishedL4Route, conflicts map[string]str
 	ready := make(map[string]bool, len(published))
 	var first *vmL4Failure
 	for _, entry := range published {
-		if msg := conflicts[entry.name]; msg != "" {
+		message := conflicts[entry.name]
+		reason := reasonListenerNotAccepted
+		if message == "" {
+			switch {
+			case entry.err != nil:
+				reason, message = vmRouteErrorReason(entry.err), entry.err.Error()
+			default:
+				message = entry.route.rejection()
+				reason = reasonGatewayNotAccepted
+			}
+		}
+		if message != "" {
 			if first == nil {
-				first = &vmL4Failure{reason: reasonListenerNotAccepted, message: msg}
+				first = &vmL4Failure{reason: reason, message: message}
 			}
 			continue
 		}
 		ready[entry.name] = true
-	}
-	for _, entry := range published {
-		if !ready[entry.name] {
-			continue
-		}
-		reason, message := "", ""
-		switch {
-		case entry.err != nil:
-			reason, message = vmRouteErrorReason(entry.err), entry.err.Error()
-		default:
-			if rejection := entry.route.rejection(); rejection != "" {
-				reason, message = reasonGatewayNotAccepted, rejection
-			}
-		}
-		if message == "" {
-			continue
-		}
-		delete(ready, entry.name)
-		if first == nil {
-			first = &vmL4Failure{reason: reason, message: message}
-		}
 	}
 	return ready, first
 }
@@ -559,33 +549,56 @@ func (r *VMEnvironmentReconciler) pruneVML4Routes(ctx context.Context, env *aiv1
 // asked to start, so another environment cannot take the last free pool port
 // between the preflight check and route publication. The ListenerSet and routes
 // it writes are the same ones reconcileVMRoutes publishes; they are the ledger
-// the pool is read from. A missing Gateway API or Gateway is left to RouteReady,
-// matching the route publication path.
+// the pool is read from. A missing Gateway API or Gateway is returned as the
+// unavailable verdict so the caller requeues the start without writing the VM
+// as running; every requested route that failed to apply is returned as an
+// error, exempting only the optional SSH route on a cluster without the
+// TCPRoute kind.
 func (r *VMEnvironmentReconciler) reserveVML4Ports(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	cfg VMEnvironmentControllerConfig,
-) ([]vmSpecFinding, error) {
+) ([]vmSpecFinding, vmRouteState, error) {
 	if !vmHasAppL4Ports(env) {
-		return nil, nil
+		return nil, vmRouteState{}, nil
 	}
 	gw, unavailable, err := r.vmRouteGateway(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, vmRouteState{}, err
 	}
 	if unavailable.message != "" {
-		return nil, nil
+		return nil, unavailable, nil
 	}
 	allocator := r.portAllocator()
+	var published []vmPublishedL4Route
 	err = allocator.locked(func() error {
-		_, _, _, err := r.publishVML4Routes(ctx, env, gw, cfg)
+		_, _, published, err = r.publishVML4Routes(ctx, env, gw, cfg)
 		return err
 	})
 	if err != nil {
 		if errors.Is(err, errVML4PoolExhausted) {
-			return []vmSpecFinding{{reason: reasonPortPoolExhausted, message: err.Error()}}, nil
+			return []vmSpecFinding{{reason: reasonPortPoolExhausted, message: err.Error()}}, vmRouteState{}, nil
 		}
-		return nil, err
+		return nil, vmRouteState{}, err
 	}
-	return nil, nil
+	if err := vmPublishedL4RouteFailure(published); err != nil {
+		return nil, vmRouteState{}, err
+	}
+	return nil, vmRouteState{}, nil
+}
+
+// vmPublishedL4RouteFailure reports the first requested L4 route the pre-start
+// reservation could not write. Every application listener is required; the SSH
+// route is optional on a cluster without the TCPRoute kind.
+func vmPublishedL4RouteFailure(published []vmPublishedL4Route) error {
+	for _, entry := range published {
+		if entry.err == nil {
+			continue
+		}
+		if entry.name == sshPortName && meta.IsNoMatchError(entry.err) {
+			continue
+		}
+		return entry.err
+	}
+	return nil
 }
 
 // removeVML4Routes withdraws the ListenerSet and all TCP/UDP routes the spec no
@@ -779,7 +792,7 @@ func desiredVMConsoleRoute(env *aiv1alpha1.VMEnvironment, gw *gatewayv1.Gateway,
 		},
 		Spec: gatewayv1.HTTPRouteSpec{
 			CommonRouteSpec: gatewayv1.CommonRouteSpec{
-				ParentRefs: []gatewayv1.ParentReference{gatewayParentRef(gw, "")},
+				ParentRefs: []gatewayv1.ParentReference{gatewayParentRef(gw)},
 			},
 			Rules: []gatewayv1.HTTPRouteRule{{
 				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{

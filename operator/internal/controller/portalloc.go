@@ -312,6 +312,22 @@ func (a *portAllocator) allocatePort(cfg portPoolConfig, name string, used map[i
 // withheld — never silently dead.
 func (a *portAllocator) externalPorts(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, error) {
 	external, missing, err := a.externalPortsPartial(ctx, reader, cfg, gw, ports)
+	return collapseExternalPorts(external, missing, err)
+}
+
+// externalPortsStrict is externalPorts for the VM application surfaces. When
+// dataplane discovery is configured and matches no Service, the mapping is
+// withheld rather than assumed to be the identity: a NodePort dataplane whose
+// Service is being created or deleted is exactly the case where the listener
+// port is not what a node serves.
+func (a *portAllocator) externalPortsStrict(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, error) {
+	external, missing, err := a.externalPortsPartialStrict(ctx, reader, cfg, gw, ports)
+	return collapseExternalPorts(external, missing, err)
+}
+
+// collapseExternalPorts turns per-listener missing entries into the first
+// missing listener's error, in port order.
+func collapseExternalPorts(external map[int32]int32, missing map[int32]string, err error) (map[int32]int32, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -334,6 +350,19 @@ func (a *portAllocator) externalPorts(ctx context.Context, reader client.Reader,
 // read the dataplane Service itself is returned as an error and withholds every
 // mapping.
 func (a *portAllocator) externalPortsPartial(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, map[int32]string, error) {
+	return a.externalPortsPartialMode(ctx, reader, cfg, gw, ports, false)
+}
+
+// externalPortsPartialStrict is externalPortsPartial with the empty-discovery
+// rule the VM application surfaces need: a configured lookup that matches no
+// Service withholds every listener instead of returning the identity mapping.
+// A non-empty match with no NodePort Service is a known LoadBalancer or
+// ClusterIP dataplane and keeps the identity, as does an unconfigured lookup.
+func (a *portAllocator) externalPortsPartialStrict(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, map[int32]string, error) {
+	return a.externalPortsPartialMode(ctx, reader, cfg, gw, ports, true)
+}
+
+func (a *portAllocator) externalPortsPartialMode(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol, withholdEmpty bool) (map[int32]int32, map[int32]string, error) {
 	external := make(map[int32]int32, len(ports))
 	for p := range ports {
 		external[p] = p
@@ -356,6 +385,14 @@ func (a *portAllocator) externalPortsPartial(ctx context.Context, reader client.
 		}
 	}
 	if dataplane == nil {
+		if withholdEmpty && len(svcs.Items) == 0 {
+			missing := make(map[int32]string, len(ports))
+			for p, protocol := range ports {
+				missing[p] = fmt.Sprintf("no dataplane Service for Gateway %s/%s exposes the %s listener port %d",
+					gw.Namespace, gw.Name, protocol, p)
+			}
+			return external, missing, nil
+		}
 		return external, nil, nil
 	}
 	missing := map[int32]string{}

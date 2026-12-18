@@ -4933,7 +4933,7 @@ func (r *DevEnvironmentReconciler) migrateListenerNames(ctx context.Context, env
 // desiredHTTPRoute renders the HTTPRoute: the web path prefix for the main
 // port plus one subpath rule per extra http port (design §6.2/§6.4).
 func (r *DevEnvironmentReconciler) desiredHTTPRoute(env *aiv1alpha1.DevEnvironment, gw *gatewayv1.Gateway) *gatewayv1.HTTPRoute {
-	parentRefs := []gatewayv1.ParentReference{gatewayParentRef(gw, "")}
+	parentRefs := []gatewayv1.ParentReference{gatewayParentRef(gw)}
 	rules := []gatewayv1.HTTPRouteRule{}
 	if env.Spec.Type != aiv1alpha1.DevEnvironmentTypeSSH {
 		rules = append(rules, gatewayv1.HTTPRouteRule{
@@ -5132,17 +5132,13 @@ func listenerSetParentRef(env *aiv1alpha1.DevEnvironment, name string, protocol 
 
 // gatewayParentRef builds a ParentReference to the shared Gateway, setting the
 // explicit defaults so the stored route spec compares equal across reconciles.
-func gatewayParentRef(gw *gatewayv1.Gateway, sectionName string) gatewayv1.ParentReference {
-	ref := gatewayv1.ParentReference{
+func gatewayParentRef(gw *gatewayv1.Gateway) gatewayv1.ParentReference {
+	return gatewayv1.ParentReference{
 		Group:     ptr(gatewayv1.Group(gatewayAPIGroup)),
 		Kind:      ptr(gatewayv1.Kind(gatewayKind)),
 		Namespace: ptr(gatewayv1.Namespace(gw.Namespace)),
 		Name:      gatewayv1.ObjectName(gw.Name),
 	}
-	if sectionName != "" {
-		ref.SectionName = ptr(gatewayv1.SectionName(sectionName))
-	}
-	return ref
 }
 
 // serviceBackendRef builds a backend reference to the environment Service,

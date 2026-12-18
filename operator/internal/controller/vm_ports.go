@@ -410,7 +410,7 @@ func desiredVMAppHTTPRoute(env *aiv1alpha1.VMEnvironment, gw *gatewayv1.Gateway)
 		},
 		Spec: gatewayv1.HTTPRouteSpec{
 			CommonRouteSpec: gatewayv1.CommonRouteSpec{
-				ParentRefs: []gatewayv1.ParentReference{gatewayParentRef(gw, "")},
+				ParentRefs: []gatewayv1.ParentReference{gatewayParentRef(gw)},
 			},
 			Rules: rules,
 		},
@@ -511,7 +511,7 @@ func (r *VMEnvironmentReconciler) reconcileVMAppHTTPRoute(ctx context.Context, e
 	if reader == nil {
 		reader = r.Client
 	}
-	external, err := allocator.externalPorts(ctx, reader, cfg.portPool(), gw,
+	external, err := allocator.externalPortsStrict(ctx, reader, cfg.portPool(), gw,
 		map[int32]corev1.Protocol{cfg.HTTPPort: corev1.ProtocolTCP})
 	if err != nil {
 		return vmRouteState{reason: reasonGatewayNotReady, message: err.Error()}, nil
