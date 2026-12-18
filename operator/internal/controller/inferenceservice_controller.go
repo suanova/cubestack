@@ -257,16 +257,18 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 		setProvisionedCondition(&desired.Status.Conditions, "", nil)
-
-		// A PD service whose resolved build line differs from the applied one
-		// enters a drain → upgrade → restore sequence instead of a normal
-		// rollout (design §7.1); the gate restricts this pass to that step.
-		gate := prepareLineChange(&isvc, desired, resolved.profile, resolved.line)
-		rolesStatus, applyRes, err := r.applyWorkloadsGated(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes, gate)
+		rolesStatus, applyRes, err := r.applyWorkloads(ctx, desired, resolved.profile, &rendered, resolved.models, resolved.runtimes, credEchoes)
 		if err != nil {
-			return r.handleWorkloadApplyError(desired, err, writeStatus)
-		}
-		if err := r.finishLineChange(ctx, &isvc, desired, resolved.profile, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0, resolved.line); err != nil {
+			var svcErr serviceApplyErr
+			if errors.As(err, &svcErr) {
+				setWorkloadsAppliedCondition(&desired.Status.Conditions, "ServiceApplyFailed", err)
+			} else {
+				setWorkloadsAppliedCondition(&desired.Status.Conditions, "WorkloadApplyFailed", err)
+			}
+			statusErr := writeStatus()
+			if statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
 			return ctrl.Result{}, err
 		}
 		desired.Status.Roles = rolesStatus
@@ -334,11 +336,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 		setReadyCondition(&desired.Status.Conditions, rolesStatus, problems)
 		setProgressingCondition(&desired.Status.Conditions, rolesStatus, applyRes.Progressing)
-		// An active line-change sequence overrides the aggregates: the service
-		// is deliberately down until Restore, and the phase transitions need a
-		// poll even when every owned object is quiet.
-		setLineChangeConditions(desired, problems)
-		res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 	} else {
 		markRenderFailed(desired, resolved.profile, &res)
 	}
@@ -347,24 +344,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		res.RequeueAfter = credentialsCopyRetryInterval
 	}
 	return res, writeStatus()
-}
-
-// handleWorkloadApplyError reports a failed apply pass on the WorkloadsApplied
-// condition (and on the line-change failure condition when a sequence is
-// active), writes the status, and returns the apply error unchanged.
-func (r *InferenceServiceReconciler) handleWorkloadApplyError(desired *aiv1alpha1.InferenceService, err error, writeStatus func() error) (ctrl.Result, error) {
-	markLineChangeFailed(desired, err)
-	var svcErr serviceApplyErr
-	if errors.As(err, &svcErr) {
-		setWorkloadsAppliedCondition(&desired.Status.Conditions, "ServiceApplyFailed", err)
-	} else {
-		setWorkloadsAppliedCondition(&desired.Status.Conditions, "WorkloadApplyFailed", err)
-	}
-	statusErr := writeStatus()
-	if statusErr != nil {
-		return ctrl.Result{}, statusErr
-	}
-	return ctrl.Result{}, err
 }
 
 // persistCredentialsLedger writes status when provisioning changed the
