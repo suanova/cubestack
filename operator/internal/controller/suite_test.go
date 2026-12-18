@@ -146,7 +146,7 @@ var _ = BeforeSuite(func() {
 	}}
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, kubeVirt))).To(Succeed())
 	Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testKubeVirtNamespace, Name: testKubeVirtName}, kubeVirt)).To(Succeed())
-	kubeVirt.Object[statusField] = map[string]any{"observedKubeVirtVersion": testKubeVirtVersion}
+	kubeVirt.Object[statusField] = map[string]any{observedKubeVirtVersionField: testKubeVirtVersion}
 	Expect(k8sClient.Status().Update(ctx, kubeVirt)).To(Succeed())
 
 	// The console proxy Deployment the VMEnvironment controller checks before it
