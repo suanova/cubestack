@@ -266,6 +266,48 @@ var _ = Describe("PD line-change orchestration", func() {
 		Expect(live.line).To(BeEmpty())
 	})
 
+	It("treats an unresolvable image as an uncertain baseline even with a matching Service label", func() {
+		name := "linechange-live-label"
+		profile := lineChangeProfile("linechange-live-label-prof", testLineChangeNewLine)
+		profile.Spec.Roles[0].Service = &aiv1alpha1.RoleService{
+			Ports: []aiv1alpha1.ServicePort{{Name: "http", Port: 8001}},
+		}
+		isvc := &aiv1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		}
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name + "-" + runtimePrefillRole,
+				Namespace: testNamespace,
+				Labels:    map[string]string{engineVersionLabelKey: testLineChangeNewLine},
+			},
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8001}}},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name + "-" + runtimePrefillRole + "-pod",
+				Namespace: testNamespace,
+				Labels: map[string]string{
+					inferenceServiceLabelKey: name,
+					roleLabelKey:             runtimePrefillRole,
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: mainContainerName, Image: "registry.example/unknown:1",
+			}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
+
+		r := &InferenceServiceReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: testScheme}
+		live, err := r.inspectLiveLine(ctx, isvc, profile, mustGPUCatalog(runtimeCatalogYAML))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.present).To(BeTrue())
+		Expect(live.line).To(BeEmpty())
+	})
+
 	It("keeps a non-PD service out of the sequence", func() {
 		name := "linechange-nonpd"
 		profile := gpuCatalogProfile("linechange-nonpd-prof")

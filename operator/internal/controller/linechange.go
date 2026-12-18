@@ -265,11 +265,13 @@ func (r *InferenceServiceReconciler) liveRoleLine(ctx context.Context, isvc *aiv
 		images = append(images, containerImage(pods[i].Spec.Containers))
 	}
 	if labelLine != "" {
-		// The Service label is authoritative, but an image that still
-		// resolves to another line means a mixed live state: do not accept
-		// the label as a clean baseline.
+		// The Service label is authoritative only when every observed image is
+		// also verified to belong to that line: an unresolved image is an
+		// uncertain baseline, and any different resolved line is a mixed
+		// live state.
 		for _, image := range images {
-			if line, ok := catalog.buildLineForImage(image); ok && line != labelLine {
+			line, ok := catalog.buildLineForImage(image)
+			if !ok || line != labelLine {
 				return "", false, nil
 			}
 		}
@@ -385,7 +387,11 @@ func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc,
 		}
 		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, targetReady, endpointPods, endpointRole)
 		if advanced == nil {
-			desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
+			if profileHasPDRoles(profile) {
+				desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
+			} else {
+				desired.Status.AppliedEngineVersion = ""
+			}
 		}
 		desired.Status.Rollout = advanced
 		return nil
@@ -415,10 +421,24 @@ func (r *InferenceServiceReconciler) roleTargetReady(ctx context.Context, isvc *
 	if hash := existingHash(existing); hash == "" || hash != existingHash(desired) {
 		return false, nil
 	}
-	if !workloadAdopted(existing, rr.Replicas) {
+	adopted, err := r.workloadAdoptedWithPods(ctx, isvc, existing, role.Name, rr.Replicas)
+	if err != nil {
+		return false, err
+	}
+	if !adopted {
 		return false, nil
 	}
-	pods, err := r.activeRolePods(ctx, isvc, role.Name)
+	return r.roleReady(ctx, isvc, role, rr.Replicas, models[role.Name], multiModel)
+}
+
+// workloadAdoptedWithPods checks adoption against the workload status and
+// rejects any non-terminal Pod of the role that still carries a deletion
+// timestamp, covering both Deployment and LeaderWorkerSet.
+func (r *InferenceServiceReconciler) workloadAdoptedWithPods(ctx context.Context, isvc *aiv1alpha1.InferenceService, obj client.Object, roleName string, replicas int64) (bool, error) {
+	if !workloadAdopted(obj, replicas) {
+		return false, nil
+	}
+	pods, err := r.activeRolePods(ctx, isvc, roleName)
 	if err != nil {
 		return false, err
 	}
@@ -427,7 +447,7 @@ func (r *InferenceServiceReconciler) roleTargetReady(ctx context.Context, isvc *
 			return false, nil
 		}
 	}
-	return r.roleReady(ctx, isvc, role, rr.Replicas, models[role.Name], multiModel)
+	return true, nil
 }
 
 // activeRolePodCount counts a role's non-terminal Pods, including terminating

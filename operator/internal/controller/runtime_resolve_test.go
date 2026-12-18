@@ -1230,4 +1230,17 @@ var _ = Describe("resolved engine line", func() {
 		Expect(rr.failures).To(BeEmpty())
 		Expect(rr.line).To(BeEmpty())
 	})
+
+	It("leaves a role's line empty when its explicit image is not the build image", func() {
+		profile := runtimeTestProfile("explicit-image-line", runtimeEngine, "",
+			[]aiv1alpha1.Asset{testExplicitAsset(runtimeEntrypointSlot, runtimeEntrypointCM)},
+			testGPURole(runtimeWorkerRole, runtimeNvidiaImage),
+			testCPURole(runtimeServerRole, ""))
+		rr := resolveRuntimes(
+			runtimeTestISVC(map[string]string{runtimeWorkerRole: runtimeGPUTypeMetax}),
+			profile, runtimeCatalog, nil)
+		Expect(rr.failures).To(BeEmpty())
+		Expect(rr.runtimes[runtimeWorkerRole].Image).To(Equal(runtimeNvidiaImage))
+		Expect(rr.runtimes[runtimeWorkerRole].Line).To(BeEmpty())
+	})
 })

@@ -444,7 +444,7 @@ func resolveRoleImages(profile *aiv1alpha1.InferenceRuntimeProfile, targets []gp
 			image = rb.build.Image
 		}
 		line := ""
-		if hasBuild {
+		if hasBuild && image == rb.build.Image {
 			line = rb.build.Version
 		}
 		rr.runtimes[role.Name] = renderer.RoleRuntime{Resource: target.entry.Resource, ProductLabel: target.entry.ProductLabel, GPUType: target.gpuType, Image: image, Line: line}

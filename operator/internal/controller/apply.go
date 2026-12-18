@@ -156,7 +156,11 @@ func (r *InferenceServiceReconciler) applyWorkloadsGated(ctx context.Context, is
 			}
 		}
 
-		if err := r.applyService(ctx, isvc, role, rt.Line); err != nil {
+		line, err := r.serviceLineForApply(ctx, isvc, role, rt.Line, gate)
+		if err != nil {
+			return statuses, nil, err
+		}
+		if err := r.applyService(ctx, isvc, role, line); err != nil {
 			return statuses, nil, serviceApplyErr{err}
 		}
 
@@ -263,6 +267,33 @@ func (r *InferenceServiceReconciler) applyService(ctx context.Context, isvc *aiv
 		}
 	}
 	return nil
+}
+
+// serviceLineForApply returns the engine-version label line for one role's
+// Service. During a gated line-change phase the Service keeps advertising the
+// line its Pods actually run: the endpoint is held at zero and a backend may
+// still be waiting on dependencies, so labelling the target line early would
+// misdirect discovery pairing. The target line is written once the gate
+// clears (Restoring).
+func (r *InferenceServiceReconciler) serviceLineForApply(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role, target string, gate *applyGate) (string, error) {
+	if gate == nil || target == "" {
+		return target, nil
+	}
+	if line := isvc.Status.AppliedEngineVersion; line != "" {
+		return line, nil
+	}
+	if role.Service == nil {
+		return "", nil
+	}
+	svc := &corev1.Service{}
+	err := r.Get(ctx, client.ObjectKey{Name: fmt.Sprintf("%s-%s", isvc.Name, role.Name), Namespace: isvc.Namespace}, svc)
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return svc.Labels[engineVersionLabelKey], nil
 }
 
 // applyResource creates or updates one generated resource: a same-name
@@ -451,10 +482,12 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 // ordered loop whose rendered-lookup guard already validated the RenderedRole.
 func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, gate *applyGate) (bool, error) {
 	for _, dep := range role.DependsOn {
-		if gate != nil && gate.replicas[dep] == 0 {
-			// A dependency the line-change gate holds at zero cannot become
-			// ready while the gate is active; it must not block the dependant.
-			continue
+		if gate != nil {
+			if replicas, ok := gate.replicas[dep]; ok && replicas == 0 {
+				// A dependency the line-change gate holds at zero cannot become
+				// ready while the gate is active; it must not block the dependant.
+				continue
+			}
 		}
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
@@ -476,11 +509,13 @@ func (r *InferenceServiceReconciler) dependenciesReady(ctx context.Context, isvc
 // template, or mid-rollout (not enough ready replicas), blocks the dependant.
 func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, role *aiv1alpha1.Role, rendered *renderer.Result, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, gate *applyGate) (bool, error) {
 	for _, dep := range role.DependsOn {
-		if gate != nil && gate.replicas[dep] == 0 {
-			// The gate holds this dependency at zero for a line-change step
-			// (the endpoint during Upgrading); it has no target rollout to
-			// wait for and cannot report ready.
-			continue
+		if gate != nil {
+			if replicas, ok := gate.replicas[dep]; ok && replicas == 0 {
+				// The gate holds this dependency at zero for a line-change step
+				// (the endpoint during Upgrading); it has no target rollout to
+				// wait for and cannot report ready.
+				continue
+			}
 		}
 		depRole := rolesByName[dep]
 		depRR := renderedByName[dep]
@@ -499,6 +534,15 @@ func (r *InferenceServiceReconciler) dependenciesConverged(ctx context.Context, 
 		desired := r.desiredWorkload(isvc, profile, depRole, depRR, rendered, models, multiModel, runtimes)
 		if existingHash(existing) != existingHash(desired) {
 			// The dependency has not adopted the new template yet.
+			return false, nil
+		}
+		adopted, err := r.workloadAdoptedWithPods(ctx, isvc, existing, depRole.Name, depRR.Replicas)
+		if err != nil {
+			return false, err
+		}
+		if !adopted {
+			// Surplus, stale-generation or terminating Pods still keep the
+			// dependency on a mixed line: wait for the old generation to exit.
 			return false, nil
 		}
 		ready, err := r.roleReady(ctx, isvc, depRole, depRR.Replicas, models[dep], multiModel)

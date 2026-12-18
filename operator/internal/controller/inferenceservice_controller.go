@@ -210,19 +210,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if !resolved.resolved() {
-		// A stale Rendered from a previous spec must not persist, and the
-		// convergence conditions whose checks need the resolved references
-		// (endpoint role, route profile) cannot be verified — they are removed
-		// alongside the Status.Endpoint echo (line 104). Ready is kept: it
-		// reflects the running deployment (design §3.3).
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRendered)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
-		meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-		// Nothing is being applied: a stale True/Rollout must not linger.
-		setProgressingCondition(&desired.Status.Conditions, nil, "")
+		setUnresolvedConditions(desired)
 		result := unresolvedRequeue(resolved)
+		result.RequeueAfter = lineChangeRequeueAfter(result.RequeueAfter, desired.Status.Rollout)
 		if credSyncErr != nil && result.RequeueAfter == 0 {
 			result.RequeueAfter = credentialsCopyRetryInterval
 		}
@@ -465,6 +455,30 @@ func hasCatalogSlot(profile *aiv1alpha1.InferenceRuntimeProfile) bool {
 // ServiceAccount is polled for the same reason — nothing this controller
 // watches changes when the account is created. Every other unresolved failure
 // is re-checked by its own object's watch and needs no timer.
+// setUnresolvedConditions clears the conditions that need resolved references
+// and stops normal aggregates; an active line-change sequence keeps its own
+// conditions across a transient resolve failure.
+func setUnresolvedConditions(desired *aiv1alpha1.InferenceService) {
+	// A stale Rendered from a previous spec must not persist, and the
+	// convergence conditions whose checks need the resolved references
+	// (endpoint role, route profile) cannot be verified — they are removed
+	// alongside the Status.Endpoint echo (line 104). Ready is kept: it
+	// reflects the running deployment (design §3.3).
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRendered)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionProvisioned)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
+	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
+	// Nothing is being applied: a stale True/Rollout must not linger —
+	// unless a line-change sequence is active, whose conditions and poll
+	// must survive a transient resolve failure.
+	if desired.Status.Rollout != nil {
+		setLineChangeConditions(desired, nil)
+		return
+	}
+	setProgressingCondition(&desired.Status.Conditions, nil, "")
+}
+
 func unresolvedRequeue(rr *resolveResult) ctrl.Result {
 	if rr.slotSourceMissing {
 		return ctrl.Result{RequeueAfter: slotSourceRetryInterval}
