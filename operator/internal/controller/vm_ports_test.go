@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -144,6 +145,29 @@ func TestVMPortFindings(t *testing.T) {
 			wantReasons: []string{reasonNotSupported},
 			wantMessage: "not supported by the data plane",
 		},
+		{
+			name:        "name invalid for a Service port",
+			ports:       []aiv1alpha1.PortSpec{{Name: "web_metrics", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			wantReasons: []string{reasonPortNameInvalid},
+			wantMessage: "not a valid Service port name",
+		},
+		{
+			name:        "http on the guest SSH port",
+			ports:       []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: vmSSHPort}},
+			wantReasons: []string{reasonPortCollision},
+			wantMessage: "guest port 22",
+		},
+		{
+			name:        "tcp on the guest SSH port",
+			ports:       []aiv1alpha1.PortSpec{{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: vmSSHPort}},
+			wantReasons: []string{reasonPortCollision},
+			wantMessage: "guest port 22",
+		},
+		{
+			name:        "udp on the guest SSH port number is separate",
+			ports:       []aiv1alpha1.PortSpec{{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: vmSSHPort}},
+			wantReasons: nil,
+		},
 	}
 
 	for _, tc := range tests {
@@ -161,6 +185,54 @@ func TestVMPortFindings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVMPortFindingsRejectsRouteLimits(t *testing.T) {
+	base := func(ports ...aiv1alpha1.PortSpec) *aiv1alpha1.VMEnvironment {
+		env := vmTestEnvironment()
+		env.Spec.Ports = ports
+		return env
+	}
+	httpPorts := func(n int) []aiv1alpha1.PortSpec {
+		ports := make([]aiv1alpha1.PortSpec, 0, n)
+		for i := range n {
+			ports = append(ports, aiv1alpha1.PortSpec{
+				Name: fmt.Sprintf("web%d", i), Type: aiv1alpha1.PortTypeHTTP, ContainerPort: int32(8000 + i),
+			})
+		}
+		return ports
+	}
+	tcpPorts := func(n int) []aiv1alpha1.PortSpec {
+		ports := make([]aiv1alpha1.PortSpec, 0, n)
+		for i := range n {
+			ports = append(ports, aiv1alpha1.PortSpec{
+				Name: fmt.Sprintf("tcp%d", i), Type: aiv1alpha1.PortTypeTCP, ContainerPort: int32(9000 + i),
+			})
+		}
+		return ports
+	}
+
+	if findings := vmPortFindings(base(httpPorts(vmHTTPRouteMaxRules)...)); len(findings) != 0 {
+		t.Errorf("findings at %d http ports = %+v, want none", vmHTTPRouteMaxRules, findings)
+	}
+	findings := vmPortFindings(base(httpPorts(vmHTTPRouteMaxRules + 1)...))
+	if len(findings) != 1 || findings[0].reason != reasonNotSupported ||
+		!strings.Contains(findings[0].message, "at most 16 rules") {
+		t.Errorf("findings at %d http ports = %+v, want one NotSupported naming the 16-rule limit",
+			vmHTTPRouteMaxRules+1, findings)
+	}
+
+	// SSH counts toward the ListenerSet limit: 63 application TCP ports plus
+	// SSH fill 64 listeners, one more application port overflows it.
+	if findings := vmPortFindings(base(tcpPorts(vmListenerSetMaxListeners - 1)...)); len(findings) != 0 {
+		t.Errorf("findings with SSH and %d tcp ports = %+v, want none", vmListenerSetMaxListeners-1, findings)
+	}
+	findings = vmPortFindings(base(tcpPorts(vmListenerSetMaxListeners)...))
+	if len(findings) != 1 || findings[0].reason != reasonNotSupported ||
+		!strings.Contains(findings[0].message, "at most 64 listeners") {
+		t.Errorf("findings with SSH and %d tcp ports = %+v, want one NotSupported naming the 64-listener limit",
+			vmListenerSetMaxListeners, findings)
 	}
 }
 
@@ -352,8 +424,8 @@ func TestVMEndpointsAssemblyAndWithdrawal(t *testing.T) {
 		{Name: consoleVNCEndpointName, Address: "vnc://1.2.3.4:80/dev/default/vm-env-test/console/vnc"},
 		{Name: consoleSerialEndpointName, Address: "serial://1.2.3.4:80/dev/default/vm-env-test/console/serial"},
 		{Name: vmTestPortWeb, Address: "http://1.2.3.4:80/dev/default/vm-env-test/port/web/", ListenerPort: 80},
-		{Name: vmTestPortPostgres, Address: "tcp://1.2.3.4:31001", ListenerPort: 30001},
-		{Name: vmTestPortDNS, Address: "udp://1.2.3.4:31002", ListenerPort: 30002},
+		{Name: vmTestPortPostgres, Address: "1.2.3.4:31001", ListenerPort: 30001},
+		{Name: vmTestPortDNS, Address: "1.2.3.4:31002", ListenerPort: 30002},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("endpoints = %+v, want %+v", got, want)
@@ -401,8 +473,8 @@ func TestVMEndpointsWithholdSurfacesSeparately(t *testing.T) {
 	if strings.Join(names, ",") != "ssh,dns" {
 		t.Errorf("endpoint names = %v, want [ssh dns]", names)
 	}
-	if got[1].Address != "udp://1.2.3.4:20001" {
-		t.Errorf("dns address = %q, want udp://1.2.3.4:20001", got[1].Address)
+	if got[1].Address != "1.2.3.4:20001" {
+		t.Errorf("dns address = %q, want 1.2.3.4:20001", got[1].Address)
 	}
 
 	// Only the application HTTP route is ready: only the HTTP endpoint appears.
@@ -431,13 +503,18 @@ func newVMPortsTestReconciler(t *testing.T, cfg VMEnvironmentControllerConfig, o
 
 func TestVMPortPoolFindingsRejectsExhaustion(t *testing.T) {
 	cfg := vmPortsTestConfig()
-	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20000
+	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20001
 	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
 
 	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
+	}
 	rival := vmTestEnvironment()
 	rival.Name, rival.UID = vmTestRivalEnvName, types.UID(vmTestRivalUID)
-	otherLS := desiredVMListenerSet(rival, gw, map[string]int32{sshPortName: 20000})
+	rival.Spec.Ports = env.Spec.Ports
+	held := map[string]int32{sshPortName: 20000, vmTestPortPostgres: 20001}
+	otherLS := desiredVMListenerSet(rival, gw, held)
 
 	r, _ := newVMPortsTestReconciler(t, cfg, gw, otherLS)
 	findings, err := r.vmPortPoolFindings(context.Background(), env, cfg)
@@ -449,7 +526,7 @@ func TestVMPortPoolFindingsRejectsExhaustion(t *testing.T) {
 	}
 
 	// The environment's own ListenerSet does not count against it.
-	own := desiredVMListenerSet(env, gw, map[string]int32{sshPortName: 20000})
+	own := desiredVMListenerSet(env, gw, held)
 	ownedBy(own, env)
 	r, _ = newVMPortsTestReconciler(t, cfg, gw, own)
 	findings, err = r.vmPortPoolFindings(context.Background(), env, cfg)
@@ -458,6 +535,37 @@ func TestVMPortPoolFindingsRejectsExhaustion(t *testing.T) {
 	}
 	if len(findings) != 0 {
 		t.Fatalf("findings = %+v, want none for the environment's own allocation", findings)
+	}
+}
+
+func TestVMPortPoolFindingsLeavesSSHOnlyAndHTTPOnlyAlone(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20000
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	rival := vmTestEnvironment()
+	rival.Name, rival.UID = vmTestRivalEnvName, types.UID(vmTestRivalUID)
+	otherLS := desiredVMListenerSet(rival, gw, map[string]int32{sshPortName: 20000})
+	r, _ := newVMPortsTestReconciler(t, cfg, gw, otherLS)
+
+	sshOnly := vmTestEnvironment()
+	findings, err := r.vmPortPoolFindings(context.Background(), sshOnly, cfg)
+	if err != nil {
+		t.Fatalf("vmPortPoolFindings SSH-only: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("findings for SSH-only = %+v, want none even with a full pool", findings)
+	}
+
+	httpOnly := vmTestEnvironment()
+	httpOnly.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080},
+	}
+	findings, err = r.vmPortPoolFindings(context.Background(), httpOnly, cfg)
+	if err != nil {
+		t.Fatalf("vmPortPoolFindings HTTP-only: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("findings for HTTP-only = %+v, want none even with a full pool", findings)
 	}
 }
 
@@ -607,6 +715,91 @@ func TestVMPublishRoutesSkipsPortsHeldByPeers(t *testing.T) {
 	}
 	if ports[vmTestPortPostgres] != 20001 {
 		t.Errorf("allocated port = %d, want the free peer port 20001", ports[vmTestPortPostgres])
+	}
+}
+
+func TestVMPublishRoutesReservesHeldPortsBeforeNewNames(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20002
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.SSH = disabledVMSSH()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
+	}
+	r, _ := newVMPortsTestReconciler(t, cfg, gw)
+	publish := func() map[string]int32 {
+		var ports map[string]int32
+		err := r.ports.locked(func() error {
+			var err error
+			ports, _, _, err = r.publishVML4Routes(context.Background(), env, gw, cfg)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("publishVML4Routes: %v", err)
+		}
+		return ports
+	}
+	first := publish()
+	if first[vmTestPortPostgres] != 20000 {
+		t.Fatalf("first allocation = %v, want postgres 20000", first)
+	}
+
+	// A new declaration placed before postgres must not take its held port.
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53},
+		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
+	}
+	second := publish()
+	if second[vmTestPortPostgres] != 20000 || second[vmTestPortDNS] != 20001 {
+		t.Fatalf("reordered allocation = %v, want postgres 20000 and dns 20001", second)
+	}
+}
+
+func TestVMPublishRoutesPrunesRouteWhoseProtocolChanged(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20001
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.SSH = disabledVMSSH()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53},
+	}
+	r, c := newVMPortsTestReconciler(t, cfg, gw)
+	publish := func() map[string]int32 {
+		var ports map[string]int32
+		err := r.ports.locked(func() error {
+			var err error
+			ports, _, _, err = r.publishVML4Routes(context.Background(), env, gw, cfg)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("publishVML4Routes: %v", err)
+		}
+		return ports
+	}
+	first := publish()
+	if first[vmTestPortDNS] != 20000 {
+		t.Fatalf("first allocation = %v, want dns 20000", first)
+	}
+
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 53},
+	}
+	second := publish()
+	if second[vmTestPortDNS] != 20000 {
+		t.Fatalf("allocation after protocol change = %v, want dns 20000", second)
+	}
+	err := c.Get(context.Background(), client.ObjectKey{
+		Namespace: env.Namespace, Name: vmUDPRouteName(env, 20000),
+	}, &gatewayv1.UDPRoute{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("stale UDPRoute get err = %v, want NotFound", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{
+		Namespace: env.Namespace, Name: vmTCPRouteName(env, 20000),
+	}, &gatewayv1.TCPRoute{}); err != nil {
+		t.Errorf("get TCPRoute after protocol change: %v", err)
 	}
 }
 

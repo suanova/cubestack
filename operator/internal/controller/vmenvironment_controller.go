@@ -526,7 +526,12 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	if len(findings) == 0 && !conflicted {
 		poolFindings, err := r.vmPortPoolFindings(ctx, env, cfg)
 		if err != nil {
-			return false, err
+			if env.Spec.Running {
+				return false, err
+			}
+			// A stop must not wait on a port-pool read: the rest of the pass
+			// writes running=false and enforces any stop deadline in flight.
+			poolFindings = nil
 		}
 		findings = append(findings, poolFindings...)
 	}
@@ -546,10 +551,10 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		return false, nil
 	}
 
-	reason, message := vmReasonNameConflict, conflict.message
 	if len(findings) > 0 {
-		reason, message = findings[0].reason, vmFindingsMessage(findings)
+		return true, r.refuseVMFindings(ctx, env, desired, vm, vmi, findings, cfg, now)
 	}
+	reason, message := vmReasonNameConflict, conflict.message
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false, reason, message)
 	if env.Spec.Running {
 		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, reason, message)
@@ -565,10 +570,9 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	// The pass stops here, before the lifecycle, so a guest still marked running
 	// is withdrawn now: the user asked for a stop, or the spec is refused. A VM
 	// this environment does not own is left alone — the conflict path is what
-	// reports it. A refused disk change is latched: the stop this does is what
-	// would otherwise erase the evidence that the guest ran the old disks.
-	if len(findings) > 0 || !env.Spec.Running {
-		if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange), now); err != nil {
+	// reports it.
+	if !env.Spec.Running {
+		if err := r.quarantineVM(ctx, env, vm, false, now); err != nil {
 			return false, err
 		}
 		// The quarantine asks the guest to stop, and this is the only pass that
@@ -580,6 +584,38 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 		}
 	}
 	return true, nil
+}
+
+// refuseVMFindings records a refused spec on the environment, withdraws its
+// published endpoints and stops any guest still marked running. The spec gate
+// and the pre-start port reservation share it, so a finding carries the same
+// verdict wherever it is discovered. A refused disk change is latched: the stop
+// this does is what would otherwise erase the evidence that the guest ran the
+// old disks.
+func (r *VMEnvironmentReconciler) refuseVMFindings(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, findings []vmSpecFinding, cfg VMEnvironmentControllerConfig, now time.Time,
+) error {
+	reason, message := findings[0].reason, vmFindingsMessage(findings)
+	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, false, reason, message)
+	if env.Spec.Running {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, reason, message)
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	} else {
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
+		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
+	}
+	// The phase leaves Running, and an endpoint is a promise that something
+	// answers. Withhold the published addresses; the route and the allocated
+	// port stay, so a later start reuses the same address.
+	desired.Status.Endpoints = nil
+	if err := r.quarantineVM(ctx, env, vm, hasVMFinding(findings, reasonStopRequiredForDiskChange), now); err != nil {
+		return err
+	}
+	// The quarantine asks the guest to stop, and the pass that found the
+	// finding does not run the lifecycle, including the force-stop deadline.
+	// A guest that ignores the graceful window must still go down before the
+	// refused spec can be applied, so the stop is finished here.
+	return r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now)
 }
 
 // hasVMFinding reports whether the findings include the given reason.
@@ -890,7 +926,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
 		return platform, storage, disks, vmRoCEState{}, result, true, nil
 	}
-	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, now)
+	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, cfg, now)
 	return platform, storage, disks, roce, result, handled, err
 }
 
@@ -905,7 +941,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 // survived is recovered by a stop (::vmUnrecordedDiskChange).
 func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	platform vmPlatformState, disks []vmDataDiskAttachment,
-	vm, vmi *unstructured.Unstructured, now time.Time,
+	vm, vmi *unstructured.Unstructured, cfg VMEnvironmentControllerConfig, now time.Time,
 ) (vmRoCEState, ctrl.Result, bool, error) {
 	startWanted, _, stopRequested := vmRunningDecision(env, vm, vmi, now)
 	// The recovery stop folds into the decision here: it is a stop this pass asks
@@ -953,6 +989,22 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
 		return roce, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+	}
+	// L4 application listeners are claimed before the VM is asked to start, so
+	// the pool capacity the spec gate checked cannot be taken by another
+	// environment between preflight and route publication.
+	if startWanted && !vmStoredRunning(vm) && vmHasAppL4Ports(env) {
+		portFindings, err := r.reserveVML4Ports(ctx, env, cfg)
+		if err != nil {
+			result, err := r.recordVMStepFailure(desired, err)
+			return roce, result, true, err
+		}
+		if len(portFindings) > 0 {
+			if err := r.refuseVMFindings(ctx, env, desired, vm, vmi, portFindings, cfg, now); err != nil {
+				return roce, ctrl.Result{}, true, err
+			}
+			return roce, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
+		}
 	}
 	return roce, ctrl.Result{}, false, nil
 }

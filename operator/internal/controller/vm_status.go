@@ -443,13 +443,9 @@ func vmEndpoints(env *aiv1alpha1.VMEnvironment, phase aiv1alpha1.VMPhaseName, ro
 			if !ok {
 				continue
 			}
-			scheme := "tcp"
-			if vmPortType(p) == aiv1alpha1.PortTypeUDP {
-				scheme = "udp"
-			}
 			endpoints = append(endpoints, aiv1alpha1.Endpoint{
 				Name:         p.Name,
-				Address:      scheme + "://" + net.JoinHostPort(route.gatewayIP, strconv.Itoa(int(route.external[port]))),
+				Address:      net.JoinHostPort(route.gatewayIP, strconv.Itoa(int(route.external[port]))),
 				ListenerPort: port,
 			})
 		}

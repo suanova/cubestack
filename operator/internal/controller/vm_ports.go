@@ -23,6 +23,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -43,14 +45,26 @@ const (
 	// more L4 listeners than the configured port range has free.
 	reasonPortPoolExhausted = "PortPoolExhausted"
 
-	// vmHTTPRouteSuffix names the VM form's application HTTPRoute. It must stay
-	// outside the container form's name space (<environment>-web): a VM
-	// environment and a container environment cannot share a name in one
-	// namespace, but keeping the suffixes distinct makes that explicit.
-	vmHTTPRouteSuffix = "-vm-web"
+	// reasonPortNameInvalid is the Accepted reason when a spec.ports name is not
+	// a valid Kubernetes Service port name.
+	reasonPortNameInvalid = "PortNameInvalid"
+
+	// vmHTTPRouteSuffix names the VM form's application HTTPRoute. It stays
+	// outside the container form's derived-name space (<environment>-web): a
+	// DevEnvironment named lab-vm derives lab-vm-web, so a VMEnvironment named
+	// lab using -vm-web would collide with it.
+	vmHTTPRouteSuffix = "-vm-http"
 
 	// vmReservedPortMessage is the ending shared by the reserved-name findings.
 	vmReservedPortMessage = "is reserved by the platform"
+
+	// vmHTTPRouteMaxRules is the Gateway API HTTPRoute rule limit
+	// (spec.rules maxItems).
+	vmHTTPRouteMaxRules = 16
+
+	// vmListenerSetMaxListeners is the Gateway API ListenerSet listener limit
+	// (spec.listeners maxItems).
+	vmListenerSetMaxListeners = 64
 )
 
 // vmPortType normalizes an unset port type to the API default (http), so a
@@ -95,6 +109,20 @@ func vmL4PortNames(env *aiv1alpha1.VMEnvironment) []string {
 // vmL4Exposed reports whether the environment declares any L4 listener.
 func vmL4Exposed(env *aiv1alpha1.VMEnvironment) bool {
 	return len(vmL4PortNames(env)) > 0
+}
+
+// vmHasAppL4Ports reports whether spec.ports asks for an L4 application
+// listener. SSH alone is not an application request: an SSH-only environment
+// keeps reporting SSH publication failure through RouteReady rather than being
+// refused by the spec gate.
+func vmHasAppL4Ports(env *aiv1alpha1.VMEnvironment) bool {
+	for _, p := range env.Spec.Ports {
+		switch vmPortType(p) {
+		case aiv1alpha1.PortTypeTCP, aiv1alpha1.PortTypeUDP:
+			return true
+		}
+	}
+	return false
 }
 
 // vmServiceNeeded reports whether the environment needs its guest Service:
@@ -142,6 +170,7 @@ func vmPortFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	seen := map[string]bool{}
 	tcpPorts := map[int32]string{}
 	udpPorts := map[int32]string{}
+	httpPorts := 0
 	for i, p := range env.Spec.Ports {
 		field := fmt.Sprintf("spec.ports[%d]", i)
 		if reserved[p.Name] {
@@ -157,9 +186,30 @@ func vmPortFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 			})
 		}
 		seen[p.Name] = true
+		if msgs := validation.IsValidPortName(p.Name); len(msgs) > 0 {
+			findings = append(findings, vmSpecFinding{
+				reason:  reasonPortNameInvalid,
+				message: fmt.Sprintf("%s.name %q is not a valid Service port name: %s", field, p.Name, strings.Join(msgs, "; ")),
+			})
+		}
 		switch vmPortType(p) {
 		case aiv1alpha1.PortTypeHTTP:
+			httpPorts++
+			if p.ContainerPort == vmSSHPort {
+				findings = append(findings, vmSpecFinding{
+					reason: reasonPortCollision,
+					message: fmt.Sprintf("%s (%s) uses guest port %d over TCP, which is reserved for the guest's SSH service",
+						field, p.Name, p.ContainerPort),
+				})
+			}
 		case aiv1alpha1.PortTypeTCP:
+			if p.ContainerPort == vmSSHPort {
+				findings = append(findings, vmSpecFinding{
+					reason: reasonPortCollision,
+					message: fmt.Sprintf("%s (%s) uses guest port %d over TCP, which is reserved for the guest's SSH service",
+						field, p.Name, p.ContainerPort),
+				})
+			}
 			if owner, ok := udpPorts[p.ContainerPort]; ok {
 				findings = append(findings, vmSpecFinding{
 					reason: reasonPortCollision,
@@ -184,6 +234,20 @@ func vmPortFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 			})
 		}
 	}
+	if httpPorts > vmHTTPRouteMaxRules {
+		findings = append(findings, vmSpecFinding{
+			reason: reasonNotSupported,
+			message: fmt.Sprintf("spec.ports declares %d http ports; an HTTPRoute carries at most %d rules",
+				httpPorts, vmHTTPRouteMaxRules),
+		})
+	}
+	if names := vmL4PortNames(env); len(names) > vmListenerSetMaxListeners {
+		findings = append(findings, vmSpecFinding{
+			reason: reasonNotSupported,
+			message: fmt.Sprintf("the spec needs %d L4 listeners (including SSH when enabled); a ListenerSet carries at most %d listeners",
+				len(names), vmListenerSetMaxListeners),
+		})
+	}
 	return findings
 }
 
@@ -196,6 +260,9 @@ func (r *VMEnvironmentReconciler) vmPortPoolFindings(ctx context.Context, env *a
 ) ([]vmSpecFinding, error) {
 	if findings, err := r.vmPortKindFindings(env); err != nil || len(findings) > 0 {
 		return findings, err
+	}
+	if !vmHasAppL4Ports(env) {
+		return nil, nil
 	}
 	names := vmL4PortNames(env)
 	if len(names) == 0 {

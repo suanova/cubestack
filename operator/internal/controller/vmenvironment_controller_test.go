@@ -1477,6 +1477,39 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		Expect(accepted.Reason).To(Equal("NameConflict"))
 	})
 
+	It("does not let a port-pool read block a stop, but blocks a start on it", func() {
+		readErr := errors.New("the port pool could not be read")
+		reader := fake.NewClientBuilder().WithScheme(testScheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption,
+			) error {
+				return readErr
+			},
+		}).Build()
+		r := &VMEnvironmentReconciler{Client: reader}
+		cfg := r.Config.defaulted()
+
+		env := vmTestEnvironment()
+		env.Spec.Ports = []aiv1alpha1.PortSpec{{
+			Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432,
+		}}
+
+		env.Spec.Running = false
+		desired := env.DeepCopy()
+		handled, err := r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil, cfg, time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(handled).To(BeFalse(), "the stop is left to the lifecycle")
+		accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+		Expect(accepted).NotTo(BeNil())
+		Expect(accepted.Status).To(Equal(metav1.ConditionTrue))
+
+		env.Spec.Running = true
+		desired = env.DeepCopy()
+		handled, err = r.vmSpecGate(ctx, env, desired, image, nil, nil, nil, nil, nil, cfg, time.Now())
+		Expect(err).To(MatchError(readErr))
+		Expect(handled).To(BeFalse())
+	})
+
 	It("finishes the stop a refused disk change asks for", func() {
 		// The refusal stops the guest, and the gate returns before the lifecycle —
 		// including the force-stop deadline that bounds the graceful window. The

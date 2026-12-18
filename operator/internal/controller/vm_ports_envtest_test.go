@@ -167,13 +167,13 @@ var _ = Describe("VMEnvironment application ports", func() {
 			g.Expect(postgres.Name).To(Equal(vmTestPortPostgres))
 			g.Expect(postgres.ListenerPort).To(BeNumerically(">=", testL4PortRangeStart))
 			g.Expect(postgres.ListenerPort).To(BeNumerically("<=", 20100))
-			g.Expect(postgres.Address).To(Equal("tcp://" + testGatewayIP + ":" + strconv.Itoa(int(postgres.ListenerPort))))
+			g.Expect(postgres.Address).To(Equal(testGatewayIP + ":" + strconv.Itoa(int(postgres.ListenerPort))))
 
 			dns := got.Status.Endpoints[5]
 			g.Expect(dns.Name).To(Equal(vmTestPortDNS))
 			g.Expect(dns.ListenerPort).To(BeNumerically(">=", testL4PortRangeStart))
 			g.Expect(dns.ListenerPort).To(BeNumerically("<=", 20100))
-			g.Expect(dns.Address).To(Equal("udp://" + testGatewayIP + ":" + strconv.Itoa(int(dns.ListenerPort))))
+			g.Expect(dns.Address).To(Equal(testGatewayIP + ":" + strconv.Itoa(int(dns.ListenerPort))))
 
 			ports = map[string]int32{
 				sshPortName:        ssh.ListenerPort,
@@ -248,6 +248,7 @@ var _ = Describe("VMEnvironment application ports", func() {
 		// Stopping withholds every endpoint while the ListenerSet keeps the
 		// ports reserved.
 		requestStop(env)
+		waitForVMState(name, false)
 		Eventually(func(g Gomega) {
 			got := &aiv1alpha1.VMEnvironment{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), got)).To(Succeed())
@@ -257,13 +258,36 @@ var _ = Describe("VMEnvironment application ports", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: vmListenerSetName(env)}, set)).To(Succeed())
 
-		// Starting again restores the same listener ports.
+		// Simulate KubeVirt removing the old instance after the VM was asked to
+		// stop, and wait until it is gone before requesting the start.
+		Eventually(func(g Gomega) {
+			vmi := newVMIObject()
+			vmi.SetName(name)
+			vmi.SetNamespace(testNamespace)
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(k8sClient.Delete(ctx, vmi, client.GracePeriodSeconds(0))).To(Succeed())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Eventually(func(g Gomega) {
+			vmi := newVMIObject()
+			vmi.SetName(name)
+			vmi.SetNamespace(testNamespace)
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// Starting again restores the same listener ports on a fresh instance.
 		Eventually(func(g Gomega) {
 			latest := &aiv1alpha1.VMEnvironment{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(env), latest)).To(Succeed())
 			latest.Spec.Running = true
 			g.Expect(k8sClient.Update(ctx, latest)).To(Succeed())
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		waitForVMState(name, true)
+		createVMLoopInstance(name)
 		Eventually(func(g Gomega) {
 			stampVMAccessRoutes(g, env)
 			got := &aiv1alpha1.VMEnvironment{}
@@ -328,6 +352,12 @@ var _ = Describe("VMEnvironment application ports", func() {
 				{Name: "postgres-udp", Type: aiv1alpha1.PortTypeUDP, ContainerPort: 5432},
 			},
 			reasonPortCollision, "guest port 5432"),
+		Entry("a name that is not a valid Service port name", "bad-name",
+			[]aiv1alpha1.PortSpec{{Name: "web_metrics", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			reasonPortNameInvalid, "not a valid Service port name"),
+		Entry("a TCP application port on the guest SSH port", "ssh-port",
+			[]aiv1alpha1.PortSpec{{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: vmSSHPort}},
+			reasonPortCollision, "guest port 22"),
 	)
 
 	It("rejects a duplicate port name at admission", func() {

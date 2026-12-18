@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -64,6 +65,11 @@ const (
 	// no assigned address to publish an endpoint against.
 	vmGatewayNoAddressMessage = "Gateway has no assigned address"
 )
+
+// errVML4PoolExhausted marks a failed allocation because the configured L4 port
+// range has no free port. The pre-start reservation turns it into a
+// PortPoolExhausted finding; route publication reports it on RouteReady.
+var errVML4PoolExhausted = errors.New("no free port")
 
 // vmRouteState is what the gateway publication did for this pass.
 type vmRouteState struct {
@@ -296,11 +302,24 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 	for _, listener := range gw.Spec.Listeners {
 		used[listener.Port] = true
 	}
+	// Reserve every persisted listener port first, so a newly declared name
+	// earlier in the spec cannot take a port an existing endpoint's address
+	// depends on.
 	ports := make(map[string]int32, len(names))
+	var unassigned []string
 	for _, name := range names {
-		port := allocator.allocatePort(pool, name, used, held)
+		if p, ok := held[name]; ok && p >= pool.L4PortRangeStart && p <= pool.L4PortRangeEnd && !used[p] {
+			used[p] = true
+			ports[name] = p
+			continue
+		}
+		unassigned = append(unassigned, name)
+	}
+	for _, name := range unassigned {
+		port := allocator.allocatePort(pool, name, used, nil)
 		if port == 0 {
-			return nil, nil, nil, fmt.Errorf("no free port in the L4 port range %d-%d", cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
+			return nil, nil, nil, fmt.Errorf("%w in the L4 port range %d-%d",
+				errVML4PoolExhausted, cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
 		}
 		ports[name] = port
 	}
@@ -339,49 +358,83 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 }
 
 // pruneVML4Routes removes this environment's TCP and UDP routes whose name
-// embeds a port no longer in the desired set. A route name is a durable record
-// of the port it holds, so a stale one left behind would be a claim nothing
-// releases.
+// embeds a port no longer in the desired set for that protocol. A route name is
+// a durable record of the port it holds, so a stale one left behind would be a
+// claim nothing releases.
 func (r *VMEnvironmentReconciler) pruneVML4Routes(ctx context.Context, env *aiv1alpha1.VMEnvironment, desired map[string]int32) error {
-	desiredPorts := make(map[int32]bool, len(desired))
-	for _, p := range desired {
-		desiredPorts[p] = true
+	desiredTCP := make(map[int32]bool, len(desired))
+	desiredUDP := make(map[int32]bool, len(desired))
+	for name, p := range desired {
+		if vmL4Protocol(env, name) == corev1.ProtocolUDP {
+			desiredUDP[p] = true
+		} else {
+			desiredTCP[p] = true
+		}
 	}
 	var routes gatewayv1.TCPRouteList
 	if err := r.List(ctx, &routes, client.InNamespace(env.Namespace),
-		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
 		return err
-	}
-	for i := range routes.Items {
-		route := &routes.Items[i]
-		if desiredPorts[tcpRoutePort(route.Name)] || !vmOwnedBy(route, env) {
-			continue
-		}
-		if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
-			return err
+	} else if err == nil {
+		for i := range routes.Items {
+			route := &routes.Items[i]
+			if desiredTCP[tcpRoutePort(route.Name)] || !vmOwnedBy(route, env) {
+				continue
+			}
+			if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
 		}
 	}
 	var udpRoutes gatewayv1.UDPRouteList
 	if err := r.List(ctx, &udpRoutes, client.InNamespace(env.Namespace),
-		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
+		client.MatchingLabels{vmEnvironmentLabelKey: env.Name}); err != nil && !meta.IsNoMatchError(err) {
 		return err
-	}
-	for i := range udpRoutes.Items {
-		route := &udpRoutes.Items[i]
-		if desiredPorts[udpRoutePort(route.Name)] || !vmOwnedBy(route, env) {
-			continue
-		}
-		if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
-			return err
+	} else if err == nil {
+		for i := range udpRoutes.Items {
+			route := &udpRoutes.Items[i]
+			if desiredUDP[udpRoutePort(route.Name)] || !vmOwnedBy(route, env) {
+				continue
+			}
+			if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// reserveVML4Ports claims the environment's L4 listeners before a guest is
+// asked to start, so another environment cannot take the last free pool port
+// between the preflight check and route publication. The ListenerSet and routes
+// it writes are the same ones reconcileVMRoutes publishes; they are the ledger
+// the pool is read from. A missing Gateway API or Gateway is left to RouteReady,
+// matching the route publication path.
+func (r *VMEnvironmentReconciler) reserveVML4Ports(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	cfg VMEnvironmentControllerConfig,
+) ([]vmSpecFinding, error) {
+	if !vmHasAppL4Ports(env) {
+		return nil, nil
+	}
+	gw, unavailable, err := r.vmRouteGateway(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if unavailable.message != "" {
+		return nil, nil
+	}
+	allocator := r.portAllocator()
+	err = allocator.locked(func() error {
+		_, _, _, err := r.publishVML4Routes(ctx, env, gw, cfg)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, errVML4PoolExhausted) {
+			return []vmSpecFinding{{reason: reasonPortPoolExhausted, message: err.Error()}}, nil
+		}
+		return nil, err
+	}
+	return nil, nil
 }
 
 // removeVML4Routes withdraws the ListenerSet and all TCP/UDP routes the spec no
