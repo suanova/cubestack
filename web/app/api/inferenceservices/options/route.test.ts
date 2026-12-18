@@ -126,7 +126,7 @@ describe("inference services create options route", () => {
         gpuModels: { metax: "MXC500" },
         allocatable: {
           gpu: { metax: 8 },
-          rdma: { roce: 100, infiniband: 50 },
+          rdma: { roce: 100, infiniband: 50, other: [] },
         },
       },
       {
@@ -134,7 +134,7 @@ describe("inference services create options route", () => {
         gpuModels: { metax: "MXC550" },
         allocatable: {
           gpu: { metax: 8 },
-          rdma: { roce: 100, infiniband: 0 },
+          rdma: { roce: 100, infiniband: 0, other: [] },
         },
       },
     ]);
@@ -226,6 +226,32 @@ describe("inference services create options route", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("reports RDMA resources advertised under non-default names", async () => {
+    listNode.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: "worker-a", labels: { "metax-tech.com/gpu.product": "MXC500" } },
+          status: {
+            conditions: [{ type: "Ready", status: "True" }],
+            allocatable: {
+              "metax-tech.com/gpu": "8",
+              "example.com/roce_shared_devices": "25",
+              "rdma/custom_shared_devices": "4",
+              "example.com/other": "2",
+            },
+          },
+        },
+      ],
+    });
+    const { GET } = await import("./route");
+    const res = await GET(await authedGet(), undefined);
+    const body = await res.json();
+    expect(body.nodes[0].allocatable.rdma.other).toEqual([
+      "example.com/roce_shared_devices",
+      "rdma/custom_shared_devices",
+    ]);
   });
 
   it("returns 500 when the cluster read fails", async () => {

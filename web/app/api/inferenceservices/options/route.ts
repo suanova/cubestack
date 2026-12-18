@@ -44,6 +44,20 @@ const RDMA_RESOURCE_NAMES = {
   infiniband: "rdma/ib_shared_devices",
 } as const;
 
+const KNOWN_RDMA_RESOURCES: ReadonlySet<string> = new Set(Object.values(RDMA_RESOURCE_NAMES));
+
+/**
+ * Whether a node's allocatable resource could be the operator's RDMA shared
+ * device under a site-chosen name: it mentions RDMA or keeps the shipped
+ * shared-device suffix under another domain. A site that renames
+ * --rdma-ib-resource / --rdma-roce-resource still needs the wizard's manual
+ * input, which the wizard cannot offer from the fixed fabric list alone.
+ */
+function isCustomRdmaResource(name: string): boolean {
+  if (KNOWN_RDMA_RESOURCES.has(name)) return false;
+  return /rdma/i.test(name) || /(?:^|\/)(?:ib|roce)_shared_devices$/.test(name);
+}
+
 /** A node's allocatable count for one resource; 0 when it does not offer it. */
 function allocatableCount(node: V1Node, resource: string): number {
   const raw = node.status?.allocatable?.[resource];
@@ -68,7 +82,16 @@ export interface NodeOption {
    */
   allocatable: {
     gpu: Record<string, number>;
-    rdma: { roce: number; infiniband: number };
+    rdma: {
+      roce: number;
+      infiniband: number;
+      /**
+       * RDMA resources the node advertises under other names — a site that
+       * renamed the operator's RDMA resource flags. The wizard cannot derive
+       * their counts, so any entry here keeps the field's manual input.
+       */
+      other: string[];
+    };
   };
 }
 
@@ -223,6 +246,9 @@ function offeredNodes(nodes: V1Node[]): NodeOption[] {
           rdma: {
             roce: allocatableCount(node, RDMA_RESOURCE_NAMES.roce),
             infiniband: allocatableCount(node, RDMA_RESOURCE_NAMES.infiniband),
+            other: Object.keys(node.status?.allocatable ?? {})
+              .filter((name) => isCustomRdmaResource(name) && allocatableCount(node, name) > 0)
+              .sort(),
           },
         },
       };

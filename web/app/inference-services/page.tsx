@@ -1994,7 +1994,9 @@ function DeployWizard({
   // over the nodes advertising that fabric — the whole node's devices when the
   // Pod takes every GPU, half when it takes half. null means this is not an
   // override the wizard can express, so the generic input stays.
-  const rdmaFabrics = (decl: OverrideDecl): RdmaFabric[] | null => {
+  const rdmaDiscovery = (
+    decl: OverrideDecl,
+  ): { fabrics: RdmaFabric[]; hasCustom: boolean } | null => {
     if (!profile || !isExtendedResourcesOverride(decl)) return null;
     const scoped = decl.name.endsWith("_extendedResources")
       ? decl.name.slice(0, -"_extendedResources".length)
@@ -2016,6 +2018,10 @@ function DeployWizard({
     // unresolved; without a concrete number there is nothing to scale by.
     if (typeof vendor !== "string" || typeof gpuPerPod !== "number" || gpuPerPod <= 0) return null;
     const eligible = allNodes.filter((n) => roles.every((r) => roleNodeMatches(r.name, n)));
+    // A site that renamed the operator's RDMA resource flags advertises a
+    // resource the fabric picker cannot name; the field must stay editable
+    // rather than looking like a cluster with no RDMA at all.
+    const hasCustom = eligible.some((n) => (n.allocatable?.rdma.other?.length ?? 0) > 0);
     const fabrics: RdmaFabric[] = [];
     for (const fabric of RDMA_FABRICS) {
       const nodes = eligible.filter((n) => (n.allocatable?.rdma[fabric.id] ?? 0) > 0);
@@ -2026,7 +2032,17 @@ function DeployWizard({
       const value = Math.floor((rdma * gpuPerPod) / gpu);
       if (value > 0) fabrics.push({ id: fabric.id, resource: fabric.resource, value });
     }
-    return fabrics;
+    return { fabrics, hasCustom };
+  };
+
+  const rdmaFabrics = (decl: OverrideDecl): RdmaFabric[] | null =>
+    rdmaDiscovery(decl)?.fabrics ?? null;
+
+  // The nodes advertise no RDMA fabric at all: nothing to pick and nothing to
+  // type, since a hand-written resource name could not be allocated.
+  const rdmaUnavailable = (decl: OverrideDecl): boolean => {
+    const discovery = rdmaDiscovery(decl);
+    return discovery !== null && discovery.fabrics.length === 0 && !discovery.hasCustom;
   };
 
   // The fabric the user picked from the fabric picker, if that fabric is still
@@ -2064,8 +2080,11 @@ function DeployWizard({
   };
 
   // What an input shows and what the summary reports: the user's choice, else
-  // the wizard's auto-injected fabric, else the profile default.
+  // the wizard's auto-injected fabric, else the profile default. A field the
+  // nodes cannot back is cleared, so a value retained from an earlier GPU type
+  // does not travel in the request.
   const overrideValue = (o: OverrideDecl): OverrideValue => {
+    if (rdmaUnavailable(o)) return o.type === "stringList" ? [] : "";
     const auto = autoOverrideValue(o);
     return auto !== undefined ? auto : declaredOverrideValue(o);
   };
@@ -2113,6 +2132,7 @@ function DeployWizard({
           )}
           anyNodes={allNodes.length > 0}
           fabrics={rdmaFabrics(o)}
+          rdmaUnavailable={rdmaUnavailable(o)}
           onChange={(v) =>
             setDraft((prev) => {
               // A typed value is the site's own, so drop any picker choice:
@@ -2178,6 +2198,12 @@ function DeployWizard({
     const overrides = { ...draft.overrides };
     if (profile) {
       for (const o of profile.overrides) {
+        if (rdmaUnavailable(o)) {
+          // The field is disabled for the selected GPU type; a value retained
+          // from an earlier type must not be submitted.
+          delete overrides[o.name];
+          continue;
+        }
         const auto = autoOverrideValue(o);
         if (auto !== undefined) overrides[o.name] = auto;
       }
@@ -2851,6 +2877,7 @@ function OverrideInput({
   nodes,
   anyNodes,
   fabrics,
+  rdmaUnavailable = false,
 }: {
   decl: OverrideDecl;
   value: OverrideValue;
@@ -2862,6 +2889,8 @@ function OverrideInput({
   anyNodes: boolean;
   /** RDMA fabrics derived from the nodes; null for overrides this is not about. */
   fabrics?: RdmaFabric[] | null;
+  /** The nodes advertise no RDMA resource at all, so the field is disabled. */
+  rdmaUnavailable?: boolean;
 }) {
   const { t } = useI18n();
   // The picker is filtered to the role's selected GPU model; when that leaves
@@ -2887,9 +2916,6 @@ function OverrideInput({
   const fabric = fabrics && fabrics.length > 0 ? rdmaFabricOf(value) : null;
   const fabricOffered =
     fabric === "" || (fabric !== null && fabrics?.some((f) => f.id === fabric));
-  // No fabric is offered by the nodes: there is nothing to pick and typing a
-  // resource name by hand would request a device the cluster cannot allocate.
-  const rdmaUnavailable = Array.isArray(fabrics) && fabrics.length === 0;
   if (fabric !== null && fabrics && fabricOffered) {
     const options = fabrics;
     const fabricLabel = (id: RdmaFabricId): string => (id === "roce" ? "RoCE" : "InfiniBand");
@@ -2957,6 +2983,7 @@ function OverrideInput({
             size="small"
             fullWidth
             disabled={rdmaUnavailable}
+            displayEmpty={rdmaUnavailable}
             renderValue={rdmaUnavailable ? () => t("inf.deploy.rdmaNone") : undefined}
             value={list}
             data-od-id={`override-${decl.name}`}
@@ -3012,7 +3039,7 @@ function OverrideInput({
   if (decl.enum && decl.enum.length > 0) {
     return (
       <WizField label={label} hint={decl.description ?? undefined}>
-        <Select size="small" fullWidth disabled={rdmaUnavailable} renderValue={rdmaUnavailable ? () => t("inf.deploy.rdmaNone") : undefined} value={value} data-od-id={`override-${decl.name}`} onChange={(e) => onChange(e.target.value as number | string)}>
+        <Select size="small" fullWidth disabled={rdmaUnavailable} displayEmpty={rdmaUnavailable} renderValue={rdmaUnavailable ? () => t("inf.deploy.rdmaNone") : undefined} value={value} data-od-id={`override-${decl.name}`} onChange={(e) => onChange(e.target.value as number | string)}>
           {decl.enum.map((v) => (
             <MenuItem key={String(v)} value={v}>{String(v)}</MenuItem>
           ))}
