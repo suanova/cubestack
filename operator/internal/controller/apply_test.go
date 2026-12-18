@@ -37,14 +37,16 @@ import (
 
 // Role names and resource-name suffixes shared by the apply specs.
 const (
-	testApplyRouterSuffix  = "-router"
-	testApplyPrefillSuffix = "-prefill"
-	testApplyRouterRole    = "router"
-	testApplyPrefillRole   = "prefill"
-	testApplyDecodeRole    = "decode"
-	testApplyModelPath     = "/models/m"
-	testEngineImageV2      = "registry.local/engine:v2"
-	testForeignLabelKey    = "app"
+	testApplyRouterSuffix    = "-router"
+	testApplyPrefillSuffix   = "-prefill"
+	testApplyRouterRole      = "router"
+	testApplyPrefillRole     = "prefill"
+	testApplyDecodeRole      = "decode"
+	testApplyModelPath       = "/models/m"
+	testEngineImageV2        = "registry.local/engine:v2"
+	testRouterImage          = "registry.local/router:v1"
+	testOverrideRolloutSurge = "rolloutSurge"
+	testForeignLabelKey      = "app"
 )
 
 func applyReconciler() *InferenceServiceReconciler {
@@ -184,6 +186,110 @@ var _ = Describe("applyWorkloads", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
 		Expect(after.Spec.Template.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
 		Expect(after.ResourceVersion).NotTo(Equal(beforeRV))
+	})
+
+	It("applies a rollout strategy-only change without changing the template", func() {
+		name := "apply-rollout-strategy"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof := validRenderProfile("apply-rollout-strategy-prof")
+		roles := prof.Spec.Roles
+		r := applyReconciler()
+		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
+		rr[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		before := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, before)).To(Succeed())
+		beforeRV := before.ResourceVersion
+		hash := before.Spec.Template.Annotations[templateHashAnnotationKey]
+		beforeTemplate := before.Spec.Template.DeepCopy()
+		Expect(before.Spec.Strategy.RollingUpdate).NotTo(BeNil())
+		Expect(before.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt(1))))
+
+		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
+		rr2[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(2)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, res, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Progressing).To(BeEmpty())
+
+		after := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
+		Expect(after.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt(2))))
+		Expect(after.Spec.Template).To(Equal(*beforeTemplate))
+		Expect(after.Spec.Template.Annotations[templateHashAnnotationKey]).To(Equal(hash))
+		Expect(after.ResourceVersion).NotTo(Equal(beforeRV))
+	})
+
+	It("applies a rollout strategy together with a replicas change", func() {
+		name := "apply-rollout-scale"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof := validRenderProfile("apply-rollout-scale-prof")
+		roles := prof.Spec.Roles
+		r := applyReconciler()
+		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
+		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		before := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, before)).To(Succeed())
+		beforeTemplate := before.Spec.Template.DeepCopy()
+
+		rr2 := []renderer.RenderedRole{roleResult(roles[0], 3)}
+		rr2[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		after := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
+		Expect(*after.Spec.Replicas).To(Equal(int32(3)))
+		Expect(after.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt(1))))
+		Expect(after.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt(0))))
+		Expect(after.Spec.Template).To(Equal(*beforeTemplate))
+	})
+
+	It("applies a rollout strategy-only change to a LeaderWorkerSet", func() {
+		name := "apply-lws-rollout-strategy"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof := validRenderProfile("apply-lws-rollout-strategy-prof")
+		prof.Spec.Roles[0].Workload.Kind = aiv1alpha1.WorkloadKindLeaderWorkerSet
+		roles := prof.Spec.Roles
+		r := applyReconciler()
+		rr := []renderer.RenderedRole{roleResult(roles[0], 1)}
+		rr[0].GroupSize = 1
+		rr[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(1)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, _, err := r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{testOverrideRolloutSurge: "1"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		before := &leaderworkersetv1.LeaderWorkerSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, before)).To(Succeed())
+		beforeTemplate := before.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()
+
+		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
+		rr2[0].GroupSize = 1
+		rr2[0].Rollout = &aiv1alpha1.Rollout{
+			MaxSurge:       ptrTo(intstr.FromInt(2)),
+			MaxUnavailable: ptrTo(intstr.FromInt(0)),
+		}
+		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{testOverrideRolloutSurge: "2"}}, roleModelsFor(prof, model()), nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		after := &leaderworkersetv1.LeaderWorkerSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + testApplyRouterSuffix, Namespace: testNamespace}, after)).To(Succeed())
+		Expect(after.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge).To(Equal(intstr.FromInt(2)))
+		Expect(after.Spec.LeaderWorkerTemplate.WorkerTemplate).To(Equal(*beforeTemplate))
 	})
 
 	It("skips an unchanged workload (no update)", func() {
@@ -391,7 +497,7 @@ var _ = Describe("applyWorkloads", func() {
 		beforeRV := before.ResourceVersion
 
 		// Only podTemplate.labels change; the pod spec is untouched.
-		roles[0].PodTemplate.Labels = map[string]string{"app": "marked"}
+		roles[0].PodTemplate.Labels = map[string]string{testForeignLabelKey: "marked"}
 		rr2 := []renderer.RenderedRole{roleResult(roles[0], 1)}
 		_, _, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)
 		Expect(err).NotTo(HaveOccurred())
@@ -454,7 +560,7 @@ var _ = Describe("applyWorkloads", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-prefill", Namespace: testNamespace}, lws)).To(Succeed())
 		Expect(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-router", Namespace: testNamespace}, dep)).To(Succeed())
-		Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal("registry.local/router:v1"))
+		Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal(testRouterImage))
 		lws.Status.ReadyReplicas = 1
 		Expect(k8sClient.Status().Update(ctx, lws)).To(Succeed())
 		_, res, err = r.applyWorkloads(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr2, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil)

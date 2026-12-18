@@ -367,6 +367,45 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 		})
 	})
 
+	Context("service labels", func() {
+		It("rejects a platform-reserved key", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{"ai.cubestack.io/headless": "true"}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("platform-reserved keys"))
+		})
+
+		It("rejects a stage value other than prefill or decode", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{"ai.cubestack.io/stage": "other"}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("must be prefill or decode"))
+		})
+
+		It("accepts a stage label and an ordinary label", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].Service.Labels = map[string]string{
+				"ai.cubestack.io/stage":  "prefill",
+				"app.kubernetes.io/name": testRouterRole,
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+	})
+
 	Context("workload", func() {
 		It("rejects a LeaderWorkerSet role without group", func() {
 			setupIRPVAP()
@@ -393,6 +432,60 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("workload.group"))
+		})
+
+		DescribeTable("rejects an invalid rollout value",
+			func(rollout *Rollout) {
+				setupIRPVAP()
+				defer cleanupIRPVAP()
+
+				irp := validIRPWithMatchingName()
+				irp.Spec.Roles[0].Workload.Rollout = rollout
+				err := k8sClient.Create(ctx, irp)
+				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("workload.rollout"))
+			},
+			Entry("a negative integer", &Rollout{MaxSurge: ptrTo(intstr.FromInt(-1))}),
+			Entry("a malformed string", &Rollout{MaxSurge: ptrTo(intstr.FromString("abc"))}),
+			Entry("both literal zeros", &Rollout{MaxSurge: ptrTo(intstr.FromInt(0)), MaxUnavailable: ptrTo(intstr.FromInt(0))}),
+			Entry("both literal zero percentages", &Rollout{MaxSurge: ptrTo(intstr.FromString("0%")), MaxUnavailable: ptrTo(intstr.FromString("0%"))}),
+			Entry("omitted surge with zero unavailable", &Rollout{MaxUnavailable: ptrTo(intstr.FromInt(0))}),
+			Entry("omitted surge with zero-percent unavailable", &Rollout{MaxUnavailable: ptrTo(intstr.FromString("0%"))}),
+			Entry("a percentage above 100", &Rollout{MaxSurge: ptrTo(intstr.FromString("101%"))}),
+			Entry("an unavailable percentage above 100", &Rollout{MaxUnavailable: ptrTo(intstr.FromString("101%"))}),
+		)
+
+		It("accepts a templated rollout and a percentage", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxSurge:       ptrTo(intstr.FromString("{{ overrides.rolloutSurge }}")),
+				MaxUnavailable: ptrTo(intstr.FromString("25%")),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+
+		It("accepts a one-sided zero surge and 100%", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxSurge: ptrTo(intstr.FromInt(0)),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+
+			irp = validIRPWithMatchingName()
+			irp.Spec.Roles[0].Workload.Rollout = &Rollout{
+				MaxUnavailable: ptrTo(intstr.FromString("100%")),
+			}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})
 	})
 
@@ -524,6 +617,34 @@ var _ = Describe("InferenceRuntimeProfile L1 admission", func() {
 
 			irp := validIRPWithMatchingName()
 			irp.Spec.Roles[1].PodTemplate.Labels = map[string]string{"app": testPrefillRole}
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+		})
+
+		It("rejects serviceAccountName combined with kubernetesAPI", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.ServiceAccountName = "router-sa"
+			irp.Spec.Roles[1].PodTemplate.KubernetesAPI = &KubernetesAPIAccess{ServiceDiscovery: true}
+			err := k8sClient.Create(ctx, irp)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("mutually exclusive"))
+		})
+
+		It("accepts either serviceAccountName or kubernetesAPI alone", func() {
+			setupIRPVAP()
+			defer cleanupIRPVAP()
+
+			irp := validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.ServiceAccountName = "router-sa"
+			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
+
+			irp = validIRPWithMatchingName()
+			irp.Spec.Roles[1].PodTemplate.KubernetesAPI = &KubernetesAPIAccess{ServiceDiscovery: true}
 			Expect(k8sClient.Create(ctx, irp)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, irp)).To(Succeed())
 		})

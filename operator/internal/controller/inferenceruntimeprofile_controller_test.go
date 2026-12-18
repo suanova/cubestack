@@ -69,7 +69,7 @@ func validInferenceRuntimeProfile(name string) *aiv1alpha1.InferenceRuntimeProfi
 						Kind:     aiv1alpha1.WorkloadKindDeployment,
 						Replicas: ptrTo(intstr.FromInt(1)),
 					},
-					PodTemplate: aiv1alpha1.PodTemplate{Image: "registry.local/router:v1"},
+					PodTemplate: aiv1alpha1.PodTemplate{Image: testRouterImage},
 				},
 			},
 			Endpoint: aiv1alpha1.EndpointSpec{Role: testApplyRouterRole},

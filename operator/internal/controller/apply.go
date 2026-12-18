@@ -157,49 +157,12 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 			if err := ensureOwned(existing, isvc.UID); err != nil {
 				return statuses, nil, err
 			}
-			desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
-			switch {
-			case existingHash(existing) != existingHash(desired):
-				// Template change: apply the new template (rollout) — but only
-				// after every dependency has adopted the new template and is
-				// ready (design §5.1: one role updates and converges before the
-				// next starts), so a dependant never rolls out against a
-				// dependency that is mid-rollout. The gate is re-evaluated on
-				// the next reconcile — the dependency's readiness events drive
-				// it — so no progress state needs to be persisted.
-				converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
-				if err != nil {
-					return statuses, nil, err
-				}
-				if !converged {
-					res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
-					break // the loop tail reports the current (old) workload state
-				}
-				if err := r.updateWorkload(ctx, existing, desired); err != nil {
-					return statuses, nil, err
-				}
-				setProgressing(res, ProgressingRollout)
-			case existingReplicas(existing) != desiredReplicas(desired) || existingGroupSize(existing) != desiredGroupSize(desired):
-				// Only the workload structure changed — replicas and/or the
-				// LWS group size (design §3.2: size may be an override
-				// template). The template is identical, so none of this is a
-				// rollout.
-				if existingGroupSize(existing) != desiredGroupSize(desired) {
-					// The group size changed (alone or with replicas): apply
-					// the whole desired object; the identical template means
-					// the LWS resizes its groups without restarting pods.
-					if err := r.updateWorkload(ctx, existing, desired); err != nil {
-						return statuses, nil, err
-					}
-					setProgressing(res, ProgressingScaling)
-				} else {
-					// Only replicas changed: scale without touching the
-					// template.
-					if err := r.scaleWorkload(ctx, existing, desiredReplicas(desired)); err != nil {
-						return statuses, nil, err
-					}
-					setProgressing(res, ProgressingScaling)
-				}
+			waiting, err := r.applyExistingWorkload(ctx, isvc, profile, role, rr, rendered, rolesByName, renderedByName, models, multiModel, runtimes, existing, res)
+			if err != nil {
+				return statuses, nil, err
+			}
+			if waiting {
+				res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
 			}
 		}
 
@@ -219,6 +182,84 @@ func (r *InferenceServiceReconciler) applyWorkloads(ctx context.Context, isvc *a
 		return statuses, nil, err
 	}
 	return statuses, res, nil
+}
+
+// applyExistingWorkload applies the desired state to an existing workload: a
+// template change rolls out behind the dependency gate; a structure change
+// updates or scales without the template gate; a strategy-only change updates
+// the strategy without marking a rollout. waiting reports that the template
+// rollout was deferred on a dependency.
+func (r *InferenceServiceReconciler) applyExistingWorkload(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile, role *aiv1alpha1.Role, rr *renderer.RenderedRole, rendered *renderer.Result, rolesByName map[string]*aiv1alpha1.Role, renderedByName map[string]*renderer.RenderedRole, models map[string]*aiv1alpha1.ModelVersion, multiModel bool, runtimes map[string]renderer.RoleRuntime, existing client.Object, res *applyResult) (waiting bool, err error) {
+	desired := r.desiredWorkload(isvc, profile, role, rr, rendered, models, multiModel, runtimes)
+	strategyDrifted := !workloadRolloutEqual(existing, desired)
+	switch {
+	case existingHash(existing) != existingHash(desired):
+		// Template change: apply the new template (rollout) — but only after
+		// every dependency has adopted the new template and is ready (design
+		// §5.1: one role updates and converges before the next starts), so a
+		// dependant never rolls out against a dependency that is mid-rollout.
+		// The gate is re-evaluated on the next reconcile — the dependency's
+		// readiness events drive it — so no progress state needs to be
+		// persisted.
+		converged, err := r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes)
+		if err != nil {
+			return false, err
+		}
+		if !converged {
+			return true, nil
+		}
+		if err := r.updateWorkload(ctx, existing, desired); err != nil {
+			return false, err
+		}
+		setProgressing(res, ProgressingRollout)
+	case existingReplicas(existing) != desiredReplicas(desired) || existingGroupSize(existing) != desiredGroupSize(desired):
+		// Only the workload structure changed — replicas and/or the LWS group
+		// size (design §3.2: size may be an override template). The template
+		// is identical, so none of this is a rollout. A strategy change riding
+		// along is written by the same whole-object update.
+		if existingGroupSize(existing) != desiredGroupSize(desired) || strategyDrifted {
+			// The group size or rollout strategy changed (alone or with
+			// replicas): apply the whole desired object minus its Pod
+			// template; the identical combined hash means a diagnostic
+			// overrides annotation change must not restart pods.
+			if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
+				return false, err
+			}
+		} else if err := r.scaleWorkload(ctx, existing, desiredReplicas(desired)); err != nil {
+			// Only replicas changed: scale without touching the template.
+			return false, err
+		}
+		setProgressing(res, ProgressingScaling)
+	case strategyDrifted:
+		// A rollout-strategy-only edit: update the strategy without
+		// template-rollout gating or ProgressingRollout, since it does not
+		// restart Pods. Rollout values stay out of the pod hash; keep the
+		// existing Pod template so the diagnostic overrides annotation cannot
+		// trigger a rollout.
+		if err := r.updateWorkload(ctx, existing, workloadWithoutTemplateChange(existing, desired)); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// workloadWithoutTemplateChange returns desired with the existing workload's
+// Pod template kept. Used when the combined template hash is unchanged so a
+// diagnostic annotation difference (the overrides hash) cannot make
+// .spec.template differ and trigger an unwanted rollout.
+func workloadWithoutTemplateChange(existing, desired client.Object) client.Object {
+	out := desired.DeepCopyObject().(client.Object)
+	switch d := out.(type) {
+	case *appsv1.Deployment:
+		if e, ok := existing.(*appsv1.Deployment); ok {
+			d.Spec.Template = *e.Spec.Template.DeepCopy()
+		}
+	case *leaderworkersetv1.LeaderWorkerSet:
+		if e, ok := existing.(*leaderworkersetv1.LeaderWorkerSet); ok {
+			d.Spec.LeaderWorkerTemplate.WorkerTemplate = *e.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()
+		}
+	}
+	return out
 }
 
 // applyServiceMonitor creates or updates the ServiceMonitor scraping this
@@ -407,6 +448,11 @@ func (r *InferenceServiceReconciler) desiredWorkload(isvc *aiv1alpha1.InferenceS
 		claimName = modelClaimName(isvc.Name, roleModel.Name, multiModel)
 	}
 	podSpec := buildPodSpec(rr.PodTemplate, isvc.Name, roleModel, claimName, runtimes[role.Name].Resource, rr.ExtendedResources)
+	// A role that opts into platform-managed RBAC runs as the account the
+	// controller creates for it, whatever the profile left in the template.
+	if serviceDiscoveryEnabled(role) {
+		podSpec.ServiceAccountName = managedRBACName(isvc.Name, role.Name)
+	}
 	// Roles that referenced {{ model.credentialsPath }} get the S3 credentials
 	// Secret volume injected (design §4.5).
 	if rr.UsesCredentials {
@@ -567,6 +613,56 @@ func existingGroupSize(obj client.Object) int32 {
 // desiredGroupSize is the *spec.leaderWorkerTemplate.size of a desired LWS
 // workload; it shares the accessor with existingGroupSize.
 func desiredGroupSize(obj client.Object) int32 { return existingGroupSize(obj) }
+
+// intOrStringPtrEqual compares two optional IntOrString rollout fields.
+func intOrStringPtrEqual(a, b *intstr.IntOrString) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// workloadRolloutEqual reports whether the existing workload's rolling update
+// strategy already matches the desired one. A strategy-only edit must reach
+// the existing workload: the strategy is not part of the pod template hash.
+func workloadRolloutEqual(existing, desired client.Object) bool {
+	switch e := existing.(type) {
+	case *appsv1.Deployment:
+		d, ok := desired.(*appsv1.Deployment)
+		if !ok {
+			return false
+		}
+		if e.Spec.Strategy.Type != d.Spec.Strategy.Type {
+			return false
+		}
+		er, dr := e.Spec.Strategy.RollingUpdate, d.Spec.Strategy.RollingUpdate
+		if (er == nil) != (dr == nil) {
+			return false
+		}
+		if er == nil {
+			return true
+		}
+		return intOrStringPtrEqual(er.MaxSurge, dr.MaxSurge) &&
+			intOrStringPtrEqual(er.MaxUnavailable, dr.MaxUnavailable)
+	case *leaderworkersetv1.LeaderWorkerSet:
+		d, ok := desired.(*leaderworkersetv1.LeaderWorkerSet)
+		if !ok {
+			return false
+		}
+		if e.Spec.RolloutStrategy.Type != d.Spec.RolloutStrategy.Type {
+			return false
+		}
+		er, dr := e.Spec.RolloutStrategy.RollingUpdateConfiguration, d.Spec.RolloutStrategy.RollingUpdateConfiguration
+		if (er == nil) != (dr == nil) {
+			return false
+		}
+		if er == nil {
+			return true
+		}
+		return er.MaxSurge == dr.MaxSurge && er.MaxUnavailable == dr.MaxUnavailable
+	}
+	return true
+}
 
 // workloadReadyReplicas is the status.readyReplicas of a Deployment or
 // LeaderWorkerSet workload (0 when the object does not exist).
