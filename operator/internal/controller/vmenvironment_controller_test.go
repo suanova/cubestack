@@ -1949,16 +1949,14 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
 		env := vmTestEnvironment()
-		// The underlay is implemented, RoCE is delivered and GPU passthrough is
-		// validated by the guest-driver matrix; InfiniBand and ports still belong
-		// to later stories.
+		// The underlay, RoCE, GPU passthrough and application ports are
+		// implemented; InfiniBand still belongs to a later story.
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{
 			RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeInfiniBand,
 			Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"},
 		}
-		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
 		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
-		Expect(findings).To(HaveLen(2))
+		Expect(findings).To(HaveLen(1))
 		reasons := make([]string, 0, len(findings))
 		for _, finding := range findings {
 			reasons = append(reasons, finding.reason)
@@ -4015,6 +4013,12 @@ func deleteVMEnvironment(name string) {
 			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &routes.Items[i]))).To(Succeed())
 		}
 
+		udpRoutes := &gatewayv1.UDPRouteList{}
+		g.Expect(k8sClient.List(ctx, udpRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		for i := range udpRoutes.Items {
+			g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &udpRoutes.Items[i]))).To(Succeed())
+		}
+
 		consoleRoutes := &gatewayv1.HTTPRouteList{}
 		g.Expect(k8sClient.List(ctx, consoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
 		for i := range consoleRoutes.Items {
@@ -4058,6 +4062,9 @@ func deleteVMEnvironment(name string) {
 		leftRoutes := &gatewayv1.TCPRouteList{}
 		g.Expect(k8sClient.List(ctx, leftRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftRoutes.Items).To(BeEmpty())
+		leftUDPRoutes := &gatewayv1.UDPRouteList{}
+		g.Expect(k8sClient.List(ctx, leftUDPRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
+		g.Expect(leftUDPRoutes.Items).To(BeEmpty())
 		leftConsoleRoutes := &gatewayv1.HTTPRouteList{}
 		g.Expect(k8sClient.List(ctx, leftConsoleRoutes, client.InNamespace(testNamespace), label)).To(Succeed())
 		g.Expect(leftConsoleRoutes.Items).To(BeEmpty())

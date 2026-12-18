@@ -15,6 +15,8 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=listenersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=udproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get;list
@@ -235,13 +237,13 @@ func (c VMEnvironmentControllerConfig) portPool() portPoolConfig {
 	}
 }
 
-// VMEnvironmentReconciler runs the minimal VM environment loop: the spec gate,
-// the system-disk clone, the SSH credentials and cloud-init Secret, the
-// VirtualMachine and its Service, start/stop/restart, and the status
-// aggregation. Data disks, underlay and RoCE are delivered; InfiniBand,
-// passthrough devices, the console and application ports belong to later
-// stories; their spec fields are refused until then rather than silently
-// ignored.
+// VMEnvironmentReconciler runs the VM environment loop: the spec gate, the
+// system-disk clone, the SSH credentials and cloud-init Secret, the
+// VirtualMachine and its Service, start/stop/restart, the console and
+// application port publication, and the status aggregation. Data disks,
+// underlay, RoCE, the console and application ports are delivered; InfiniBand
+// and passthrough devices belong to later stories; their spec fields are
+// refused until then rather than silently ignored.
 type VMEnvironmentReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -448,7 +450,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		r.recordVMRestarted(env)
 	}
 
-	if vmSSHEnabled(env) {
+	if vmServiceNeeded(env) {
 		if err := r.applyVMSSHService(ctx, env); err != nil {
 			return r.recordVMStepFailure(desired, err)
 		}
@@ -520,6 +522,13 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	conflicted := conflictErr != nil && nameConflictOf(conflictErr, &conflict)
 	if conflictErr != nil && !conflicted {
 		return false, conflictErr
+	}
+	if len(findings) == 0 && !conflicted {
+		poolFindings, err := r.vmPortPoolFindings(ctx, env, cfg)
+		if err != nil {
+			return false, err
+		}
+		findings = append(findings, poolFindings...)
 	}
 	if len(findings) == 0 && !conflicted {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
@@ -1667,11 +1676,19 @@ func (r *VMEnvironmentReconciler) checkNameConflicts(ctx context.Context, env *a
 		probes = append(probes, vmNameProbe{kind: persistentVolumeClaimKind, name: vmDataDiskPVCName(env, disk.Name),
 			retained: true, role: vmDataDiskRoleValue, fresh: true, newObj: func() client.Object { return &corev1.PersistentVolumeClaim{} }})
 	}
-	if vmSSHEnabled(env) {
+	if vmServiceNeeded(env) {
 		probes = append(probes, vmNameProbe{kind: "Service", name: vmSSHServiceName(env),
 			newObj: func() client.Object { return &corev1.Service{} }})
+	}
+	if vmL4Exposed(env) {
 		probes = append(probes, vmNameProbe{kind: "ListenerSet", name: vmListenerSetName(env),
 			newObj: func() client.Object { return &gatewayv1.ListenerSet{} }})
+	}
+	if vmHasHTTPPorts(env) {
+		probes = append(probes, vmNameProbe{kind: httpRouteKind, name: vmHTTPRouteName(env),
+			newObj: func() client.Object { return &gatewayv1.HTTPRoute{} }})
+	}
+	if vmSSHEnabled(env) {
 		if env.Spec.SSH == nil || env.Spec.SSH.AuthorizedKeysSecret == nil {
 			probes = append(probes, vmNameProbe{kind: secretKind, name: vmSSHClientKeySecretName(env),
 				newObj: func() client.Object { return &corev1.Secret{} }})
@@ -1870,6 +1887,7 @@ func vmSpecFindingsWithGuest(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VM
 	}
 	findings = append(findings, vmReservedFieldFindings(env)...)
 	findings = append(findings, vmGPUFindings(env, image)...)
+	findings = append(findings, vmPortFindings(env)...)
 	return findings
 }
 
@@ -2030,10 +2048,6 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	}
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled && env.Spec.Network.RDMAType == aiv1alpha1.RDMATypeInfiniBand {
 		findings = append(findings, vmSpecFinding{reason: reasonRdmaTypeNotSupported, message: vmRDMAInfiniBandMessage})
-	}
-	if len(env.Spec.Ports) > 0 {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.ports is not supported yet"})
 	}
 	return findings
 }
@@ -3114,10 +3128,13 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder = builder.Owns(&gatewayv1.TCPRoute{}).
 				Watches(&gatewayv1.TCPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPortRelease))
 		}},
+		{udpRouteKind, func() {
+			builder = builder.Owns(&gatewayv1.UDPRoute{})
+		}},
 		{httpRouteKind, func() {
 			// The console route lives in the proxy's namespace, so it cannot be an
 			// Owns watch; its labels carry the environment's identity instead.
-			builder.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleRoute))
+			builder.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMHTTPRoute))
 		}},
 	}
 	for _, watch := range watches {

@@ -1,11 +1,24 @@
 # A virtual machine environment in its minimal working form: the pod network,
-# SSH, and a system disk cloned from a catalogued image. Data disks, underlay
-# and RoCE are implemented; GPUs, InfiniBand and application ports are accepted
+# SSH, and a system disk cloned from a catalogued image. Data disks, underlay,
+# RoCE and application ports are implemented; GPUs and InfiniBand are accepted
 # by the CRD but refused by the controller until their stories land. To attach
 # a RoCE VF, add:
 #   network:
 #     rdmaEnabled: true
 #     rdmaType: roce
+#
+# To expose guest services, add ports. An http port is published through the
+# shared gateway under /dev/<namespace>/<name>/port/<port-name>/; a tcp or udp
+# port gets its own L4 listener on the gateway. The guest service must listen
+# on the pod network interface — with an underlay attached it must listen on
+# 0.0.0.0 so the pod network can reach it:
+#   ports:
+#     - name: web
+#       type: http
+#       containerPort: 8080
+#     - name: postgres
+#       type: tcp
+#       containerPort: 5432
 #
 # The image names an entry in the VMImage catalogue, not a container image:
 # an environment can only be built from a disk the platform has imported.
