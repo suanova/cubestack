@@ -2887,6 +2887,9 @@ function OverrideInput({
   const fabric = fabrics && fabrics.length > 0 ? rdmaFabricOf(value) : null;
   const fabricOffered =
     fabric === "" || (fabric !== null && fabrics?.some((f) => f.id === fabric));
+  // No fabric is offered by the nodes: there is nothing to pick and typing a
+  // resource name by hand would request a device the cluster cannot allocate.
+  const rdmaUnavailable = Array.isArray(fabrics) && fabrics.length === 0;
   if (fabric !== null && fabrics && fabricOffered) {
     const options = fabrics;
     const fabricLabel = (id: RdmaFabricId): string => (id === "roce" ? "RoCE" : "InfiniBand");
@@ -2953,6 +2956,8 @@ function OverrideInput({
             multiple
             size="small"
             fullWidth
+            disabled={rdmaUnavailable}
+            renderValue={rdmaUnavailable ? () => t("inf.deploy.rdmaNone") : undefined}
             value={list}
             data-od-id={`override-${decl.name}`}
             onChange={(e) => onChange((e.target.value as Array<number | string>).map(String))}
@@ -2969,6 +2974,8 @@ function OverrideInput({
         <TextField
           size="small"
           fullWidth
+          disabled={rdmaUnavailable}
+          placeholder={rdmaUnavailable ? t("inf.deploy.rdmaNone") : undefined}
           value={list.join(",")}
           data-od-id={`override-${decl.name}`}
           onChange={(e) => onChange(splitList(e.target.value))}
@@ -3005,7 +3012,7 @@ function OverrideInput({
   if (decl.enum && decl.enum.length > 0) {
     return (
       <WizField label={label} hint={decl.description ?? undefined}>
-        <Select size="small" fullWidth value={value} data-od-id={`override-${decl.name}`} onChange={(e) => onChange(e.target.value as number | string)}>
+        <Select size="small" fullWidth disabled={rdmaUnavailable} renderValue={rdmaUnavailable ? () => t("inf.deploy.rdmaNone") : undefined} value={value} data-od-id={`override-${decl.name}`} onChange={(e) => onChange(e.target.value as number | string)}>
           {decl.enum.map((v) => (
             <MenuItem key={String(v)} value={v}>{String(v)}</MenuItem>
           ))}
@@ -3018,6 +3025,8 @@ function OverrideInput({
       <TextField
         size="small"
         fullWidth
+        disabled={rdmaUnavailable}
+        placeholder={rdmaUnavailable ? t("inf.deploy.rdmaNone") : undefined}
         type={decl.type === "integer" ? "number" : "text"}
         value={value}
         data-od-id={`override-${decl.name}`}

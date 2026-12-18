@@ -2157,9 +2157,9 @@ describe("deploy wizard", () => {
     act(() => root.unmount());
   });
 
-  it("leaves extendedResources empty when no node advertises RDMA", async () => {
-    // With nothing to offer there is no picker and no value: the field stays
-    // empty and out of the request.
+  it("disables extendedResources when no node advertises RDMA", async () => {
+    // With nothing to offer there is no picker, no value, and no hand-typed
+    // resource: the field is disabled and stays out of the request.
     const { container, root, calls } = renderWithBoth(
       extendedResourcesOptions([rdmaNode("worker-a", 8, 0, 0)], 8),
     );
@@ -2173,7 +2173,10 @@ describe("deploy wizard", () => {
     const step2 = document.body.querySelector('[data-step="2"]') as HTMLElement;
     const field = step2.querySelector('[data-od-id="override-extendedResources"]') as HTMLElement;
     expect(field.querySelector('[role="combobox"]')).toBeNull();
-    expect((field.querySelector("input") as HTMLInputElement).value).toBe("");
+    const input = field.querySelector("input") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe("无可用RDMA设备");
+    expect(input.disabled).toBe(true);
 
     await pickModelAndCreate();
     expect((calls.find((c) => c.method === "POST")?.body as { overrides?: unknown }).overrides).toEqual({});
