@@ -44,6 +44,22 @@ const RDMA_RESOURCE_NAMES = {
   infiniband: "rdma/ib_shared_devices",
 } as const;
 
+const KNOWN_RDMA_RESOURCES: ReadonlySet<string> = new Set(Object.values(RDMA_RESOURCE_NAMES));
+const KNOWN_GPU_RESOURCES: ReadonlySet<string> = new Set(Object.values(GPU_RESOURCE_NAMES));
+
+/**
+ * Whether a node's allocatable resource is an extended resource the wizard
+ * does not recognize as a GPU or a default RDMA fabric. A site that renames
+ * --rdma-ib-resource / --rdma-roce-resource (e.g. `example.com/ib`) still
+ * advertises an extended resource; there is no naming rule to tell it apart
+ * from another device, so the wizard keeps its manual input to avoid hiding
+ * RDMA behind a disabled field.
+ */
+function isUnrecognizedExtendedResource(name: string): boolean {
+  if (!name.includes("/")) return false;
+  return !KNOWN_RDMA_RESOURCES.has(name) && !KNOWN_GPU_RESOURCES.has(name);
+}
+
 /** A node's allocatable count for one resource; 0 when it does not offer it. */
 function allocatableCount(node: V1Node, resource: string): number {
   const raw = node.status?.allocatable?.[resource];
@@ -68,7 +84,17 @@ export interface NodeOption {
    */
   allocatable: {
     gpu: Record<string, number>;
-    rdma: { roce: number; infiniband: number };
+    rdma: {
+      roce: number;
+      infiniband: number;
+      /**
+       * Extended resources the node advertises that the portal does not
+       * recognize as a GPU or a default RDMA fabric — a site that renamed the
+       * operator's RDMA resource flags. The wizard cannot derive their
+       * counts, so any entry here keeps the field's manual input.
+       */
+      other: string[];
+    };
   };
 }
 
@@ -223,6 +249,9 @@ function offeredNodes(nodes: V1Node[]): NodeOption[] {
           rdma: {
             roce: allocatableCount(node, RDMA_RESOURCE_NAMES.roce),
             infiniband: allocatableCount(node, RDMA_RESOURCE_NAMES.infiniband),
+            other: Object.keys(node.status?.allocatable ?? {})
+              .filter((name) => isUnrecognizedExtendedResource(name) && allocatableCount(node, name) > 0)
+              .sort(),
           },
         },
       };
