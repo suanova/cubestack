@@ -253,7 +253,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// rollout (design §7.1); the gate restricts this pass to that step.
 		// An empty applied line is not proof of a first apply: inspect what is
 		// already running before accepting the resolved line as a baseline.
-		gate, err := r.prepareLineChangeForReconcile(ctx, &isvc, desired, resolved)
+		gate, err := r.prepareLineChangeForReconcile(ctx, &isvc, desired, resolved, &rendered)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -261,17 +261,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err != nil {
 			return r.handleWorkloadApplyError(desired, err, writeStatus)
 		}
-		if err := r.finishLineChange(ctx, &isvc, desired, resolved, &rendered, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0); err != nil {
+		if err := r.finishLineChange(ctx, &isvc, desired, resolved, &rendered, rolesStatus, applyRes.Updated, len(applyRes.WaitingDependencies) == 0 && len(applyRes.Gated) == 0); err != nil {
 			return ctrl.Result{}, err
 		}
 		desired.Status.Roles = rolesStatus
-		if len(applyRes.WaitingDependencies) > 0 {
-			setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForDependencies, fmt.Errorf("waiting for roles: %s", strings.Join(applyRes.WaitingDependencies, ", ")))
-		} else {
-			// Fully applied: adopt the revision and report WorkloadsApplied.
-			desired.Status.Profile.Revision = rev
-			setWorkloadsAppliedCondition(&desired.Status.Conditions, "", nil)
-		}
+		setWorkloadsAppliedState(desired, applyRes, rev)
 		// The ServiceMonitor could not be applied because the cluster does not
 		// serve its CRD: retry on a timer, since no object event announces the
 		// later install. A shorter workload-readiness requeue set below still
@@ -337,6 +331,22 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		res.RequeueAfter = credentialsCopyRetryInterval
 	}
 	return res, writeStatus()
+}
+
+// setWorkloadsAppliedState reports the apply pass outcome: dependency waits
+// and line-change phase gates both leave the revision unadopted until every
+// desired Service and workload has actually been written.
+func setWorkloadsAppliedState(desired *aiv1alpha1.InferenceService, applyRes *applyResult, rev string) {
+	switch {
+	case len(applyRes.WaitingDependencies) > 0:
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForDependencies, fmt.Errorf("waiting for roles: %s", strings.Join(applyRes.WaitingDependencies, ", ")))
+	case len(applyRes.Gated) > 0:
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, reasonWaitingForLineChange, fmt.Errorf("waiting for line-change phases: %s", strings.Join(applyRes.Gated, ", ")))
+	default:
+		// Fully applied: adopt the revision and report WorkloadsApplied.
+		desired.Status.Profile.Revision = rev
+		setWorkloadsAppliedCondition(&desired.Status.Conditions, "", nil)
+	}
 }
 
 // handleWorkloadApplyError reports a failed apply pass on the WorkloadsApplied
@@ -434,10 +444,15 @@ func markRenderFailed(desired *aiv1alpha1.InferenceService, profile *aiv1alpha1.
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionEndpointReady)
 	meta.RemoveStatusCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady)
-	setProgressingCondition(&desired.Status.Conditions, nil, "")
+	if desired.Status.Rollout != nil {
+		setLineChangeConditions(desired, nil)
+	} else {
+		setProgressingCondition(&desired.Status.Conditions, nil, "")
+	}
 	if hasCatalogSlot(profile) {
 		res.RequeueAfter = slotSourceRetryInterval
 	}
+	res.RequeueAfter = lineChangeRequeueAfter(res.RequeueAfter, desired.Status.Rollout)
 }
 
 // hasCatalogSlot reports whether the profile declares an asset whose source is

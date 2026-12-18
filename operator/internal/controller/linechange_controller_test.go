@@ -166,6 +166,12 @@ var _ = Describe("PD line-change orchestration", func() {
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(cond.Reason).To(Equal("PDLineChange"))
+			// The new profile revision is not adopted until every role has
+			// actually been written.
+			applied := meta.FindStatusCondition(got.Status.Conditions, aiv1alpha1.ConditionWorkloadsApplied)
+			g.Expect(applied).NotTo(BeNil())
+			g.Expect(applied.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(applied.Reason).To(Equal(reasonWaitingForLineChange))
 		}, "15s", "200ms").Should(Succeed())
 
 		// The router reports zero replicas: Upgrading starts and the backends roll.

@@ -805,6 +805,41 @@ var _ = Describe("applyWorkloads gate", func() {
 		Expect(prefill.Spec.Template.Spec.Containers[0].Image).To(Equal(testEngineImageV2))
 	})
 
+	It("waits for a dependency's target adoption when creating a dependent during a line change", func() {
+		name := "apply-create-dep-target"
+		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())
+		prof, rr := build(name)
+		prof.Spec.Roles = append(prof.Spec.Roles, aiv1alpha1.Role{
+			Name:        testApplyDecodeRole,
+			Workload:    aiv1alpha1.Workload{Kind: aiv1alpha1.WorkloadKindDeployment},
+			PodTemplate: prof.Spec.Roles[0].PodTemplate,
+		})
+		rr = append(rr, roleResult(prof.Spec.Roles[2], 1))
+		prof.Spec.Roles[1].DependsOn = []string{testApplyDecodeRole}
+		r := applyReconciler()
+		gate := &applyGate{replicas: map[string]int64{testApplyRouterRole: 0}}
+
+		_, res, err := r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+
+		// The dependency's old generation reports ready, but its template is
+		// being updated in this pass: the new dependent must still wait.
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		rr[2].PodTemplate.Image = testEngineImageV2
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(Equal([]string{testApplyPrefillRole}))
+		prefill := &appsv1.Deployment{}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill))).To(BeTrue())
+
+		setDeploymentStatus(name+"-"+testApplyDecodeRole, 1, 1, 1)
+		_, res, err = r.applyWorkloadsGated(ctx, mustGetISVC(ctx, name), prof, &renderer.Result{Roles: rr, Overrides: map[string]string{}}, roleModelsFor(prof, model()), nil, nil, gate)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.WaitingDependencies).To(BeEmpty())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name + "-" + testApplyPrefillRole, Namespace: testNamespace}, prefill)).To(Succeed())
+	})
+
 	It("preserves the Service engine-version label during a gated phase", func() {
 		name := "apply-gate-label"
 		Expect(k8sClient.Create(ctx, isvcForApply(name))).To(Succeed())

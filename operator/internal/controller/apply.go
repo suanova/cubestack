@@ -41,6 +41,11 @@ type applyResult struct {
 	// WaitingDependencies lists the roles whose creation is gated on a
 	// not-yet-ready dependency (WorkloadsApplied=False, WaitingForDependencies).
 	WaitingDependencies []string
+	// Gated lists the roles whose desired Services/workloads are deferred by
+	// an active line-change phase gate (WorkloadsApplied=False,
+	// WaitingForLineChange). Kept separate from WaitingDependencies because
+	// the phase gate, not a dependency, is holding them.
+	Gated []string
 	// Progressing describes what the apply phase did this reconcile
 	// ("" when nothing was applied); the aggregate step turns it into the
 	// Progressing condition.
@@ -138,11 +143,16 @@ func (r *InferenceServiceReconciler) applyWorkloadsGated(ctx context.Context, is
 		// The gate may hold a role's replicas or skip it entirely; the status
 		// echo and readiness below must reflect the effective shape.
 		effective := *rr
+		gatedByPhase := false
 		if gate != nil {
 			if replicas, ok := gate.replicas[role.Name]; ok {
 				effective.Replicas = replicas
+				if replicas != rr.Replicas {
+					gatedByPhase = true
+				}
 			}
 			if gate.onlyRole != "" && role.Name != gate.onlyRole {
+				res.Gated = append(res.Gated, role.Name)
 				existing, err := r.getWorkload(ctx, isvc, role)
 				if err != nil && !apierrors.IsNotFound(err) {
 					return statuses, nil, err
@@ -170,6 +180,9 @@ func (r *InferenceServiceReconciler) applyWorkloadsGated(ctx context.Context, is
 		}
 		if updated {
 			res.Updated[role.Name] = true
+		}
+		if gatedByPhase {
+			res.Gated = append(res.Gated, role.Name)
 		}
 		if waiting {
 			res.WaitingDependencies = append(res.WaitingDependencies, role.Name)
@@ -851,7 +864,16 @@ func (r *InferenceServiceReconciler) applyRoleWorkload(ctx context.Context, isvc
 	switch {
 	case apierrors.IsNotFound(err):
 		if rr.Replicas != 0 {
-			ready, err := r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel, gate)
+			var ready bool
+			var err error
+			if gate != nil {
+				// During a line-change phase a new dependent waits for its
+				// dependency's target adoption, not merely an old-generation
+				// ready count.
+				ready, err = r.dependenciesConverged(ctx, isvc, profile, rolesByName, renderedByName, role, rendered, models, multiModel, runtimes, gate)
+			} else {
+				ready, err = r.dependenciesReady(ctx, isvc, rolesByName, renderedByName, role, models, multiModel, gate)
+			}
 			if err != nil {
 				return nil, false, false, false, "", err
 			}

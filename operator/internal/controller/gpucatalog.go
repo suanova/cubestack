@@ -153,17 +153,33 @@ func parseGPUCatalog(data map[string]string) (*gpuCatalog, error) {
 		if build.Engine == "" || build.Version == "" || build.Image == "" {
 			return nil, fmt.Errorf("GPU catalog build %q must set engine, version and image", id)
 		}
-		if errs := validation.IsValidLabelValue(build.Version); len(errs) > 0 {
-			return nil, fmt.Errorf(
-				"GPU catalog build %q has invalid version %q: the version line must be a valid Kubernetes label value (%s)",
-				id, build.Version, strings.Join(errs, "; "))
-		}
 		for slot, cm := range build.Entrypoints {
 			if slot == "" {
 				return nil, fmt.Errorf("GPU catalog build %q has an entrypoint with an empty slot name", id)
 			}
 			if cm == "" {
 				return nil, fmt.Errorf("GPU catalog build %q entrypoint %q has an empty ConfigMap name", id, slot)
+			}
+		}
+	}
+	// A build's version line is written to the role Service label, but only
+	// builds an engine versions map actually references can be resolved onto
+	// one; an unreferenced build must not make the whole catalog unusable.
+	for i := range catalog.GPUTypes {
+		engines := catalog.GPUTypes[i].Engines
+		for _, engine := range slices.Sorted(maps.Keys(engines)) {
+			entry := engines[engine]
+			for _, line := range slices.Sorted(maps.Keys(entry.Versions)) {
+				id := entry.Versions[line]
+				build, ok := catalog.Builds[id]
+				if !ok {
+					continue // resolveBuild reports the missing build as CatalogInvalid
+				}
+				if errs := validation.IsValidLabelValue(build.Version); len(errs) > 0 {
+					return nil, fmt.Errorf(
+						"GPU catalog build %q (engine %q, version line %q) has invalid version %q: the version line must be a valid Kubernetes label value (%s)",
+						id, engine, line, build.Version, strings.Join(errs, "; "))
+				}
 			}
 		}
 	}

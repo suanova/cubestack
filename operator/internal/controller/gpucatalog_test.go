@@ -466,6 +466,22 @@ gpuTypes:
 		Expect(isCatalogParseError(nil)).To(BeFalse())
 	})
 
+	It("accepts an unreferenced build with an invalid version line", func() {
+		catalog := parse(`
+builds:
+  sglang-unused:
+    engine: sglang
+    version: "0.5.14-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    image: registry/sglang:unused
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+`)
+		Expect(catalog).NotTo(BeNil())
+	})
+
 	DescribeTable("rejects a malformed catalog",
 		func(data map[string]string, want string) {
 			_, err := parseGPUCatalog(data)
@@ -572,12 +588,21 @@ builds:
     engine: sglang
     version: "0.5.14"
 `}, `build "sglang-0.5.14"`),
-		Entry("a version line that is not a valid label value", map[string]string{gpuCatalogKey: `
+		Entry("a referenced version line that is not a valid label value", map[string]string{gpuCatalogKey: `
 builds:
   sglang-long:
     engine: sglang
     version: "0.5.14-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     image: registry/sglang:long
+gpuTypes:
+- pattern: "MXC5*"
+  vendor: metax
+  resource: metax-tech.com/gpu
+  productLabel: metax-tech.com/gpu.product
+  engines:
+    sglang:
+      versions:
+        "0.5.14-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": sglang-long
 `}, `valid Kubernetes label value`),
 		Entry("an empty entrypoint value", map[string]string{gpuCatalogKey: `
 builds:

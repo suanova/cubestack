@@ -164,19 +164,29 @@ var _ = Describe("PD line-change helpers", func() {
 				lineChangeRoleStatus(testEndpointRole, 1, 1),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(draining(), roles, nil, nil, 0, testEndpointRole)
+			got := advanceLineChange(draining(), roles, nil, nil, 0, true, 0, testEndpointRole)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
+
+			// The workload controller has not acknowledged the zero scale yet.
+			got = advanceLineChange(draining(), []aiv1alpha1.RoleStatus{
+				lineChangeRoleStatus(testEndpointRole, 0, 0),
+				lineChangeRoleStatus(testOtherRole, 1, 1),
+			}, nil, nil, 0, false, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 		})
 
-		It("keeps Draining while endpoint Pods are still terminating", func() {
+		It("keeps Draining while endpoint or retired-role Pods remain", func() {
 			roles := []aiv1alpha1.RoleStatus{
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(draining(), roles, nil, nil, 1, testEndpointRole)
+			got := advanceLineChange(draining(), roles, nil, nil, 1, true, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
 
-			got = advanceLineChange(draining(), roles, nil, nil, 0, testEndpointRole)
+			got = advanceLineChange(draining(), roles, nil, nil, 0, true, 1, testEndpointRole)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseDraining))
+
+			got = advanceLineChange(draining(), roles, nil, nil, 0, true, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 		})
 
@@ -185,10 +195,22 @@ var _ = Describe("PD line-change helpers", func() {
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(upgrading(), roles, map[string]bool{testOtherRole: true}, targetReadyFor(testOtherRole), 0, testEndpointRole)
+			got := advanceLineChange(upgrading(), roles, map[string]bool{testOtherRole: true}, targetReadyFor(testOtherRole), 0, true, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 
-			got = advanceLineChange(upgrading(), roles, nil, targetReadyFor(), 0, testEndpointRole)
+			got = advanceLineChange(upgrading(), roles, nil, targetReadyFor(), 0, true, 0, testEndpointRole)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
+		})
+
+		It("keeps Upgrading while a late endpoint or retired-role Pod appears", func() {
+			roles := []aiv1alpha1.RoleStatus{
+				lineChangeRoleStatus(testEndpointRole, 0, 0),
+				lineChangeRoleStatus(testOtherRole, 1, 1),
+			}
+			got := advanceLineChange(upgrading(), roles, nil, targetReadyFor(testOtherRole), 1, true, 0, testEndpointRole)
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
+
+			got = advanceLineChange(upgrading(), roles, nil, targetReadyFor(testOtherRole), 0, true, 1, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseUpgrading))
 		})
 
@@ -197,7 +219,7 @@ var _ = Describe("PD line-change helpers", func() {
 				lineChangeRoleStatus(testEndpointRole, 0, 0),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			got := advanceLineChange(upgrading(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testOtherRole), 0, testEndpointRole)
+			got := advanceLineChange(upgrading(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testOtherRole), 0, true, 0, testEndpointRole)
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})
 
@@ -206,16 +228,21 @@ var _ = Describe("PD line-change helpers", func() {
 				lineChangeRoleStatus(testEndpointRole, 1, 1),
 				lineChangeRoleStatus(testOtherRole, 1, 1),
 			}
-			Expect(advanceLineChange(restoring(), roles, nil, targetReadyFor(testEndpointRole, testOtherRole), 0, testEndpointRole)).To(BeNil())
+			Expect(advanceLineChange(restoring(), roles, nil, targetReadyFor(testEndpointRole, testOtherRole), 0, true, 0, testEndpointRole)).To(BeNil())
 
 			// The endpoint was just scaled back this pass: wait for its
 			// readiness before clearing the sequence.
-			got := advanceLineChange(restoring(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testEndpointRole, testOtherRole), 0, testEndpointRole)
+			got := advanceLineChange(restoring(), roles, map[string]bool{testEndpointRole: true}, targetReadyFor(testEndpointRole, testOtherRole), 0, true, 0, testEndpointRole)
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 
 			// The endpoint template is still rolling: wait for adoption too.
-			got = advanceLineChange(restoring(), roles, nil, targetReadyFor(testOtherRole), 0, testEndpointRole)
+			got = advanceLineChange(restoring(), roles, nil, targetReadyFor(testOtherRole), 0, true, 0, testEndpointRole)
+			Expect(got).NotTo(BeNil())
+			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
+
+			// A retired-role Pod keeps the sequence in Restoring.
+			got = advanceLineChange(restoring(), roles, nil, targetReadyFor(testEndpointRole, testOtherRole), 0, true, 1, testEndpointRole)
 			Expect(got).NotTo(BeNil())
 			Expect(got.Phase).To(Equal(aiv1alpha1.RolloutPhaseRestoring))
 		})

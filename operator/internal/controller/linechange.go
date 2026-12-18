@@ -100,15 +100,18 @@ func nextLineChange(isvc *aiv1alpha1.InferenceService, pd bool, line string, liv
 }
 
 // advanceLineChange moves a sequence to its next phase from the observed role
-// statuses, target-template readiness, what the apply pass changed, and the
-// endpoint Pod count. The transitions are the gates of design §7.1: Draining
-// waits until the endpoint has no replicas left and no non-terminal Pods
-// (including terminating Pods) remain; Upgrading until every backend role has
-// adopted its target template and is ready and was not updated this pass; and
-// Restoring until every role (including the endpoint) has adopted its target
-// template, is ready, and the endpoint was not just scaled. It returns nil when
-// the sequence is complete.
-func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated, targetReady map[string]bool, endpointPods int, endpointRole string) *aiv1alpha1.RolloutStatus {
+// statuses, target-template readiness, what the apply pass changed, the
+// endpoint Pod count, the endpoint workload's acknowledged zero scale, and
+// retired-role Pod count. The transitions are the gates of design §7.1:
+// Draining waits until the endpoint workload has observed its zero scale, has
+// no ready replicas and no non-terminal Pods (including terminating Pods), and
+// no retired-role Pod remains; Upgrading until the same endpoint proof holds
+// and every backend role has adopted its target template and is ready and was
+// not updated this pass; and Restoring until no retired-role Pod remains and
+// every role (including the endpoint) has adopted its target template, is
+// ready, and the endpoint was not just scaled. It returns nil when the sequence
+// is complete.
+func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.RoleStatus, updated, targetReady map[string]bool, endpointPods int, endpointDrained bool, retiredPods int, endpointRole string) *aiv1alpha1.RolloutStatus {
 	if current == nil {
 		return nil
 	}
@@ -119,13 +122,16 @@ func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.Rol
 			if role.Name != endpointRole {
 				continue
 			}
-			if role.Replicas == 0 && role.ReadyReplicas == 0 && endpointPods == 0 {
+			if role.Replicas == 0 && role.ReadyReplicas == 0 && endpointPods == 0 && endpointDrained && retiredPods == 0 {
 				next.Phase = aiv1alpha1.RolloutPhaseUpgrading
 				return &next
 			}
 		}
 		return &next
 	case aiv1alpha1.RolloutPhaseUpgrading:
+		if endpointPods != 0 || !endpointDrained || retiredPods != 0 {
+			return &next
+		}
 		for _, role := range roles {
 			if role.Name == endpointRole {
 				continue
@@ -137,7 +143,7 @@ func advanceLineChange(current *aiv1alpha1.RolloutStatus, roles []aiv1alpha1.Rol
 		next.Phase = aiv1alpha1.RolloutPhaseRestoring
 		return &next
 	case aiv1alpha1.RolloutPhaseRestoring:
-		if updated[endpointRole] {
+		if updated[endpointRole] || retiredPods != 0 {
 			return &next
 		}
 		for _, role := range roles {
@@ -179,8 +185,11 @@ func prepareLineChange(isvc, desired *aiv1alpha1.InferenceService, profile *aiv1
 
 // prepareLineChangeForReconcile inspects the live baseline when an applied
 // line must be recovered, then starts or continues the sequence and returns
-// its apply gate.
-func (r *InferenceServiceReconciler) prepareLineChangeForReconcile(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, resolved *resolveResult) (*applyGate, error) {
+// its apply gate. An active Restoring hold releases the endpoint only after
+// the backends pass adoption and readiness on this pass; a successfully
+// rendered replacement whose backend templates changed while the shared line
+// is unknown re-enters Draining before any workload is written.
+func (r *InferenceServiceReconciler) prepareLineChangeForReconcile(ctx context.Context, isvc, desired *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result) (*applyGate, error) {
 	var live lineBaseline
 	if isvc.Status.Rollout == nil && isvc.Status.AppliedEngineVersion == "" &&
 		profileHasPDRoles(resolved.profile) && resolved.line != "" {
@@ -190,7 +199,53 @@ func (r *InferenceServiceReconciler) prepareLineChangeForReconcile(ctx context.C
 			return nil, err
 		}
 	}
-	return prepareLineChange(isvc, desired, resolved.profile, resolved.line, live), nil
+	gate := prepareLineChange(isvc, desired, resolved.profile, resolved.line, live)
+	rollout := desired.Status.Rollout
+	if rollout == nil {
+		return gate, nil
+	}
+	endpointRole := resolved.profile.Spec.Endpoint.Role
+	switch rollout.Phase {
+	case aiv1alpha1.RolloutPhaseRestoring:
+		if resolved.line == "" {
+			changed, err := r.backendTemplatesChanged(ctx, isvc, resolved, rendered)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				rollout.Phase = aiv1alpha1.RolloutPhaseDraining
+				rollout.StartedAt = metav1.Now()
+				return lineChangeGate(rollout, endpointRole), nil
+			}
+		}
+		ready, err := r.backendsTargetReady(ctx, isvc, resolved, rendered, rollout.TargetLine)
+		if err != nil {
+			return nil, err
+		}
+		retired, err := r.retiredRolePodCount(ctx, isvc, resolved.profile)
+		if err != nil {
+			return nil, err
+		}
+		if !ready || retired > 0 {
+			return &applyGate{replicas: map[string]int64{endpointRole: 0}}, nil
+		}
+	case aiv1alpha1.RolloutPhaseUpgrading:
+		// A late endpoint Pod (or a retired endpoint role's Pod) means the
+		// drain proof lapsed: scale the endpoint down and defer backend
+		// updates until the Pods are gone.
+		endpointPods, err := r.activeRolePodCount(ctx, isvc, endpointRole)
+		if err != nil {
+			return nil, err
+		}
+		retired, err := r.retiredRolePodCount(ctx, isvc, resolved.profile)
+		if err != nil {
+			return nil, err
+		}
+		if endpointPods > 0 || retired > 0 {
+			return &applyGate{onlyRole: endpointRole, replicas: map[string]int64{endpointRole: 0}}, nil
+		}
+	}
+	return gate, nil
 }
 
 // inspectLiveLine inspects existing GPU workloads and Pods to recover the
@@ -366,26 +421,19 @@ func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc,
 		if err != nil {
 			return err
 		}
-		renderedByName := make(map[string]*renderer.RenderedRole, len(rendered.Roles))
-		for i := range rendered.Roles {
-			renderedByName[rendered.Roles[i].Name] = &rendered.Roles[i]
+		endpointDrained, err := r.endpointWorkloadScaledToZero(ctx, isvc, profileRoleByName(profile, endpointRole))
+		if err != nil {
+			return err
 		}
-		multiModel := len(distinctModels(resolved.models)) > 1
-		targetReady := make(map[string]bool, len(profile.Spec.Roles))
-		for i := range profile.Spec.Roles {
-			role := &profile.Spec.Roles[i]
-			rr := renderedByName[role.Name]
-			if rr == nil {
-				targetReady[role.Name] = false
-				continue
-			}
-			ready, err := r.roleTargetReady(ctx, isvc, profile, role, rr, rendered, resolved.models, multiModel, resolved.runtimes)
-			if err != nil {
-				return err
-			}
-			targetReady[role.Name] = ready
+		retiredPods, err := r.retiredRolePodCount(ctx, isvc, profile)
+		if err != nil {
+			return err
 		}
-		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, targetReady, endpointPods, endpointRole)
+		targetReady, err := r.targetReadyMap(ctx, isvc, resolved, rendered, desired.Status.Rollout.TargetLine)
+		if err != nil {
+			return err
+		}
+		advanced := advanceLineChange(desired.Status.Rollout, roles, updated, targetReady, endpointPods, endpointDrained, retiredPods, endpointRole)
 		if advanced == nil {
 			if profileHasPDRoles(profile) {
 				desired.Status.AppliedEngineVersion = desired.Status.Rollout.TargetLine
@@ -407,6 +455,142 @@ func (r *InferenceServiceReconciler) finishLineChange(ctx context.Context, isvc,
 	}
 	desired.Status.AppliedEngineVersion = ""
 	return nil
+}
+
+// targetReadyMap computes target-template adoption for every profile role. A
+// GPU role whose rendered line is unknown or differs from the sequence's
+// recorded target line is never ready, so a non-PD replacement cannot release
+// the endpoint with incompatible backends.
+func (r *InferenceServiceReconciler) targetReadyMap(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, targetLine string) (map[string]bool, error) {
+	profile := resolved.profile
+	renderedByName := make(map[string]*renderer.RenderedRole, len(rendered.Roles))
+	for i := range rendered.Roles {
+		renderedByName[rendered.Roles[i].Name] = &rendered.Roles[i]
+	}
+	multiModel := len(distinctModels(resolved.models)) > 1
+	targetReady := make(map[string]bool, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		rr := renderedByName[role.Name]
+		if rr == nil {
+			targetReady[role.Name] = false
+			continue
+		}
+		ready, err := r.roleTargetReady(ctx, isvc, profile, role, rr, rendered, resolved.models, multiModel, resolved.runtimes)
+		if err != nil {
+			return nil, err
+		}
+		if ready && roleRequestsGPU(role) {
+			line := resolved.runtimes[role.Name].Line
+			if targetLine == "" || line != targetLine {
+				ready = false
+			}
+		}
+		targetReady[role.Name] = ready
+	}
+	return targetReady, nil
+}
+
+// backendsTargetReady reports whether every non-endpoint role is ready for the
+// endpoint to be released.
+func (r *InferenceServiceReconciler) backendsTargetReady(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result, targetLine string) (bool, error) {
+	targetReady, err := r.targetReadyMap(ctx, isvc, resolved, rendered, targetLine)
+	if err != nil {
+		return false, err
+	}
+	endpointRole := resolved.profile.Spec.Endpoint.Role
+	for i := range resolved.profile.Spec.Roles {
+		name := resolved.profile.Spec.Roles[i].Name
+		if name == endpointRole {
+			continue
+		}
+		if !targetReady[name] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// backendTemplatesChanged reports whether any non-endpoint role's rendered
+// workload differs from its live workload.
+func (r *InferenceServiceReconciler) backendTemplatesChanged(ctx context.Context, isvc *aiv1alpha1.InferenceService, resolved *resolveResult, rendered *renderer.Result) (bool, error) {
+	profile := resolved.profile
+	endpointRole := profile.Spec.Endpoint.Role
+	renderedByName := make(map[string]*renderer.RenderedRole, len(rendered.Roles))
+	for i := range rendered.Roles {
+		renderedByName[rendered.Roles[i].Name] = &rendered.Roles[i]
+	}
+	multiModel := len(distinctModels(resolved.models)) > 1
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if role.Name == endpointRole {
+			continue
+		}
+		rr := renderedByName[role.Name]
+		if rr == nil {
+			continue
+		}
+		existing, found, err := r.liveWorkload(ctx, isvc, role)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return true, nil
+		}
+		desired := r.desiredWorkload(isvc, profile, role, rr, rendered, resolved.models, multiModel, resolved.runtimes)
+		if existingHash(existing) != existingHash(desired) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// profileRoleByName returns the named profile role, or nil when it is absent.
+func profileRoleByName(profile *aiv1alpha1.InferenceRuntimeProfile, name string) *aiv1alpha1.Role {
+	for i := range profile.Spec.Roles {
+		if profile.Spec.Roles[i].Name == name {
+			return &profile.Spec.Roles[i]
+		}
+	}
+	return nil
+}
+
+// endpointWorkloadScaledToZero reports whether the endpoint workload has
+// acknowledged its zero replica spec in status: the observed generation covers
+// the scale write and the workload reports no live or ready replicas.
+func (r *InferenceServiceReconciler) endpointWorkloadScaledToZero(ctx context.Context, isvc *aiv1alpha1.InferenceService, role *aiv1alpha1.Role) (bool, error) {
+	if role == nil {
+		return false, nil
+	}
+	existing, found, err := r.liveWorkload(ctx, isvc, role)
+	if err != nil || !found {
+		return false, err
+	}
+	if existingReplicas(existing) != 0 {
+		return false, nil
+	}
+	switch w := existing.(type) {
+	case *appsv1.Deployment:
+		if w.Status.ObservedGeneration < w.Generation {
+			return false, nil
+		}
+		if w.Status.Replicas != 0 || w.Status.ReadyReplicas != 0 {
+			return false, nil
+		}
+		if w.Status.TerminatingReplicas != nil && *w.Status.TerminatingReplicas > 0 {
+			return false, nil
+		}
+		return true, nil
+	case *leaderworkersetv1.LeaderWorkerSet:
+		if w.Status.ObservedGeneration < w.Generation {
+			return false, nil
+		}
+		if w.Status.Replicas != 0 || w.Status.ReadyReplicas != 0 {
+			return false, nil
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // roleTargetReady reports whether the role's workload has adopted the target
@@ -458,6 +642,45 @@ func (r *InferenceServiceReconciler) activeRolePodCount(ctx context.Context, isv
 		return 0, err
 	}
 	return len(pods), nil
+}
+
+// activeServicePods lists every non-terminal Pod carrying the service label.
+func (r *InferenceServiceReconciler) activeServicePods(ctx context.Context, isvc *aiv1alpha1.InferenceService) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, client.InNamespace(isvc.Namespace), client.MatchingLabels{
+		inferenceServiceLabelKey: isvc.Name,
+	}); err != nil {
+		return nil, err
+	}
+	active := make([]corev1.Pod, 0, len(pods.Items))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		active = append(active, *pod)
+	}
+	return active, nil
+}
+
+// retiredRolePodCount counts non-terminal Pods whose role is no longer part of
+// the current profile — e.g. an endpoint role from before a profile switch.
+func (r *InferenceServiceReconciler) retiredRolePodCount(ctx context.Context, isvc *aiv1alpha1.InferenceService, profile *aiv1alpha1.InferenceRuntimeProfile) (int, error) {
+	pods, err := r.activeServicePods(ctx, isvc)
+	if err != nil {
+		return 0, err
+	}
+	current := make(map[string]bool, len(profile.Spec.Roles))
+	for i := range profile.Spec.Roles {
+		current[profile.Spec.Roles[i].Name] = true
+	}
+	retired := 0
+	for i := range pods {
+		if !current[pods[i].Labels[roleLabelKey]] {
+			retired++
+		}
+	}
+	return retired, nil
 }
 
 // workloadAdopted reports whether the workload has fully rolled to its current

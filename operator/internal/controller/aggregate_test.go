@@ -182,6 +182,16 @@ var _ = Describe("phase", func() {
 		Expect(reason).To(Equal("Reconciling"))
 	})
 
+	It("reads a role waiting on a line-change phase as Progressing, not Failed", func() {
+		name, reason := phaseOf(
+			cond(aiv1alpha1.ConditionWorkloadsApplied, metav1.ConditionFalse, reasonWaitingForLineChange),
+			cond(aiv1alpha1.ConditionReady, metav1.ConditionFalse, "PDLineChange"),
+			cond(aiv1alpha1.ConditionProgressing, metav1.ConditionTrue, string(ProgressingLineChange)),
+		)
+		Expect(name).To(Equal(aiv1alpha1.InferenceServicePhaseProgressing))
+		Expect(reason).To(Equal(string(ProgressingLineChange)))
+	})
+
 	DescribeTable("reads the Ready and Progressing quadrant",
 		func(conditions []metav1.Condition, wantName aiv1alpha1.InferenceServicePhaseName, wantReason string) {
 			name, reason := phaseOf(conditions...)
