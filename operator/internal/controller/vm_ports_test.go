@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1075,17 +1076,87 @@ func TestVMPublishRoutesToleratesMissingTCPRouteForOptionalSSH(t *testing.T) {
 		t.Fatalf("get UDPRoute: %v", err)
 	}
 
-	// An explicit TCP application port still fails on the missing kind.
+	// An explicit TCP application port on the missing kind is reported as that
+	// listener's failure, not as an error that drops the rest of the pass.
 	explicit := vmTestEnvironment()
 	explicit.Spec.SSH = disabledVMSSH()
 	explicit.Spec.Ports = []aiv1alpha1.PortSpec{
 		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
 	}
+	var explicitPublished []vmPublishedL4Route
 	err = r.ports.locked(func() error {
-		_, _, _, err := r.publishVML4Routes(context.Background(), explicit, gw, cfg)
+		var err error
+		_, _, explicitPublished, err = r.publishVML4Routes(context.Background(), explicit, gw, cfg)
 		return err
 	})
-	if !meta.IsNoMatchError(err) {
-		t.Fatalf("publish with explicit TCP port err = %v, want NoKindMatch", err)
+	if err != nil {
+		t.Fatalf("publish with explicit TCP port: %v", err)
+	}
+	if len(explicitPublished) != 1 || explicitPublished[0].err == nil ||
+		!meta.IsNoMatchError(explicitPublished[0].err) {
+		t.Fatalf("explicit TCP entry = %+v, want one NoKindMatch failure", explicitPublished)
+	}
+	ready, first = vmL4ListenerStates(explicitPublished, nil)
+	if len(ready) != 0 || first == nil || first.reason != reasonGatewayAPINotInstalled {
+		t.Fatalf("explicit TCP state = ready %v first %+v, want none and %s",
+			ready, first, reasonGatewayAPINotInstalled)
+	}
+}
+
+func TestVMPublishRoutesKeepsOtherListenersWhenRouteWriteFails(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{
+		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
+		{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53},
+	}
+	writeErr := errors.New("UDPRoute write failed")
+	scheme := vmPortsTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*gatewayv1.UDPRoute); ok {
+				return writeErr
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+
+	var (
+		ports     map[string]int32
+		published []vmPublishedL4Route
+	)
+	err := r.ports.locked(func() error {
+		var err error
+		ports, _, published, err = r.publishVML4Routes(context.Background(), env, gw, cfg)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("publishVML4Routes: %v", err)
+	}
+	for i := range published {
+		switch published[i].name {
+		case vmTestPortDNS:
+			if !errors.Is(published[i].err, writeErr) {
+				t.Fatalf("dns route entry err = %v, want the write error", published[i].err)
+			}
+		default:
+			published[i].route = vmPublishedL4RouteFor(env, published[i].name,
+				ports[published[i].name], tcpRouteKind, true, "", "").route
+		}
+	}
+	ready, first := vmL4ListenerStates(published, nil)
+	if !ready[sshPortName] || !ready[vmTestPortPostgres] || ready[vmTestPortDNS] {
+		t.Fatalf("ready listeners = %v, want ssh and postgres only", ready)
+	}
+	if first == nil || first.reason != reasonRouteCreateFailed || !strings.Contains(first.message, writeErr.Error()) {
+		t.Fatalf("first failure = %+v, want %s with the write error", first, reasonRouteCreateFailed)
+	}
+	tcpRoute := &gatewayv1.TCPRoute{}
+	if err := c.Get(context.Background(), client.ObjectKey{
+		Namespace: env.Namespace, Name: vmTCPRouteName(env, ports[vmTestPortPostgres]),
+	}, tcpRoute); err != nil {
+		t.Fatalf("get TCPRoute: %v", err)
 	}
 }

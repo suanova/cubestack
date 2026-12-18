@@ -474,7 +474,11 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 		if vmL4Protocol(env, name) == corev1.ProtocolUDP {
 			route, err := r.applyVMUDPRoute(ctx, env, name, port)
 			if err != nil {
-				return nil, nil, nil, err
+				// A route that cannot be written fails only its own listener:
+				// the other listeners still publish, and RouteReady reports
+				// this route's error.
+				published = append(published, vmPublishedL4Route{name: name, port: port, err: err})
+				continue
 			}
 			published = append(published, vmPublishedL4Route{
 				name: name, port: port,
@@ -487,15 +491,11 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 		}
 		route, err := r.applyVMTCPRoute(ctx, env, name, port)
 		if err != nil {
-			if name == sshPortName && meta.IsNoMatchError(err) {
-				// SSH is optional: a cluster that serves ListenerSet and UDP
-				// without TCPRoute still starts the guest and publishes its
-				// UDP application routes. The missing kind is reported on
-				// RouteReady; an explicit TCP application port still fails.
-				published = append(published, vmPublishedL4Route{name: name, port: port, err: err})
-				continue
-			}
-			return nil, nil, nil, err
+			// Same per-listener rule as UDP: an optional SSH route on a cluster
+			// without the TCPRoute kind, or a failed route write, stays out of
+			// the published addresses while the other listeners keep theirs.
+			published = append(published, vmPublishedL4Route{name: name, port: port, err: err})
+			continue
 		}
 		published = append(published, vmPublishedL4Route{
 			name: name, port: port,

@@ -1037,10 +1037,11 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
 		return roce, ctrl.Result{RequeueAfter: vmPollInterval}, true, nil
 	}
-	// L4 application listeners are claimed before the VM is asked to start, so
-	// the pool capacity the spec gate checked cannot be taken by another
-	// environment between preflight and route publication.
-	if startWanted && !vmStoredRunning(vm) && vmHasAppL4Ports(env) {
+	// L4 application listeners are claimed before the VM is written, so the
+	// pool capacity the spec gate checked cannot be taken by another
+	// environment between preflight and route publication. This also covers a
+	// running environment that adds a listener.
+	if startWanted && vmHasAppL4Ports(env) {
 		portFindings, err := r.reserveVML4Ports(ctx, env, cfg)
 		if err != nil {
 			result, err := r.recordVMStepFailure(desired, err)
