@@ -167,8 +167,12 @@ var _ = BeforeSuite(func() {
 			},
 		},
 		Spec: corev1.ServiceSpec{
-			Type:  corev1.ServiceTypeLoadBalancer,
-			Ports: []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}},
+			Type: corev1.ServiceTypeLoadBalancer,
+			// Do not let the apiserver auto-allocate a nodePort for this
+			// Service: the DevEnvironment specs allocate fixed nodePorts from
+			// 31000 upward and an auto-assigned one can collide with them.
+			AllocateLoadBalancerNodePorts: ptr(false),
+			Ports:                         []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}},
 		},
 	}))).To(Succeed())
 
