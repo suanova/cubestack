@@ -441,7 +441,7 @@ func stampDevEnvListenerSet(g Gomega, envName string, accepted bool, reason, mes
 // container and VM forms name theirs differently, so the name is the argument.
 func stampListenerSet(g Gomega, name string, accepted bool, reason, message string) {
 	ls := &gatewayv1.ListenerSet{}
-	err := k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, ls)
+	err := testMgr.GetAPIReader().Get(ctx, client.ObjectKey{Name: name, Namespace: testNamespace}, ls)
 	if apierrors.IsNotFound(err) {
 		return
 	}
@@ -7994,10 +7994,19 @@ var _ = Describe("published endpoint ports", func() {
 	// is one of its own objects — which is what publishes it against the
 	// dataplane that has since appeared. Read the status from the API server:
 	// the CRD defaults status.conditions to [Accepted, Programmed] on create, so
-	// a stale cache entry appended with Programmed again duplicates the type.
+	// a stale cache entry appended with Programmed again duplicates the type,
+	// and the Accepted condition must be set here too because the earlier stamp
+	// may not have observed the object yet.
 	programListenerSet := func(envName string) {
 		ls := &gatewayv1.ListenerSet{}
 		Expect(testMgr.GetAPIReader().Get(ctx, client.ObjectKey{Name: envName + l4ListenerSetSuffix, Namespace: testNamespace}, ls)).To(Succeed())
+		meta.SetStatusCondition(&ls.Status.Conditions, metav1.Condition{
+			Type:               string(gatewayv1.ListenerSetConditionAccepted),
+			Status:             metav1.ConditionTrue,
+			Reason:             string(gatewayv1.ListenerSetReasonAccepted),
+			ObservedGeneration: ls.Generation,
+			LastTransitionTime: testRouteConditionTime,
+		})
 		meta.SetStatusCondition(&ls.Status.Conditions, metav1.Condition{
 			Type:               string(gatewayv1.ListenerSetConditionProgrammed),
 			Status:             metav1.ConditionTrue,
