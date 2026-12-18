@@ -410,7 +410,7 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 	gw *gatewayv1.Gateway, cfg VMEnvironmentControllerConfig,
 ) (map[string]int32, *gatewayv1.ListenerSet, []vmPublishedL4Route, error) {
 	pool := cfg.portPool()
-	names := vmL4PortNames(env)
+	names, sshErr := r.vmL4CapacityNames(env)
 	selector := client.MatchingLabels{vmEnvironmentLabelKey: env.Name}
 	own := ownObjects{labels: selector, uid: env.UID}
 	allocator := r.portAllocator()
@@ -458,7 +458,12 @@ func (r *VMEnvironmentReconciler) publishVML4Routes(ctx context.Context, env *ai
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	published := make([]vmPublishedL4Route, 0, len(ports))
+	published := make([]vmPublishedL4Route, 0, len(ports)+1)
+	if sshErr != nil {
+		// SSH was left out of the allocation because the cluster cannot route it;
+		// keep its entry so RouteReady still reports the missing TCPRoute kind.
+		published = append(published, vmPublishedL4Route{name: sshPortName, err: sshErr})
+	}
 	for _, name := range vmListenerPortsSorted(ports) {
 		port := ports[name]
 		if vmL4Protocol(env, name) == corev1.ProtocolUDP {

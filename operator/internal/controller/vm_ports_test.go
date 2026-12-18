@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -43,15 +44,17 @@ import (
 )
 
 const (
-	vmTestGatewayNamespace = "gateway-system"
-	vmTestGatewayIP        = "10.66.3.100"
-	vmTestSSHEndpoint      = "ssh://user@10.66.3.100:31000"
-	vmTestPortWeb          = "web"
-	vmTestPortPostgres     = "postgres"
-	vmTestPortDNS          = "dns"
-	vmTestHTTPHost         = "1.2.3.4:80"
-	vmTestRivalEnvName     = "rival"
-	vmTestRivalUID         = "rival-uid"
+	vmTestGatewayNamespace   = "gateway-system"
+	vmTestGatewayIP          = "10.66.3.100"
+	vmTestSSHEndpoint        = "ssh://user@10.66.3.100:31000"
+	vmTestPortWeb            = "web"
+	vmTestPortPostgres       = "postgres"
+	vmTestPortDNS            = "dns"
+	vmTestInvalidPortName    = "web_metrics"
+	vmTestInvalidPortMessage = "not a valid Service port name"
+	vmTestHTTPHost           = "1.2.3.4:80"
+	vmTestRivalEnvName       = "rival"
+	vmTestRivalUID           = "rival-uid"
 )
 
 func vmPortsTestScheme(t *testing.T) *runtime.Scheme {
@@ -157,13 +160,25 @@ func TestVMPortFindings(t *testing.T) {
 		},
 		{
 			name:        "name invalid for a Service port",
-			ports:       []aiv1alpha1.PortSpec{{Name: "web_metrics", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			ports:       []aiv1alpha1.PortSpec{{Name: vmTestInvalidPortName, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
 			wantReasons: []string{reasonPortNameInvalid},
-			wantMessage: "not a valid Service port name",
+			wantMessage: vmTestInvalidPortMessage,
 		},
 		{
-			name:  "long DNS-1123 label is a valid Service port name",
-			ports: []aiv1alpha1.PortSpec{{Name: "http-metrics-exporter", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			name:        "name longer than a Service port name",
+			ports:       []aiv1alpha1.PortSpec{{Name: "http-metrics-exporter", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			wantReasons: []string{reasonPortNameInvalid},
+			wantMessage: vmTestInvalidPortMessage,
+		},
+		{
+			name:        "numeric-only Service port name",
+			ports:       []aiv1alpha1.PortSpec{{Name: "8080", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
+			wantReasons: []string{reasonPortNameInvalid},
+			wantMessage: vmTestInvalidPortMessage,
+		},
+		{
+			name:  "fifteen-character Service port name is valid",
+			ports: []aiv1alpha1.PortSpec{{Name: "http-metrics-ex", Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}},
 		},
 		{
 			name:        "http on the guest SSH port",
@@ -1225,9 +1240,35 @@ func TestVMExternalPortsStrictRequiresKnownDataplane(t *testing.T) {
 		[]corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}})); err != nil {
 		t.Fatalf("create LoadBalancer dataplane: %v", err)
 	}
+	if _, err := allocator.externalPortsStrict(context.Background(), c, cfg.portPool(), gw, ports); err == nil ||
+		!strings.Contains(err.Error(), "no dataplane Service") {
+		t.Fatalf("strict mapping with a LoadBalancer exposing no listener port: err = %v, want no-dataplane error", err)
+	}
+
+	// A LoadBalancer dataplane keeps the identity only for the listener port and
+	// protocol it actually exposes.
+	dataplane := &corev1.Service{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: cfg.GatewayDataplaneNamespace, Name: "vm-gateway-dataplane"}, dataplane); err != nil {
+		t.Fatalf("get LoadBalancer dataplane: %v", err)
+	}
+	dataplane.Spec.Ports = append(dataplane.Spec.Ports,
+		corev1.ServicePort{Name: "tcp-20001", Port: 20001, Protocol: corev1.ProtocolTCP})
+	if err := c.Update(context.Background(), dataplane); err != nil {
+		t.Fatalf("update LoadBalancer dataplane: %v", err)
+	}
 	external, err = allocator.externalPortsStrict(context.Background(), c, cfg.portPool(), gw, ports)
 	if err != nil || external[20001] != 20001 {
-		t.Fatalf("strict mapping with a LoadBalancer dataplane: external = %v err = %v, want identity", external, err)
+		t.Fatalf("strict mapping with a matching LoadBalancer port: external = %v err = %v, want identity", external, err)
+	}
+	_, missing, err = allocator.externalPortsPartialStrict(context.Background(), c, cfg.portPool(), gw,
+		map[int32]corev1.Protocol{20001: corev1.ProtocolTCP, 20002: corev1.ProtocolTCP})
+	if err != nil || missing[20002] == "" || missing[20001] != "" {
+		t.Fatalf("strict partial with only one exposed port: missing = %v err = %v", missing, err)
+	}
+	_, missing, err = allocator.externalPortsPartialStrict(context.Background(), c, cfg.portPool(), gw,
+		map[int32]corev1.Protocol{20001: corev1.ProtocolUDP})
+	if err != nil || !strings.Contains(missing[20001], "no dataplane Service") {
+		t.Fatalf("strict partial with a protocol mismatch: missing = %v err = %v", missing, err)
 	}
 }
 
@@ -1343,7 +1384,7 @@ func TestVMReserveL4PortsBlocksStartOnRouteWriteFailure(t *testing.T) {
 		Name: vmTestPortPostgres, Address: "10.66.3.100:20000", ListenerPort: 20000,
 	}}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, true, reasonPublished, "published")
-	result, handled, gateErr := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, cfg, time.Now())
+	result, handled, gateErr := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, nil, cfg, time.Now())
 	if !handled || !errors.Is(gateErr, writeErr) || result.RequeueAfter != 0 {
 		t.Fatalf("gate: handled=%v err=%v result=%+v, want the write error", handled, gateErr, result)
 	}
@@ -1411,11 +1452,15 @@ func TestVMGateAppL4PortsRequeuesPendingWhenGatewayUnavailable(t *testing.T) {
 		Name: sshPortName, Address: "ssh://user@10.66.3.100:20000", ListenerPort: 20000,
 	}}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, true, reasonPublished, "published")
+	desired.Status.Stopping = true
 
-	result, handled, err := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, cfg, time.Now())
+	result, handled, err := r.gateVMAppL4Ports(context.Background(), env, desired, nil, nil, nil, cfg, time.Now())
 	if err != nil || !handled || result.RequeueAfter != vmPollInterval {
 		t.Fatalf("gate without Gateway: result=%+v handled=%v err=%v, want requeue without error",
 			result, handled, err)
+	}
+	if desired.Status.Stopping {
+		t.Fatal("gate kept Stopping=true after observing the instance is gone")
 	}
 	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhasePending ||
 		desired.Status.Phase.Reason != reasonGatewayNotFound {
@@ -1430,6 +1475,115 @@ func TestVMGateAppL4PortsRequeuesPendingWhenGatewayUnavailable(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, newVirtualMachineObject()); !apierrors.IsNotFound(err) {
 		t.Fatalf("gate wrote a VM while the Gateway was unavailable: err=%v", err)
+	}
+}
+
+func TestVMReserveL4PortsOmitsOptionalSSHWithoutTCPRouteKind(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	cfg.L4PortRangeStart, cfg.L4PortRangeEnd = 20000, 20000
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: cfg.GatewayName, Namespace: cfg.GatewayNamespace}}
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortDNS, Type: aiv1alpha1.PortTypeUDP, ContainerPort: 53}}
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{
+		Group: gatewayv1.GroupName, Version: gatewayv1.GroupVersion.Version,
+	}})
+	for _, kind := range []string{httpRouteKind, listenerSetKind, udpRouteKind} {
+		mapper.Add(schema.GroupVersionKind{
+			Group: gatewayv1.GroupName, Version: gatewayv1.GroupVersion.Version, Kind: kind,
+		}, meta.RESTScopeNamespace)
+	}
+	r, _ := newVMPortsTestReconciler(t, cfg, gw)
+	r.RESTMapper = mapper
+
+	// Only one pool port is free: requiring a port for the unroutable SSH
+	// listener would report PortPoolExhausted before the SSH exemption can run.
+	findings, err := r.vmPortPoolFindings(context.Background(), env, cfg)
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("vmPortPoolFindings with optional SSH on missing TCPRoute: findings=%v err=%v", findings, err)
+	}
+	findings, unavailable, err := r.reserveVML4Ports(context.Background(), env, cfg)
+	if err != nil || len(findings) != 0 || unavailable.message != "" {
+		t.Fatalf("reserve with optional SSH on missing TCPRoute: findings=%v unavailable=%+v err=%v",
+			findings, unavailable, err)
+	}
+
+	var (
+		ports     map[string]int32
+		published []vmPublishedL4Route
+	)
+	err = r.ports.locked(func() error {
+		var err error
+		ports, _, published, err = r.publishVML4Routes(context.Background(), env, gw, cfg)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("publish without TCPRoute: %v", err)
+	}
+	if len(ports) != 1 || ports[vmTestPortDNS] != 20000 {
+		t.Fatalf("allocated ports = %v, want only dns at 20000", ports)
+	}
+	var sshErr error
+	for i := range published {
+		if published[i].name == sshPortName {
+			sshErr = published[i].err
+			continue
+		}
+		published[i].route = vmPublishedL4RouteFor(env, published[i].name,
+			ports[published[i].name], udpRouteKind, true, "", "").route
+	}
+	if sshErr == nil || !meta.IsNoMatchError(sshErr) {
+		t.Fatalf("SSH published error = %v, want NoKindMatch", sshErr)
+	}
+	ready, first := vmL4ListenerStates(published, nil)
+	if !ready[vmTestPortDNS] || ready[sshPortName] {
+		t.Fatalf("ready listeners = %v, want dns only", ready)
+	}
+	if first == nil || first.reason != reasonGatewayAPINotInstalled {
+		t.Fatalf("first failure = %+v, want %s", first, reasonGatewayAPINotInstalled)
+	}
+}
+
+func TestVMNetworkGateSkipsPreStartReservationForLiveGuest(t *testing.T) {
+	cfg := vmPortsTestConfig()
+	scheme := vmPortsTestScheme(t)
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432}}
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme, Config: cfg, ports: &portAllocator{}}
+	platform := vmPlatformState{ready: true, reason: reasonReady, message: "The platform is ready"}
+	now := time.Now()
+
+	runningVM := newVirtualMachineForGuest(env, true, nil, nil, nil, nil, false)
+	desired := env.DeepCopy()
+	desired.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhaseRunning}
+	desired.Status.Endpoints = []aiv1alpha1.Endpoint{{
+		Name: sshPortName, Address: vmTestSSHEndpoint, ListenerPort: 20000,
+	}}
+	_, result, handled, err := r.reconcileVMNetworkGate(context.Background(), env, desired, platform, nil,
+		runningVM, nil, cfg, now)
+	if err != nil || handled || result.RequeueAfter != 0 {
+		t.Fatalf("running guest network gate: result=%+v handled=%v err=%v, want pass to continue",
+			result, handled, err)
+	}
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhaseRunning {
+		t.Fatalf("phase = %+v, want Running for a live guest", desired.Status.Phase)
+	}
+	if len(desired.Status.Endpoints) != 1 {
+		t.Fatalf("running guest endpoints = %v, want them retained", desired.Status.Endpoints)
+	}
+
+	// A stopped record is a real start, so it still goes through the gate: the
+	// test fake has no Gateway, making the gate report Pending and requeue.
+	stoppedVM := newVirtualMachineForGuest(env, false, nil, nil, nil, nil, false)
+	desired = env.DeepCopy()
+	_, result, handled, err = r.reconcileVMNetworkGate(context.Background(), env, desired, platform, nil,
+		stoppedVM, nil, cfg, now)
+	if err != nil || !handled || result.RequeueAfter != vmPollInterval {
+		t.Fatalf("start network gate: result=%+v handled=%v err=%v, want Pending requeue",
+			result, handled, err)
+	}
+	if desired.Status.Phase == nil || desired.Status.Phase.Name != aiv1alpha1.VMPhasePending {
+		t.Fatalf("start phase = %+v, want Pending", desired.Status.Phase)
 	}
 }
 
@@ -1509,7 +1663,7 @@ func TestVMProbeFailureWithMissingRecordRecoversStoppedVM(t *testing.T) {
 	reader := newReader(vmi)
 	r := &VMEnvironmentReconciler{Client: reader, APIReader: reader, Scheme: scheme}
 	cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 
 	desired := stopping.DeepCopy()
 	handled, err := r.vmSpecGate(context.Background(), stopping, desired, image, nil, nil, vmi, nil, nil, cfg, now)
@@ -1526,14 +1680,21 @@ func TestVMProbeFailureWithMissingRecordRecoversStoppedVM(t *testing.T) {
 	if vmStoredRunning(stored) {
 		t.Fatal("recovered record must be stopped")
 	}
-	if got := stored.GetAnnotations()[vmStopRequestedAnnotation]; got != now.Format(time.RFC3339) {
-		t.Fatalf("recovered stop clock = %q, want %q", got, now.Format(time.RFC3339))
+	if got := stored.GetAnnotations()[vmStopRequestedAnnotation]; got == now.Format(time.RFC3339) {
+		t.Fatalf("recovered stop clock = %q, stamped from the pass start instead of the record write", got)
+	}
+	clock, err := time.Parse(time.RFC3339, stored.GetAnnotations()[vmStopRequestedAnnotation])
+	if err != nil {
+		t.Fatalf("recovered stop clock is not RFC3339: %v", err)
+	}
+	if clock.Before(time.Now().UTC().Add(-time.Minute)) || clock.After(time.Now().UTC()) {
+		t.Fatalf("recovered stop clock = %s, want the time of the record write", clock)
 	}
 	if err := reader.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); err != nil {
 		t.Fatalf("instance removed before the graceful window: %v", err)
 	}
 
-	later := now.Add(testVMStopGrace + time.Second)
+	later := clock.Add(testVMStopGrace + time.Second)
 	desired = stopping.DeepCopy()
 	handled, err = r.vmSpecGate(context.Background(), stopping, desired, image, stored, nil, vmi, nil, nil, cfg, later)
 	if !errors.Is(err, probeErr) || handled {
@@ -1560,6 +1721,144 @@ func TestVMProbeFailureWithMissingRecordRecoversStoppedVM(t *testing.T) {
 	}
 	if err := startReader.Get(context.Background(), client.ObjectKey{Namespace: starting.Namespace, Name: starting.Name}, newVirtualMachineObject()); !apierrors.IsNotFound(err) {
 		t.Fatalf("start wrote a VM record despite the probe failure: err=%v", err)
+	}
+}
+
+func TestVMProbeFailureWithDiskChangeRecoversStoppedVM(t *testing.T) {
+	scheme := vmPortsTestScheme(t)
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	probeErr := errors.New("the HTTPRoute probe could not be read")
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	ran := []vmDataDiskAttachment{{
+		Name: vmTestDataDiskName, PVCName: vmDataDiskPVCName(env, vmTestDataDiskName),
+		VolumeMode: corev1.PersistentVolumeBlock,
+	}}
+	vmi := virtualMachineInstanceFor(env)
+	templateSpec, _, _ := unstructured.NestedMap(newVirtualMachineForGuest(env, true, ran, nil, nil, nil, false).Object,
+		specField, "template", specField)
+	if err := unstructured.SetNestedMap(vmi.Object, templateSpec, specField); err != nil {
+		t.Fatalf("set instance template: %v", err)
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vmi).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+				return probeErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &VMEnvironmentReconciler{Client: reader, APIReader: reader, Scheme: scheme}
+	cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+	desired := env.DeepCopy()
+
+	handled, err := r.vmSpecGate(context.Background(), env, desired, image, nil, nil, vmi, nil, nil, cfg, time.Now())
+	if !errors.Is(err, probeErr) || handled {
+		t.Fatalf("start with failed probe and changed disks: handled=%v err=%v, want retryable probe error", handled, err)
+	}
+	stored := newVirtualMachineObject()
+	if err := reader.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored); err != nil {
+		t.Fatalf("stopped record was not recovered on the probe-error path: %v", err)
+	}
+	if vmStoredRunning(stored) {
+		t.Fatal("recovered record must be stopped")
+	}
+	if got := stored.GetAnnotations()[vmInstanceDataDiskSignatureAnnotation]; got != vmInstanceDataDiskSignature(vmi) {
+		t.Fatalf("recovered record disk signature = %q, want the instance's %q", got, vmInstanceDataDiskSignature(vmi))
+	}
+	if stored.GetAnnotations()[vmStopRequestedAnnotation] == "" {
+		t.Fatal("recovered record has no stop clock")
+	}
+	if err := reader.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); err != nil {
+		t.Fatalf("instance removed before its graceful window: %v", err)
+	}
+}
+
+func TestVMConflictRecoversMissingRecordOnRestartStop(t *testing.T) {
+	scheme := vmPortsTestScheme(t)
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested.Format(time.RFC3339)}
+	vmi := virtualMachineInstanceFor(env)
+	vmi.SetUID(types.UID("vm-conflict-recovery-vmi"))
+	foreign := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: vmHTTPRouteName(env), Namespace: env.Namespace,
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vmi, foreign).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme}
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+	desired := env.DeepCopy()
+
+	handled, err := r.vmSpecGate(context.Background(), env, desired, image, nil, nil, vmi, nil, nil, cfg, time.Now())
+	if err != nil || !handled {
+		t.Fatalf("vmSpecGate: handled=%v err=%v, want the conflict to stop the pass", handled, err)
+	}
+	accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+	if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != vmReasonNameConflict {
+		t.Fatalf("Accepted = %+v, want False/%s", accepted, vmReasonNameConflict)
+	}
+	stored := newVirtualMachineObject()
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored); err != nil {
+		t.Fatalf("stopped record was not recovered on the conflict path: %v", err)
+	}
+	if vmStoredRunning(stored) {
+		t.Fatal("recovered record must be stopped")
+	}
+	if stored.GetAnnotations()[vmStopRequestedAnnotation] == "" {
+		t.Fatal("recovered record has no stop clock")
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); err != nil {
+		t.Fatalf("instance removed before its graceful window: %v", err)
+	}
+
+	// Once the grace has elapsed, the conflict pass still enforces the stop on
+	// the recovered record.
+	desired = env.DeepCopy()
+	handled, err = r.vmSpecGate(context.Background(), env, desired, image, stored, nil, vmi, nil, nil, cfg,
+		time.Now().Add(testVMStopGrace+time.Second))
+	if err != nil || !handled {
+		t.Fatalf("later conflict pass: handled=%v err=%v, want the conflict to stop the pass", handled, err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(vmi), newVMIObject()); !apierrors.IsNotFound(err) {
+		t.Fatalf("deadline was not enforced on the recovered record: err=%v", err)
+	}
+}
+
+func TestVMPortFindingRecoversMissingRecordOnRestartStop(t *testing.T) {
+	scheme := vmPortsTestScheme(t)
+	env := vmTestEnvironment()
+	env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: vmTestInvalidPortName, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080}}
+	requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	env.Annotations = map[string]string{vmRestartRequestedAnnotation: requested.Format(time.RFC3339)}
+	vmi := virtualMachineInstanceFor(env)
+	vmi.SetUID(types.UID("vm-finding-recovery-vmi"))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vmi).Build()
+	r := &VMEnvironmentReconciler{Client: c, APIReader: c, Scheme: scheme}
+	image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+	cfg := VMEnvironmentControllerConfig{StopGrace: testVMStopGrace}
+	desired := env.DeepCopy()
+
+	handled, err := r.vmSpecGate(context.Background(), env, desired, image, nil, nil, vmi, nil, nil, cfg, time.Now())
+	if err != nil || !handled {
+		t.Fatalf("vmSpecGate: handled=%v err=%v, want the finding to stop the pass", handled, err)
+	}
+	accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+	if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != reasonPortNameInvalid {
+		t.Fatalf("Accepted = %+v, want False/%s", accepted, reasonPortNameInvalid)
+	}
+	stored := newVirtualMachineObject()
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: env.Namespace, Name: env.Name}, stored); err != nil {
+		t.Fatalf("stopped record was not recovered on the finding path: %v", err)
+	}
+	if vmStoredRunning(stored) {
+		t.Fatal("recovered record must be stopped")
+	}
+	if stored.GetAnnotations()[vmStopRequestedAnnotation] == "" {
+		t.Fatal("recovered record has no stop clock")
 	}
 }
 

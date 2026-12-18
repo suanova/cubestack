@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -153,7 +154,15 @@ var _ = BeforeSuite(func() {
 	// real cluster; envtest runs no gateway, and the controller reads it to map
 	// each listener to its external port. A LoadBalancer dataplane serves each
 	// listener on the listener's own port, which keeps the VM endpoints at the
-	// listener port the specs expect.
+	// listener port the specs expect. It mirrors every port in the L4 pool on
+	// both protocols, as the gateway programs a Service port per listener.
+	dataplanePorts := []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}}
+	for port := int32(testL4PortRangeStart); port <= 20100; port++ {
+		dataplanePorts = append(dataplanePorts,
+			corev1.ServicePort{Name: fmt.Sprintf("tcp-%d", port), Port: port, Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Name: fmt.Sprintf("udp-%d", port), Port: port, Protocol: corev1.ProtocolUDP},
+		)
+	}
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: testGatewayDataplaneNamespace},
 	}))).To(Succeed())
@@ -172,7 +181,7 @@ var _ = BeforeSuite(func() {
 			// Service: the DevEnvironment specs allocate fixed nodePorts from
 			// 31000 upward and an auto-assigned one can collide with them.
 			AllocateLoadBalancerNodePorts: ptr(false),
-			Ports:                         []corev1.ServicePort{{Name: DefaultEndpointPortName, Port: 80, Protocol: corev1.ProtocolTCP}},
+			Ports:                         dataplanePorts,
 		},
 	}))).To(Succeed())
 

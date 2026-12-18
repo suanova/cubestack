@@ -111,6 +111,24 @@ func vmL4Exposed(env *aiv1alpha1.VMEnvironment) bool {
 	return len(vmL4PortNames(env)) > 0
 }
 
+// vmL4CapacityNames is vmL4PortNames reduced to the listeners the cluster can
+// actually route. SSH is optional, so when the cluster does not serve the
+// TCPRoute kind its listener must not consume a pool port; the returned error is
+// the TCPRoute mapping error so publication can still report SSH as unavailable.
+// Explicit spec.ports listeners are always kept.
+func (r *VMEnvironmentReconciler) vmL4CapacityNames(env *aiv1alpha1.VMEnvironment) ([]string, error) {
+	names := vmL4PortNames(env)
+	if !vmSSHEnabled(env) || r.RESTMapper == nil {
+		return names, nil
+	}
+	_, err := r.RESTMapper.RESTMapping(
+		schema.GroupKind{Group: gatewayv1.GroupName, Kind: tcpRouteKind}, gatewayv1.GroupVersion.Version)
+	if err == nil || !meta.IsNoMatchError(err) {
+		return names, nil
+	}
+	return slices.DeleteFunc(names, func(n string) bool { return n == sshPortName }), err
+}
+
 // vmHasAppL4Ports reports whether spec.ports asks for an L4 application
 // listener. SSH alone is not an application request: an SSH-only environment
 // keeps reporting SSH publication failure through RouteReady rather than being
@@ -186,7 +204,7 @@ func vmPortFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 			})
 		}
 		seen[p.Name] = true
-		if msgs := validation.IsDNS1123Label(p.Name); len(msgs) > 0 {
+		if msgs := validation.IsValidPortName(p.Name); len(msgs) > 0 {
 			findings = append(findings, vmSpecFinding{
 				reason:  reasonPortNameInvalid,
 				message: fmt.Sprintf("%s.name %q is not a valid Service port name: %s", field, p.Name, strings.Join(msgs, "; ")),
@@ -264,7 +282,7 @@ func (r *VMEnvironmentReconciler) vmPortPoolFindings(ctx context.Context, env *a
 	if !vmHasAppL4Ports(env) {
 		return nil, nil
 	}
-	names := vmL4PortNames(env)
+	names, _ := r.vmL4CapacityNames(env)
 	if len(names) == 0 {
 		return nil, nil
 	}

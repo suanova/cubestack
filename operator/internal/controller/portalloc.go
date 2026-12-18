@@ -354,10 +354,12 @@ func (a *portAllocator) externalPortsPartial(ctx context.Context, reader client.
 }
 
 // externalPortsPartialStrict is externalPortsPartial with the empty-discovery
-// rule the VM application surfaces need: a configured lookup that matches no
-// Service withholds every listener instead of returning the identity mapping.
-// A non-empty match with no NodePort Service is a known LoadBalancer or
-// ClusterIP dataplane and keeps the identity, as does an unconfigured lookup.
+// rule the VM application surfaces need: a configured lookup must find a
+// Service that actually exposes the listener, or that listener is withheld
+// instead of assuming the identity mapping. For a discovered LoadBalancer or
+// ClusterIP dataplane, identity is returned only for a Service port matching
+// the listener's port and protocol; a NodePort dataplane resolves each listener
+// through its nodePort. An unconfigured lookup keeps the identity.
 func (a *portAllocator) externalPortsPartialStrict(ctx context.Context, reader client.Reader, cfg portPoolConfig, gw *gatewayv1.Gateway, ports map[int32]corev1.Protocol) (map[int32]int32, map[int32]string, error) {
 	return a.externalPortsPartialMode(ctx, reader, cfg, gw, ports, true)
 }
@@ -385,15 +387,29 @@ func (a *portAllocator) externalPortsPartialMode(ctx context.Context, reader cli
 		}
 	}
 	if dataplane == nil {
-		if withholdEmpty && len(svcs.Items) == 0 {
-			missing := make(map[int32]string, len(ports))
-			for p, protocol := range ports {
+		if !withholdEmpty {
+			return external, nil, nil
+		}
+		missing := map[int32]string{}
+		for p, protocol := range ports {
+			exposed := false
+			for i := range svcs.Items {
+				for _, sp := range svcs.Items[i].Spec.Ports {
+					if sp.Port == p && sp.Protocol == protocol {
+						exposed = true
+						break
+					}
+				}
+				if exposed {
+					break
+				}
+			}
+			if !exposed {
 				missing[p] = fmt.Sprintf("no dataplane Service for Gateway %s/%s exposes the %s listener port %d",
 					gw.Namespace, gw.Name, protocol, p)
 			}
-			return external, missing, nil
 		}
-		return external, nil, nil
+		return external, missing, nil
 	}
 	missing := map[int32]string{}
 	for p, protocol := range ports {
