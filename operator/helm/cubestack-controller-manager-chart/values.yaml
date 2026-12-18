@@ -142,6 +142,11 @@ vm:
   # environment asking for RoCE stays Pending/RdmaUnavailable until they do.
   roceResource: mellanox.com/roce_vf      # --vm-roce-resource
   roceNetwork: cubestack-system/vm-roce-network  # --vm-roce-nad
+  # Node label key the MetaX GPU operator writes a card's model to. A
+  # VMEnvironment's spec.resources.gpu.model is matched against this label and
+  # overrides a conflicting spec.nodeSelector entry. Change it if the cluster's
+  # GPU operator advertises models under a different key.
+  gpuModelLabel: metax-tech.com/gpu.product  # --vm-gpu-model-label
 
 # VM console proxy. A stateless Deployment of the same image in
 # --mode=console-proxy: it validates the portal's session cookie, checks

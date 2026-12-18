@@ -999,7 +999,7 @@ var _ = Describe("VMEnvironment data disk migration", func() {
 	It("refuses live migration for a virtiofs disk", func() {
 		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeFilesystem,
-		}})
+		}}, false)
 		Expect(migratable).To(BeFalse())
 		Expect(reason).To(Equal(reasonSharedFilesystem))
 	})
@@ -1008,20 +1008,44 @@ var _ = Describe("VMEnvironment data disk migration", func() {
 		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-		}})
+		}}, false)
 		Expect(migratable).To(BeFalse())
 		Expect(reason).To(Equal(reasonDiskNotShared))
+	})
+
+	It("refuses live migration for a passthrough device", func() {
+		migratable, reason, _ := vmLiveMigratable(nil, true)
+		Expect(migratable).To(BeFalse())
+		Expect(reason).To(Equal(reasonPassthroughDevices))
+
+		env := gpuEnvironment()
+		Expect(vmHasPassthroughDevices(env, nil)).To(BeTrue())
+		Expect(vmHasPassthroughDevices(vmTestEnvironment(), roceTestAttachment())).To(BeTrue())
+		Expect(vmHasPassthroughDevices(vmTestEnvironment(), nil)).To(BeFalse())
+	})
+
+	It("treats a running guest's passthrough devices as still held", func() {
+		Expect(vmInstanceHasPassthroughDevices(nil)).To(BeFalse())
+		Expect(vmInstanceHasPassthroughDevices(instanceCarryingDisks(vmTestEnvironment(), nil))).To(BeFalse())
+		Expect(vmInstanceHasPassthroughDevices(instanceCarryingDisks(gpuEnvironment(), nil))).To(BeTrue())
+
+		roceVM := newVirtualMachineWithRoCE(vmTestEnvironment(), true, nil, nil, nil, roceTestAttachment())
+		spec, _, err := unstructured.NestedMap(roceVM.Object, specField, "template", specField)
+		Expect(err).NotTo(HaveOccurred())
+		roceVMI := virtualMachineInstanceFor(vmTestEnvironment())
+		Expect(unstructured.SetNestedMap(roceVMI.Object, spec, specField)).To(Succeed())
+		Expect(vmInstanceHasPassthroughDevices(roceVMI)).To(BeTrue())
 	})
 
 	It("allows live migration for a shared Block claim and for no disks", func() {
 		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
-		}})
+		}}, false)
 		Expect(migratable).To(BeTrue())
 		Expect(reason).To(Equal("LiveMigratable"))
 
-		migratable, _, _ = vmLiveMigratable(nil)
+		migratable, _, _ = vmLiveMigratable(nil, false)
 		Expect(migratable).To(BeTrue())
 	})
 })

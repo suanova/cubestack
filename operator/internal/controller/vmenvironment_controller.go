@@ -53,8 +53,11 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -160,6 +163,8 @@ type VMEnvironmentControllerConfig struct {
 	// those VFs back.
 	RoCEResource string
 	RoCENetwork  string
+	// GPUModelLabel is the node label key the GPU model is matched against.
+	GPUModelLabel string
 }
 
 // defaulted fills the settings an unset configuration leaves at their
@@ -212,6 +217,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.RoCENetwork == "" {
 		c.RoCENetwork = defaultVMRoCENetwork
+	}
+	if c.GPUModelLabel == "" {
+		c.GPUModelLabel = defaultVMGPUModelLabel
 	}
 	return c
 }
@@ -427,7 +435,8 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachineWithRoCE(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment)
+	vmDesired := newVirtualMachineForGuest(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment,
+		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cfg.GPUModelLabel)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -471,7 +480,8 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
 
 	// Observation and aggregation.
-	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks)
+	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks,
+		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi))
 	state := vmRuntimeState{
 		vmi:                   vmi,
 		launcher:              launcher,
@@ -513,7 +523,7 @@ func (r *VMEnvironmentReconciler) vmSpecGate(ctx context.Context, env, desired *
 	}
 	if len(findings) == 0 && !conflicted {
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionAccepted, true,
-			"Accepted", "The spec is applied as written")
+			"Accepted", vmAcceptedConditionMessage(env, cfg))
 		// The refusal no longer applies — the disks were reverted or the
 		// environment stopped — and this pass applies the template that lifts
 		// it. Clearing the latch here keeps it from refusing a later
@@ -905,6 +915,10 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
 	}
+	gpu, err := r.reconcileVMGPU(ctx, env)
+	if err != nil {
+		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
+	}
 
 	// PlatformReady carries one composed verdict, and is written once: the
 	// platform the environment needs is the platform the cluster serves, or the
@@ -914,22 +928,18 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	// status change — and the pass then stores a status whose only difference
 	// from the stored one is a timestamp: a status write, which through this
 	// controller's own watch is another pass.
-	ready, reason, message := vmNetworkVerdict(platform, underlay, roce)
+	ready, reason, message := vmNetworkVerdict(platform, underlay, roce, gpu)
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, ready, reason, message)
 
-	failedUnderlay := underlay.requested && !underlay.ready
-	failedRoCE := roce.requested && !roce.ready
-	if (failedUnderlay || failedRoCE) && startWanted {
-		failureReason, failureMessage := underlay.reason, underlay.message
-		if !failedUnderlay {
-			failureReason, failureMessage = roce.reason, roce.message
-		}
+	attachmentFailed := (underlay.requested && !underlay.ready) ||
+		(roce.requested && !roce.ready) || (gpu.requested && !gpu.ready)
+	if attachmentFailed && startWanted {
 		// The platform's resources for this environment are not in place, so
 		// nothing below is rendered — an existing VM is left as it is, and a VM
 		// that is running keeps the address it already holds: a claim that broke
 		// after binding keeps its address (§10.4). The phase stays Pending, never
 		// Failed (§12.2).
-		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, failureReason, failureMessage)
+		setVMPhase(&desired.Status, aiv1alpha1.VMPhasePending, reason, message)
 		desired.Status.Endpoints = nil
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, reasonPlatformNotReady, "No route can be published")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhasePending)
@@ -956,28 +966,29 @@ func (r *VMEnvironmentReconciler) networkStepFailure(desired *aiv1alpha1.VMEnvir
 
 // vmNetworkVerdict composes the platform's verdict with the requested
 // attachments' into the one PlatformReady verdict the pass writes.
-func vmNetworkVerdict(platform vmPlatformState, underlay vmUnderlayState, roce vmRoCEState) (bool, string, string) {
+func vmNetworkVerdict(platform vmPlatformState, underlay vmUnderlayState, roce vmRoCEState, gpu vmGPUState) (bool, string, string) {
 	ready, reason, message := platform.ready, platform.reason, platform.message
 	if underlay.requested {
 		ready, reason, message = underlay.ready, underlay.reason, underlay.message
 	}
-	if !roce.requested {
-		return ready, reason, message
+	if roce.requested {
+		if !underlay.requested {
+			ready, reason, message = roce.ready, roce.reason, roce.message
+		} else if underlay.ready && (!roce.ready || message == platform.message) {
+			// The underlay is ready and RoCE was requested too: a RoCE failure
+			// is the composed verdict, and with both ready the underlay's gateway
+			// sentence is the more informative one unless it is the generic ready
+			// sentence, in which case the RoCE sentence (address, pool, duplicate
+			// finding) is.
+			ready, reason, message = roce.ready, roce.reason, roce.message
+		}
 	}
-	if !underlay.requested {
-		return roce.ready, roce.reason, roce.message
-	}
-	if !underlay.ready {
-		// Both attachments are requested and the underlay is not ready: its
-		// verdict stands, and the gate reports it below.
-		return ready, reason, message
-	}
-	// The underlay is ready and RoCE was requested too: a RoCE failure is the
-	// composed verdict, and with both ready the underlay's gateway sentence is
-	// the more informative one unless it is the generic ready sentence, in
-	// which case the RoCE sentence (address, pool, duplicate finding) is.
-	if !roce.ready || message == platform.message {
-		ready, reason, message = roce.ready, roce.reason, roce.message
+	if gpu.requested {
+		switch {
+		case !ready:
+		case !gpu.ready, message == platform.message:
+			ready, reason, message = gpu.ready, gpu.reason, gpu.message
+		}
 	}
 	return ready, reason, message
 }
@@ -1858,6 +1869,7 @@ func vmSpecFindingsWithGuest(env *aiv1alpha1.VMEnvironment, image *aiv1alpha1.VM
 		}
 	}
 	findings = append(findings, vmReservedFieldFindings(env)...)
+	findings = append(findings, vmGPUFindings(env, image)...)
 	return findings
 }
 
@@ -2018,10 +2030,6 @@ func vmReservedFieldFindings(env *aiv1alpha1.VMEnvironment) []vmSpecFinding {
 	}
 	if env.Spec.Network != nil && env.Spec.Network.RDMAEnabled && env.Spec.Network.RDMAType == aiv1alpha1.RDMATypeInfiniBand {
 		findings = append(findings, vmSpecFinding{reason: reasonRdmaTypeNotSupported, message: vmRDMAInfiniBandMessage})
-	}
-	if env.Spec.Resources.GPU != nil {
-		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
-			message: "spec.resources.gpu is not supported yet"})
 	}
 	if len(env.Spec.Ports) > 0 {
 		findings = append(findings, vmSpecFinding{reason: reasonNotSupported,
@@ -3038,6 +3046,9 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := validateVMRoCEConfig(cfg); err != nil {
 		return err
 	}
+	if err := validateVMGPUConfig(cfg); err != nil {
+		return err
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder(vmManagedByValue)
 	}
@@ -3058,7 +3069,16 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMEnvironmentSecret)).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim)).
-		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy))
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy)).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.enqueueGPUEnvironmentsForNode),
+			ctrlbuilder.WithPredicates(predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool {
+					oldNode, okOld := e.ObjectOld.(*corev1.Node)
+					newNode, okNew := e.ObjectNew.(*corev1.Node)
+					return okOld && okNew && vmGPUNodeChanged(oldNode, newNode)
+				},
+			})).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMPod))
 	if dataVolumeKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newDataVolumeObject(),
 			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &aiv1alpha1.VMEnvironment{}, handler.OnlyControllerOwner()))
@@ -3069,10 +3089,6 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if virtualMachineInstanceKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newVMIObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
-		// The launcher pod is a status input (its waiting state is a fault this
-		// controller reports). The VMI owns it, not the environment, so a pod
-		// change is mapped back through that reference.
-		builder = builder.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForLauncherPod))
 	}
 	if ipClaimKindServed(mgr.GetRESTMapper()) {
 		// Owns: the claim is this environment's own child, and what it reports is

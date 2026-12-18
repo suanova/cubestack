@@ -57,6 +57,7 @@ const (
 	reasonDiskNotBound              = "DiskNotBound"
 	reasonSharedFilesystem          = "SharedFilesystem"
 	reasonDiskNotShared             = "DiskNotShared"
+	reasonPassthroughDevices        = "PassthroughDevices"
 	// reasonReadOnlyFilesystem refuses a combination KubeVirt cannot render:
 	// virtiofs has no read-only setting.
 	reasonReadOnlyFilesystem = "ReadOnlyFilesystemNotSupported"
@@ -499,10 +500,50 @@ func worseVMStorageState(current, next vmStorageState) vmStorageState {
 	return current
 }
 
+// vmHasPassthroughDevices reports whether the guest carries a device that
+// cannot be live-migrated: a MetaX GPU host device or a RoCE SR-IOV VF
+// (design §8.5). Both are attached to the virt-launcher pod and pinned to the
+// node, so a migration cannot move them.
+func vmHasPassthroughDevices(env *aiv1alpha1.VMEnvironment, roce *vmRoCEAttachment) bool {
+	return vmGPUActive(env) || roce != nil
+}
+
+// vmInstanceHasPassthroughDevices reports whether the running instance carries
+// a device that cannot be live-migrated: a host device (GPU) or an SR-IOV
+// interface (RoCE VF). Removing it from the spec changes the template only, so
+// the running guest keeps the device until it restarts.
+func vmInstanceHasPassthroughDevices(vmi *unstructured.Unstructured) bool {
+	if vmi == nil {
+		return false
+	}
+	hostDevices, _, _ := unstructured.NestedSlice(vmi.Object,
+		specField, "domain", "devices", "hostDevices")
+	if len(hostDevices) > 0 {
+		return true
+	}
+	interfaces, _, _ := unstructured.NestedSlice(vmi.Object,
+		specField, "domain", "devices", "interfaces")
+	for _, raw := range interfaces {
+		iface, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := iface["sriov"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // vmLiveMigratable reports whether the guest can be live-migrated with its data
-// disks. A virtiofs filesystem makes the guest immovable, and so does a Block
-// claim that is not shared between nodes (design §7.2).
-func vmLiveMigratable(disks []vmDataDiskAttachment) (bool, string, string) {
+// disks and passthrough devices. A virtiofs filesystem makes the guest
+// immovable, so does a Block claim that is not shared between nodes (design
+// §7.2), and so does a GPU or RoCE VF (design §8.5).
+func vmLiveMigratable(disks []vmDataDiskAttachment, passthrough bool) (bool, string, string) {
+	if passthrough {
+		return false, reasonPassthroughDevices,
+			"The guest has a passthrough device (GPU or RoCE VF), which cannot be live-migrated"
+	}
 	for _, disk := range disks {
 		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {
 			return false, reasonSharedFilesystem,

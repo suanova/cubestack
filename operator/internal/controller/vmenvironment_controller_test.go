@@ -1946,21 +1946,21 @@ var _ = Describe("VMEnvironment spec gate", func() {
 
 	It("refuses the fields later stories own instead of silently dropping them", func() {
 		env := vmTestEnvironment()
-		env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
-		// The underlay is implemented and RoCE is delivered; InfiniBand and ports
-		// still belong to later stories.
+		// The underlay is implemented, RoCE is delivered and GPU passthrough is
+		// validated by the guest-driver matrix; InfiniBand and ports still belong
+		// to later stories.
 		env.Spec.Network = &aiv1alpha1.VMNetworkSpec{
 			RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeInfiniBand,
 			Underlay: &aiv1alpha1.VMUnderlaySpec{Pool: "rdma-pool"},
 		}
 		env.Spec.Ports = []aiv1alpha1.PortSpec{{Name: "tensorboard", ContainerPort: 6006}}
 		findings := vmSpecFindings(env, image, nil, nil, nil, nil)
-		Expect(findings).To(HaveLen(3))
+		Expect(findings).To(HaveLen(2))
 		reasons := make([]string, 0, len(findings))
 		for _, finding := range findings {
 			reasons = append(reasons, finding.reason)
 		}
-		Expect(reasons).To(ContainElements("NotSupported", "NotSupported", reasonRdmaTypeNotSupported))
+		Expect(reasons).To(ContainElements("NotSupported", reasonRdmaTypeNotSupported))
 		Expect(findings[0].reason).To(Equal(reasonRdmaTypeNotSupported))
 		Expect(findings[0].message).To(Equal("InfiniBand VF passthrough is not supported in P2; delivered in P3"))
 	})

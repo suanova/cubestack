@@ -69,6 +69,7 @@ spec:
         - --vm-cluster-cidrs={{ join "," .Values.vm.clusterCIDRs }}
         - --vm-roce-resource={{ .Values.vm.roceResource }}
         - --vm-roce-nad={{ .Values.vm.roceNetwork }}
+        - --vm-gpu-model-label={{ .Values.vm.gpuModelLabel }}
         - --console-proxy-namespace={{ .Release.Namespace }}
         command:
         - /manager
