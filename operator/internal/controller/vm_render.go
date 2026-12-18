@@ -1083,6 +1083,19 @@ func newVirtualMachineForGuest(env *aiv1alpha1.VMEnvironment, running bool, disk
 	if len(gpuModelLabel) > 0 && gpuModelLabel[0] != "" {
 		modelLabel = gpuModelLabel[0]
 	}
+	if vmGPUActive(env) {
+		// GPU hosts are commonly tainted on the device resource so only pods
+		// requesting a card land there. Render the toleration explicitly rather
+		// than relying on the ExtendedResourceToleration admission plugin, which
+		// may be disabled.
+		templateSpec["tolerations"] = []any{
+			map[string]any{
+				"key":      vmGPUDeviceResource,
+				"operator": "Exists",
+				"effect":   "NoSchedule",
+			},
+		}
+	}
 	if selector := vmEffectiveNodeSelector(env, modelLabel); len(selector) > 0 {
 		templateSpec["nodeSelector"] = stringMap(selector)
 	}

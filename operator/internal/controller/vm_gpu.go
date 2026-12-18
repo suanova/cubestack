@@ -458,13 +458,11 @@ func vmNodeSchedulable(node *corev1.Node) bool {
 }
 
 // vmNodeTaintsTolerated reports whether the scheduler can place the rendered VM
-// pod on the node. The VMI declares no tolerations, but the admitted launcher
-// pod can gain some: the ExtendedResourceToleration admission plugin adds an
-// Exists/NoSchedule toleration for each extended resource the pod requests, and
-// KubeVirt requests vmGPUDeviceResource for each passed-through card. A
-// NoSchedule taint on that key is therefore tolerated; any other NoSchedule or
-// NoExecute taint keeps the scheduler away. PreferNoSchedule is only a
-// preference and does not block placement.
+// pod on the node. For a GPU environment the VM template carries an explicit
+// Exists/NoSchedule toleration for vmGPUDeviceResource, so a NoSchedule taint on
+// that key does not block placement. Any other NoSchedule or NoExecute taint
+// keeps the scheduler away. PreferNoSchedule is only a preference and does not
+// block placement.
 func vmNodeTaintsTolerated(node *corev1.Node) bool {
 	for i := range node.Spec.Taints {
 		taint := node.Spec.Taints[i]

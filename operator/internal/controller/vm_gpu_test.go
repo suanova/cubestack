@@ -232,6 +232,27 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(found).To(BeFalse())
 		})
 
+		It("renders a NoSchedule toleration for the GPU device resource only when a GPU is requested", func() {
+			env := gpuEnvironment()
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+			tolerations, found, err := unstructured.NestedSlice(vm.Object,
+				"spec", "template", "spec", "tolerations")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			Expect(tolerations).To(Equal([]any{map[string]any{
+				"key":      vmGPUDeviceResource,
+				"operator": "Exists",
+				"effect":   "NoSchedule",
+			}}))
+
+			plain := newVirtualMachineWithRoCE(vmTestEnvironment(), true, nil, nil, nil, nil)
+			_, found, err = unstructured.NestedSlice(plain.Object,
+				"spec", "template", "spec", "tolerations")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeFalse())
+		})
+
 		It("bounds host-device expansion defensively", func() {
 			Expect(vmGPUHostDevices(1_000_000_000)).To(HaveLen(int(vmGPUMaxCount)))
 		})
