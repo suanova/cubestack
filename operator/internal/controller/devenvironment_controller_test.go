@@ -7977,13 +7977,16 @@ var _ = Describe("published endpoint ports", func() {
 	nodePortFor := func(i int) int32 { return int32(31000 + i) }
 
 	// listenerPortsOf waits for the environment's listeners to exist and returns
-	// the pool ports they hold, sorted.
+	// the pool ports they hold, sorted. Read the routes before stamping them: a
+	// route the controller creates between the stamp's list and this read would
+	// otherwise be returned unstamped, since the stamp already ran and a spec
+	// that waits on the published endpoint alone would never write its status.
 	listenerPortsOf := func(envName string, want int) []int32 {
 		var ports []int32
 		Eventually(func(g Gomega) {
-			stampDevEnvRoutes(g, envName, true, "", "")
 			ports = devEnvTCPRoutePorts(g, envName)
 			g.Expect(ports).To(HaveLen(want))
+			stampDevEnvRoutes(g, envName, true, "", "")
 		}, "15s", "200ms").Should(Succeed())
 		slices.Sort(ports)
 		return ports
