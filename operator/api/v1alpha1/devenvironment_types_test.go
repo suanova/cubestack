@@ -216,7 +216,7 @@ var _ = Describe("DevEnvironment", func() {
 				"Unsupported value"),
 			Entry("unsupported gpu vendor",
 				"de-invalid-gpuvendor",
-				func(s *DevEnvironmentSpec) { s.Resources.GPU = &GPUSpec{Vendor: AcceleratorVendor("amd")} },
+				func(s *DevEnvironmentSpec) { s.Resources.GPU = &GPUSpec{Vendor: AcceleratorVendor("bogus")} },
 				"Unsupported value"),
 			Entry("unsupported pvcRetention",
 				"de-invalid-retention",
