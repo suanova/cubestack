@@ -529,7 +529,7 @@ func main() {
 // validateRDMAResource rejects a --rdma-ib-resource / --rdma-roce-resource value
 // the cluster could not honour. The name is copied verbatim into the pod's
 // resource map, next to the accelerator resource the environment's gpu field
-// selects (gpuResource in internal/controller), so the two names that field can
+// selects (gpuResource in internal/controller), so the names that field can
 // produce are rejected here to keep one from silently replacing the other.
 func validateRDMAResource(flagName, value string) error {
 	// The domain prefix is what makes the name an extended resource. IsLabelKey
@@ -549,7 +549,7 @@ func validateRDMAResource(flagName, value string) error {
 	switch value {
 	case "cpu", "memory":
 		return fmt.Errorf("--%s must name an extended resource, not the native resource %q", flagName, value)
-	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu", "amd.com/gpu":
 		return fmt.Errorf("--%s must not name the accelerator resource %q that spec.resources.gpu already requests",
 			flagName, value)
 	}

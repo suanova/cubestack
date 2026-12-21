@@ -343,13 +343,14 @@ spec:
                       vendor:
                         default: nvidia
                         description: |-
-                          Vendor is the GPU vendor: nvidia / metax / thead. It decides the GPU
+                          Vendor is the GPU vendor: nvidia / metax / thead / amd. It decides the GPU
                           extended resource (nvidia.com/gpu / metax-tech.com/gpu /
-                          alibabacloud.com/ppu) and image brand matching.
+                          alibabacloud.com/ppu / amd.com/gpu) and image brand matching.
                         enum:
                         - metax
                         - nvidia
                         - thead
+                        - amd
                         type: string
                     type: object
                   memory:

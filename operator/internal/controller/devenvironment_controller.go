@@ -1376,11 +1376,11 @@ func gatewayAPICRDInstalled(mgr ctrl.Manager, kind string) (bool, error) {
 // reference has to satisfy, and the phrase naming it in a mismatch message.
 //
 // The rule is the accelerator token the platform names its own images by —
-// "cuda" for nvidia, "maca" for metax, "ppu" for T-Head — anywhere in the
-// reference. One token, because the family images and the vendor packages share
-// it (`cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`), so the gate reads as one
-// question — does the image name its accelerator? — rather than a different
-// check per vendor.
+// "cuda" for nvidia, "maca" for metax, "ppu" for T-Head, "rocm" for AMD —
+// anywhere in the reference. One token, because the family images and the
+// vendor packages share it (`cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`,
+// `rocm-pytorch`), so the gate reads as one question — does the image name its
+// accelerator? — rather than a different check per vendor.
 //
 // Every vendor the API accepts is named and there is no default arm: a vendor
 // outside the enum has no token to look for, and admitting its images would be
@@ -1399,6 +1399,9 @@ func brandRule(vendor aiv1alpha1.AcceleratorVendor) (matches func(image string) 
 	case aiv1alpha1.AcceleratorVendorTHead:
 		return func(image string) bool { return strings.Contains(image, "ppu") },
 			`an image containing "ppu"`
+	case aiv1alpha1.AcceleratorVendorAMD:
+		return func(image string) bool { return strings.Contains(image, "rocm") },
+			`an image containing "rocm"`
 	}
 	return func(string) bool { return false },
 		"an image naming an accelerator the platform knows"
