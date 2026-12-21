@@ -1,0 +1,576 @@
+# InferenceService 弹性伸缩设计（M7）
+
+关联：
+
+- Epic：`suanova/cubestack#495`（M7 推理服务弹性伸缩）；Story：#496（显式副本与 PD 独立伸缩）、#497（基于指标的自动伸缩与边界）、#498（缩容到零与冷启动）、#499（伸缩事件与配额保护）
+- 依赖：M6 配额与准入（#490：配额模型 #491、统一准入 #492）；M1 IAM（#540、Portal 授权 #543、迁移与契约 #545）；M11 可观测口径；指标采集扩展 #629
+- 相关设计：[`api.md`](api.md)、[`gpu-decoupling.md`](gpu-decoupling.md)、[`pd-multireplica.md`](pd-multireplica.md)、[`gateway.md`](gateway.md)
+
+本文设计 InferenceService 的显式副本、按指标自动伸缩、缩容到零、伸缩事件时间线，以及扩容前的容量预检与配额保护。
+
+## 1. 目标与非目标
+
+目标：
+
+1. **显式副本数**：标准服务可设显式副本数；PD 分离服务的 `prefill` / `decode` 角色可分别设定、独立伸缩。
+2. **自动伸缩**：按 QPS / 并发数 / 队列长度 / GPU 利用率（单选或组合）自动扩缩；支持最小/最大副本、冷却与稳定窗口、指标缺失降级。
+3. **扩容前保护**：扩容前做容量预检与项目配额准入；不足时给出可读原因，不静默排队，不静默 Pending。
+4. **缩容到零（可选、默认关闭）**：空闲释放全部卡；首个请求自动拉起；记录并公示冷启动耗时。
+5. **可追溯**：每次副本变化有事件记录（时间、副本变化、触发原因、指标快照、结果），门户可按服务查看时间线；权限与审计满足规划文档 §六完成定义。
+
+非目标：
+
+- M6 的配额模型、申请审批、看板本身。
+- Phase 3 的队列、优先级、抢占（配额不足或容量不足时明确拒绝，不做静默排队）。
+- Phase 3 ④ 的就绪门禁、健康探测与自愈；⑥ 的模型评估与性能基准。
+- 把 HPA / KEDA 作为执行器，或引入 metrics-adapter。伸缩决策在 operator 内完成，只是多指标组合的算法语义参考 HPA（§5）。
+- 修改 GPU 目录与模型 bundle 的常规流程；但 profile 需声明每个角色允许的可伸缩边界（§4.2）。
+- 跨厂商 PD 的 KV 互通、PD 版本线变更编排（见 `pd-multireplica.md`）。
+- 慢启动服务的异步任务/队列模型（例如冷启动 10 分钟的服务，见 §9 与待决 O4）。
+
+## 2. 现状与缺口
+
+| 方面 | 当前基线 | 缺口 |
+| --- | --- | --- |
+| 副本模型 | profile 的 `roles[].workload.replicas` 支持 override 模板；现有 PD profile 用 `prefillReplicas` / `decodeReplicas` 独立调节角色副本。controller 按 role reconcile Deployment / LWS，仅副本变化走 `scaleWorkload`，不触发 Pod 滚动（`hash.go` 不含 replicas overrides）。版本线变更的 drain gate 可把 endpoint role 临时置 0。门户 scale 面板可编辑 profile 声明的 integer override。 | ISVC 没有一等副本数字段；标准 profile 若未声明 replicas override 就无法独立设定副本；没有统一的 role 可伸缩边界；纯容量不足只表现为 Pod Pending，没有预检与可读原因。 |
+| 自动伸缩 | ServiceMonitor 按 role 抓引擎 endpoint 端口的 `/metrics`（PD prefill/decode 可采，router 默认排除；多 metrics 端口/router 指标见 #629）；门户已通过 Perses 代理查询 Prometheus 展示 QPS/p95/TPS。 | 没有自动伸缩策略与决策器；operator 不访问 Prometheus；没有并发/队列/GPU 利用率口径；没有冷却、边界、指标缺失降级。 |
+| 缩容到零 | 无。 | 零副本时 Service 没有 Endpoints，网关和内部客户端会连接失败；缺少请求保持/唤醒代理、空闲判定、冷启动度量；`prefill` / `decode` / router 整链拉起没有编排。 |
+| 伸缩事件 | 无伸缩事件模型。 | Kubernetes Event 保留时间短且没有指标快照；需要可查询、可保留的时间线与门户视图。 |
+| 预检与配额 | 节点 GPU 占用统计在 VM 相关逻辑中有先例；M6 配额准入接口（#492）尚待实现。 | 没有扩容前容量预检；没有统一的配额预占/释放；GPU 目录无显存容量字段，模型无 VRAM 需求字段；并发请求数口径需与 M6 对齐。 |
+| 权限与审计 | 门户 API 仅会话认证（htpasswd）；资源级授权在 M1 IAM（#540/#543），写操作审计尚无统一链路。 | 非项目成员无法被资源级拒绝；写操作缺少「谁、何时、源 IP、对什么、结果」的审计记录。 |
+
+## 3. 总体设计
+
+### 3.1 分层与职责
+
+| 层 | 对象 | 职责 |
+| --- | --- | --- |
+| 用户 / Portal | InferenceService、Portal BFF | 声明显式副本、自动伸缩策略、缩容到零开关；查看当前指标、决策原因与伸缩时间线。权限与审计经 M1 IAM。 |
+| 管理端 | InferenceRuntimeProfile | 声明每个 role 的可伸缩边界（min/max）、默认副本模板；管理员通过边界授权用户可以设定的范围。 |
+| 控制面 | InferenceService controller（含伸缩 evaluator） | 校验并解析副本/策略；周期评估指标；调用容量预检与 M6 配额准入；计算 effective replicas；经现有 apply 路径写入 Deployment/LWS；写 status、condition 与伸缩事件。 |
+| 代理层 | activator（缩容到零专用，operator 托管） | 仅在缩容到零开启的服务前保持/代理请求；触发幂等唤醒；等待服务 Ready 后转发；记录首字节耗时。不直接修改 workload 副本。 |
+| 指标 | Prometheus + ServiceMonitor | 采集各 role 引擎 metrics；operator 通过可配置的 Prometheus API 查询。 |
+| 准入 | M6 统一配额准入 | 扩容前预占、缩容/回滚释放，返回结构化拒绝原因。 |
+| 记录 | `InferenceScalingEvent` CRD + 审计 | 伸缩决策与结果的事件时间线；用户写操作审计由 M1/Portal 审计链路记录。 |
+
+### 3.2 已确认的决定
+
+| # | 决定 |
+| --- | --- |
+| D1 | **副本写入权唯一归 InferenceService controller**。所有副本变化（显式设定、自动伸缩、缩容到零、版本线 drain gate）都由 controller 计算 effective replicas 后走现有 `applyWorkloadsGated` → `scaleWorkload`/`updateWorkload` 落地。HPA/KEDA/activator 不直接改 Deployment/LWS 的 `spec.replicas`。版本线 drain gate 优先级最高；`status.rollout` 进行中暂停自动伸缩与缩容到零。 |
+| D2 | **显式副本数为一等字段**：`InferenceService.spec.replicas`（role → 副本数）。未设置的 role 继续使用 profile 渲染出的 replicas（含现有 override 模板）。设置了 `spec.replicas` 的 role 以该值为准，模板渲染值仅作为默认值来源；存量 PD profile 的 `prefillReplicas` / `decodeReplicas` 继续可用。 |
+| D3 | **可伸缩边界归 profile**。role 需能解析出 `[minReplicas, maxReplicas]` 才允许通过 `spec.replicas` 或 `spec.autoscaling` 调整该 role。边界来源见 §4.2；未授权的 role 只能使用渲染默认值。ISVC 的显式值和策略边界必须落在 profile 边界内。 |
+| D4 | **自动伸缩策略声明在 ISVC**（`spec.autoscaling.roles.<role>`），由 controller 周期评估。评估结果（当前有效副本、决策、指标快照、冷却时间）只写 ISVC status；autoscaler 不改写用户 spec，不改写 overrides，不触发 Pod 滚动。 |
+| D5 | **多指标组合采用 max-of-desired**：每个指标按「每副本目标」独立换算期望副本，多个指标取最大值；任一指标超过阈值即可扩，全部指标低于阈值才缩；结果钳制在 min/max；受冷却与缩容稳定窗口约束；上一个扩缩未收敛（新增副本未 Ready）前不继续扩。组合语义参考 HPA，但执行器是 operator 自己（不引入 HPA/KEDA）。 |
+| D6 | **指标统一经 operator 的 metrics provider 查询 Prometheus**。复用现有 ServiceMonitor 的 role Service 标签（`service=<isvc>-<role>`）；引擎指标族由 per-engine 映射表维护；任一已配置指标缺失/采集异常/Prometheus 不可达时，本轮不做扩缩并给可读 condition/事件。GPU 利用率口径与 M11 对齐（O3）。 |
+| D7 | **扩容前做可调度容量预检**：按 role 解析出的 GPU 类型、节点约束、`groupSize × gpuPerPod`、CPU/内存与节点可调度余量估算；不足时阻止扩容并给出可读原因。显存（VRAM）预检需要目录/模型需求数据扩展，作为独立能力（O1），不与可调度容量预检混为一谈。 |
+| D8 | **扩容前经 M6 统一配额准入接口预占，缩容/回滚后释放**；手动 `spec.replicas` 调整、自动伸缩、缩容到零唤醒都走同一入口。拒绝时保持当前有效副本，写 `QuotaExceeded` condition/事件与可读提示（项目、维度、已用/上限、本次需求），不静默排队。预占按 ISVC/role 的声明总量幂等对账。 |
+| D9 | **伸缩事件为一等可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。 |
+| D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；空闲判定要求在途请求为空且指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0 的配置冲突时拒绝。 |
+| D11 | **权限与审计接入 M1 IAM**：Portal 路由按项目成员与角色校验（非成员不可读/写伸缩配置与事件，错误不泄露资源是否存在）；写操作产生审计记录（谁、何时、源 IP、对什么、结果）。operator 自动产生的伸缩事件来源标记为 system，仍进入事件时间线。 |
+| D12 | **默认与兼容**：未配置伸缩字段的服务行为与现有完全一致；显式/自动副本变化不改变 Pod 模板 hash，不触发滚动（沿用 `api.md` §5.1 的 template-hash 规则：仅副本变化不触发滚动）；`status.roles[].replicas` 回显有效期望副本，`status.scaling` 记录评估明细。 |
+
+## 4. API 设计
+
+### 4.1 InferenceServiceSpec
+
+```go
+type InferenceServiceSpec struct {
+    // ... modelRefs, profileRef, overrides, env, route, gpuTypes 不变
+
+    // Replicas maps a role name to its explicit desired replica count. Keys
+    // must name roles of the resolved profile. A role configured under
+    // autoscaling.roles must not also set Replicas. Values must fall within
+    // the profile's replica bounds for that role.
+    // +optional
+    // +kubebuilder:validation:MaxProperties=16
+    Replicas map[string]int64 `json:"replicas,omitempty"`
+
+    // Autoscaling configures metric-based scaling per role and optional
+    // scale-to-zero for the whole service.
+    // +optional
+    Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
+}
+
+type AutoscalingSpec struct {
+    // Roles lists per-role autoscaling policies. Keys must name roles of the
+    // resolved profile; a role absent here uses its static replicas.
+    // +optional
+    // +kubebuilder:validation:MaxProperties=16
+    Roles map[string]RoleAutoscaling `json:"roles,omitempty"`
+
+    // ScaleToZero puts the whole service to sleep after idleSeconds with no
+    // requests and wakes it on the first request. Disabled by default.
+    // +optional
+    ScaleToZero *ScaleToZeroSpec `json:"scaleToZero,omitempty"`
+}
+
+type RoleAutoscaling struct {
+    // MinReplicas is the lower bound the evaluator may choose. Without
+    // scaleToZero it must be >= 1; with scaleToZero it must be 0.
+    MinReplicas int64 `json:"minReplicas"`
+
+    // MaxReplicas is the upper bound the evaluator may choose.
+    MaxReplicas int64 `json:"maxReplicas"`
+
+    // Metrics are combined as max-of-desired: each metric independently
+    // computes a desired replica count and the maximum wins.
+    // +kubebuilder:validation:MinItems=1
+    // +kubebuilder:validation:MaxItems=4
+    Metrics []ScalingMetric `json:"metrics"`
+
+    // ScaleUpCooldownSeconds is the minimum interval between two scale-up
+    // actions after the previous scale-up settles. Defaults to 60.
+    // +optional
+    ScaleUpCooldownSeconds *int64 `json:"scaleUpCooldownSeconds,omitempty"`
+
+    // ScaleDownAfterSeconds is how long every metric must continuously
+    // indicate a smaller desired count before scaling down. Defaults to 300.
+    // +optional
+    ScaleDownAfterSeconds *int64 `json:"scaleDownAfterSeconds,omitempty"`
+}
+
+// ScalingMetricType is one supported autoscaling signal.
+// +kubebuilder:validation:Enum=QPS;Concurrency;QueueLength;GPUUtilization
+type ScalingMetricType string
+
+const (
+    ScalingMetricQPS            ScalingMetricType = "QPS"
+    ScalingMetricConcurrency    ScalingMetricType = "Concurrency"
+    ScalingMetricQueueLength    ScalingMetricType = "QueueLength"
+    ScalingMetricGPUUtilization ScalingMetricType = "GPUUtilization"
+)
+
+type ScalingMetric struct {
+    // Type is the metric family to query through the operator metrics provider.
+    Type ScalingMetricType `json:"type"`
+
+    // Target is the per-replica target, in the unit of the metric:
+    // QPS (requests/s per replica), Concurrency (requests per replica),
+    // QueueLength (queued requests per replica), GPUUtilization (percent per
+    // replica). Must be > 0.
+    Target float64 `json:"target"`
+}
+
+type ScaleToZeroSpec struct {
+    // Enabled turns on scale-to-zero for this service. Defaults to false.
+    // +optional
+    Enabled bool `json:"enabled,omitempty"`
+
+    // IdleSeconds is how long the service must be idle before scaling to 0.
+    // Defaults to 900.
+    // +optional
+    // +kubebuilder:validation:Minimum=60
+    // +kubebuilder:validation:Maximum=86400
+    IdleSeconds *int64 `json:"idleSeconds,omitempty"`
+}
+```
+
+示例（PD 服务，decode 自动伸缩、prefill 显式 2 副本）：
+
+```yaml
+spec:
+  profileRef: sglang-deepseek-v4-pd
+  modelRefs: {prefill: deepseek-v4-flash, decode: deepseek-v4-flash}
+  gpuTypes: {prefill: MXC550, decode: MXC550}
+  replicas:
+    prefill: 2
+  autoscaling:
+    roles:
+      decode:
+        minReplicas: 1
+        maxReplicas: 8
+        metrics:
+          - {type: Concurrency, target: 16}
+          - {type: QueueLength, target: 4}
+        scaleUpCooldownSeconds: 60
+        scaleDownAfterSeconds: 300
+```
+
+### 4.2 InferenceRuntimeProfile：role 可伸缩边界
+
+```go
+type Workload struct {
+    // ... kind, replicas, group, rollout 不变
+
+    // MinReplicas / MaxReplicas bound the replicas of this role. They must be
+    // set together. A role without bounds cannot be resized through
+    // InferenceService.spec.replicas or spec.autoscaling, except for the
+    // legacy single-override rule described in the design.
+    // +optional
+    MinReplicas *int64 `json:"minReplicas,omitempty"`
+    // +optional
+    MaxReplicas *int64 `json:"maxReplicas,omitempty"`
+}
+```
+
+边界解析规则（L2，渲染阶段）：
+
+1. profile 显式声明 `workload.minReplicas` / `maxReplicas` 时，取这两个值；二者必须同时存在且 `0 <= min <= max`；渲染出的默认 replicas 必须落在范围内，否则 profile 解析失败（`ReplicaBoundsExceeded`）。
+2. 未声明时，若 `workload.replicas` 模板**恰好只引用一个 integer override**（如 `{{ overrides.decodeReplicas }}`），且该 override 同时声明了 `min` / `max`，沿用该 override 的 min/max（兼容现有 PD profile）。
+3. 其余情况（固定值、无 override 或模板引用多个参数）：边界固定为渲染出的默认 replica 数，即不允许通过新字段调整副本；需 admin 更新 profile 声明边界后才能开启显式副本或自动伸缩。
+
+说明：
+
+- 可伸缩授权始终由 profile 决定（`api.md` 的「管理员定义经过验证的配置，用户只能在授权范围内调整」）。
+- 缩容到零要求服务内每个 role 的 profile 边界 `minReplicas <= 0`（profile 显式声明 0 或覆盖它的 override 允许 0），否则 ISVC 开启 `scaleToZero` 时按 `ScaleToZeroConflict` 拒绝。
+- 存量 `overrides` 路径仍按 override 声明的 min/max 校验；若同一 role 同时设置了 `spec.replicas`，以 `spec.replicas` 为有效副本，override 值不再影响该 role 的副本数（但其余模板仍正常渲染）。
+
+### 4.3 Status
+
+```go
+type InferenceServiceStatus struct {
+    // ... 现有字段不变
+
+    // Scaling reports the effective scaling state of services that configure
+    // replicas or autoscaling.
+    // +optional
+    Scaling *ScalingStatus `json:"scaling,omitempty"`
+}
+
+type ScalingStatus struct {
+    // Roles maps role name to its latest scaling evaluation.
+    // +optional
+    Roles map[string]RoleScalingStatus `json:"roles,omitempty"`
+
+    // ScaleToZero reports the sleep/wake state when scaleToZero is configured.
+    // +optional
+    ScaleToZero *ScaleToZeroStatus `json:"scaleToZero,omitempty"`
+}
+
+type RoleScalingStatus struct {
+    // ObservedMetrics are the latest values/targets the evaluator used.
+    // +optional
+    ObservedMetrics []MetricValue `json:"observedMetrics,omitempty"`
+
+    // LastDecision is the latest evaluation outcome (e.g. Steady, ScaleUp,
+    // ScaleDown, Cooldown, MetricsUnavailable, QuotaDenied, PrecheckFailed).
+    // +optional
+    LastDecision string `json:"lastDecision,omitempty"`
+
+    // Message is a human-readable explanation of LastDecision.
+    // +optional
+    Message string `json:"message,omitempty"`
+
+    // LastScaleTime is the time of the last applied scale change.
+    // +optional
+    LastScaleTime *metav1.Time `json:"lastScaleTime,omitempty"`
+
+    // ScaleDownSince is when the current lower-desired observation began;
+    // cleared when the desired count returns to the current replicas.
+    // +optional
+    ScaleDownSince *metav1.Time `json:"scaleDownSince,omitempty"`
+}
+
+type MetricValue struct {
+    Type       ScalingMetricType `json:"type"`
+    Value      float64           `json:"value"`
+    Target     float64           `json:"target"`
+    ObservedAt metav1.Time       `json:"observedAt"`
+}
+
+type ScaleToZeroStatus struct {
+    // State is Sleeping, Waking or Awake (present when scaleToZero configured).
+    // +optional
+    State string `json:"state,omitempty"`
+
+    // LastActivity is the last time non-idle traffic was observed.
+    // +optional
+    LastActivity *metav1.Time `json:"lastActivity,omitempty"`
+
+    // LastWakeDurationSeconds is wake trigger -> all roles Ready.
+    // +optional
+    LastWakeDurationSeconds *float64 `json:"lastWakeDurationSeconds,omitempty"`
+
+    // LastFirstTokenSeconds is first held request -> first response byte
+    // reported by the activator.
+    // +optional
+    LastFirstTokenSeconds *float64 `json:"lastFirstTokenSeconds,omitempty"`
+}
+```
+
+`status.roles[].replicas` 继续回显每个 role 的有效期望副本数（effective desired），`status.roles[].readyReplicas` 为已就绪数；`status.scaling` 只保存评估明细与决策，不重复拓扑。`status.scaling` 出现表示服务配置了 `replicas` 或 `autoscaling`；普通服务的 status 形状不变。
+
+### 4.4 校验分层
+
+沿用 `api.md` 的 L0 / L1 / L2 分层：
+
+| 层 | 规则 |
+| --- | --- |
+| L0（CRD schema） | `replicas` 值非负、map 数量上限；`autoscaling.roles` 值非负、metrics 1–4 条、类型枚举、`target > 0`；冷却/稳定窗口/空闲时长的数值范围；profile 的 `minReplicas`/`maxReplicas` 非负。 |
+| L1（VAP，静态 CEL） | profile：`minReplicas` 与 `maxReplicas` 必须同时设置，`min <= max`。ISVC：`spec.replicas` 的 key 与 `spec.autoscaling.roles` 的 key 不得重叠；每个 role 的 `minReplicas <= maxReplicas`；开启 `scaleToZero` 时所有 role 策略的 `minReplicas == 0`，未开启时所有策略的 `minReplicas >= 1`。 |
+| L2（controller / render，需看 profile 与目录） | role 名必须存在于解析出的 profile；显式副本与策略 min/max 必须落在 profile 边界内（`ReplicaBoundsExceeded`），未知 role 报 `InvalidReplicas` / `InvalidAutoscaling`；显式 0 副本仅当 profile 边界允许 0；开启 `scaleToZero` 时显式 awake 副本必须 ≥ 1，且所有 role 的 profile 边界允许 0（否则 `ScaleToZeroConflict`）；策略中的指标类型必须被解析引擎的指标映射支持（`UnsupportedMetric`）。 |
+
+上述 L2 错误统一走现有渲染失败路径：`Rendered=False`，新增 reason：`InvalidReplicas`、`InvalidAutoscaling`、`ReplicaBoundsExceeded`、`UnsupportedMetric`、`ScaleToZeroConflict`，message 给出具体 role 与合法范围。
+
+### 4.5 伸缩状态 Condition
+
+新增条件类型 `ConditionScalingReady`（InferenceService）：
+
+| status | reason | 触发 |
+| --- | --- | --- |
+| True | `Scaling` | 伸缩配置有效，最近一次评估已执行（扩缩、稳态或冷却中）。 |
+| False | `QuotaExceeded` | 扩容被 M6 配额拒绝；message 含项目、维度、已用/上限、本次需求。 |
+| False | `QuotaUnavailable` | 配额准入接口不可用/出错；fail closed，不放行扩容。 |
+| False | `InsufficientCapacity` | 可调度容量预检失败；message 含 role、gpuType、所需/可用卡数或 CPU/内存。 |
+| False | `MetricsUnavailable` | 配置的指标缺失、采集异常或 Prometheus 不可达；本轮不扩缩。 |
+| False | `WakeFailed` | 缩容到零后的唤醒失败（预检/配额/Pod 问题/等待超时）；message 给出可读原因。 |
+
+`ConditionScalingReady=False` 不改变 `Ready` / `Phase` 对现有副本的判定：服务现有副本仍可 Ready，只是被阻止继续扩容或处于失败/等待状态，门户与 `kubectl describe` 能看到原因。
+
+## 5. 自动伸缩算法
+
+### 5.1 指标与目标语义
+
+指标按 role 维度查询，使用 ServiceMonitor 注入的 `service=<isvc>-<role>` 与 `namespace=<ns>` 标签；PD 的 prefill 与 decode 各自独立查询。查询窗口固定为滚动 2 分钟（实现中可配置常量），采样过旧或查询失败视为缺失。
+
+| 指标 | 采集与聚合（PromQL 语义） | Target 单位 | 期望副本换算 |
+| --- | --- | --- | --- |
+| `QPS` | `sum(rate(<engineRequestsTotal>{namespace="<ns>",service="<isvc>-<role>"}[2m]))`；引擎指标族沿用现有映射（vLLM `vllm:request_success_total`，SGLang `sglang:num_requests_total`） | 每副本每秒请求数 | `ceil(totalQPS / target)` |
+| `Concurrency` | 各引擎的 running/current requests gauge 之和（具体指标族按引擎映射表核实） | 每副本并发请求数 | `ceil(totalConcurrency / target)` |
+| `QueueLength` | 各引擎的 waiting/queued requests gauge 之和（具体指标族按引擎映射表核实） | 每副本排队请求数 | `ceil(totalQueue / target)` |
+| `GPUUtilization` | 该 role 的平均 GPU 利用率（%）；节点级 DCGM / mx 指标目前没有 Pod/role 归属，口径见 O3 | 每副本平均利用率（%） | `ceil(currentDesired * avgUtil / target)` |
+
+补充规则：
+
+- 引擎指标映射表按引擎名维护在 operator 侧（与门户共享同一份语义），包含指标族、类型（counter/gauge/histogram）和是否支持；配置了未映射的指标类型时在 L2 报 `UnsupportedMetric`，而不是运行时静默无数据。
+- PD 的 router 角色默认不被 ServiceMonitor 采集（见 #629）；本设计的 PD 自动伸缩按 prefill/decode 引擎指标决策，不依赖 router 指标。若后续把 router 队列纳入决策，需依赖 #629 的多 metrics 端口能力。
+- 任一已配置指标缺少样本（包括目标 Pod 不可用导致 series 消失）或 Prometheus 查询失败时，**整轮跳过该 role 的扩缩**，写 `MetricsUnavailable`，不得把缺失当成 0 触发缩容。零流量与指标缺失必须可区分（有样本且值为 0 才算零流量）。
+- `scaleToZero` 的空闲判定也使用引擎指标（见 §9），指标不可用时 fail safe 不缩容。
+
+### 5.2 评估流程
+
+1. **暂停条件**：`status.rollout != nil`（PD 版本线变更的 Draining/Upgrading/Restoring）或线变更 drain gate 生效时，暂停自动伸缩与缩容到零；有效副本由现有 gate 决定。服务未 Ready、模板在滚动（存在 rollout）时不做缩容/扩缩决定，等待收敛。
+2. **查询指标**：对配置了 `autoscaling.roles` 且不在暂停条件的 role 查询全部已配置指标（单次查询超时上限约 2s）。
+3. **换算期望副本**：按 §5.1 对每个指标计算 `desired_m`；`raw = max(desired_m)`；`target = clamp(raw, minReplicas, maxReplicas)`。开启 `scaleToZero` 时，评估器在 awake 状态的下限按 `max(minReplicas, 1)` 取（缩到 0 只由空闲状态机触发，见 §9）。
+4. **扩缩判定**：
+   - `target > currentDesired`：只有当前 `readyReplicas >= currentDesired` 且距上次扩缩已过 `scaleUpCooldownSeconds` 才允许扩容；否则记录 `Cooldown` 或等待 Ready 的原因，不改副本。
+   - `target < currentDesired`：首次观察到更低目标时记录 `status.scaling.roles[role].scaleDownSince`；若目标回到 `>= currentDesired` 则清除；只有持续低于当前值达到 `scaleDownAfterSeconds` 才缩容。
+   - `target == currentDesired`：清除 `scaleDownSince`，记录 `Steady`。
+5. **扩容前准入**：需要扩容且目标大于当前值时，按增量（新目标相对当前有效副本）计算资源占用，依次执行容量预检（§7）与 M6 配额预占（§8）。任一失败：保持当前有效副本，写 condition/事件并结束本轮；不写 workload。顺序固定为：配置校验 → rollout 检查 → 指标评估 → 容量预检 → 配额预占 → apply。
+6. **执行**：调用现有 apply 路径的副本更新（仅 replicas 变化，不更新 Pod 模板）；成功后更新 status、冷却起算点与伸缩事件。失败则本轮报错重试，下一轮对账配额预占。
+7. **周期调度**：伸缩配置存在的服务由 controller 设置周期性 `RequeueAfter`（默认评估间隔 15s，operator 可配置）；同时继续响应 Service/Workload/ISVC 相关 watch 事件。冷却或缩容窗口中的下一次评估时间取 `now` 与到期时间的较早者，避免无意义轮询。
+
+### 5.3 决策结果与事件
+
+每次评估把 `LastDecision`、`Message`、`ObservedMetrics` 写入 status；真正执行副本变化或被准入拒绝时写 `InferenceScalingEvent`（§6）与 Kubernetes Event：
+
+- 扩缩成功：`trigger=Autoscale`、`outcome=Applied`、`from/to` 与 `metrics` 快照；
+- 配额拒绝：`outcome=Rejected`、reason `QuotaExceeded`；
+- 容量不足：`outcome=Rejected`、reason `InsufficientCapacity`；
+- 指标缺失：`outcome=Skipped`、reason `MetricsUnavailable`（同一原因持续存在时去重，只在状态变化时产生新事件）。
+
+## 6. 伸缩事件与时间线
+
+### 6.1 `InferenceScalingEvent` CRD
+
+namespaced，ownerRef 指向 InferenceService，controller 为唯一写入者（用户直接改 spec 引发的 `Manual` 事件也由 controller 根据 spec 变化产生）。
+
+```yaml
+apiVersion: ai.cubestack.io/v1alpha1
+kind: InferenceScalingEvent
+metadata:
+  namespace: <isvc namespace>
+  name: <generated>
+  labels:
+    ai.cubestack.io/inference-service: <isvc>
+  ownerReferences:
+    - controller: true
+      kind: InferenceService
+      apiVersion: ai.cubestack.io/v1alpha1
+spec:
+  inferenceService: <isvc>
+  time: "2026-12-21T...Z"
+  role: decode              # 空字符串表示服务级事件（如唤醒失败）
+  fromReplicas: 2
+  toReplicas: 4
+  trigger: Autoscale        # Manual | Autoscale | ScaleToZero | Wake | Rollout
+  reason: QueueThreshold    # 机器可读原因，如 QPSThreshold / ConcurrencyThreshold
+  message: "..."            # 可读说明；拒绝时含项目/维度/已用/上限/需求或所需/可用资源
+  metrics:                  # 触发时的指标快照（可空）
+    - type: QueueLength
+      value: 12.0
+      target: 4.0
+  outcome: Applied          # Applied | Rejected | Failed | Skipped
+```
+
+规则：
+
+- 每次**实际副本变化**至少一条事件（按 role）；准入/预检拒绝、指标不可用等未变更结果的失败在状态变化或新原因出现时记录，持续相同原因去重，避免事件风暴。
+- 保留与清理：每个 ISVC 默认保留最近 100 条（或 7 天，按先到者清理），由 controller 定期清理；ISVC 删除时靠 ownerRef 级联回收。
+- 同步写 Kubernetes Event（`Normal`/`Warning`，reason 对应 `ScalingApplied` / `QuotaExceeded` / `InsufficientCapacity` / `MetricsUnavailable` / `WakeFailed`），方便 `kubectl describe` 排障。
+
+### 6.2 查询与门户
+
+- 门户新增按服务查询事件的时间线接口（namespace/name 过滤、时间倒序、分页）；返回事件字段与可读描述；权限与 ISVC 读权限一致（§10）。
+- 推理服务页面新增：当前有效副本/就绪副本、当前指标值与目标、最近决策原因、扩缩时间线；缩容到零开启时显示最近冷启动耗时与唤醒耗时。
+- 时间线展示的触发原因与指标快照来自事件对象；写操作的操作者与源 IP 来自 M1 审计记录（§10），不在事件对象中伪造用户身份。
+
+## 7. 扩容前容量预检
+
+预检在配额预占之前执行，只针对扩容（副本数增加/唤醒），缩容不预检。
+
+### 7.1 可调度容量预检
+
+按 role 计算一个副本的资源足迹：
+
+- Pod 数：LeaderWorkerSet 为 `groupSize`；Deployment 为 1；
+- 每 Pod 的资源请求取自渲染后的 Pod 模板（`podTemplate.resources` 及 `extendedResources`）：GPU 为 `gpuPerPod`（映射到 role 解析出的 `gpuType` 在 GPU 目录中的 `resource`），以及 CPU、内存和其他 extended resource；
+- 新副本需求 = 增量副本数 × Pod 数 × 每 Pod 请求。
+
+候选节点与余量：
+
+- 节点满足该 role 的 gpuType 约束（GPU 目录 `productLabel=<gpuType>`，节点标签匹配）、profile 的 `nodeSelector` / podAntiAffinity 与 role 的 `podTemplate.nodeSelector` 的静态要求；节点 Ready、未 cordon（unschedulable 为 false）。
+- 节点可用余量 = `status.allocatable` − 该节点上已有 Pod 的 requests 之和（按 Pod 资源请求语义聚合，包含 running 与尚未终止的 Pod）。
+- 若 role 的 `gpuType` 在目录中不能解析、或候选节点集合为空，直接按 `InsufficientCapacity` 拒绝并给出原因。
+
+判定与原因：
+
+- 满足「候选节点总余量 ≥ 新副本需求」且「至少一个候选节点能容纳单个 Pod 的请求」才通过；这是保守的容量检查，不模拟完整调度器（anti-affinity/topology 等仍可能让 Pod Pending）。通过后若调度仍因其他原因失败，沿用现有 Pod 问题汇总机制暴露，不继续自动扩容。
+- 预检失败时写 `ConditionScalingReady=False, reason=InsufficientCapacity`，message 包含 role、gpuType/resource、所需卡数（或 CPU/内存）、候选节点可用总数，例如：`role decode (MXC550) needs 2 cards (2 replicas × 1 group × 1 card), only 0 schedulable on matching nodes`；同时写 `InferenceScalingEvent`（`outcome=Rejected`, reason=`InsufficientCapacity`）。
+- 预检读取节点与 Pod 的权限由 operator 现有 RBAC 提供（或按需补充），不引入新的写操作；预检结果不持久化，只反映本轮决策。
+
+### 7.2 显存（VRAM）预检
+
+当前 GPU 目录条目只有 `pattern/vendor/resource/productLabel/engines`，没有每卡显存容量；`ModelRequirements` 只有 architectures/quantization，没有模型或 role 的 VRAM 需求。因此：**本期只把可调度 GPU 容量预检作为 F1 的必做项**；显存口径预检作为扩展能力（待决 O1）——需要目录增加显存容量字段（源头在 GPU 目录维护仓库）与模型/role 的显存需求声明，再对齐 M11 的三口径 GPU 数据。在补齐数据前，不伪造显存计算。
+
+## 8. 配额准入与预占
+
+### 8.1 与 M6 的统一契约
+
+M7 不内置本地配额账本，不绕过 M6 准入直接扩容。M6 #491 定义配额模型（按项目、按 GPU 型号、CPU、内存等维度），#492 提供统一准入接口；M7 要求的契约语义：
+
+```go
+// 由 M6 提供具体实现/传输（operator 库、CRD 或 HTTP 服务），M7 只通过统一入口调用。
+type QuotaRequest struct {
+    Namespace string            // 项目归属由 M6/M1 按 namespace claim 解析
+    OwnerKey  string            // <namespace>/<isvc>/<role>
+    GPU       map[string]int64  // GPU 型号 -> 卡数
+    CPU       resource.Quantity
+    Memory    resource.Quantity
+}
+
+type QuotaDecision struct {
+    Allowed     bool
+    Project     string // 拒绝提示用
+    Dimension   string // gpu:<type> / cpu / memory ...
+    Used, Limit, Requested int64
+    Message     string
+}
+
+type QuotaAdmission interface {
+    // SetReservation 幂等地把 OwnerKey 的预占对账到 req 描述的总量；
+    // 允许时返回 Allowed=true，拒绝时返回结构化原因且不改变现有预占。
+    SetReservation(ctx context.Context, req QuotaRequest) (QuotaDecision, error)
+    // Release 释放 OwnerKey 的全部预占（服务删除/role 移除时）。
+    Release(ctx context.Context, ownerKey string) error
+}
+```
+
+语义要求：
+
+- 按 **声明总量**对账，而不是增量加减：controller 每次用目标有效副本计算总量调用 `SetReservation`，重启、重试、并发都幂等；`Release` 用于 role 移除/服务删除。
+- 预占点是扩容前（apply 之前）；缩容后（workload `spec.replicas` 更新成功后）将预占对账到新的有效副本并释放多余部分；创建失败、扩缩失败与回滚由下一轮对账修正。若 M6 以 Pod 实际结束为释放点，则由 M6 对账口径决定最终释放时机，M7 不自行提前释放。
+- 并发创建/扩容不允许超订：由 M6 的原子预占保证；M7 提供 OwnerKey 与目标总量。
+- 配额不足返回可读原因：项目名、维度、已用/上限、本次需求；M7 写入 `ConditionScalingReady=False, reason=QuotaExceeded`、事件与门户提示，不静默排队。配额服务不可用/出错时 fail closed（拒绝扩容，reason `QuotaUnavailable`），写事件；不绕过准入。
+- 手动 `spec.replicas` 扩容、自动伸缩扩容、缩容到零唤醒都经过同一入口；新创建服务带有副本需求时，controller 创建 GPU workload 前同样校验配额；批量创建时 controller 按 role 维度预占，失败的角色不创建/不扩容。未配置项目配额（M6 侧无配额对象）时按 M6 口径视为不限额；一旦存在配额对象必须校验。
+- 缩容到零休眠时释放 compute 预占（休眠不占卡；唤醒前重新预占，被拒则唤醒失败并返回可读原因）；缩容到零开启后空闲是常态，保持预占会与「释放全部卡」的目标冲突。
+- 「并发请求数」配额维度与 M7 的 `Concurrency` 伸缩指标是否共用同一计量源，按 M6 #491 的口径对齐（O2）；M7 的副本预占只覆盖 GPU/CPU/内存等算力维度，不把并发请求数当作副本预占。
+
+## 9. 缩容到零与冷启动
+
+### 9.1 适用性
+
+- 服务级开关 `spec.autoscaling.scaleToZero.enabled`，**默认关闭**；关闭时行为与现有服务完全一致，不创建 activator，不改变 endpoint。
+- 只在 profile 边界允许 0 时才能开启（所有 role 的 profile 边界 `minReplicas <= 0`）；开启时任何 role 的自动伸缩策略 `minReplicas` 必须为 0；显式 awake 副本必须 ≥ 1。违反按 `ScaleToZeroConflict` 拒绝。
+- 冷启动缓慢（例如 10 分钟）的服务：同步首请求需要等待整段启动，受客户端/网关超时与交互体验限制。设计不承诺所有服务都能在「可接受时间」返回首 token：
+  - 门户必须展示该服务的实测冷启动/唤醒耗时与「开启后首个请求会等待」的提示；
+  - 平台可配置可接受阈值（O4），超过阈值的服务不得默认开启/应强提示，慢启动服务默认不建议开启；验收只对达标服务要求「可接受时间内首 token」；
+  - 若产品要求支持 10 分钟级冷启动的按需拉起，需要另立异步排队/结果轮询或定时预唤醒需求，不在本设计范围。
+
+（规划文档 F4 正文写「空闲后可缩到 1」，本设计按 Epic/D10 的「缩到 0」为准；首请求唤醒后回到 ≥1 的 awake 目标。）
+
+### 9.2 端点与 activator
+
+为保持 `gateway.md` 的目录路由和 `status.endpoint.internal` 语义，同时不破坏引擎指标采集：
+
+- **原有 role Service 不变**：`<isvc>-<role>` 继续选择该 role 的 leader Pod，供 ServiceMonitor 采集引擎 `/metrics`，也供 PD router/内部组件访问 prefill/decode；`ServiceMonitor` 的选择器排除 activator Service。
+- **新增 activator Service**：`<isvc>-<endpointRole>-wake`，选择 activator Pod；仅当 `scaleToZero.enabled` 时存在。
+- **入口重定向**：开启缩容到零时，网关 `Backend` 的 FQDN 与 `status.endpoint.internal`（以及 `status.endpoint.public` 的对外入口）指向 `<isvc>-<endpointRole>-wake.<ns>.svc:<port>`；关闭时指回原 role Service。PD 的 endpoint role 是 router，因此 activator 在 router 前持有请求；prefill/decode 的 Service 不变。
+- **activator**：operator 管理的小型 CPU-only Deployment（默认 1 副本，可配置），不请求 GPU；它：
+  1. 收到请求时若服务处于 Sleeping：保持请求（支持 SSE/流式转发与客户端断开），通过 ISVC annotation（如 `ai.cubestack.io/wake-requested-at`）幂等触发唤醒；并发首请求只触发一次唤醒。
+  2. 监听/读取 ISVC 状态，等待 `status.scaling.scaleToZero.state == Awake` 且 `Ready=True`、不处于 `status.rollout` 后把请求转发到原 endpoint role Service；服务处于 Waking 时所有并发请求一起等待（休眠态即使 Ready 也没有后端 Endpoints，不能仅凭 Ready 放行）。
+  3. 唤醒失败（预检/配额拒绝、Pod 问题、等待失败）时返回可读的 503/JSON 原因，不无限静默挂起；由 controller 清除失败原因并回到 Sleeping（可被后续请求重试）。
+  4. 记录「首个保持请求到达 → 首字节返回」耗时（TTFB），写入 ISVC annotation，由 controller 转入 status 与事件（冷启动度量）。
+- activator 的 SA/RBAC 由 operator 按 ISVC 管理（沿用 `pd-multireplica.md` §5.3 的 managed RBAC 约定）：仅需对所属 ISVC 的 get/watch 与受限 patch（写 wake annotation），以及读取后端端点/ISVC 状态所需的只读权限；不授予通用 RBAC。
+
+### 9.3 状态机与空闲判定
+
+服务级状态机（`status.scaling.scaleToZero.state`）：`Awake` → `Waking` → `Awake`；`Awake` → `Sleeping` → `Waking`。
+
+- **休眠（Awake → Sleeping）**：满足全部条件才把全部 role 的 effective replicas 置 0：
+  - `scaleToZero.enabled`、服务所有 role Ready、`status.rollout == nil`；
+  - 没有进行中的唤醒/扩缩；
+  - 引擎指标显示 QPS、并发、队列长度持续为 0 达到 `idleSeconds`（有样本且为 0；指标缺失/Prometheus 不可达时不判定空闲，不缩容）；
+  - 不存在 `minReplicas > 0` 的策略（由配置校验保证）。
+- **休眠期间**：所有 role 副本为 0，释放配额预占（§8）；写 `ScaleToZero` 事件；activator 仍 Ready 以接收首请求。Kubernetes Event/状态可见。
+- **唤醒（Sleeping → Waking → Awake）**：首个请求触发后，controller：
+  - 依据 awake 目标计算各 role 副本：显式 `spec.replicas`（若有）或 profile 默认值，均 clamp 到 profile 边界和策略 max；被 autoscaling 管理的 role 取 `max(1, 策略 min)`（实际唤醒目标至少 1，随后按指标评估继续扩缩）；
+  - 依次执行容量预检（§7）与配额预占（§8）；失败则保持 Sleeping，写 `WakeFailed`/`QuotaExceeded`/`InsufficientCapacity` condition 与事件；activator 返回可读错误；
+  - 通过后走现有 apply/依赖就绪门禁依次创建/拉起全部 role；等 ISVC `Ready=True` 后标记 `Awake`，activator 开始转发；
+  - 记录 `lastWakeDurationSeconds`（唤醒触发 → Ready）与 `lastFirstTokenSeconds`（activator 报告的首字节耗时）；写 `Wake` 事件。
+- **与版本线变更互斥**：`status.rollout != nil` 时不休眠、不唤醒（唤醒请求按停流窗口返回 503，符合 `pd-multireplica.md` §7.1 的 Drain 语义）；线变更结束且条件满足后恢复空闲计时。
+- **请求取消/失败**：客户端断开不阻塞其他请求；唤醒已触发则继续完成（或按 idle 判定重新休眠），不出现部分角色单独为零的中间态放量。
+
+### 9.4 冷启动度量与展示
+
+- `lastWakeDurationSeconds`：controller 记录，反映调度+拉镜像+加载模型到全部 Ready 的控制面耗时。
+- `lastFirstTokenSeconds`：activator 记录首请求等待到首字节的时间，更接近用户感知；非流式响应的首字节可能晚于真正首 token，验收测试同时用客户端/网关实测首 token 数值记录。
+- 门户服务详情展示最近值、历史事件（时间线中 Wake 事件带 metrics/耗时）与开启前的提示；超过产品阈值时阻止或强提示（O4）。
+
+## 10. 权限与审计
+
+- **读/写授权**：M7 的所有门户接口（伸缩配置 PATCH、事件时间线查询、缩容到零开关）都必须经过 M1 IAM 的 `authorize`/成员校验（Feature #540、Epic #543）；非项目成员读取/修改一律拒绝；无权限统一 404/403 遵循 IAM 契约且不泄露资源是否存在。前端隐藏按钮不是授权依据；直接操作 K8s CR 的路径由 Kubernetes RBAC 保护。
+- **审计**：用户发起的写操作（修改 `spec.replicas` / `autoscaling` / `scaleToZero`、切换开关）由 Portal BFF 通过 M1 审计链路记录：谁、何时、源 IP、对什么（namespace/name/字段变化）、结果；审计失败不应静默成功（按 IAM 契约处理）。operator 自动伸缩/缩容到零的副本变化由 `InferenceScalingEvent` 记录，来源为系统（`trigger=Autoscale/ScaleToZero/Wake`），不是伪造的人类操作者；人工通过 kubectl 修改 CR 时事件记为 `trigger=Manual`，其身份归属由 Kubernetes 审计/运维记录提供。
+- **事件可见性**：伸缩事件与 ISVC 采用相同项目成员读权限；门户查询接口必须过滤/拒绝非成员；事件对象本身是对集群内 CRD 的读取，依赖 K8s RBAC 与 BFF 授权双重约束。
+- 权限/审计的验收依赖 M1 落地（#540/#543/#545）；M7 接口按契约预留并在验收前完成联调，不自行建立第二套账户/角色体系。
+
+## 11. 失败模式
+
+| 现象 | 原因 | 可见性 / 处理 |
+| --- | --- | --- |
+| 副本不变，出现 MetricsUnavailable | Prometheus 不可达、指标族未采到、样本过期 | `ConditionScalingReady=False` + Warning Event + 事件 `Skipped`；本轮不扩缩，不把缺失当 0 |
+| 扩容被拦住，提示项目配额不足 | M6 配额准入拒绝 | `QuotaExceeded` condition/事件含项目、维度、已用/上限、本次需求；有效副本不变，不静默排队 |
+| 扩容被拦住，提示容量不足 | 预检无足够 GPU/CPU/内存余量或节点不匹配 | `InsufficientCapacity` message 含所需/可用；不更新 workload |
+| 配额服务不可用 | M6 准入接口错误/超时 | fail closed，`QuotaUnavailable`，不放行扩容，重试后恢复 |
+| 扩容后 Pod 一直 Pending | 预检通过但调度/拓扑/其他约束失败 | 沿用现有 Pod 问题汇总与 `Progressing`；不继续自动扩容；按原因修正后继续 |
+| 缩容到零后首请求失败/无限等待 | 唤醒被拒、启动失败、Pod 问题 | activator 返回可读 503；`WakeFailed` condition/事件；保持/回到 Sleeping；不放量错误版本 |
+| 缩容到零永不休息 | 指标缺失、有在途请求、rollout 进行中、空闲未满 | 按条件暂停休眠；门户显示最后活跃时间与原因；不误缩容 |
+| 缩容到零与最小副本冲突、profile 未授权 0 | 配置错误 | `Rendered=False` + `ScaleToZeroConflict`，不改现有负载 |
+| 扩容与版本线变更同时发生 | `status.rollout` 进行中 | 自动伸缩/缩零暂停；drain gate 保持 endpoint 0；版本线完成后再评估 |
+
+## 12. 测试与验收
+
+单元测试（Go）/ 组件测试 / 真实集群验证：
+
+- **API 与校验**：CRD schema、VAP 静态规则、L2 解析（未知 role、边界越界、指标不支持、scaleToZero 冲突）；profile 边界声明/继承/默认固定规则。
+- **副本 reconcile**：标准模式、PD 模式 prefill/decode 独立显式副本；纯副本变化不触发滚动；override 与显式字段优先级；`status.roles[].replicas` 回显。
+- **容量预检**：节点上已有 Pod 请求计数、GPU 型号匹配、CPU/内存不足、LWS groupSize 乘数、成功/失败分支与可读文案。
+- **自动伸缩 evaluator**：各指标公式、max-of-desired 组合、min/max 钳制、扩缩冷却、缩容稳定窗口、新副本未就绪暂停、指标缺失/Prometheus 失败降级、PD 按角色独立决策、与 `status.rollout` 互斥。
+- **缩容到零**：空闲判定（含在途请求/指标缺失边界）、Sleeping/Waking/Awake 状态机、并发首请求只触发一次唤醒、开关关闭回归、冲突校验、冷启动计时（fake clock）、唤醒失败返回与恢复。
+- **事件与配额**：事件记录完整性、去重与保留清理、ownerRef 级联；配额通过/拒绝分支、预占总量幂等、缩容/失败回滚释放、并发与重启对账、提示文案与 i18n。
+- **权限与审计**：Portal 路由非成员拒绝（读/写/事件）、错误形状不泄露资源、审计记录字段完整（依赖 M1 契约）。
+- **真实集群验证**：用可控冷启动的中小模型跑「压测扩副本 → 停止回落」与「空闲缩 0 → 首请求拉起 → 首 token」并记录实测数值；PD 服务验证 prefill/decode 独立伸缩与 decode 扩容预检；配额不足阻断验证；10min 冷启动大模型记录实测值作为不推荐开启/非承诺场景的依据；与 M6/M1 集成后跑通配额拦截与越权拒绝。
+- **压测脚本**：提供可重复的负载生成与观测脚本，输出压测时副本曲线、回落时间、冷却窗口行为与首 token 实测值。
+
+## 13. 待决问题
+
+| # | 问题 | 影响 / 需要谁确认 |
+| --- | --- | --- |
+| O1 | 显存（VRAM）预检的数据模型：GPU 目录增加每卡显存容量（源在 GPU 目录仓库）、模型/role 的显存需求字段由谁声明；与 M11 三口径 GPU 数据对齐。 | 是否本期扩展；需要目录维护方/M11 owner 确认。 |
+| O2 | M6 的「并发请求数」配额维度与 M7 `Concurrency` 指标是否共用计量源。 | 与 M6 #491/#492 对齐。 |
+| O3 | GPU 利用率口径：节点级 DCGM / mx 指标如何归属到 role/Pod；M11 的三口径数据何时可用；是否需要 #629 的 router/多端口 metrics。 | 决定 `GPUUtilization` 指标何时可启用；MVP 可先支持引擎 QPS/并发/队列。 |
+| O4 | 缩容到零的「可接受首 token 时间」阈值与资质策略：是否按实测冷启动设服务级门槛/管理员确认；规划文档 F4「缩到 1」是否为笔误。 | 产品确认；慢启动（10min 级）服务的开启指引与验收范围。 |
+| O5 | M6 配额准入接口的具体传输/托管方式（operator 库、CRD 或 HTTP 服务）与 M1 IAM 授权/审计契约的联调排期。 | 以 #492 与 #540/#543/#545 的契约为准；M7 按本文 §8/§10 对接。 |
+| O6 | operator 连接 Prometheus 的地址发现与配置（新增 flag + Helm values，或经 Perses 代理）；集群未安装 Prometheus / ServiceMonitor CRD 时的降级展示。 | 实施前与 installer/helm 对齐。 |
+| O7 | `InferenceScalingEvent` 保留条数/天数与门户分页上限；是否需要跨服务聚合视图。 | 实施时可按默认（100 条 / 7 天）先落地并留配置。 |
