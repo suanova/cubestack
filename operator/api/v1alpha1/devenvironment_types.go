@@ -163,7 +163,8 @@ type ResourcesSpec struct {
 type GPUSpec struct {
 	// Vendor is the GPU vendor: nvidia / metax / thead / amd. It decides the GPU
 	// extended resource (nvidia.com/gpu / metax-tech.com/gpu /
-	// alibabacloud.com/ppu / amd.com/gpu) and image brand matching.
+	// alibabacloud.com/ppu / amd.com/gpu) and image brand matching. The enum is
+	// shared with VMEnvironment, which supports only metax today.
 	// +kubebuilder:default=nvidia
 	// +optional
 	Vendor AcceleratorVendor `json:"vendor,omitempty"`
