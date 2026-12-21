@@ -46,6 +46,7 @@ const (
 	testGPUModelMXC550 = "MXC550"
 	testGPUModelH200   = "H200"
 	testGPUModelM890P  = "ZW-M890P"
+	testGPUModelMI300X = "AMD_Instinct_MI300X_OAM"
 
 	// The node labels the vendors' device plugins write a model to, written out
 	// here rather than read from vendorProductLabel: what these assertions are
@@ -55,9 +56,15 @@ const (
 	//
 	// T-Head's label is spelled unlike the other two: it carries the board type
 	// on a label T-Head names itself, not a "<domain>/gpu.product" model name.
+	// AMD appends "-name" to the shared spelling.
 	testProductLabelNvidia = "nvidia.com/gpu.product"
 	testProductLabelMetax  = "metax-tech.com/gpu.product"
 	testProductLabelTHead  = "board-type"
+	testProductLabelAMD    = "amd.com/gpu.product-name"
+
+	// testUnknownVendor is a vendor token the API neither accepts nor can any
+	// future vendor claim.
+	testUnknownVendor aiv1alpha1.AcceleratorVendor = "bogus"
 
 	// The catalog device contract of the MetaX entries: the vendor identity
 	// string and the extended resource name a GPU pod requests.
@@ -137,6 +144,17 @@ var _ = Describe("buildPodSpec", func() {
 		c := spec.Containers[0]
 		Expect(c.Resources.Requests.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
 		Expect(c.Resources.Limits.Name("alibabacloud.com/ppu", resource.DecimalSI).String()).To(Equal("1"))
+	})
+
+	It("maps an AMD vendor to amd.com/gpu, a whole card", func() {
+		pt := aiv1alpha1.PodTemplate{
+			Image:     testEngineImage,
+			Resources: &aiv1alpha1.PodResources{GPUPerPod: ptrTo(intstr.FromInt32(1))},
+		}
+		spec := buildPodSpec(pt, "svc", modelHostPath(), "svc-model-main", testAMDGPUResource, nil)
+		c := spec.Containers[0]
+		Expect(c.Resources.Requests.Name(testAMDGPUResource, resource.DecimalSI).String()).To(Equal("1"))
+		Expect(c.Resources.Limits.Name(testAMDGPUResource, resource.DecimalSI).String()).To(Equal("1"))
 	})
 
 	It("passes the declared scheduler name through to the pod spec", func() {
@@ -557,25 +575,20 @@ var _ = Describe("buildPodSpec", func() {
 })
 
 var _ = Describe("vendorProductLabel", func() {
-	It("maps nvidia to the label its device plugin writes", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorNvidia)).To(Equal(testProductLabelNvidia))
-	})
-
-	It("maps metax to the label its device plugin writes", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorMetax)).To(Equal(testProductLabelMetax))
-	})
-
-	It("maps T-Head to the board-type label its device plugin writes", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendorTHead)).To(Equal(testProductLabelTHead))
-	})
-
-	// There is no default arm: a vendor the API does not accept labels no
-	// model, and an empty selector key is not a valid label, so a model pinned
-	// against it fails admission instead of matching another vendor's nodes.
-	It("resolves no label for a vendor outside the enum", func() {
-		Expect(vendorProductLabel(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
-		Expect(vendorProductLabel("")).To(BeEmpty())
-	})
+	DescribeTable("maps each vendor to the model label its device plugin writes, and no vendor outside the enum to one",
+		func(vendor aiv1alpha1.AcceleratorVendor, want string) {
+			Expect(vendorProductLabel(vendor)).To(Equal(want))
+		},
+		Entry("nvidia", aiv1alpha1.AcceleratorVendorNvidia, testProductLabelNvidia),
+		Entry("metax", aiv1alpha1.AcceleratorVendorMetax, testProductLabelMetax),
+		Entry("T-Head", aiv1alpha1.AcceleratorVendorTHead, testProductLabelTHead),
+		Entry("AMD", aiv1alpha1.AcceleratorVendorAMD, testProductLabelAMD),
+		// There is no default arm: a vendor the API does not accept labels no
+		// model, and an empty selector key is not a valid label, so a model pinned
+		// against it fails admission instead of matching another vendor's nodes.
+		Entry("a vendor outside the enum", testUnknownVendor, ""),
+		Entry("an empty vendor", aiv1alpha1.AcceleratorVendor(""), ""),
+	)
 })
 
 var _ = Describe("vendorResource", func() {
@@ -583,8 +596,15 @@ var _ = Describe("vendorResource", func() {
 	// to a default arm: an unrecognised vendor must not be handed another
 	// vendor's resource, so it resolves to the empty name — which is not a
 	// valid Kubernetes resource name, and the pod carrying it fails admission.
-	It("resolves no resource for a vendor outside the enum", func() {
-		Expect(vendorResource(aiv1alpha1.AcceleratorVendor("amd"))).To(BeEmpty())
-		Expect(vendorResource("")).To(BeEmpty())
-	})
+	DescribeTable("maps each vendor to the GPU extended resource name its device plugin advertises",
+		func(vendor aiv1alpha1.AcceleratorVendor, want string) {
+			Expect(vendorResource(vendor)).To(Equal(want))
+		},
+		Entry("nvidia", aiv1alpha1.AcceleratorVendorNvidia, testResourceNvidia),
+		Entry("metax", aiv1alpha1.AcceleratorVendorMetax, testResourceMetax),
+		Entry("T-Head", aiv1alpha1.AcceleratorVendorTHead, testTHeadGPUResource),
+		Entry("AMD", aiv1alpha1.AcceleratorVendorAMD, testAMDGPUResource),
+		Entry("a vendor outside the enum", testUnknownVendor, ""),
+		Entry("an empty vendor", aiv1alpha1.AcceleratorVendor(""), ""),
+	)
 })
