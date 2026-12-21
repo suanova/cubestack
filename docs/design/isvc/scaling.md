@@ -32,7 +32,7 @@
 
 | 方面 | 当前基线 | 缺口 |
 | --- | --- | --- |
-| 副本模型 | profile 的 `roles[].workload.replicas` 支持 override 模板；现有 PD profile 用 `prefillReplicas` / `decodeReplicas` 独立调节角色副本。controller 按 role reconcile Deployment / LWS，仅副本变化走 `scaleWorkload`，不触发 Pod 滚动（`hash.go` 不含 replicas overrides）。版本线变更的 drain gate 可把 endpoint role 临时置 0。门户 scale 面板可编辑 profile 声明的 integer override。 | ISVC 没有一等副本数字段；标准 profile 若未声明 replicas override 就无法独立设定副本；没有统一的 role 可伸缩边界；纯容量不足只表现为 Pod Pending，没有预检与可读原因。 |
+| 副本模型 | profile 的 `roles[].workload.replicas` 支持 override 模板；现有 PD profile 用 `prefillReplicas` / `decodeReplicas` 独立调节角色副本。controller 按 role reconcile Deployment / LWS，仅副本变化走 `scaleWorkload`，不触发 Pod 滚动（`hash.go` 不含 replicas overrides）。版本线变更的 drain gate 可把 endpoint role 临时置 0。门户 scale 面板可编辑 profile 声明的 integer override。 | ISVC 没有 API 原生的副本数字段；标准 profile 若未声明 replicas override 就无法独立设定副本；没有统一的 role 可伸缩边界；纯容量不足只表现为 Pod Pending，没有预检与可读原因。 |
 | 自动伸缩 | ServiceMonitor 按 role 抓引擎 endpoint 端口的 `/metrics`（PD prefill/decode 可采，router 默认排除；多 metrics 端口/router 指标见 #629）；门户已通过 Perses 代理查询 Prometheus 展示 QPS/p95/TPS。 | 没有自动伸缩策略与决策器；operator 不访问 Prometheus；没有并发/队列/GPU 利用率口径；没有冷却、边界、指标缺失降级。 |
 | 缩容到零 | 无。 | 零副本时 Service 没有 Endpoints，网关和内部客户端会连接失败；缺少请求保持/唤醒代理、空闲判定、冷启动度量；`prefill` / `decode` / router 整链拉起没有编排。 |
 | 伸缩事件 | 无伸缩事件模型。 | Kubernetes Event 保留时间短且没有指标快照；需要可查询、可保留的时间线与门户视图。 |
@@ -58,14 +58,14 @@
 | # | 决定 |
 | --- | --- |
 | D1 | **副本写入权唯一归 InferenceService controller**。所有副本变化（显式设定、自动伸缩、缩容到零、版本线 drain gate）都由 controller 计算 effective replicas 后走现有 `applyWorkloadsGated` → `scaleWorkload`/`updateWorkload` 落地。HPA/KEDA/activator 不直接改 Deployment/LWS 的 `spec.replicas`。版本线 drain gate 优先级最高；`status.rollout` 进行中暂停自动伸缩与缩容到零。 |
-| D2 | **显式副本数为一等字段**：`InferenceService.spec.replicas`（role → 副本数）。未设置的 role 继续使用 profile 渲染出的 replicas（含现有 override 模板）。设置了 `spec.replicas` 的 role 以该值为准，模板渲染值仅作为默认值来源；存量 PD profile 的 `prefillReplicas` / `decodeReplicas` 继续可用。 |
+| D2 | **`spec.replicas` 作为 API 原生字段**：`InferenceService.spec.replicas`（role → 副本数）。未设置的 role 继续使用 profile 渲染出的 replicas（含现有 override 模板）。设置了 `spec.replicas` 的 role 以该值为准，模板渲染值仅作为默认值来源；存量 PD profile 的 `prefillReplicas` / `decodeReplicas` 继续可用。 |
 | D3 | **可伸缩边界归 profile**。role 需能解析出 `[minReplicas, maxReplicas]` 才允许通过 `spec.replicas` 或 `spec.autoscaling` 调整该 role。边界来源见 §4.2；未授权的 role 只能使用渲染默认值。ISVC 的显式值和策略边界必须落在 profile 边界内。 |
 | D4 | **自动伸缩策略声明在 ISVC**（`spec.autoscaling.roles.<role>`），由 controller 周期评估。评估结果（当前有效副本、决策、指标快照、冷却时间）只写 ISVC status；autoscaler 不改写用户 spec，不改写 overrides，不触发 Pod 滚动。 |
 | D5 | **多指标组合采用 max-of-desired**：每个指标按「每副本目标」独立换算期望副本，多个指标取最大值；任一指标超过阈值即可扩，全部指标低于阈值才缩；结果钳制在 min/max；受冷却与缩容稳定窗口约束；上一个扩缩未收敛（新增副本未 Ready）前不继续扩。组合语义参考 HPA，但执行器是 operator 自己（不引入 HPA/KEDA）。 |
 | D6 | **指标统一经 operator 的 metrics provider 查询 Prometheus**。复用现有 ServiceMonitor 的 role Service 标签（`service=<isvc>-<role>`）；引擎指标族由 per-engine 映射表维护；任一已配置指标缺失/采集异常/Prometheus 不可达时，本轮不做扩缩并给可读 condition/事件。GPU 利用率口径与 M11 对齐（O3）。 |
 | D7 | **扩容前做可调度容量预检**：按 role 解析出的 GPU 类型、节点约束、`groupSize × gpuPerPod`、CPU/内存与节点可调度余量估算；不足时阻止扩容并给出可读原因。显存（VRAM）预检需要目录/模型需求数据扩展，作为独立能力（O1），不与可调度容量预检混为一谈。 |
 | D8 | **扩容前经 M6 统一配额准入接口预占，缩容/回滚后释放**；手动 `spec.replicas` 调整、自动伸缩、缩容到零唤醒都走同一入口。拒绝时保持当前有效副本，写 `QuotaExceeded` condition/事件与可读提示（项目、维度、已用/上限、本次需求），不静默排队。预占按 ISVC/role 的声明总量幂等对账。 |
-| D9 | **伸缩事件为一等可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。 |
+| D9 | **伸缩事件为独立可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。 |
 | D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；空闲判定要求在途请求为空且指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0 的配置冲突时拒绝。 |
 | D11 | **权限与审计接入 M1 IAM**：Portal 路由按项目成员与角色校验（非成员不可读/写伸缩配置与事件，错误不泄露资源是否存在）；写操作产生审计记录（谁、何时、源 IP、对什么、结果）。operator 自动产生的伸缩事件来源标记为 system，仍进入事件时间线。 |
 | D12 | **默认与兼容**：未配置伸缩字段的服务行为与现有完全一致；显式/自动副本变化不改变 Pod 模板 hash，不触发滚动（沿用 `api.md` §5.1 的 template-hash 规则：仅副本变化不触发滚动）；`status.roles[].replicas` 回显有效期望副本，`status.scaling` 记录评估明细。 |
