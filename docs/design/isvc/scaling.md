@@ -57,7 +57,7 @@
 
 | # | 决定 |
 | --- | --- |
-| D1 | **副本写入权唯一归 InferenceService controller**。所有副本变化（显式设定、自动伸缩、缩容到零、版本线 drain gate）都由 controller 计算 effective replicas 后走现有 `applyWorkloadsGated` → `scaleWorkload`/`updateWorkload` 落地。HPA/KEDA/activator 不直接改 Deployment/LWS 的 `spec.replicas`。版本线 drain gate 优先级最高；`status.rollout` 进行中暂停自动伸缩与缩容到零。 |
+| D1 | **副本写入权唯一归 InferenceService controller**。所有副本变化（显式设定、自动伸缩、缩容到零、版本线 drain gate）都由 controller 计算 effective replicas 后走现有 `applyWorkloadsGated` → `scaleWorkload`/`updateWorkload` 落地。HPA/KEDA/activator 不直接改 Deployment/LWS 的 `spec.replicas`。版本线 drain gate 优先级最高；`status.rollout` 进行中暂停自动伸缩与缩容到零。**为什么不用原生 HPA**：HPA 直接写 workload 的 `spec.replicas` / scale 子资源，与 controller 每轮从 profile/spec 计算 desired replicas 的单一写入模型冲突（下一轮 reconcile 会把副本改回去）；HPA 不感知 M6 配额预占/释放、扩容前容量预检、PD 角色联动、`status.rollout` 的 drain gate 优先级、缩到零与请求唤醒，也没有本设计要求的指标快照事件和可读降级；且 custom/external metrics 还需要额外的 Prometheus Adapter 组件。多指标组合只在算法语义上参考 HPA（D5）。 |
 | D2 | **`spec.replicas` 作为 API 原生字段**：`InferenceService.spec.replicas`（role → 副本数）。未设置的 role 继续使用 profile 渲染出的 replicas（含现有 override 模板）。设置了 `spec.replicas` 的 role 以该值为准，模板渲染值仅作为默认值来源；存量 PD profile 的 `prefillReplicas` / `decodeReplicas` 继续可用。 |
 | D3 | **可伸缩边界归 profile**。role 需能解析出 `[minReplicas, maxReplicas]` 才允许通过 `spec.replicas` 或 `spec.autoscaling` 调整该 role。边界来源见 §4.2；未授权的 role 只能使用渲染默认值。ISVC 的显式值和策略边界必须落在 profile 边界内。 |
 | D4 | **自动伸缩策略声明在 ISVC**（`spec.autoscaling.roles.<role>`），由 controller 周期评估。评估结果（当前有效副本、决策、指标快照、冷却时间）只写 ISVC status；autoscaler 不改写用户 spec，不改写 overrides，不触发 Pod 滚动。 |
@@ -65,7 +65,7 @@
 | D6 | **指标统一经 operator 的 metrics provider 查询 Prometheus**。复用现有 ServiceMonitor 的 role Service 标签（`service=<isvc>-<role>`）；引擎指标族由 per-engine 映射表维护；任一已配置指标缺失/采集异常/Prometheus 不可达时，本轮不做扩缩并给可读 condition/事件。GPU 利用率口径与 M11 对齐（O3）。 |
 | D7 | **扩容前做可调度容量预检**：按 role 解析出的 GPU 类型、节点约束、`groupSize × gpuPerPod`、CPU/内存与节点可调度余量估算；不足时阻止扩容并给出可读原因。显存（VRAM）预检需要目录/模型需求数据扩展，作为独立能力（O1），不与可调度容量预检混为一谈。 |
 | D8 | **扩容前经 M6 统一配额准入接口预占，缩容/回滚后释放**；手动 `spec.replicas` 调整、自动伸缩、缩容到零唤醒都走同一入口。拒绝时保持当前有效副本，写 `QuotaExceeded` condition/事件与可读提示（项目、维度、已用/上限、本次需求），不静默排队。预占按 ISVC/role 的声明总量幂等对账。 |
-| D9 | **伸缩事件为独立可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。 |
+| D9 | **伸缩事件为独立可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。**为什么引入该 CRD**：Kubernetes Event 默认 TTL 短、没有指标快照与结构化 from/to/result 字段，无法可靠按服务分页查询历史；把事件放进 ISVC status 会让对象不断膨胀、每次事件都产生 status 更新冲突，且难以独立分页与按时间清理；Prometheus 指标不适合承载业务事件、结果与访问控制语义。独立 CRD 可按 label 按服务列表/分页、用 ownerRef 级联回收、独立保留/清理策略，并纳入与 ISVC 一致的 M1/Portal 权限；用户写操作的「谁/源 IP」审计仍由 M1 审计链路负责，不把该事件当通用审计日志。 |
 | D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；空闲判定要求在途请求为空且指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0 的配置冲突时拒绝。 |
 | D11 | **权限与审计接入 M1 IAM**：Portal 路由按项目成员与角色校验（非成员不可读/写伸缩配置与事件，错误不泄露资源是否存在）；写操作产生审计记录（谁、何时、源 IP、对什么、结果）。operator 自动产生的伸缩事件来源标记为 system，仍进入事件时间线。 |
 | D12 | **默认与兼容**：未配置伸缩字段的服务行为与现有完全一致；显式/自动副本变化不改变 Pod 模板 hash，不触发滚动（沿用 `api.md` §5.1 的 template-hash 规则：仅副本变化不触发滚动）；`status.roles[].replicas` 回显有效期望副本，`status.scaling` 记录评估明细。 |
