@@ -127,12 +127,12 @@
 | D2 | **`spec.replicas` 作为 API 原生字段**：`InferenceService.spec.replicas`（role → 副本数）。未设置的 role 继续使用 profile 渲染出的 replicas（含现有 override 模板）。设置了 `spec.replicas` 的 role 以该值为准，模板渲染值仅作为默认值来源；存量 PD profile 的 `prefillReplicas` / `decodeReplicas` 继续可用。 |
 | D3 | **可伸缩边界归 profile**。role 需能解析出 `[minReplicas, maxReplicas]` 才允许通过 `spec.replicas` 或 `spec.autoscaling` 调整该 role。边界来源见 §5.2；未授权的 role 只能使用渲染默认值。ISVC 的显式值和策略边界必须落在 profile 边界内。 |
 | D4 | **自动伸缩策略声明在 ISVC**（`spec.autoscaling.roles.<role>`），由 controller 周期评估。评估结果（当前有效副本、决策、指标快照、冷却时间）只写 ISVC status；autoscaler 不改写用户 spec，不改写 overrides，不触发 Pod 滚动。 |
-| D5 | **多指标组合采用 max-of-desired**：每个指标按「每副本目标」独立换算期望副本，多个指标取最大值；任一指标超过阈值即可扩，全部指标低于阈值才缩；结果钳制在 min/max；受冷却与缩容稳定窗口约束；上一个扩缩未收敛（新增副本未 Ready）前不继续扩。组合语义参考 HPA，但执行器是 operator 自己（不引入 HPA/KEDA）。 |
+| D5 | **多指标组合采用 max-of-desired**：每个指标按「每副本目标」独立换算期望副本，多个指标取最大值；任一指标超过阈值即可扩，全部指标低于阈值才缩；结果钳制在 min/max；受冷却与缩容稳定窗口约束（扩缩冷却从上次扩容收敛、全部目标副本 Ready 后起算）；上一个扩缩未收敛（新增副本未 Ready）前不继续扩。组合语义参考 HPA，但执行器是 operator 自己（不引入 HPA/KEDA）。 |
 | D6 | **指标统一经 operator 的 metrics provider 查询 Prometheus**。复用现有 ServiceMonitor 的 role Service 标签（`service=<isvc>-<role>`）；引擎指标族由 per-engine 映射表维护；任一已配置指标缺失/采集异常/Prometheus 不可达时，本轮不做扩缩并给可读 condition/事件。GPU 利用率口径与 M11 对齐（O3）。 |
 | D7 | **扩容前做可调度容量预检**：按 role 解析出的 GPU 类型、节点约束、`groupSize × gpuPerPod`、CPU/内存与节点可调度余量估算；不足时阻止扩容并给出可读原因。显存（VRAM）预检需要目录/模型需求数据扩展，作为独立能力（O1），不与可调度容量预检混为一谈。 |
 | D8 | **配额先由 namespace ResourceQuota 承担**：按 IAM 文档 project↔namespace 1:1，ResourceQuota 由 IAM 控制器派生；M7 不调用 IAM API、不修改 ResourceQuota，扩容前直接读 namespace ResourceQuota 预检（used + delta ≤ hard），拒绝时保持当前副本并写 `QuotaExceeded` condition/事件与可读提示（namespace/project-id、维度、已用/上限、本次需求），不静默排队；Pod 创建时由 K8s ResourceQuota admission 做最终原子守卫。本期**不做独立预占/Reservation**；controller 内保留 `QuotaProvider` 与可选 `QuotaReservation` 接口，待 M6 提供配额 CR/准入服务后替换/补全预占与释放。 |
 | D9 | **伸缩事件为独立可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。**为什么引入该 CRD**：Kubernetes Event 默认 TTL 短、没有指标快照与结构化 from/to/result 字段，无法可靠按服务分页查询历史；把事件放进 ISVC status 会让对象不断膨胀、每次事件都产生 status 更新冲突，且难以独立分页与按时间清理；Prometheus 指标不适合承载业务事件、结果与访问控制语义。独立 CRD 可按 label 按服务列表/分页、用 ownerRef 级联回收、独立保留/清理策略，并纳入与 ISVC 一致的 M1/Portal 权限；用户写操作的「谁/源 IP」审计仍由 M1 审计链路负责，不把该事件当通用审计日志。 |
-| D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；空闲判定要求在途请求为空且指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0 的配置冲突时拒绝。 |
+| D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；休眠前先进入 `Draining` 由 activator 停止放行新请求并确认在途请求为空，确认无在途后才缩到 0；空闲判定要求指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0、profile 不允许 awake 至少 1 副本等配置冲突时拒绝。 |
 | D11 | **权限与审计接入 M1 IAM**：Portal 路由按项目成员与角色校验（非成员不可读/写伸缩配置与事件，错误不泄露资源是否存在）；写操作产生审计记录（谁、何时、源 IP、对什么、结果）。operator 自动产生的伸缩事件来源标记为 system，仍进入事件时间线。 |
 | D12 | **默认与兼容**：未配置伸缩字段的服务行为与现有完全一致；显式/自动副本变化不改变 Pod 模板 hash，不触发滚动（沿用 `api.md` §5.1 的 template-hash 规则：仅副本变化不触发滚动）；`status.roles[].replicas` 回显有效期望副本，`status.scaling` 记录评估明细。 |
 
@@ -185,8 +185,9 @@ type RoleAutoscaling struct {
     // +kubebuilder:validation:MaxItems=4
     Metrics []ScalingMetric `json:"metrics"`
 
-    // ScaleUpCooldownSeconds is the minimum interval between two scale-up
-    // actions after the previous scale-up settles. Defaults to 60.
+    // ScaleUpCooldownSeconds is the minimum interval between the previous
+    // scale-up settling (all target replicas Ready) and the next scale-up.
+    // Defaults to 60.
     // +optional
     ScaleUpCooldownSeconds *int64 `json:"scaleUpCooldownSeconds,omitempty"`
 
@@ -322,6 +323,18 @@ type RoleScalingStatus struct {
     // +optional
     LastScaleTime *metav1.Time `json:"lastScaleTime,omitempty"`
 
+    // ScaleUpSettledAt is when the previous scale-up converged (all desired
+    // replicas became Ready). scaleUpCooldownSeconds is measured from this
+    // time; nil until the current scale-up converges.
+    // +optional
+    ScaleUpSettledAt *metav1.Time `json:"scaleUpSettledAt,omitempty"`
+
+    // LastAcceptedReplicas is the last replica target that converged (pods
+    // admitted and ready) before the current target. It is used to restore
+    // the workload when a later scale-up is rejected by quota admission.
+    // +optional
+    LastAcceptedReplicas *int64 `json:"lastAcceptedReplicas,omitempty"`
+
     // ScaleDownSince is when the current lower-desired observation began;
     // cleared when the desired count returns to the current replicas.
     // +optional
@@ -336,7 +349,10 @@ type MetricValue struct {
 }
 
 type ScaleToZeroStatus struct {
-    // State is Sleeping, Waking or Awake (present when scaleToZero configured).
+    // State is Awake, Draining, Sleeping or Waking (present when scaleToZero
+    // is configured). Draining is the sleep-intent transition: the activator
+    // stops admitting new requests and reports in-flight requests before the
+    // controller commits replicas to zero.
     // +optional
     State string `json:"state,omitempty"`
 
@@ -364,8 +380,8 @@ type ScaleToZeroStatus struct {
 | 层 | 规则 |
 | --- | --- |
 | L0（CRD schema） | `replicas` 值非负、map 数量上限；`autoscaling.roles` 值非负、metrics 1–4 条、类型枚举、`target > 0`；冷却/稳定窗口/空闲时长的数值范围；profile 的 `minReplicas`/`maxReplicas` 非负。 |
-| L1（VAP，静态 CEL） | profile：`minReplicas` 与 `maxReplicas` 必须同时设置，`min <= max`。ISVC：`spec.replicas` 的 key 与 `spec.autoscaling.roles` 的 key 不得重叠；每个 role 的 `minReplicas <= maxReplicas`；开启 `scaleToZero` 时所有 role 策略的 `minReplicas == 0`，未开启时所有策略的 `minReplicas >= 1`。 |
-| L2（controller / render，需看 profile 与目录） | role 名必须存在于解析出的 profile；显式副本与策略 min/max 必须落在 profile 边界内（`ReplicaBoundsExceeded`），未知 role 报 `InvalidReplicas` / `InvalidAutoscaling`；显式 0 副本仅当 profile 边界允许 0；开启 `scaleToZero` 时显式 awake 副本必须 ≥ 1，且所有 role 的 profile 边界允许 0（否则 `ScaleToZeroConflict`）；策略中的指标类型必须被解析引擎的指标映射支持（`UnsupportedMetric`）。 |
+| L1（VAP，静态 CEL） | profile：`minReplicas` 与 `maxReplicas` 必须同时设置，`min <= max`。ISVC：`spec.replicas` 的 key 与 `spec.autoscaling.roles` 的 key 不得重叠；每个 role 的 `minReplicas <= maxReplicas`；开启 `scaleToZero` 时所有 role 策略的 `minReplicas == 0` 且 `maxReplicas >= 1`（必须允许至少 1 个 awake 副本），未开启时所有策略的 `minReplicas >= 1`。 |
+| L2（controller / render，需看 profile 与目录） | role 名必须存在于解析出的 profile；显式副本与策略 min/max 必须落在 profile 边界内（`ReplicaBoundsExceeded`），未知 role 报 `InvalidReplicas` / `InvalidAutoscaling`；显式 0 副本仅当 profile 边界允许 0；开启 `scaleToZero` 时：显式 awake 副本（若设置）必须 ≥ 1，且**每个 role（包括没有自动伸缩策略的 static role）** 的 profile 边界必须同时允许睡眠 0 与至少 1 个 awake 副本（`minReplicas <= 0` 且 `maxReplicas >= 1`），profile 渲染默认值必须 ≥ 1；任何 role 的 profile 最大副本为 0（或固定为 0）按 `ScaleToZeroConflict` 拒绝；策略中的指标类型必须被解析引擎的指标映射支持（`UnsupportedMetric`）。 |
 
 上述 L2 错误统一走现有渲染失败路径：`Rendered=False`，新增 reason：`InvalidReplicas`、`InvalidAutoscaling`、`ReplicaBoundsExceeded`、`UnsupportedMetric`、`ScaleToZeroConflict`，message 给出具体 role 与合法范围。
 
@@ -377,7 +393,7 @@ type ScaleToZeroStatus struct {
 | --- | --- | --- |
 | True | `Scaling` | 伸缩配置有效，最近一次评估已执行（扩缩、稳态或冷却中）。 |
 | False | `QuotaExceeded` | 扩容前配额预检被 namespace ResourceQuota 拒绝，或 K8s 配额 admission 拒绝 Pod；message 含 namespace/project-id、维度、已用/上限、本次需求。 |
-| False | `QuotaUnavailable` | 配额视图不可用/未就绪（project namespace 的 ResourceQuota 缺失、未生效或读取失败）；fail closed，不放行扩容。 |
+| False | `QuotaUnavailable` | 配额视图不可用/未就绪（ResourceQuota 存在但未生效或读取失败，或 project namespace 的 ResourceQuota 缺失）；fail closed，不放行扩容。 |
 | False | `InsufficientCapacity` | 可调度容量预检失败；message 含 role、gpuType、所需/可用卡数或 CPU/内存。 |
 | False | `MetricsUnavailable` | 配置的指标缺失、采集异常或 Prometheus 不可达；本轮不扩缩。 |
 | False | `WakeFailed` | 缩容到零后的唤醒失败（预检/配额/Pod 问题/等待超时）；message 给出可读原因。 |
@@ -410,12 +426,12 @@ type ScaleToZeroStatus struct {
 2. **查询指标**：对配置了 `autoscaling.roles` 且不在暂停条件的 role 查询全部已配置指标（单次查询超时上限约 2s）。
 3. **换算期望副本**：按 §6.1 对每个指标计算 `desired_m`；`raw = max(desired_m)`；`target = clamp(raw, minReplicas, maxReplicas)`。开启 `scaleToZero` 时，评估器在 awake 状态的下限按 `max(minReplicas, 1)` 取（缩到 0 只由空闲状态机触发，见 §10）。
 4. **扩缩判定**：
-   - `target > currentDesired`：只有当前 `readyReplicas >= currentDesired` 且距上次扩缩已过 `scaleUpCooldownSeconds` 才允许扩容；否则记录 `Cooldown` 或等待 Ready 的原因，不改副本。
+   - `target > currentDesired`：只有当前 `readyReplicas >= currentDesired`、不处于上一次扩容未收敛状态（controller 发起扩容时清除 `scaleUpSettledAt`，直到目标副本全部 Ready 才记录），且（若 `scaleUpSettledAt` 非空）距该收敛时间已过 `scaleUpCooldownSeconds` 才允许扩容；否则记录 `Cooldown` 或等待 Ready 的原因，不改副本。
    - `target < currentDesired`：首次观察到更低目标时记录 `status.scaling.roles[role].scaleDownSince`；若目标回到 `>= currentDesired` 则清除；只有持续低于当前值达到 `scaleDownAfterSeconds` 才缩容。
    - `target == currentDesired`：清除 `scaleDownSince`，记录 `Steady`。
-5. **扩容前检查**：需要扩容且目标大于当前值时，按增量（新目标相对当前有效副本）计算资源占用，依次执行容量预检（§8）与配额预检（§9，读取 namespace ResourceQuota）。任一失败：保持当前有效副本，写 condition/事件并结束本轮；不写 workload。顺序固定为：配置校验 → rollout 检查 → 指标评估 → 容量预检 → 配额预检 → apply。
-6. **执行**：调用现有 apply 路径的副本更新（仅 replicas 变化，不更新 Pod 模板）；成功后更新 status、冷却起算点与伸缩事件。失败则本轮报错重试；Pod 创建若被 ResourceQuota admission 以 `exceeded quota` 拒绝，按 §9.2 转为 `QuotaExceeded` 且不继续扩容。
-7. **周期调度**：伸缩配置存在的服务由 controller 设置周期性 `RequeueAfter`（默认评估间隔 15s，operator 可配置）；同时继续响应 Service/Workload/ISVC 相关 watch 事件。冷却或缩容窗口中的下一次评估时间取 `now` 与到期时间的较早者，避免无意义轮询。
+5. **扩容前检查**：需要扩容且目标大于当前值时，按本轮涉及的每个 role 的增量（新目标相对当前有效副本）计算资源占用；容量预检（§8）逐 role 检查，配额预检（§9，读取 namespace ResourceQuota）**按维度汇总本轮所有 role 的增量后一次检查**。任一失败：保持当前有效副本，写 condition/事件并结束本轮；不写 workload。顺序固定为：配置校验 → rollout 检查 → 指标评估 → 容量预检 → 配额预检 → apply。
+6. **执行**：调用现有 apply 路径的副本更新（仅 replicas 变化，不更新 Pod 模板）；成功后更新 status、伸缩事件与 `lastScaleTime`，扩容时先清除 `scaleUpSettledAt`。副本收敛（目标副本全部 Ready）时记录 `scaleUpSettledAt`（冷却从该时刻起算）并把 `lastAcceptedReplicas` 更新为该目标；失败则本轮报错重试；Pod 创建若被 ResourceQuota admission 以 `exceeded quota` 拒绝，按 §9.2 写 `QuotaExceeded`、恢复 `lastAcceptedReplicas` 对应目标并缩掉失败扩容创建的副本，不继续扩容。
+7. **周期调度**：伸缩配置存在的服务由 controller 设置周期性 `RequeueAfter`（默认评估间隔 15s，operator 可配置）；同时继续响应 Service/Workload/ISVC 相关 watch 事件。下一次 `RequeueAfter` 取「下一次周期性评估时间（`now + 评估间隔`）」与「最近一个尚未到期的冷却/缩容窗口到期时间」的较早者，确保调度时间在将来；已到期的窗口在本轮立即评估，不重复立即 requeue。
 
 ### 6.3 决策结果与事件
 
@@ -481,14 +497,16 @@ spec:
 按 role 计算一个副本的资源足迹：
 
 - Pod 数：LeaderWorkerSet 为 `groupSize`；Deployment 为 1；
-- 每 Pod 的资源请求取自渲染后的 Pod 模板（`podTemplate.resources` 及 `extendedResources`）：GPU 为 `gpuPerPod`（映射到 role 解析出的 `gpuType` 在 GPU 目录中的 `resource`），以及 CPU、内存和其他 extended resource；
+- 每 Pod 的资源请求取自渲染后的 Pod 模板（`podTemplate.resources` 及 `extendedResources`）：CPU、内存与全部 extended resources 请求；GPU role 的 `gpuPerPod` 映射到 role 解析出的 `gpuType` 在 GPU 目录中的 `resource`；CPU-only role（如 PD router）没有 GPU 请求，也没有 `gpuType`。
 - 新副本需求 = 增量副本数 × Pod 数 × 每 Pod 请求。
 
 候选节点与余量：
 
-- 节点满足该 role 的 gpuType 约束（GPU 目录 `productLabel=<gpuType>`，节点标签匹配）、profile 的 `nodeSelector` / podAntiAffinity 与 role 的 `podTemplate.nodeSelector` 的静态要求；节点 Ready、未 cordon（unschedulable 为 false）。
-- 节点可用余量 = `status.allocatable` − 该节点上已有 Pod 的 requests 之和（按 Pod 资源请求语义聚合，包含 running 与尚未终止的 Pod）。
-- 若 role 的 `gpuType` 在目录中不能解析、或候选节点集合为空，直接按 `InsufficientCapacity` 拒绝并给出原因。
+- **GPU role**（`gpuPerPod > 0` 或 Pod 请求 GPU 扩展资源）：节点满足 GPU 目录 `productLabel=<gpuType>` 的型号约束，同时满足 profile 的 `nodeSelector` / `podAntiAffinity` 与 role 的 `podTemplate.nodeSelector` 的静态要求；若 GPU role 的 `gpuType` 在目录中不能解析，按 `InsufficientCapacity` 拒绝并给出原因。
+- **CPU-only role**（无 GPU 请求、无 `gpuType`，如 PD router）：不做 GPU/型号匹配，不得因缺少 `gpuType` 被拒绝；按 role 的 `nodeSelector` / affinity 等静态放置要求与 CPU/内存（及其他非 GPU extended resources）请求检查候选节点。
+- 所有候选节点需 Ready、未 cordon（unschedulable 为 false）。
+- 节点可用余量 = `status.allocatable` − 该节点上已有 Pod 的 requests 之和（按 Pod 资源请求语义聚合，包含 running 与尚未终止的 Pod；CPU/内存/扩展资源分别计算）。
+- GPU role 的 `gpuType` 不能解析、或任意 role 的候选节点集合为空，按 `InsufficientCapacity` 拒绝并给出原因（CPU-only role 使用 CPU/内存等实际请求维度，不因无 gpuType 判断）。
 
 判定与原因：
 
@@ -518,15 +536,21 @@ spec:
 扩容前（手动 `spec.replicas`、自动伸缩、缩容到零唤醒、新建带副本需求的服务）由 controller 做配额预检：
 
 1. 读取 ISVC 所在 namespace 的 `ResourceQuota`：
-   - namespace 带 `ai.cubestack.io/project-id` 时，要求 ResourceQuota 存在、`status.hard` 已生效且与 `spec.hard` 一致；缺失/未就绪/读取失败按 fail closed 拒绝扩容，写 `ConditionScalingReady=False, reason=QuotaUnavailable`。
-   - namespace 不带 project-id（存量/非 IAM 管理的 namespace）视为未配置项目配额，不限额，保持存量服务行为。
-2. 计算本次扩容增量的资源足迹：role 的 replicas 增量 × Pod 数（LWS 为 `groupSize`，Deployment 为 1）× 每 Pod 的 CPU/内存/GPU 请求；映射到 ResourceQuota 的 `requests.*` 维度（GPU 的 `resource_key` 来自 role 的 `gpuType` 经 GPU 目录解析出的 `resource`）。
-3. 对每个维度检查 `used + delta <= limit`（`used = ResourceQuota.status.used`，`limit = status.hard` / `spec.hard`）。任一维度不足即拒绝：
+   - **只要 namespace 存在 ResourceQuota，无论是否带 `ai.cubestack.io/project-id` 标签，都用它做预检**；要求 `status.hard` 已生效且与 `spec.hard` 一致；存在但未就绪/读取失败按 fail closed 拒绝扩容，写 `ConditionScalingReady=False, reason=QuotaUnavailable`。
+   - namespace 没有 ResourceQuota 时：带 `ai.cubestack.io/project-id` 标签（project namespace）按 fail closed 拒绝，写 `QuotaUnavailable`；不带标签（存量/非 IAM 管理的 namespace）视为未配置项目配额，不限额，保持存量服务行为。
+2. 计算本轮资源足迹：
+   - **算力**：对扩容/唤醒涉及的每个 role，按 replicas 增量 × Pod 数（LWS 为 `groupSize`，Deployment 为 1）× 每 Pod 请求计算；请求取自渲染后的 Pod 模板的**全部 requests**：`requests.cpu`、`requests.memory` 以及所有 extended resources（GPU `gpuPerPod` 映射的 resource、`rdma/ib_shared_devices` 等任意 `podTemplate.resources.extendedResources` 请求），逐项映射到 ResourceQuota 的 `requests.<resource_key>` 维度，不能只算 CPU/内存/GPU。
+   - **存储**：若本轮 provisioning 将新建 Dynamic/Static 模型 PVC，在创建 PVC 之前把将新建 PVC 的 `spec.resources.requests.storage` 汇总计入 `requests.storage`；已存在并复用的 PVC 不重复计费。存储不足同样在 PVC 创建前按 `QuotaExceeded` 拒绝，而不是落到 `PVCCreateFailed`。
+3. **按维度汇总本轮所有 role/PVC 的 delta 后一次检查**（不是多个 role 各自对同一份 `used` 分别检查）：`used + sum(delta) <= limit`（`used = ResourceQuota.status.used`，`limit = status.hard` / `spec.hard`）。任一维度不足即**整轮**拒绝（例如 PD 唤醒时 prefill 与 decode 各需 1 卡而仅剩 1 卡，汇总需 2 卡，整轮拒绝且保持 Sleeping，不会先拉起一个 role）：
    - 写 `ConditionScalingReady=False, reason=QuotaExceeded`，message 含 namespace/project-id、维度、已用/上限、本次需求；
    - 写 `InferenceScalingEvent`（`outcome=Rejected`，reason `QuotaExceeded`）与 Kubernetes Event；
-   - 不更新 workload，保持当前有效副本，不静默排队。
+   - 不更新 workload，保持当前有效副本（唤醒失败保持 Sleeping），不静默排队。
 4. 预检通过后按 §6.2 顺序 apply。**K8s ResourceQuota admission 是最终原子守卫**：Pod/PVC 创建时由 API server 检查 ResourceQuota，防止并发扩容超订；`status.used` 异步更新，预检读取可能滞后，最终以 admission 结果为准。
-5. 并发竞态兜底：若并发扩容同时通过预检、实际 Pod 创建被 ResourceQuota 以 `exceeded quota` 拒绝，controller 从 Pod/ReplicaSet/LWS 的失败事件或状态中识别 `exceeded quota`，写 `QuotaExceeded` condition/事件且不继续扩容；已有副本继续服务。无独立预占时这是已知代价，需要更强语义时通过 §9.3 的 Reservation 接口在 M6 阶段补齐。
+5. **并发竞态与 admission 拒绝兜底**：预检通过后，实际 Pod 创建仍可能被 ResourceQuota 以 `exceeded quota` 拒绝（并发扩容/其他工作负载占用导致 `status.used` 滞后）。controller 从 Pod/ReplicaSet/LWS 的失败事件或状态识别 `exceeded quota` 后：
+   - 写 `QuotaExceeded` condition/事件，不继续扩容；
+   - 将受影响 workload 的 `spec.replicas` 恢复到本轮扩容前的 `status.scaling.roles[role].lastAcceptedReplicas`（该 role 上一次被集群接受的目标）；唤醒失败时恢复到 0 并保持 Sleeping，避免部分 role 运行；
+   - reconcile 已由失败扩容创建的额外 Pod/副本：随目标回退缩掉并等待终止，不把它们计为已接受副本；已有正常副本继续服务。
+   本步只覆盖预检后的残余竞态；无独立预占时这是已知代价，需要更强语义时通过 §9.3 的 Reservation 接口在 M6 阶段补齐。
 
 **本期不做独立配额预占（Reservation）**：与 IAM 文档 §7.3「不做 Reservation」一致，M7 不维护 service 级预占账本；缩容/休眠后 ResourceQuota 用量随 Pod 结束自然释放，扩容前重新预检。
 
@@ -540,16 +564,17 @@ type QuotaSnapshot struct {
     Namespace string
     ProjectID string            // ai.cubestack.io/project-id label（可为空：非项目 namespace）
     Ready     bool              // ResourceQuota 存在且 status.hard 已生效
-    Limit     map[string]int64  // requests.cpu (millicore), requests.memory (bytes), requests.<resource_key> (cards), requests.storage (bytes)
+    Limit     map[string]int64  // requests.cpu (millicore), requests.memory (bytes), requests.<resource_key> for all extended resources, requests.storage (bytes)
     Used      map[string]int64  // 同上；当前取 ResourceQuota.status.used
 }
 
 type QuotaRequest struct {
     Namespace string
-    OwnerKey  string            // <namespace>/<isvc>/<role>
-    GPU       map[string]int64  // gpu resource_key -> cards
-    CPU       resource.Quantity
-    Memory    resource.Quantity
+    OwnerKey  string            // <namespace>/<isvc>（或按 M6 契约到 role 粒度）
+    // Requests maps ResourceQuota-style keys to amounts: requests.cpu
+    // (millicore), requests.memory (bytes), requests.<resource_key> for all
+    // extended resources (GPU, RDMA, ...), requests.storage (bytes).
+    Requests  map[string]int64
 }
 
 type QuotaDecision struct {
@@ -571,12 +596,14 @@ type QuotaProvider interface {
 // When M6 provides a quota CR/admission service, implement this and call it
 // before apply; Release/reconcile on scale-down/rollback/role removal.
 type QuotaReservation interface {
+    // Reserve must treat the request for one scale-up/wake round atomically:
+    // callers pass the aggregate requirements of all roles in the round.
     Reserve(ctx context.Context, req QuotaRequest) (QuotaDecision, error)
     Release(ctx context.Context, ownerKey string) error
 }
 ```
 
-- **当前路径**：`QuotaProvider.Snapshot` + 纯函数 `CheckQuota(snapshot, delta)`；不装配 `QuotaReservation`（nil 表示不预占，依赖 ResourceQuota admission 最终守卫）。
+- **当前路径**：`QuotaProvider.Snapshot` + 纯函数 `CheckQuota(snapshot, aggregateDelta)`；本轮所有 role/PVC 的 delta 按维度汇总后再传入（§9.2 步骤 3），不能逐 role 各自使用同一份 `Used` 分别通过；不装配 `QuotaReservation`（nil 表示不预占，依赖 ResourceQuota admission 最终守卫）。
 - **后续 M6 就绪**：实现 `QuotaProvider`（读 M6 配额 CR/服务）与可选的 `QuotaReservation`（预占/释放、幂等对账），在 controller 装配处注入即可；evaluator、status/condition、事件与门户契约保持不变。接口变动只在内部装配层，不改变 ISVC API。
 - operator 关键路径不依赖 IAM HTTP API 可达性；需要项目展示名时由门户/事件展示层解析，或由 provider 返回。
 
@@ -596,7 +623,7 @@ type QuotaReservation interface {
 ### 10.1 适用性
 
 - 服务级开关 `spec.autoscaling.scaleToZero.enabled`，**默认关闭**；关闭时行为与现有服务完全一致，不创建 activator，不改变 endpoint。
-- 只在 profile 边界允许 0 时才能开启（所有 role 的 profile 边界 `minReplicas <= 0`）；开启时任何 role 的自动伸缩策略 `minReplicas` 必须为 0；显式 awake 副本必须 ≥ 1。违反按 `ScaleToZeroConflict` 拒绝。
+- 只在 profile 边界允许 0 时才能开启：开启时每个 role（包括没有自动伸缩策略的 static role）的 profile 边界必须同时允许睡眠 0 与至少 1 个 awake 副本（`minReplicas <= 0` 且 `maxReplicas >= 1`），profile 渲染默认值必须 ≥ 1；任何 role 的自动伸缩策略 `minReplicas` 必须为 0 且 `maxReplicas >= 1`；显式 awake 副本必须 ≥ 1。违反（包括 role 的 profile 最大副本为 0 或无策略 static role 的最大副本为 0）按 `ScaleToZeroConflict` 拒绝。
 - 冷启动缓慢（例如 10 分钟）的服务：同步首请求需要等待整段启动，受客户端/网关超时与交互体验限制。设计不承诺所有服务都能在「可接受时间」返回首 token：
   - 门户必须展示该服务的实测冷启动/唤醒耗时与「开启后首个请求会等待」的提示；
   - 平台可配置可接受阈值（O4），超过阈值的服务不得默认开启/应强提示，慢启动服务默认不建议开启；验收只对达标服务要求「可接受时间内首 token」；
@@ -612,25 +639,29 @@ type QuotaReservation interface {
 - **新增 activator Service**：`<isvc>-<endpointRole>-wake`，选择 activator Pod；仅当 `scaleToZero.enabled` 时存在。
 - **入口重定向**：开启缩容到零时，网关 `Backend` 的 FQDN 与 `status.endpoint.internal`（以及 `status.endpoint.public` 的对外入口）指向 `<isvc>-<endpointRole>-wake.<ns>.svc:<port>`；关闭时指回原 role Service。PD 的 endpoint role 是 router，因此 activator 在 router 前持有请求；prefill/decode 的 Service 不变。
 - **activator**：operator 管理的小型 CPU-only Deployment（默认 1 副本，可配置），不请求 GPU；它：
-  1. 收到请求时若服务处于 Sleeping：保持请求（支持 SSE/流式转发与客户端断开），通过 ISVC annotation（如 `ai.cubestack.io/wake-requested-at`）幂等触发唤醒；并发首请求只触发一次唤醒。
-  2. 监听/读取 ISVC 状态，等待 `status.scaling.scaleToZero.state == Awake` 且 `Ready=True`、不处于 `status.rollout` 后把请求转发到原 endpoint role Service；服务处于 Waking 时所有并发请求一起等待（休眠态即使 Ready 也没有后端 Endpoints，不能仅凭 Ready 放行）。
+  1. 收到请求时若服务处于 Sleeping 或 Draining：保持请求（支持 SSE/流式转发与客户端断开），通过 ISVC annotation `ai.cubestack.io/wake-requested-at` 幂等触发唤醒（Draining 时同时取消休眠）；并发首请求只触发一次唤醒。
+  2. 监听/读取 ISVC 状态：只有 `status.scaling.scaleToZero.state == Awake` 且 `Ready=True`、不处于 `status.rollout` 时才把请求转发到原 endpoint role Service；`Waking` 时所有并发请求一起等待；`Draining` 时停止转发新请求；休眠态即使 Ready 也没有后端 Endpoints，不能仅凭 Ready 放行。
   3. 唤醒失败（预检/配额拒绝、Pod 问题、等待失败）时返回可读的 503/JSON 原因，不无限静默挂起；由 controller 清除失败原因并回到 Sleeping（可被后续请求重试）。
-  4. 记录「首个保持请求到达 → 首字节返回」耗时（TTFB），写入 ISVC annotation，由 controller 转入 status 与事件（冷启动度量）。
-- activator 的 SA/RBAC 由 operator 按 ISVC 管理（沿用 `pd-multireplica.md` §5.3 的 managed RBAC 约定）：仅需对所属 ISVC 的 get/watch 与受限 patch（写 wake annotation），以及读取后端端点/ISVC 状态所需的只读权限；不授予通用 RBAC。
+  4. 记录「首个保持请求到达 → 首字节返回」耗时（TTFB），写入 ISVC annotation `ai.cubestack.io/last-first-token-seconds`，由 controller 转入 status 与事件（冷启动度量）。
+  5. 在 `Draining` 期间停止放行新请求、等待自身在途请求完成，并把在途请求数写入 ISVC annotation `ai.cubestack.io/activator-inflight`（整数字符串）；controller 只有在看到 `0` 时才提交休眠（见 §10.3）。
+- activator 的 SA/RBAC 由 operator 按 ISVC 管理（沿用 `pd-multireplica.md` §5.3 的 managed RBAC 约定）：资源级 RBAC 仅授予所属 ISVC 的 get/watch 与 patch（以及读取后端端点/ISVC 状态所需的只读权限）。**Kubernetes RBAC 不能限制 patch 的字段范围**，因此同时由 operator 下发 ValidatingAdmissionPolicy（VAP，随 `config/vap` 生成并同步到 Helm chart）：对匹配 activator ServiceAccount 的 ISVC 修改只允许新增/修改白名单 annotations（`ai.cubestack.io/wake-requested-at`、`ai.cubestack.io/activator-inflight`、`ai.cubestack.io/last-first-token-seconds`），拒绝任何 `spec` 变更、labels/finalizers/ownerReferences/其他 annotations 的修改；status 子资源另由 RBAC 禁止。VAP 与 operator 配置同步生成（见 `operator/AGENTS.md`），不授予通用 RBAC。
 
 ### 10.3 状态机与空闲判定
 
-服务级状态机（`status.scaling.scaleToZero.state`）：`Awake` → `Waking` → `Awake`；`Awake` → `Sleeping` → `Waking`。
+服务级状态机（`status.scaling.scaleToZero.state`）：`Awake` → `Draining` → `Sleeping` → `Waking` → `Awake`；`Draining` 期间收到新请求可取消休眠回到 `Awake`（或继续 `Waking`）。
 
-- **休眠（Awake → Sleeping）**：满足全部条件才把全部 role 的 effective replicas 置 0：
+- **进入休眠（Awake → Draining → Sleeping）**：满足全部条件才启动休眠，并最终把全部 role 的 effective replicas 置 0：
   - `scaleToZero.enabled`、服务所有 role Ready、`status.rollout == nil`；
   - 没有进行中的唤醒/扩缩；
   - 引擎指标显示 QPS、并发、队列长度持续为 0 达到 `idleSeconds`（有样本且为 0；指标缺失/Prometheus 不可达时不判定空闲，不缩容）；
   - 不存在 `minReplicas > 0` 的策略（由配置校验保证）。
+  - 满足条件后 controller 先置 `state=Draining`（休眠意图）：activator 停止转发新请求（新请求被保持并触发 `wake-requested-at` 取消休眠），等待在途请求并在 `activator-inflight` 上报在途数；
+  - **只有在 activator 在 `Draining` 后上报的最新 `activator-inflight == 0`、没有被新请求取消休眠、且没有进行中的 rollout/扩缩时，controller 才把全部 role 缩到 0 并置 `state=Sleeping`**（收敛到 0 时 `lastAcceptedReplicas` 记为 0）；仍有在途请求或新请求到达时取消休眠回到 `Awake`/`Waking`，不缩容；activator 不可用或 `activator-inflight` 缺失/过旧/读取失败时 fail safe 不提交休眠，保持 `Awake`（不冒请求打到已删除后端的风险）。
+  - 在途请求完成前不会缩 0；客户端断开的请求按完成/取消从在途计数移除。
 - **休眠期间**：所有 role 副本为 0，Pod 结束后 ResourceQuota 用量自然回落（§9 无独立预占）；写 `ScaleToZero` 事件；activator 仍 Ready 以接收首请求。Kubernetes Event/状态可见。
 - **唤醒（Sleeping → Waking → Awake）**：首个请求触发后，controller：
   - 依据 awake 目标计算各 role 副本：显式 `spec.replicas`（若有）或 profile 默认值，均 clamp 到 profile 边界和策略 max；被 autoscaling 管理的 role 取 `max(1, 策略 min)`（实际唤醒目标至少 1，随后按指标评估继续扩缩）；
-  - 依次执行容量预检（§8）与配额预检（§9）；失败则保持 Sleeping，写 `WakeFailed`/`QuotaExceeded`/`InsufficientCapacity` condition 与事件；activator 返回可读错误；
+  - 依次执行容量预检（§8）与配额预检（§9，按本轮全部 role 的 delta 汇总检查）；失败则保持 Sleeping（受影响 role 目标恢复到 `lastAcceptedReplicas`=0，不出现部分角色运行），写 `WakeFailed`/`QuotaExceeded`/`InsufficientCapacity` condition 与事件；activator 返回可读错误；
   - 通过后走现有 apply/依赖就绪门禁依次创建/拉起全部 role；等 ISVC `Ready=True` 后标记 `Awake`，activator 开始转发；
   - 记录 `lastWakeDurationSeconds`（唤醒触发 → Ready）与 `lastFirstTokenSeconds`（activator 报告的首字节耗时）；写 `Wake` 事件。
 - **与版本线变更互斥**：`status.rollout != nil` 时不休眠、不唤醒（唤醒请求按停流窗口返回 503，符合 `pd-multireplica.md` §7.1 的 Drain 语义）；线变更结束且条件满足后恢复空闲计时。
@@ -655,9 +686,9 @@ type QuotaReservation interface {
 | --- | --- | --- |
 | 副本不变，出现 MetricsUnavailable | Prometheus 不可达、指标族未采到、样本过期 | `ConditionScalingReady=False` + Warning Event + 事件 `Skipped`；本轮不扩缩，不把缺失当 0 |
 | 扩容被拦住，提示项目配额不足 | namespace ResourceQuota 预检拒绝（used + delta > hard） | `QuotaExceeded` condition/事件含 namespace/project-id、维度、已用/上限、本次需求；有效副本不变，不静默排队 |
-| 预检通过但并发扩容实际创建 Pod 被拒 | K8s ResourceQuota admission 返回 `exceeded quota` | 从 Pod/ReplicaSet/LWS 失败事件识别并转 `QuotaExceeded`；已有副本继续服务，不继续扩容 |
+| 预检通过但并发扩容实际创建 Pod 被拒 | K8s ResourceQuota admission 返回 `exceeded quota` | 识别并写 `QuotaExceeded`；workload 目标恢复到 `lastAcceptedReplicas` 并缩掉失败扩容创建的副本；已有副本继续服务，不继续扩容 |
 | 扩容被拦住，提示容量不足 | 预检无足够 GPU/CPU/内存余量或节点不匹配 | `InsufficientCapacity` message 含所需/可用；不更新 workload |
-| 配额视图不可用/未就绪 | project namespace 的 ResourceQuota 缺失、未生效或读取失败 | fail closed，`QuotaUnavailable`，不放行扩容，重试后恢复 |
+| 配额视图不可用/未就绪 | ResourceQuota 存在但未生效/读取失败，或 project namespace 的 ResourceQuota 缺失 | fail closed，`QuotaUnavailable`，不放行扩容，重试后恢复 |
 | 扩容后 Pod 一直 Pending | 预检通过但调度/拓扑/其他约束失败 | 沿用现有 Pod 问题汇总与 `Progressing`；不继续自动扩容；按原因修正后继续 |
 | 缩容到零后首请求失败/无限等待 | 唤醒被拒、启动失败、Pod 问题 | activator 返回可读 503；`WakeFailed` condition/事件；保持/回到 Sleeping；不放量错误版本 |
 | 缩容到零永不休息 | 指标缺失、有在途请求、rollout 进行中、空闲未满 | 按条件暂停休眠；门户显示最后活跃时间与原因；不误缩容 |
@@ -670,10 +701,10 @@ type QuotaReservation interface {
 
 - **API 与校验**：CRD schema、VAP 静态规则、L2 解析（未知 role、边界越界、指标不支持、scaleToZero 冲突）；profile 边界声明/继承/默认固定规则。
 - **副本 reconcile**：标准模式、PD 模式 prefill/decode 独立显式副本；纯副本变化不触发滚动；override 与显式字段优先级；`status.roles[].replicas` 回显。
-- **容量预检**：节点上已有 Pod 请求计数、GPU 型号匹配、CPU/内存不足、LWS groupSize 乘数、成功/失败分支与可读文案。
-- **自动伸缩 evaluator**：各指标公式、max-of-desired 组合、min/max 钳制、扩缩冷却、缩容稳定窗口、新副本未就绪暂停、指标缺失/Prometheus 失败降级、PD 按角色独立决策、与 `status.rollout` 互斥。
-- **缩容到零**：空闲判定（含在途请求/指标缺失边界）、Sleeping/Waking/Awake 状态机、并发首请求只触发一次唤醒、开关关闭回归、冲突校验、冷启动计时（fake clock）、唤醒失败返回与恢复。
-- **事件与配额**：事件记录完整性、去重与保留清理、ownerRef 级联；QuotaProvider 抽象与 ResourceQuota 实现（`spec.hard`/`status.used` 读取、维度映射、未就绪/缺失 fail closed）、配额通过/拒绝分支、并发扩容 admission 竞态兜底、提示文案与 i18n；留口验证：用 fake `QuotaReservation` 验证后续 M6 预占/释放路径可插入而不改 evaluator。
+- **容量预检**：节点上已有 Pod 请求计数、GPU role 型号匹配、CPU-only role（无 `gpuType`）通过 CPU/内存与放置检查而不被 GPU 规则误拒、CPU/内存不足、LWS groupSize 乘数、成功/失败分支与可读文案。
+- **自动伸缩 evaluator**：各指标公式、max-of-desired 组合、min/max 钳制、冷却从上次扩容收敛（`scaleUpSettledAt`）起算、缩容稳定窗口、新副本未就绪暂停、下一次评估调度时间在将来、指标缺失/Prometheus 失败降级、PD 按角色独立决策、与 `status.rollout` 互斥。
+- **缩容到零**：空闲判定（含在途请求/指标缺失边界）、Awake/Draining/Sleeping/Waking 状态机（含 Draining 期间新请求取消休眠、在途请求未清零不缩 0、activator 上报缺失 fail safe）、并发首请求只触发一次唤醒、开关关闭回归、冲突校验（含 profile max=0/static role 不允许 awake 1）、冷启动计时（fake clock）、唤醒失败返回与恢复；activator VAP 白名单字段校验测试。
+- **事件与配额**：事件记录完整性、去重与保留清理、ownerRef 级联；QuotaProvider 抽象与 ResourceQuota 实现（无标签但存在 ResourceQuota 也生效、`spec.hard`/`status.used` 读取、全部 extended resources 与新建 PVC storage 维度映射、未就绪/缺失 fail closed）、按维度汇总本轮多 role delta（含 PD 唤醒整轮拒绝）、配额通过/拒绝分支、并发扩容 admission 竞态兜底（恢复 `lastAcceptedReplicas` 并缩掉失败扩容副本）、提示文案与 i18n；留口验证：用 fake `QuotaReservation` 验证后续 M6 预占/释放路径可插入而不改 evaluator。
 - **权限与审计**：Portal 路由非成员拒绝（读/写/事件）、错误形状不泄露资源、审计记录字段完整（依赖 M1 契约）。
 - **真实集群验证**：用可控冷启动的中小模型跑「压测扩副本 → 停止回落」与「空闲缩 0 → 首请求拉起 → 首 token」并记录实测数值；PD 服务验证 prefill/decode 独立伸缩与 decode 扩容预检；配额不足阻断验证（ResourceQuota 预检拒绝）；10min 冷启动大模型记录实测值作为不推荐开启/非承诺场景的依据；与 M1 集成后跑通越权拒绝；若 M6 后续提供配额 CR/准入服务，再补预占/释放集成验证。
 - **压测脚本**：提供可重复的负载生成与观测脚本，输出压测时副本曲线、回落时间、冷却窗口行为与首 token 实测值。
