@@ -132,7 +132,7 @@
 | D7 | **扩容前做可调度容量预检**：按 role 解析出的 GPU 类型、节点约束、`groupSize × gpuPerPod`、CPU/内存与节点可调度余量估算；不足时阻止扩容并给出可读原因。显存（VRAM）预检需要目录/模型需求数据扩展，作为独立能力（O1），不与可调度容量预检混为一谈。 |
 | D8 | **配额先由 namespace ResourceQuota 承担**：按 IAM 文档 project↔namespace 1:1，ResourceQuota 由 IAM 控制器派生；M7 不调用 IAM API、不修改 ResourceQuota，扩容前直接读 namespace ResourceQuota 预检（used + delta ≤ hard），拒绝时保持当前副本并写 `QuotaExceeded` condition/事件与可读提示（namespace/project-id、维度、已用/上限、本次需求），不静默排队；Pod 创建时由 K8s ResourceQuota admission 做最终原子守卫。本期**不做独立预占/Reservation**；controller 内保留 `QuotaProvider` 与可选 `QuotaReservation` 接口，待 M6 提供配额 CR/准入服务后替换/补全预占与释放。 |
 | D9 | **伸缩事件为独立可查询记录**：新增 namespaced CRD `InferenceScalingEvent`（ownerRef → ISVC），记录时间、role、from/to、触发来源、指标快照、结果与可读原因；常规可见性仍写 Kubernetes Event。门户按服务展示时间线。**为什么引入该 CRD**：Kubernetes Event 默认 TTL 短、没有指标快照与结构化 from/to/result 字段，无法可靠按服务分页查询历史；把事件放进 ISVC status 会让对象不断膨胀、每次事件都产生 status 更新冲突，且难以独立分页与按时间清理；Prometheus 指标不适合承载业务事件、结果与访问控制语义。独立 CRD 可按 label 按服务列表/分页、用 ownerRef 级联回收、独立保留/清理策略，并纳入与 ISVC 一致的 M1/Portal 权限；用户写操作的「谁/源 IP」审计仍由 M1 审计链路负责，不把该事件当通用审计日志。 |
-| D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；休眠前先进入 `Draining` 由 activator 停止放行新请求并确认在途请求为空，确认无在途后才缩到 0；空闲判定要求指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0、profile 不允许 awake 至少 1 副本等配置冲突时拒绝。 |
+| D10 | **缩容到零为服务级可选开关，默认关闭**。需为开启的服务托管 activator；请求到达时保持请求（流式安全）并单次幂等唤醒；等待状态回到 Awake 且 ISVC Ready（PD 含全部角色依赖）后转发；休眠前先进入 `Draining` 由所有可能接流量的 activator Pod（含滚动过程中的旧/新 Pod）停止放行新请求并逐个确认 drain epoch 与在途请求为空，全部确认后才缩到 0；空闲判定要求指标持续空闲达到 `idleSeconds`；冷启动耗时按服务记录并公示；与最小副本 > 0、profile 不允许 awake 至少 1 副本等配置冲突时拒绝。 |
 | D11 | **权限与审计接入 M1 IAM**：Portal 路由按项目成员与角色校验（非成员不可读/写伸缩配置与事件，错误不泄露资源是否存在）；写操作产生审计记录（谁、何时、源 IP、对什么、结果）。operator 自动产生的伸缩事件来源标记为 system，仍进入事件时间线。 |
 | D12 | **默认与兼容**：未配置伸缩字段的服务行为与现有完全一致；显式/自动副本变化不改变 Pod 模板 hash，不触发滚动（沿用 `api.md` §5.1 的 template-hash 规则：仅副本变化不触发滚动）；`status.roles[].replicas` 回显有效期望副本，`status.scaling` 记录评估明细。 |
 
@@ -350,11 +350,16 @@ type MetricValue struct {
 
 type ScaleToZeroStatus struct {
     // State is Awake, Draining, Sleeping or Waking (present when scaleToZero
-    // is configured). Draining is the sleep-intent transition: the activator
-    // stops admitting new requests and reports in-flight requests before the
-    // controller commits replicas to zero.
+    // is configured). Draining is the sleep-intent transition: every activator
+    // Pod stops admitting new requests and reports its drain epoch and
+    // in-flight count before the controller commits replicas to zero.
     // +optional
     State string `json:"state,omitempty"`
+
+    // DrainEpoch increments on each entry into Draining. Activator Pods
+    // acknowledge this epoch with per-Pod reports keyed by their Pod UID.
+    // +optional
+    DrainEpoch int64 `json:"drainEpoch,omitempty"`
 
     // LastActivity is the last time non-idle traffic was observed.
     // +optional
@@ -643,8 +648,11 @@ type QuotaReservation interface {
   2. 监听/读取 ISVC 状态：只有 `status.scaling.scaleToZero.state == Awake` 且 `Ready=True`、不处于 `status.rollout` 时才把请求转发到原 endpoint role Service；`Waking` 时所有并发请求一起等待；`Draining` 时停止转发新请求；休眠态即使 Ready 也没有后端 Endpoints，不能仅凭 Ready 放行。
   3. 唤醒失败（预检/配额拒绝、Pod 问题、等待失败）时返回可读的 503/JSON 原因，不无限静默挂起；由 controller 清除失败原因并回到 Sleeping（可被后续请求重试）。
   4. 记录「首个保持请求到达 → 首字节返回」耗时（TTFB），写入 ISVC annotation `ai.cubestack.io/last-first-token-seconds`，由 controller 转入 status 与事件（冷启动度量）。
-  5. 在 `Draining` 期间停止放行新请求、等待自身在途请求完成，并把在途请求数写入 ISVC annotation `ai.cubestack.io/activator-inflight`（整数字符串）；controller 只有在看到 `0` 时才提交休眠（见 §10.3）。
-- activator 的 SA/RBAC 由 operator 按 ISVC 管理（沿用 `pd-multireplica.md` §5.3 的 managed RBAC 约定）：资源级 RBAC 仅授予所属 ISVC 的 get/watch 与 patch（以及读取后端端点/ISVC 状态所需的只读权限）。**Kubernetes RBAC 不能限制 patch 的字段范围**，因此同时由 operator 下发 ValidatingAdmissionPolicy（VAP，随 `config/vap` 生成并同步到 Helm chart）：对匹配 activator ServiceAccount 的 ISVC 修改只允许新增/修改白名单 annotations（`ai.cubestack.io/wake-requested-at`、`ai.cubestack.io/activator-inflight`、`ai.cubestack.io/last-first-token-seconds`），拒绝任何 `spec` 变更、labels/finalizers/ownerReferences/其他 annotations 的修改；status 子资源另由 RBAC 禁止。VAP 与 operator 配置同步生成（见 `operator/AGENTS.md`），不授予通用 RBAC。
+  5. 在 `Draining` 期间停止放行新请求、等待自身在途请求完成，并以**自己的 Pod UID** 为键在 ISVC 上分别上报（每个 activator Pod 只写自己的键，不能互相覆盖，也不能代表其他 Pod 确认）：
+     - `ai.cubestack.io/activator-<pod-uid>-drain-epoch`：确认的 `status.scaling.scaleToZero.drainEpoch` 值；
+     - `ai.cubestack.io/activator-<pod-uid>-inflight`：该 Pod 当前在途请求数（请求完成/取消时更新）。
+     Pod UID 通过 downward API 注入；controller 必须收集**所有可能接到流量的 activator Pod** 的本次 drain epoch 确认与 `inflight == 0`，包括 activator Deployment 滚动期间的旧/新 Pod；缺少任一 Pod 的确认、inflight > 0、或 activator 集合不稳定（滚动中/未就绪/终止中）时不得提交休眠（见 §10.3）。
+- activator 的 SA/RBAC 由 operator 按 ISVC 管理（沿用 `pd-multireplica.md` §5.3 的 managed RBAC 约定）：资源级 RBAC 仅授予所属 ISVC 的 get/watch 与 patch（以及读取后端端点/ISVC 状态所需的只读权限）。**Kubernetes RBAC 不能限制 patch 的字段范围**，因此同时由 operator 下发 ValidatingAdmissionPolicy（VAP，随 `config/vap` 生成并同步到 Helm chart）：对匹配 activator ServiceAccount 的 ISVC 修改只允许新增/修改白名单 annotations（`ai.cubestack.io/wake-requested-at`、`ai.cubestack.io/last-first-token-seconds`，以及匹配 `^ai\.cubestack\.io/activator-[0-9a-f-]+-(drain-epoch|inflight)$` 的每 Pod 上报键），拒绝任何 `spec` 变更、labels/finalizers/ownerReferences/其他 annotations 的修改；status 子资源另由 RBAC 禁止。VAP 与 operator 配置同步生成（见 `operator/AGENTS.md`），不授予通用 RBAC。
 
 ### 10.3 状态机与空闲判定
 
@@ -655,8 +663,12 @@ type QuotaReservation interface {
   - 没有进行中的唤醒/扩缩；
   - 引擎指标显示 QPS、并发、队列长度持续为 0 达到 `idleSeconds`（有样本且为 0；指标缺失/Prometheus 不可达时不判定空闲，不缩容）；
   - 不存在 `minReplicas > 0` 的策略（由配置校验保证）。
-  - 满足条件后 controller 先置 `state=Draining`（休眠意图）：activator 停止转发新请求（新请求被保持并触发 `wake-requested-at` 取消休眠），等待在途请求并在 `activator-inflight` 上报在途数；
-  - **只有在 activator 在 `Draining` 后上报的最新 `activator-inflight == 0`、没有被新请求取消休眠、且没有进行中的 rollout/扩缩时，controller 才把全部 role 缩到 0 并置 `state=Sleeping`**（收敛到 0 时 `lastAcceptedReplicas` 记为 0）；仍有在途请求或新请求到达时取消休眠回到 `Awake`/`Waking`，不缩容；activator 不可用或 `activator-inflight` 缺失/过旧/读取失败时 fail safe 不提交休眠，保持 `Awake`（不冒请求打到已删除后端的风险）。
+  - 满足条件后 controller 递增 `status.scaling.scaleToZero.drainEpoch` 并置 `state=Draining`（休眠意图）：所有 activator Pod 观察后停止转发新请求（新请求被保持并触发 `wake-requested-at` 取消休眠），等待各自在途请求完成，并各自上报 `activator-<pod-uid>-drain-epoch` 与 `activator-<pod-uid>-inflight`；
+  - **只有在以下全部成立时 controller 才把全部 role 缩到 0 并置 `state=Sleeping`**（收敛到 0 时 `lastAcceptedReplicas` 记为 0）：
+    - activator Deployment 处于稳定状态（observedGeneration 已收敛，无滚动中/新创建未 Ready/终止中的 Pod，desired/updated/ready 副本一致）；
+    - 当前 activator Service 的 EndpointSlice（含 terminating 端点）以及 Deployment 期望的每个 activator Pod 都已有本次 `drainEpoch` 的确认，且各自 `inflight == 0`（旧 epoch/缺失确认视为未完成）；
+    - 没有被新请求取消休眠（`wake-requested-at`），没有进行中的 rollout/扩缩。
+  - 仍有任一 activator Pod 未确认或 `inflight > 0` 时保持 `Draining` 等待；activator Pod 集合变化/滚动、新请求到达时取消本次休眠回到 `Awake`/`Waking`（待稳定后再重新评估），不缩容；activator 不可用、无法列出 activator Pod 或读取上报失败时 fail safe 不提交休眠，保持 `Awake`（不冒请求打到已删除后端的风险）。
   - 在途请求完成前不会缩 0；客户端断开的请求按完成/取消从在途计数移除。
 - **休眠期间**：所有 role 副本为 0，Pod 结束后 ResourceQuota 用量自然回落（§9 无独立预占）；写 `ScaleToZero` 事件；activator 仍 Ready 以接收首请求。Kubernetes Event/状态可见。
 - **唤醒（Sleeping → Waking → Awake）**：首个请求触发后，controller：
@@ -703,7 +715,7 @@ type QuotaReservation interface {
 - **副本 reconcile**：标准模式、PD 模式 prefill/decode 独立显式副本；纯副本变化不触发滚动；override 与显式字段优先级；`status.roles[].replicas` 回显。
 - **容量预检**：节点上已有 Pod 请求计数、GPU role 型号匹配、CPU-only role（无 `gpuType`）通过 CPU/内存与放置检查而不被 GPU 规则误拒、CPU/内存不足、LWS groupSize 乘数、成功/失败分支与可读文案。
 - **自动伸缩 evaluator**：各指标公式、max-of-desired 组合、min/max 钳制、冷却从上次扩容收敛（`scaleUpSettledAt`）起算、缩容稳定窗口、新副本未就绪暂停、下一次评估调度时间在将来、指标缺失/Prometheus 失败降级、PD 按角色独立决策、与 `status.rollout` 互斥。
-- **缩容到零**：空闲判定（含在途请求/指标缺失边界）、Awake/Draining/Sleeping/Waking 状态机（含 Draining 期间新请求取消休眠、在途请求未清零不缩 0、activator 上报缺失 fail safe）、并发首请求只触发一次唤醒、开关关闭回归、冲突校验（含 profile max=0/static role 不允许 awake 1）、冷启动计时（fake clock）、唤醒失败返回与恢复；activator VAP 白名单字段校验测试。
+- **缩容到零**：空闲判定（含在途请求/指标缺失边界）、Awake/Draining/Sleeping/Waking 状态机（含 Draining 期间新请求取消休眠、任一 activator Pod 未确认/inflight 未清零/activator 滚动中不缩 0、多副本 activator 各自以 Pod UID 上报、上报缺失 fail safe）、并发首请求只触发一次唤醒、开关关闭回归、冲突校验（含 profile max=0/static role 不允许 awake 1）、冷启动计时（fake clock）、唤醒失败返回与恢复；activator VAP 白名单字段/每 Pod 上报键校验测试。
 - **事件与配额**：事件记录完整性、去重与保留清理、ownerRef 级联；QuotaProvider 抽象与 ResourceQuota 实现（无标签但存在 ResourceQuota 也生效、`spec.hard`/`status.used` 读取、全部 extended resources 与新建 PVC storage 维度映射、未就绪/缺失 fail closed）、按维度汇总本轮多 role delta（含 PD 唤醒整轮拒绝）、配额通过/拒绝分支、并发扩容 admission 竞态兜底（恢复 `lastAcceptedReplicas` 并缩掉失败扩容副本）、提示文案与 i18n；留口验证：用 fake `QuotaReservation` 验证后续 M6 预占/释放路径可插入而不改 evaluator。
 - **权限与审计**：Portal 路由非成员拒绝（读/写/事件）、错误形状不泄露资源、审计记录字段完整（依赖 M1 契约）。
 - **真实集群验证**：用可控冷启动的中小模型跑「压测扩副本 → 停止回落」与「空闲缩 0 → 首请求拉起 → 首 token」并记录实测数值；PD 服务验证 prefill/decode 独立伸缩与 decode 扩容预检；配额不足阻断验证（ResourceQuota 预检拒绝）；10min 冷启动大模型记录实测值作为不推荐开启/非承诺场景的依据；与 M1 集成后跑通越权拒绝；若 M6 后续提供配额 CR/准入服务，再补预占/释放集成验证。
