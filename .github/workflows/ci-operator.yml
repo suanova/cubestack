@@ -284,13 +284,18 @@ jobs:
         working-directory: operator
 
   result:
-    needs: [lint, test, test-e2e, devenv-conformance, helm-drift, generate-drift]
+    needs: [changes, lint, test, test-e2e, devenv-conformance, helm-drift, generate-drift]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate job results
         run: |
-          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+          # Skipped is expected only for jobs whose paths-filter gate was false.
+          # changes itself must succeed, or its missing outputs would silently
+          # skip every gated job and pass the gate.
+          if [ "${{ needs.changes.result }}" != "success" ] ||
+             [ "${{ contains(needs.*.result, 'failure') }}" = "true" ] ||
+             [ "${{ contains(needs.*.result, 'cancelled') }}" = "true" ]; then
             echo "One or more jobs failed"
             exit 1
           fi
