@@ -21,9 +21,6 @@ jobs:
     outputs:
       operator: ${{ steps.filter.outputs.operator }}
       devenv: ${{ steps.filter.outputs.devenv }}
-      build: ${{ steps.select.outputs.build }}
-      smoke: ${{ steps.select.outputs.smoke }}
-      smoke-groups-json: ${{ steps.select.outputs.smoke-groups-json }}
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -36,21 +33,11 @@ jobs:
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
-          # Only the operator's own paths. Which *images* a change reaches is not a
-          # filter here any more: that question has one answer, computed once by
-          # images/hack/changed-images.sh for this workflow and ci-images.yml both, and
-          # it is not a boolean — the images to smoke are a superset of the images to
-          # build, since a change to the smoke harness rebuilds nothing and re-smokes
-          # everything. The action below runs it; the image jobs read its two outputs.
-          #
-          # The e2e pulls the *published* DevEnvironment image, so an edit under images/
-          # changes nothing its cluster assertions can see until that commit is
-          # published — running the operator suite for it would buy nothing. What does
-          # validate the images is images-smoke and images-check below.
-          #
-          # An operator change that needs a new image contract lands after the image
-          # change is merged and its :latest has moved; an image rename is a two-repo
-          # ordered change.
+          # Only the operator's own paths. The DevEnvironment images and their CI live
+          # in suanova/cubestack-images; this workflow no longer selects or builds
+          # them. An operator change that needs a new image contract therefore lands
+          # after the image change is merged and its :latest has moved; an image
+          # rename is a two-repo ordered change.
           filters: |
             operator:
               - 'operator/**'
@@ -89,12 +76,6 @@ jobs:
               - 'operator/Dockerfile*'
               - '.github/actions/**'
               - '.github/workflows/ci-operator.yml'
-      - name: Work out which images this change reaches
-        id: select
-        # Shared with ci-images.yml, which derives its `:latest` gate from the same
-        # selection — so the diff base and the two selections are answered in one place
-        # rather than in a step here that the publish workflow would have to restate.
-        uses: ./.github/actions/changed-images
 
   lint:
     needs: changes
@@ -133,113 +114,6 @@ jobs:
           go-version-file: operator/go.mod
       - name: Running Tests
         run: make test
-
-  images-smoke:
-    needs: changes
-    # On `main`, a push smokes the tree the pull request already smoked — a squash merge
-    # makes them the same tree — and ci-images.yml smokes it a third time just before
-    # publishing, so the merge was paying for the same 17 minutes on a second runner.
-    # Drop that one. A push to `release-*` is kept: ci-images.yml publishes nothing there,
-    # so this is the only acceptance the images on those branches ever get. The PR run is
-    # what gates `main`: it feeds the required `result` check below, which a skipped need
-    # does not fail.
-    #
-    # `smoke` is empty exactly when the change reaches no image at all — a docs edit on
-    # the image contract, or a change to the selector's fixtures alone — and there is
-    # nothing to smoke then. It has to stay a test of the *selection*, not of the JSON
-    # below: an `include` that expands to no entries fails the job before any step runs,
-    # and the JSON for an empty selection is `[]`, which is not the empty string.
-    # ci-images.yml's publish job tests `build` the same way, for the same reason.
-    if: >-
-      needs.changes.outputs.smoke != '' &&
-      (github.event_name == 'pull_request' || github.ref != 'refs/heads/main')
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    strategy:
-      # One leg per base image, from the rule: `smoke-groups-json` is the selection `smoke`
-      # names, partitioned by the base each image is built on. One image per base ships today,
-      # so that is one leg per image; the grouping is kept because the base is the axis a leg
-      # is *sized* on, and because two images of one base would resolve the same layers — one
-      # leg would build both and unpack that base once, where a leg each would unpack it
-      # twice. Two *different* vendor bases never share a leg — MACA unpacks to ~33 GB and
-      # CUDA to ~38.6 GB, against the ~31 GB a standard runner has free on /, so one runner
-      # cannot hold both. A base the change did not reach has no entry and so no leg at all: a
-      # CUDA-only pull request schedules one job rather than three, and a shared path such as
-      # images/Makefile schedules all of them.
-      #
-      # One base failing must not cancel the others, or an in-flight vendor leg — the same
-      # reason ci-images.yml's publish matrix gives.
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.changes.outputs.smoke-groups-json) }}
-    # A smoke of the four images then shipping measured 17m02s on one runner, so this only ever
-    # fires on something stuck. Each leg is now strictly smaller than the run that number came
-    # from, being one image today (and at most the images of one base if a base gains a second).
-    # A vendor leg is not that small, though: it pulls the 10.5-12 GB base it builds on, the same
-    # transfer the publish leg sizes at 300 minutes (ci-images.yml, where a cold one measured at
-    # 1.30 MB/s and took 2h25m), and the pull alone has measured at 0.7-2 MB/s from a CI runner.
-    # At 45 minutes the job was cancelled mid-pull. So size it off `vendor` the way the publish
-    # leg does, and keep the tighter bound for the CPU leg.
-    timeout-minutes: ${{ matrix.vendor && 300 || 45 }}
-    steps:
-      - name: Clone the code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Reclaim disk space
-        # The vendor bases are why this step exists, exactly as on a publishing leg. The CPU
-        # image is a fraction of one (`cpu-pytorch` measures well under a gigabyte), so its leg
-        # skips the 1m41s. `vendor` is the rule's, carried on the group it sized: one
-        # derivation, so a smoke leg and a publish leg cannot come out sized differently.
-        if: ${{ matrix.vendor }}
-        uses: ./.github/actions/reclaim-disk
-      - name: Build and smoke the images this base group reaches
-        # Every image is built for linux/amd64 and started as a throwaway container on
-        # 127.0.0.1, so this needs neither a cluster nor registry credentials. The e2e
-        # exercises the cpu-pytorch image alone and leaves the rest neither built nor pulled
-        # (operator/Makefile), so this is the only job that covers them.
-        #
-        # Only the images the change reaches are built, which is what keeps a CPU-only
-        # pull request from paying for a vendor base at all; a change to images/common/**
-        # reaches all three, and does so across the three legs above rather than queued on
-        # one runner that could not hold two vendor bases at once.
-        run: |
-          set -euo pipefail
-
-          # One target per image rather than `smoke`, which builds all three: smoke.sh takes
-          # one image per invocation, so naming the targets is how a subset is asked for.
-          # The names are the selector's vocabulary, which is the Makefile's
-          # (`make -C images smoke-cpu-pytorch`), and `matrix.images` is that vocabulary for this
-          # leg's base.
-          targets=""
-          for img in ${{ matrix.images }}; do
-            targets="${targets} smoke-${img}"
-          done
-          make -C images ${targets}
-
-  images-check:
-    needs: changes
-    # The two assertions images/hack/changed-images.sh rests on: that no Dockerfile reads
-    # from a sibling image's directory — which is what makes an image's inputs derivable
-    # from a path at all — and that the rule's own fixtures still pass, including the
-    # equivalence between the paths that select an image and the pathspec its `:latest`
-    # gate diffs against. Neither builds anything, so this job is seconds, not minutes.
-    #
-    # Gated on the selection rather than on a filter of its own: the rule, its fixtures and
-    # the COPY checker are all paths that reach every image, so a change leaving the
-    # selection empty reaches none of them and leaves nothing to check.
-    if: needs.changes.outputs.build != ''
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    steps:
-      - name: Clone the code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Check the images' inputs and the selection rule
-        run: make -C images check-deps check-select
 
   test-e2e:
     needs: changes
@@ -410,13 +284,18 @@ jobs:
         working-directory: operator
 
   result:
-    needs: [lint, test, images-smoke, images-check, test-e2e, devenv-conformance, helm-drift, generate-drift]
+    needs: [changes, lint, test, test-e2e, devenv-conformance, helm-drift, generate-drift]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate job results
         run: |
-          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+          # Skipped is expected only for jobs whose paths-filter gate was false.
+          # changes itself must succeed, or its missing outputs would silently
+          # skip every gated job and pass the gate.
+          if [ "${{ needs.changes.result }}" != "success" ] ||
+             [ "${{ contains(needs.*.result, 'failure') }}" = "true" ] ||
+             [ "${{ contains(needs.*.result, 'cancelled') }}" = "true" ]; then
             echo "One or more jobs failed"
             exit 1
           fi

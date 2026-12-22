@@ -320,13 +320,15 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 	# --skip-crds is required: the chart's crds/ also carries the gateway-api
 	# CRDs installed from the pinned go module above, and re-applying those is
 	# denied by gateway-api's own safe-upgrades ValidatingAdmissionPolicy.
+	# 8m rather than 5m: the chart's certgen Job pulls its image from the
+	# registry mirror, and a successful install already takes ~4m under CI load.
 	@echo "Installing the Envoy Gateway controller for the platform Gateway..." ; \
 	$(HELM) upgrade --install eg "$(ENVOY_GATEWAY_CHART_TGZ)" \
 		--set deployment.envoyGateway.image.repository=$(ENVOY_GATEWAY_IMAGE_REPO) \
 		--set deployment.envoyGateway.image.tag=$(ENVOY_GATEWAY_IMAGE_TAG) \
 		--kube-context kind-$(KIND_CLUSTER_HELM) \
 		--namespace $(ENVOY_GATEWAY_NAMESPACE) --create-namespace \
-		--skip-crds --wait --timeout 5m ; \
+		--skip-crds --wait --timeout 8m ; \
 	$(HELM_E2E_KUBECTL) rollout status deployment/envoy-gateway -n $(ENVOY_GATEWAY_NAMESPACE) --timeout=3m
 	# The class that says what the dataplane is. A GatewayClass with no
 	# parametersRef still works, but gets Envoy Gateway's built-in defaults; the
@@ -399,14 +401,24 @@ helm-e2e-images: ## Build the manager, activity agent and echo images and pull t
 	# round trip.
 	@[ -n "$(PERMISSION_INIT_IMAGE)" ] || { echo "permissionInitImage not found in internal/controller/assets.go"; exit 1; } ; \
 	echo "Pulling $(PERMISSION_INIT_IMAGE) (busybox, for the workspace init container)..." ; \
-	$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(PERMISSION_INIT_IMAGE)"
+	for attempt in 1 2 3; do \
+		$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(PERMISSION_INIT_IMAGE)" && break ; \
+		if [ $$attempt -eq 3 ]; then exit 1; fi ; \
+		echo "Pull failed (attempt $$attempt/3); retrying..." ; \
+		sleep 10 ; \
+	done
 	# The environment's own image, pulled from Harbor (see DEV_ENV_IMAGE). Only
 	# the cpu-pytorch image is involved — the environment is a jupyter one, and the
 	# same image serves ssh from the controller's CUBSTACK_TYPE, since its
 	# entrypoint starts sshd when the operator mounts the ssh material; the
 	# vendor images are neither built nor pulled. The repository is anonymously
 	# readable, so no registry login is needed.
-	$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(DEV_ENV_IMAGE_SOURCE)"
+	@for attempt in 1 2 3; do \
+		$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(DEV_ENV_IMAGE_SOURCE)" && break ; \
+		if [ $$attempt -eq 3 ]; then exit 1; fi ; \
+		echo "Pull failed (attempt $$attempt/3); retrying..." ; \
+		sleep 10 ; \
+	done
 	$(CONTAINER_TOOL) tag "$(DEV_ENV_IMAGE_SOURCE)" "$(DEV_ENV_IMAGE)"
 
 .PHONY: helm-e2e-images-load
