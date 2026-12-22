@@ -26,9 +26,7 @@ jobs:
           contains(github.event.comment.body, 'Review limit') ||
           contains(github.event.comment.body, 'limit reached') ||
           contains(github.event.comment.body, 'Fair Usage Limits') ||
-          contains(github.event.comment.body, 'usage-based billing')) &&
-         (github.event.action == 'created' ||
-          !contains(github.event.changes.body.from, 'rate limit'))) ||
+          contains(github.event.comment.body, 'usage-based billing'))) ||
         (github.event.action == 'created' &&
          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
          (startsWith(github.event.comment.body, '/open-code-review') ||
@@ -52,11 +50,30 @@ jobs:
               repo: context.repo.repo,
               pull_number: context.issue.number,
             });
+            core.setOutput('number', pr.data.number);
             core.setOutput('base_ref', pr.data.base.ref);
             core.setOutput('head_sha', pr.data.head.sha);
 
+      - name: Verify the commenter can request a manual review
+        if: ${{ github.event.action == 'created' && (startsWith(github.event.comment.body, '/open-code-review') || startsWith(github.event.comment.body, '@open-code-review')) }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v7
+        with:
+          script: |
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username: context.payload.comment.user.login,
+              });
+              if (!['admin', 'maintain', 'write'].includes(data.permission)) {
+                core.setFailed(`@${context.payload.comment.user.login} has '${data.permission}' permission; write access is required to request an OpenCodeReview run.`);
+              }
+            } catch (error) {
+              core.setFailed(`Unable to verify repository permission for @${context.payload.comment.user.login}: ${error.message}`);
+            }
+
       # A rate-limit notice can be created or edited more than once for the same
-      # commit. Keep one fallback review per head SHA. Manual
+      # commit. Keep one fallback review per head SHA and pull request. Manual
       # `/open-code-review` still forces a re-run.
       - name: Skip a commit that already has an OCR fallback review
         id: gate
@@ -64,18 +81,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ steps.pr.outputs.head_sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
-          count=$(gh api \
-            "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ocr-fallback" \
-            --jq '.total_count' 2>/dev/null || echo 0)
-          if [ "${count:-0}" -gt 0 ]; then
+          count=""
+          for attempt in 1 2 3; do
+            if count=$(gh api \
+              "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ocr-fallback-pr-$PR_NUMBER&per_page=1" \
+              --jq '.total_count'); then
+              break
+            fi
+            count=""
+            sleep $((attempt * 2))
+          done
+          if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unable to read existing OCR fallback check runs for $SHA; refusing to run."
+            exit 1
+          fi
+          if [ "$count" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Commit $SHA already has an OCR fallback review; skipping."
+            echo "Commit $SHA already has an OCR fallback review for PR #$PR_NUMBER; skipping."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Run OpenCodeReview
+        id: ocr
         if: ${{ steps.gate.outputs.skip != 'true' }}
         uses: alibaba/open-code-review@d4f568f71d3a9d5c5ec972791b1509e40cd31ad1
         with:
@@ -99,19 +129,27 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Record the OCR fallback review on the commit
-        if: ${{ steps.gate.outputs.skip != 'true' }}
-        continue-on-error: true
+        if: ${{ steps.gate.outputs.skip != 'true' && steps.ocr.outputs.comments_failed == '0' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ steps.pr.outputs.head_sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
-          jq -n --arg sha "$SHA" '{
-            name: "ocr-fallback",
+          payload=$(jq -n --arg sha "$SHA" --arg pr "$PR_NUMBER" '{
+            name: ("ocr-fallback-pr-" + $pr),
             head_sha: $sha,
             status: "completed",
             conclusion: "neutral",
             output: {
               title: "OpenCodeReview fallback",
-              summary: ("Fallback review ran for " + $sha + ".")
+              summary: ("Fallback review ran for " + $sha + " in PR #" + $pr + ".")
             }
-          }' | gh api "repos/$GITHUB_REPOSITORY/check-runs" --input -
+          }')
+          for attempt in 1 2 3; do
+            if printf '%s' "$payload" | gh api "repos/$GITHUB_REPOSITORY/check-runs" --input - >/dev/null; then
+              exit 0
+            fi
+            sleep $((attempt * 2))
+          done
+          echo "::error::Failed to record the OCR fallback check run for $SHA after retries."
+          exit 1
