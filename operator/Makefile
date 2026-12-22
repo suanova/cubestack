@@ -401,14 +401,24 @@ helm-e2e-images: ## Build the manager, activity agent and echo images and pull t
 	# round trip.
 	@[ -n "$(PERMISSION_INIT_IMAGE)" ] || { echo "permissionInitImage not found in internal/controller/assets.go"; exit 1; } ; \
 	echo "Pulling $(PERMISSION_INIT_IMAGE) (busybox, for the workspace init container)..." ; \
-	$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(PERMISSION_INIT_IMAGE)"
+	for attempt in 1 2 3; do \
+		$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(PERMISSION_INIT_IMAGE)" && break ; \
+		if [ $$attempt -eq 3 ]; then exit 1; fi ; \
+		echo "Pull failed (attempt $$attempt/3); retrying..." ; \
+		sleep 10 ; \
+	done
 	# The environment's own image, pulled from Harbor (see DEV_ENV_IMAGE). Only
 	# the cpu-pytorch image is involved — the environment is a jupyter one, and the
 	# same image serves ssh from the controller's CUBSTACK_TYPE, since its
 	# entrypoint starts sshd when the operator mounts the ssh material; the
 	# vendor images are neither built nor pulled. The repository is anonymously
 	# readable, so no registry login is needed.
-	$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(DEV_ENV_IMAGE_SOURCE)"
+	@for attempt in 1 2 3; do \
+		$(CONTAINER_TOOL) pull --platform "$(DEV_ENV_PLATFORM)" "$(DEV_ENV_IMAGE_SOURCE)" && break ; \
+		if [ $$attempt -eq 3 ]; then exit 1; fi ; \
+		echo "Pull failed (attempt $$attempt/3); retrying..." ; \
+		sleep 10 ; \
+	done
 	$(CONTAINER_TOOL) tag "$(DEV_ENV_IMAGE_SOURCE)" "$(DEV_ENV_IMAGE)"
 
 .PHONY: helm-e2e-images-load
