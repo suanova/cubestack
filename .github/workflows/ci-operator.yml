@@ -47,6 +47,10 @@ jobs:
           # changes nothing its cluster assertions can see until that commit is
           # published — running the operator suite for it would buy nothing. What does
           # validate the images is images-smoke and images-check below.
+          #
+          # An operator change that needs a new image contract lands after the image
+          # change is merged and its :latest has moved; an image rename is a two-repo
+          # ordered change.
           filters: |
             operator:
               - 'operator/**'
@@ -272,13 +276,14 @@ jobs:
           sudo mv ./kind /usr/local/bin/kind
       - name: Install the operator via helm into a kind cluster
         # -j2 overlaps helm-e2e-setup (cluster bootstrap) with helm-e2e-images (docker
-        # builds and the init image pull). ~160s of this step needs no cluster at all,
-        # and the two are joined by helm-e2e-images-load, which waits for both before
-        # loading anything — so nothing loads into a cluster that is still being
-        # created. The environment's own image is built from this commit by
-        # helm-e2e-images and loaded beside them: it is not pulled, because a rename or
-        # any other change in the commit under test has no published reference to pull
-        # until the merge that publishes it. The codegen targets whose parallel
+        # builds and image pulls). ~160s of this step needs no cluster at all, and the
+        # two are joined by helm-e2e-images-load, which waits for both before loading
+        # anything — so nothing loads into a cluster that is still being created. The
+        # environment's image is the published cpu-pytorch:latest, pulled from Harbor
+        # by helm-e2e-images and retagged locally before the load: the suite runs the
+        # image a deployment would pull, not one built from this commit. An operator
+        # change that needs a new image contract therefore lands after the image
+        # change is merged and :latest has moved. The codegen targets whose parallel
         # execution would be unsafe are already off in this job (HELM_E2E_CODEGEN=0).
         run: make helm-e2e-install -j2
         working-directory: operator
@@ -347,16 +352,17 @@ jobs:
           sudo mv ./kind /usr/local/bin/kind
       - name: Install the operator via helm into a kind cluster
         # The same install test-e2e runs, for the same -j2 reason: the cluster
-        # bootstrap overlaps the docker builds and the init image pull, and the
-        # environment's own image is built from this commit rather than pulled.
+        # bootstrap overlaps the docker builds and pulls, and the environment's own
+        # image is the published cpu-pytorch:latest pulled from Harbor and retagged
+        # before the load.
         run: make helm-e2e-install -j2
         working-directory: operator
       - name: Run the DevEnvironment conformance suite (CPU images, ${{ matrix.priority }})
-        # The suite the happy-path verification samples. It runs the image the
-        # install loaded rather than a published one; the target passes the two
-        # opt-ins that say so — see helm-e2e-devenv-conformance in
-        # operator/Makefile. Not allowed to fail: the required `result` check
-        # aggregates this job.
+        # The suite the happy-path verification samples. It runs the published
+        # cpu-pytorch image the install pulled from Harbor and put on the node; the
+        # target passes the two opt-ins that say so — see
+        # helm-e2e-devenv-conformance in operator/Makefile. Not allowed to fail: the
+        # required `result` check aggregates this job.
         timeout-minutes: 70
         run: make helm-e2e-devenv-conformance DEVENV_E2E_PRIORITY=${{ matrix.priority }}
         working-directory: operator

@@ -132,14 +132,11 @@ sed -e "s#__DEV_ENV_IMAGE__#${DEV_ENV_IMAGE}#" \
 # gates status.endpoints on, so waiting for it is what makes an empty endpoints
 # list a failure rather than a race.
 #
-# The budget is dominated by the pod's own image pull, which helm-e2e-images
-# leaves to the registry on purpose — it loads the busybox init container's image
-# and not this one. 572 MB measured at ~1 MB/s on a CI runner is ~11m, which a
-# 10m budget spent before the container had started, so a healthy environment
-# failed on a slow day while every assertion below it would have passed. Past the
-# pull it covers scheduling, volume binding and startup; the operator's own share
-# is seconds, so a longer budget does not hide a controller that fails to
-# converge, it only delays the dump. The loop and the message both read this
+# The budget covers scheduling, volume binding, startup and a controller restart
+# rather than an image pull: helm-e2e-images-load puts the environment's image on
+# the node, and the non-latest tag makes kubelet take that copy. The operator's
+# own share is seconds, so a longer budget does not hide a controller that fails
+# to converge, it only delays the dump. The loop and the message both read this
 # number, so they cannot come to disagree about how long the wait was.
 UP_TIMEOUT_MINUTES=15
 UP_POLL_SECONDS=6
