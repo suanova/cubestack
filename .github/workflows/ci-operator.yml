@@ -196,7 +196,7 @@ jobs:
       # One shard failing must not cancel the other's diagnosis.
       fail-fast: false
       matrix:
-        # The suite's three shards, which partition the CPU selection (96, 78
+        # The suite's three shards, which partition the CPU selection (96, 88
         # and 9 specs today). A case runs in its tier's shard unless it names
         # another — see DEVENV_E2E_PRIORITY in operator/Makefile and
         # devenv.LabelShard. Three clusters rather than one: the suite's

@@ -58,7 +58,7 @@ import (
 // and not what the API server filled in.
 var gpuCount = int32(1)
 
-// The extended resources the three vendors map to, and the node labels their
+// The extended resources the four vendors map to, and the node labels their
 // device plugins write the model to, named once so that the cases which ask what
 // a vendor's request renders to, which over-ask, and which pin a model cannot come
 // to disagree about them.
@@ -74,14 +74,19 @@ var gpuCount = int32(1)
 // (devenv.Suite.DeviceModels) rather than written down; its key is the vendor's
 // device plugin's to decide, so a node that writes a different one leaves N6 with
 // nothing to pin.
+//
+// AMD's device plugin appends "-name" to its model label: the resource is
+// amd.com/gpu and the model label is amd.com/gpu.product-name.
 const (
 	nvidiaGPU = corev1.ResourceName("nvidia.com/gpu")
 	metaxGPU  = corev1.ResourceName("metax-tech.com/gpu")
 	theadGPU  = corev1.ResourceName("alibabacloud.com/ppu")
+	amdGPU    = corev1.ResourceName("amd.com/gpu")
 
 	nvidiaProduct = "nvidia.com/gpu.product"
 	metaxProduct  = "metax-tech.com/gpu.product"
 	theadProduct  = "board-type"
+	amdProduct    = "amd.com/gpu.product-name"
 )
 
 // gpuVendor is one vendor: what the cluster must advertise for the cases to run,
@@ -137,6 +142,18 @@ var gpuVendors = []gpuVendor{
 		productLabel: theadProduct,
 		image:        "ppu-pytorch-ssh",
 		tool:         "ppu-smi",
+	},
+	// AMD's base ships both amd-smi and rocm-smi; amd-smi is the current tool and
+	// exits non-zero without a loaded driver, so the absent-control case reads no
+	// device before any output is parsed. reportedNames stays nil until a sample
+	// is taken from AMD hardware.
+	{
+		device:       "amd",
+		vendor:       aiv1alpha1.AcceleratorVendorAMD,
+		resource:     amdGPU,
+		productLabel: amdProduct,
+		image:        "rocm-pytorch-ssh",
+		tool:         "amd-smi list",
 	},
 }
 
