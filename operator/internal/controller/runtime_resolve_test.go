@@ -314,7 +314,7 @@ func danglingBuildCatalog() *gpuCatalog {
 
 func runtimeTestISVC(gpuTypes map[string]string) *aiv1alpha1.InferenceService {
 	return &aiv1alpha1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: runtimeTestNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: testIsvcName, Namespace: runtimeTestNamespace},
 		Spec:       aiv1alpha1.InferenceServiceSpec{GpuTypes: gpuTypes},
 	}
 }

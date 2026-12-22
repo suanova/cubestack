@@ -35,7 +35,7 @@ func testSchemeForResources() *runtime.Scheme {
 var _ = Describe("desired resources", func() {
 	isvc := func() *aiv1alpha1.InferenceService {
 		return &aiv1alpha1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: testIsvcName, Namespace: testNamespace, UID: "uid-1"},
+			ObjectMeta: metav1.ObjectMeta{Name: testIsvcName, Namespace: testNamespace, UID: consoleTestUID},
 			Spec:       aiv1alpha1.InferenceServiceSpec{ProfileRef: "prof"},
 		}
 	}

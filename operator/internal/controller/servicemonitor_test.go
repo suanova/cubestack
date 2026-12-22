@@ -45,6 +45,11 @@ const (
 	testObservabilityPartOfValue = "cubestack-observability"
 )
 
+const (
+	testMooncakeMasterRole = "mooncake-master"
+	testTracePortName      = "trace"
+)
+
 // smProfile returns a render profile whose single router role declares a
 // Service with the shared test port name and opts that port into metrics
 // scraping, so the controller creates both the role Service and the
@@ -358,12 +363,12 @@ var _ = Describe("monitoredRoles", func() {
 		p := profileWithServices(testApplyRouterRole,
 			rolePort{testApplyPrefillRole, testPortName},
 			rolePort{testApplyRouterRole, testPortName},
-			rolePort{"mooncake-master", "rpc"},
+			rolePort{testMooncakeMasterRole, "rpc"},
 		)
 		master := p.Spec.Roles[2].Service
-		master.Ports = append(master.Ports, aiv1alpha1.ServicePort{Name: "metrics", Port: 9003})
-		master.MetricsPorts = []string{"metrics"}
-		Expect(monitoredRoles(p)).To(Equal([]string{"mooncake-master", testApplyPrefillRole}))
+		master.Ports = append(master.Ports, aiv1alpha1.ServicePort{Name: testMetricsPortName, Port: 9003})
+		master.MetricsPorts = []string{testMetricsPortName}
+		Expect(monitoredRoles(p)).To(Equal([]string{testMooncakeMasterRole, testApplyPrefillRole}))
 	})
 })
 
@@ -378,7 +383,7 @@ var _ = Describe("ServiceMonitor endpoints", func() {
 		Expect(scrapePortNames(p)).To(Equal([]string{testPortName}))
 
 		sm := desiredServiceMonitor(&aiv1alpha1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: testNamespace, UID: "uid-1"},
+			ObjectMeta: metav1.ObjectMeta{Name: testIsvcName, Namespace: testNamespace, UID: consoleTestUID},
 		}, p, testSchemeForResources())
 		Expect(sm.Spec.Endpoints).To(HaveLen(1))
 		Expect(sm.Spec.Endpoints[0].Port).To(Equal(testPortName))
@@ -392,19 +397,19 @@ var _ = Describe("ServiceMonitor endpoints", func() {
 	It("adds one endpoint per distinct metrics port after the endpoint port", func() {
 		p := profileWithServices(testApplyRouterRole,
 			rolePort{testApplyPrefillRole, testPortName},
-			rolePort{"mooncake-master", "rpc"},
+			rolePort{testMooncakeMasterRole, "rpc"},
 		)
-		p.Spec.Roles[0].Service.MetricsPorts = []string{"metrics", "trace", "metrics"}
-		p.Spec.Roles[1].Service.MetricsPorts = []string{"metrics"}
+		p.Spec.Roles[0].Service.MetricsPorts = []string{testMetricsPortName, testTracePortName, testMetricsPortName}
+		p.Spec.Roles[1].Service.MetricsPorts = []string{testMetricsPortName}
 
-		Expect(scrapePortNames(p)).To(Equal([]string{testPortName, "metrics", "trace"}))
+		Expect(scrapePortNames(p)).To(Equal([]string{testPortName, testMetricsPortName, testTracePortName}))
 		sm := desiredServiceMonitor(&aiv1alpha1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: testNamespace, UID: "uid-1"},
+			ObjectMeta: metav1.ObjectMeta{Name: testIsvcName, Namespace: testNamespace, UID: consoleTestUID},
 		}, p, testSchemeForResources())
 		Expect(sm.Spec.Endpoints).To(HaveLen(3))
 		Expect(sm.Spec.Endpoints[0].Port).To(Equal(testPortName))
-		Expect(sm.Spec.Endpoints[1].Port).To(Equal("metrics"))
-		Expect(sm.Spec.Endpoints[2].Port).To(Equal("trace"))
+		Expect(sm.Spec.Endpoints[1].Port).To(Equal(testMetricsPortName))
+		Expect(sm.Spec.Endpoints[2].Port).To(Equal(testTracePortName))
 	})
 })
 
