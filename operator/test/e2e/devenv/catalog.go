@@ -9,7 +9,7 @@ import (
 
 // The published image catalogue, as data.
 //
-// This is the table in images/README.md restated so the suite can iterate it.
+// This is the table in cubestack-images/README.md restated so the suite can iterate it.
 // Keeping it here rather than inline in the specs means an image change is one
 // review in one place, and it is what makes "every published image" a phrase the
 // suite can honour rather than a list somebody remembered to extend.
@@ -110,7 +110,7 @@ const torchProbe = `python3 -c 'import torch; print(torch.__version__)'`
 // plain 2.13.0 an upstream wheel of the same release would — what identifies the
 // vendor's build is the local version its metadata carries
 // (2.13.0+v0.2.0.sail2.2.1). That is the same marker the image's own build smoke
-// asserts (images/hack/smoke.sh), so an environment and the image it was built
+// asserts (cubestack-images/hack/smoke.sh), so an environment and the image it was built
 // from are read the same way.
 //
 // The check rides in the command rather than in an expectation beside it, because
