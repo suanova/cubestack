@@ -320,13 +320,15 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 	# --skip-crds is required: the chart's crds/ also carries the gateway-api
 	# CRDs installed from the pinned go module above, and re-applying those is
 	# denied by gateway-api's own safe-upgrades ValidatingAdmissionPolicy.
+	# 8m rather than 5m: the chart's certgen Job pulls its image from the
+	# registry mirror, and a successful install already takes ~4m under CI load.
 	@echo "Installing the Envoy Gateway controller for the platform Gateway..." ; \
 	$(HELM) upgrade --install eg "$(ENVOY_GATEWAY_CHART_TGZ)" \
 		--set deployment.envoyGateway.image.repository=$(ENVOY_GATEWAY_IMAGE_REPO) \
 		--set deployment.envoyGateway.image.tag=$(ENVOY_GATEWAY_IMAGE_TAG) \
 		--kube-context kind-$(KIND_CLUSTER_HELM) \
 		--namespace $(ENVOY_GATEWAY_NAMESPACE) --create-namespace \
-		--skip-crds --wait --timeout 5m ; \
+		--skip-crds --wait --timeout 8m ; \
 	$(HELM_E2E_KUBECTL) rollout status deployment/envoy-gateway -n $(ENVOY_GATEWAY_NAMESPACE) --timeout=3m
 	# The class that says what the dataplane is. A GatewayClass with no
 	# parametersRef still works, but gets Envoy Gateway's built-in defaults; the
