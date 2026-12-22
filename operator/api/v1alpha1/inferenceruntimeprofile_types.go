@@ -702,6 +702,18 @@ type RoleService struct {
 	// does not carry them: its EndpointSlice includes every worker.
 	// +optional
 	Labels map[string]string `json:"labels,omitempty"`
+
+	// MetricsPorts names the Service ports that serve Prometheus metrics at
+	// /metrics. Every listed port becomes a ServiceMonitor endpoint, and a
+	// role that lists any port is scraped even when it is the profile endpoint
+	// role — the PD router exposes /metrics on its API port and must not be
+	// dropped just because other roles share that port. Roles that list no
+	// port keep the legacy behavior: they are scraped only when their Service
+	// declares endpoint.portName and they are not the excluded endpoint role.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
+	MetricsPorts []string `json:"metricsPorts,omitempty"`
 }
 
 // ServicePort is a Service port.

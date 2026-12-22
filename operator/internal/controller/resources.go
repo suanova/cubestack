@@ -174,28 +174,64 @@ func endpointPortName(profile *aiv1alpha1.InferenceRuntimeProfile) string {
 }
 
 // monitoredRoles returns the role names whose Services the ServiceMonitor
-// selects: every role declaring a Service port named endpointPortName. The
-// endpoint role is dropped when another role declares the same port — an
-// endpoint role sharing its API port with other roles is the topology's
-// aggregation layer (the PD router), whose port answers /metrics with 404 —
-// while a sole endpoint role (a standard profile's engine) stays scraped.
+// selects. A role that explicitly declares Service port names in
+// MetricsPorts is always selected. The legacy rule stays for roles that do
+// not declare any: every role declaring endpointPortName is selected, except
+// the endpoint role when another role declares the same port — that topology
+// is the PD aggregation layer (the router), which used to answer /metrics
+// with 404. A router that now serves metrics opts in with MetricsPorts: [http]
+// and is no longer dropped.
 func monitoredRoles(profile *aiv1alpha1.InferenceRuntimeProfile) []string {
 	portName := endpointPortName(profile)
-	names := make([]string, 0, len(profile.Spec.Roles))
+	explicit := make(map[string]bool, len(profile.Spec.Roles))
+	selected := make(map[string]bool, len(profile.Spec.Roles))
+	portRoles := make([]string, 0, len(profile.Spec.Roles))
 	for i := range profile.Spec.Roles {
 		role := &profile.Spec.Roles[i]
 		if role.Service == nil {
 			continue
 		}
+		if len(role.Service.MetricsPorts) > 0 {
+			explicit[role.Name] = true
+			selected[role.Name] = true
+		}
 		if slices.ContainsFunc(role.Service.Ports, func(p aiv1alpha1.ServicePort) bool { return p.Name == portName }) {
-			names = append(names, role.Name)
+			portRoles = append(portRoles, role.Name)
 		}
 	}
-	if len(names) > 1 {
-		names = slices.DeleteFunc(names, func(name string) bool { return name == profile.Spec.Endpoint.Role })
+	for _, name := range portRoles {
+		if len(portRoles) > 1 && name == profile.Spec.Endpoint.Role && !explicit[name] {
+			continue
+		}
+		selected[name] = true
+	}
+	names := make([]string, 0, len(selected))
+	for name := range selected {
+		names = append(names, name)
 	}
 	slices.Sort(names)
 	return names
+}
+
+// scrapePortNames returns the unique Service port names the ServiceMonitor
+// scrapes: the profile endpoint port plus every port named in a role's
+// MetricsPorts. The endpoint port stays first so the authored endpoints of an
+// existing profile do not reorder.
+func scrapePortNames(profile *aiv1alpha1.InferenceRuntimeProfile) []string {
+	ports := []string{endpointPortName(profile)}
+	for i := range profile.Spec.Roles {
+		role := &profile.Spec.Roles[i]
+		if role.Service == nil {
+			continue
+		}
+		for _, port := range role.Service.MetricsPorts {
+			if port == "" || slices.Contains(ports, port) {
+				continue
+			}
+			ports = append(ports, port)
+		}
+	}
+	return ports
 }
 
 // desiredServiceMonitor builds the ServiceMonitor scraping the role Services of
@@ -214,6 +250,25 @@ func desiredServiceMonitor(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 			Key:      roleLabelKey,
 			Operator: metav1.LabelSelectorOpIn,
 			Values:   roles,
+		})
+	}
+	ports := scrapePortNames(profile)
+	endpoints := make([]monitoringv1.Endpoint, 0, len(ports))
+	for _, port := range ports {
+		endpoints = append(endpoints, monitoringv1.Endpoint{
+			Port: port,
+			Path: "/metrics",
+			// Prometheus-operator injects only `job` by default; the
+			// SGLang PD dashboards' $service variable reads `service`.
+			// The action is spelled out because the CRD defaults it to
+			// "replace", and serviceMonitorNeedsUpdate compares endpoints
+			// exactly — an omitted action would rewrite the object on
+			// every reconcile.
+			RelabelConfigs: []monitoringv1.RelabelConfig{{
+				SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_service_name"},
+				TargetLabel:  "service",
+				Action:       "replace",
+			}},
 		})
 	}
 	sm := &monitoringv1.ServiceMonitor{
@@ -235,21 +290,7 @@ func desiredServiceMonitor(isvc *aiv1alpha1.InferenceService, profile *aiv1alpha
 				},
 				MatchExpressions: matchExpressions,
 			},
-			Endpoints: []monitoringv1.Endpoint{{
-				Port: endpointPortName(profile),
-				Path: "/metrics",
-				// Prometheus-operator injects only `job` by default; the
-				// SGLang PD dashboards' $service variable reads `service`.
-				// The action is spelled out because the CRD defaults it to
-				// "replace", and serviceMonitorNeedsUpdate compares endpoints
-				// exactly — an omitted action would rewrite the object on
-				// every reconcile.
-				RelabelConfigs: []monitoringv1.RelabelConfig{{
-					SourceLabels: []monitoringv1.LabelName{"__meta_kubernetes_service_name"},
-					TargetLabel:  "service",
-					Action:       "replace",
-				}},
-			}},
+			Endpoints: endpoints,
 		},
 	}
 	_ = ctrl.SetControllerReference(isvc, sm, scheme)

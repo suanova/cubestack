@@ -46,8 +46,9 @@ const (
 )
 
 // smProfile returns a render profile whose single router role declares a
-// Service with the shared test port name, so the controller creates both the
-// role Service and the ServiceMonitor that selects it.
+// Service with the shared test port name and opts that port into metrics
+// scraping, so the controller creates both the role Service and the
+// ServiceMonitor that selects it.
 func smProfile(name string, headless bool) *aiv1alpha1.InferenceRuntimeProfile {
 	irp := validRenderProfile(name)
 	irp.Spec.Roles[0].PodTemplate.Env = nil
@@ -58,6 +59,7 @@ func smProfile(name string, headless bool) *aiv1alpha1.InferenceRuntimeProfile {
 			Port:       8001,
 			TargetPort: ptrTo(intstr.FromString(testPortName)),
 		}},
+		MetricsPorts: []string{testPortName},
 	}
 	if headless {
 		irp.Spec.Roles[0].Service.Headless = ptrTo(true)
@@ -335,6 +337,74 @@ var _ = Describe("monitoredRoles", func() {
 			rolePort{"sidecar", ""},
 		)
 		Expect(monitoredRoles(p)).To(Equal([]string{testApplyPrefillRole}))
+	})
+
+	It("keeps an endpoint role that explicitly declares its metrics port", func() {
+		// sgl-router serves /metrics on the same port as its API. The profile
+		// puts that port in metricsPorts, so the old "endpoint role shared the
+		// port" exclusion must no longer drop it.
+		p := profileWithServices(testApplyRouterRole,
+			rolePort{testApplyPrefillRole, testPortName},
+			rolePort{testApplyDecodeRole, testPortName},
+			rolePort{testApplyRouterRole, testPortName},
+		)
+		p.Spec.Roles[2].Service.MetricsPorts = []string{testPortName}
+		Expect(monitoredRoles(p)).To(Equal([]string{
+			testApplyDecodeRole, testApplyPrefillRole, testApplyRouterRole,
+		}))
+	})
+
+	It("includes a role whose declared metrics port is not the endpoint port", func() {
+		p := profileWithServices(testApplyRouterRole,
+			rolePort{testApplyPrefillRole, testPortName},
+			rolePort{testApplyRouterRole, testPortName},
+			rolePort{"mooncake-master", "rpc"},
+		)
+		master := p.Spec.Roles[2].Service
+		master.Ports = append(master.Ports, aiv1alpha1.ServicePort{Name: "metrics", Port: 9003})
+		master.MetricsPorts = []string{"metrics"}
+		Expect(monitoredRoles(p)).To(Equal([]string{"mooncake-master", testApplyPrefillRole}))
+	})
+})
+
+var _ = Describe("ServiceMonitor endpoints", func() {
+	It("scrapes the endpoint port once when a role also declares it as a metrics port", func() {
+		p := profileWithServices(testApplyRouterRole,
+			rolePort{testApplyPrefillRole, testPortName},
+			rolePort{testApplyDecodeRole, testPortName},
+			rolePort{testApplyRouterRole, testPortName},
+		)
+		p.Spec.Roles[2].Service.MetricsPorts = []string{testPortName}
+		Expect(scrapePortNames(p)).To(Equal([]string{testPortName}))
+
+		sm := desiredServiceMonitor(&aiv1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: testNamespace, UID: "uid-1"},
+		}, p, testSchemeForResources())
+		Expect(sm.Spec.Endpoints).To(HaveLen(1))
+		Expect(sm.Spec.Endpoints[0].Port).To(Equal(testPortName))
+		Expect(sm.Spec.Selector.MatchExpressions).To(ContainElement(metav1.LabelSelectorRequirement{
+			Key:      roleLabelKey,
+			Operator: metav1.LabelSelectorOpIn,
+			Values:   []string{testApplyDecodeRole, testApplyPrefillRole, testApplyRouterRole},
+		}))
+	})
+
+	It("adds one endpoint per distinct metrics port after the endpoint port", func() {
+		p := profileWithServices(testApplyRouterRole,
+			rolePort{testApplyPrefillRole, testPortName},
+			rolePort{"mooncake-master", "rpc"},
+		)
+		p.Spec.Roles[0].Service.MetricsPorts = []string{"metrics", "trace", "metrics"}
+		p.Spec.Roles[1].Service.MetricsPorts = []string{"metrics"}
+
+		Expect(scrapePortNames(p)).To(Equal([]string{testPortName, "metrics", "trace"}))
+		sm := desiredServiceMonitor(&aiv1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: testNamespace, UID: "uid-1"},
+		}, p, testSchemeForResources())
+		Expect(sm.Spec.Endpoints).To(HaveLen(3))
+		Expect(sm.Spec.Endpoints[0].Port).To(Equal(testPortName))
+		Expect(sm.Spec.Endpoints[1].Port).To(Equal("metrics"))
+		Expect(sm.Spec.Endpoints[2].Port).To(Equal("trace"))
 	})
 })
 
