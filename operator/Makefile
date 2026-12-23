@@ -219,9 +219,9 @@ PERMISSION_INIT_IMAGE ?= $(shell sed -n 's/^[[:space:]]*\(var[[:space:]]*\)\{0,1
 # harbor.isuanova.com/mirrors/ prefixed.
 #
 # Every Dockerfile defaults its base to upstream and takes it as a --build-arg,
-# the way APT_MIRROR and PIP_INDEX_URL already work in images/ — a laptop build,
-# and the offline deployment in docs/design/devenv-images/decision.md §5, must
-# not be made to need harbor. It is this middle field the e2e substitutes, so the
+# the way APT_MIRROR and PIP_INDEX_URL already work in cubestack-images — a laptop
+# build, and the offline deployment in docs/design/devenv-images/decision.md §5,
+# must not be made to need harbor. It is this middle field the e2e substitutes, so
 # pulls come from the registry the runner reaches instead of Docker Hub and GCR.
 # The third field is what hack/mirror-e2e-images.sh copies to it.
 #
@@ -236,10 +236,10 @@ PERMISSION_INIT_IMAGE ?= $(shell sed -n 's/^[[:space:]]*\(var[[:space:]]*\)\{0,1
 # multi-arch index is pushed to it.
 #
 # Bumping a base is therefore a decision rather than a side effect: read the new
-# digest, update it here and in images/Makefile's BASE_ARGS — the mirror script and
-# the e2e's builds read this map, publish reads that one, and they must name the
-# same bases — then re-run hack/mirror-e2e-images.sh, which fails if a mirrored tag
-# no longer hashes to the digest it is listed under.
+# digest, update it here, then re-run hack/mirror-e2e-images.sh, which fails if a
+# mirrored tag no longer hashes to the digest it is listed under. The
+# cubestack-images repository pins its own bases independently in
+# <image>/image.mk; the two repositories' pins need not match.
 #
 # The build arg's name is not derivable from the reference, so it is stated
 # rather than inferred. A base bumped in a Dockerfile but not here still builds;
@@ -248,13 +248,7 @@ PERMISSION_INIT_IMAGE ?= $(shell sed -n 's/^[[:space:]]*\(var[[:space:]]*\)\{0,1
 #
 # One whole-line assignment on purpose: hack/mirror-e2e-images.sh reads it with a
 # single-line sed, so a backslash continuation would silently truncate the map.
-#
-# UBUNTU_BASE and JUPYTER_BASE feed no e2e build — the environment under test runs
-# the published jupyter image, and the ssh image only serves the 'ssh' type — but
-# they are listed so the mirror stays the single account of what an offline build
-# needs. Without them `make -C images build` reaches Docker Hub, which no e2e run
-# would catch.
-BASE_MIRRORS = JUPYTER_BASE=harbor.isuanova.com/mirrors/quay.io/jupyter/minimal-notebook:2026-09-07@sha256:f6dc79ec57e05d28fa8f08dbd457c0d46f79e3677083e2eed9fb2d892942d810=quay.io/jupyter/minimal-notebook:2026-09-07 GOLANG_BASE=harbor.isuanova.com/mirrors/docker.io/library/golang:1.27@sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999=golang:1.27 DISTROLESS_BASE=harbor.isuanova.com/mirrors/gcr.io/distroless/static:nonroot@sha256:e2e927ec666bae08560abb3c55d0659eceabb657f56b6782ab500a9fc7f555e3=gcr.io/distroless/static:nonroot PYTHON_BASE=harbor.isuanova.com/mirrors/docker.io/library/python:3.12-alpine@sha256:c4634f578a412db396771b61b064c6e546c9d6414c7fb5b1b05d5871f1885f7b=python:3.12-alpine UBUNTU_BASE=harbor.isuanova.com/mirrors/docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852=ubuntu:24.04
+BASE_MIRRORS = GOLANG_BASE=harbor.isuanova.com/mirrors/docker.io/library/golang:1.27@sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999=golang:1.27 DISTROLESS_BASE=harbor.isuanova.com/mirrors/gcr.io/distroless/static:nonroot@sha256:e2e927ec666bae08560abb3c55d0659eceabb657f56b6782ab500a9fc7f555e3=gcr.io/distroless/static:nonroot PYTHON_BASE=harbor.isuanova.com/mirrors/docker.io/library/python:3.12-alpine@sha256:c4634f578a412db396771b61b064c6e546c9d6414c7fb5b1b05d5871f1885f7b=python:3.12-alpine
 
 # $(1) = a Dockerfile's build arg name -> the --build-arg flag that points it at
 # the mirror. An image reference never contains '=', so splitting on it yields

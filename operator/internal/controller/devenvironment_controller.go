@@ -286,7 +286,7 @@ const (
 	// for a file beneath it is created root-owned by the runtime — which would both
 	// hide and break the ~/.ssh the images bake. Under /run the platform keys stay
 	// out of the user's way and the account keeps ~/.ssh for its own files
-	// (images/README.md).
+	// (cubestack-images/README.md).
 	sshHostKeyPath = "/etc/ssh/ssh_host_ed25519_key"
 	// The authorized keys are mounted as a whole Secret at this directory, with
 	// the selected data key renamed to sshAuthorizedKeysFile by the volume's
@@ -375,7 +375,7 @@ const (
 
 	// cubstackTypeEnv is the variable the images read first to decide what to
 	// run, ahead of the mode baked into them at build time
-	// (images/common/entrypoint.sh). The controller states spec.type through it
+	// (cubestack-images/common/entrypoint.sh). The controller states spec.type through it
 	// so one image can serve either type; a user-supplied value is dropped for
 	// the same reason JUPYTER_TOKEN is — the container has to agree with the
 	// probe, Service and routes the controller derived from spec.type.
@@ -383,7 +383,7 @@ const (
 
 	// mainPortEnv and sshPortEnv carry the ports a host-network environment binds
 	// in place of the type's fixed ones (::reconcileHostPorts): the notebook
-	// launcher serves on the first (images/common/jupyter/start-jupyter.sh) and
+	// launcher serves on the first (cubestack-images/common/jupyter/start-jupyter.sh) and
 	// the images' entrypoint starts sshd on the second. Both are controller-owned
 	// like CUBSTACK_TYPE, so a declared value is dropped rather than honoured.
 	mainPortEnv = "CUBSTACK_MAIN_PORT"
@@ -2222,7 +2222,7 @@ func isRootLauncherEnvName(name string) bool {
 // from.
 //
 // The shipped images no longer read them: a root container on the CPU image leaves
-// start.sh out of the chain entirely (images/jupyter/start-jupyter.sh), and the MACA
+// start.sh out of the chain entirely (cubestack-images/common/jupyter/start-jupyter.sh), and the MACA
 // launcher expands NOTEBOOK_ARGS alone. They are supplied all the same, because the
 // controller sees only spec.image: a stock docker-stacks image, which is what a
 // bring-your-own jupyter environment is, is served by that launcher and nothing else.
@@ -2501,7 +2501,7 @@ func activityAgentServiceAccountName(env *aiv1alpha1.DevEnvironment) string {
 // containerTypeEnv is the CUBSTACK_TYPE value the controller states on the
 // container, and false when it states none. Only jupyter and ssh are modes the
 // platform's images implement — the shared entrypoint exits on an unknown mode
-// (images/common/entrypoint.sh) — so a vscode environment keeps whatever mode
+// (cubestack-images/common/entrypoint.sh) — so a vscode environment keeps whatever mode
 // its own image bakes, which is what it did before the injection existed.
 func containerTypeEnv(env *aiv1alpha1.DevEnvironment) (string, bool) {
 	switch env.Spec.Type {
@@ -2569,7 +2569,7 @@ func (r *DevEnvironmentReconciler) desiredPodSpec(env *aiv1alpha1.DevEnvironment
 	}
 	// The image decides what to run from this, ahead of the mode it baked at
 	// build time, so one image can serve both a notebook and an ssh environment
-	// (images/common/entrypoint.sh). It is controller-owned like JUPYTER_TOKEN —
+	// (cubestack-images/common/entrypoint.sh). It is controller-owned like JUPYTER_TOKEN —
 	// a user value could contradict the probe, Service and routes derived from
 	// spec.type — so a declared entry is dropped. A type the images do not
 	// implement is stated to no one: vscode keeps the mode its image bakes.
@@ -2622,7 +2622,7 @@ func (r *DevEnvironmentReconciler) desiredPodSpec(env *aiv1alpha1.DevEnvironment
 	container.VolumeMounts = append(container.VolumeMounts, sudoersVolumeMounts(env)...)
 	if sshExposed(env) {
 		// The images read the ssh material in place — no staging, no copy, no
-		// chmod (images/README.md). The host key is one file at a path sshd fixes,
+		// chmod (cubestack-images/README.md). The host key is one file at a path sshd fixes,
 		// so it is mounted as a file with subPath. The authorized keys are a
 		// whole-Secret mount of their directory instead: items renames the selected
 		// entry to the filename the images' AuthorizedKeysFile names, which keeps

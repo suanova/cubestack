@@ -3,7 +3,7 @@
 What a container image must do to back a `DevEnvironment`, and what the operator promises it in
 return. The authoritative behaviour is the controller
 (`operator/internal/controller/devenvironment_controller.go`); this document is the contract the
-first-party images under `images/` satisfy and any bring-your-own image has to satisfy to be
+first-party images in `suanova/cubestack-images` satisfy and any bring-your-own image has to satisfy to be
 configured the same way.
 
 ## Mode
