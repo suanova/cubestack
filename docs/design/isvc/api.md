@@ -284,6 +284,7 @@ spec:
       - name: http          # endpoint.portName 默认引用的端口名
         port: 8001
         targetPort: http
+      metricsPorts: [http]  # sgl-router: /metrics 与 API 共用端口，显式声明才纳入采集
   - name: prefill
     dependsOn: []
     workload:
@@ -436,6 +437,7 @@ Controller 将此模板按 `workload.kind` 写入对应位置：`LeaderWorkerSet
 | `ports[]` | list | L0：`{name, port, targetPort}` | Service 端口列表。`targetPort` 可以直接引用 `podTemplate.ports[]` 中定义的容器端口名。 |
 | `headless` | bool | L0：可选 | 设为 `true` 时，额外创建无头 Service `<isvc>-<role>-hl>`（`ClusterIP: None`），供需要直接发现各个 Pod 的场景使用。 |
 | `labels` | map | L0：可选；L1：禁止平台保留键（`ai.cubestack.io/inference-service`、`ai.cubestack.io/role`、`ai.cubestack.io/profile`、`ai.cubestack.io/managed-by`、`ai.cubestack.io/engine-version`、`ai.cubestack.io/headless`）；`ai.cubestack.io/stage` 只允许 `prefill`/`decode` | 附加到该 role 的 ClusterIP Service（因此进入其 EndpointSlice），供发现型 router 按标签选择。平台标签冲突时平台值优先；headless 兄弟 Service 不合并这些标签（其 EndpointSlice 含全部 worker）。`ai.cubestack.io/stage` 是 PD 阶段标签（§3.3 PD 判定）。 |
+| `metricsPorts` | list | L0：可选；元素为非空 Service 端口名，去重（`listType=set`） | 需要抓取 `/metrics` 的 Service 端口名，应指向 `ports[].name`；不存在的端口名不会产生 target（不报错，指标缺失）。每个列出的端口都会生成一条 ServiceMonitor endpoint；声明了至少一个端口的 role 即使同时是 `endpoint.role` 也不会被排除。旧 Profile 不声明时行为不变：仅按 `endpoint.portName` 抓取且仍排除共享同名端口的 endpoint role。sgl-router 的 `/metrics` 与 API 共用 `http` 端口，因此写 `metricsPorts: [http]`。 |
 
 ##### roles[].workload
 
@@ -875,7 +877,7 @@ env:
 
 **派生名长度**：上表所有名称都是 `<isvc>` 加固定后缀（`<mv>` 来自 ModelVersion 命名），须落在 Kubernetes 253 字符的 DNS subdomain 限制内；平台不截断、不加 hash 后缀。最长的派生名是 S3 凭据 Secret `<isvc>-model-main-<mv>-credentials`（12 字符的 `-model-main-` 与 12 字符的 `-credentials` 夹住服务名与模型名），服务与模型命名应为此预留空间。L1 VAP 对每个 `modelRefs` 条目校验 `len(isvc) + len(mv) + 24 ≤ 253`（`modelRefs derived names must fit 253 characters`），准入即拒绝——`modelRefs` 可变，暂为单模型的服务之后也可能切到异构形态，因此按异构形态的最长名称校验收紧是必要的。`role` 名派生的 `<isvc>-<role>` 名称不经此校验，超限时由 apiserver 在创建时拒绝，浮现为 `Provisioned=False`/`WorkloadsApplied=False`。
 
-**ServiceMonitor 抓取约定**：Controller 为每个 InferenceService 生成一个 ServiceMonitor，抓取端口名取 `endpoint.portName`（默认 `http`）、路径固定 `/metrics`，且只选择本 namespace 内本服务的 Service。selector 只覆盖声明了该端口名的 role Service；当 endpoint role 之外还有别的 role 声明同名端口时，endpoint role 被排除——这种拓扑下它是聚合层（如 PD 的 router），其端口不提供引擎指标。因此 Profile 必须把引擎暴露指标的端口声明成与 `endpoint.portName` 同名的 Service 端口；端口名不一致的 role Service 不会被选中（不报错，指标缺失）。selector 排除 headless Service（`<isvc>-<role>-hl`）：其 selector 不做 leader 过滤，endpoints 含组内 worker，而 worker 不服务该 role 的端点（§3.2 `roles[].service.headless`）。抓取结果通过 relabel 把 Service 名写入 `service` 标签，供 Grafana 的 `$service` 变量读取（prometheus-operator 默认只注入 `job`）。集群未安装 prometheus-operator 时不生成该对象，也不影响服务本体；CRD 后装时后续调谐会补建。
+**ServiceMonitor 抓取约定**：Controller 为每个 InferenceService 生成一个 ServiceMonitor，路径固定 `/metrics`，且只选择本 namespace 内本服务的 Service。endpoint 端口取 `endpoint.portName`（默认 `http`）；每个 role 在 `service.metricsPorts` 中列出的端口各生成一条 endpoint，端口去重。selector 覆盖两类 role Service：声明了 `metricsPorts` 的 role，以及未声明时按旧规则声明了 `endpoint.portName` 的 role。旧规则仍会在 endpoint role 之外还有别的 role 声明同名端口时排除 endpoint role（旧 `sglang_router` 的 `/metrics` 是 404，其拓扑是聚合层）；显式声明了 `metricsPorts` 的 endpoint role（如 sgl-router 的 router）不再被排除。因此旧 Profile 不声明 `metricsPorts` 时行为不变；要让 PD router 被采集，必须在 router 的 `service` 上写 `metricsPorts: [http]`（或其实际指标端口名）。引擎暴露指标的端口仍须与 `endpoint.portName` 同名（或写进 `metricsPorts`），端口名不一致的 role Service 不会被选中（不报错，指标缺失）。selector 排除 headless Service（`<isvc>-<role>-hl`）：其 selector 不做 leader 过滤，endpoints 含组内 worker，而 worker 不服务该 role 的端点（§3.2 `roles[].service.headless`）。抓取结果通过 relabel 把 Service 名写入 `service` 标签，供 Grafana 的 `$service` 变量读取（prometheus-operator 默认只注入 `job`）。集群未安装 prometheus-operator 时不生成该对象，也不影响服务本体；CRD 后装时后续调谐会补建。
 
 #### role 到工作负载字段映射
 

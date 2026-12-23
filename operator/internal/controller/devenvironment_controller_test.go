@@ -686,7 +686,7 @@ var _ = Describe("DevEnvironment resource helpers", func() {
 	Describe("l4ListenerEndpoint", func() {
 		It("recovers the endpoint a listener name was declared for", func() {
 			Expect(l4ListenerEndpoint("ssh-tcp-20000")).To(Equal(sshPortName))
-			Expect(l4ListenerEndpoint("metrics-udp-30000")).To(Equal("metrics"))
+			Expect(l4ListenerEndpoint("metrics-udp-30000")).To(Equal(testMetricsPortName))
 		})
 
 		It("takes the endpoint name as written, delimiters and all", func() {
@@ -769,7 +769,7 @@ var _ = Describe("DevEnvironment resource helpers", func() {
 			))
 			e := env(
 				aiv1alpha1.Endpoint{Name: sshPortName, ListenerPort: 20001},
-				aiv1alpha1.Endpoint{Name: "metrics", ListenerPort: 20002},
+				aiv1alpha1.Endpoint{Name: testMetricsPortName, ListenerPort: 20002},
 			)
 
 			Expect(r.reconcileGatewayRoutes(context.Background(), e, &e.Status)).To(Succeed())
