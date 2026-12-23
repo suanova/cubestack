@@ -24,7 +24,7 @@
 - v1 的配额模型、准入预检、看板、告警与审批实现（见 [`quota-admission.md`](quota-admission.md)）。
 - 把配额事实源迁移到 K8s CRD；不引入第二套配额账本。
 - 用 CRD 替代 namespace `ResourceQuota` 的 K8s admission 能力。
-- 并发请求数、数据用量在网关/M3 执行点的 enforcement 实现（Reservation 可为其提供准入记账，但执行点仍在 CubeRouter/M3）。
+- 并发请求数等网关/CubeRouter 执行点的 enforcement 实现（Reservation 可为其提供准入记账，但执行点仍在 CubeRouter）；M3 数据空间的实际写入仍由每 PVC 的 CephFS subvolume quota 约束（`507 DATA_SPACE_FULL`），不作为项目配额维度。
 - IAM HTTP API 形式的 Reservation（本方案明确不依赖它；如未来改走 HTTP，仅替换传输适配器）。
 - Phase 3 的队列、优先级与抢占；跨集群配额。
 
@@ -59,8 +59,8 @@
 
 ### UC6 非 `ResourceQuota` 维度（扩展场景）
 
-- **前置**：项目对 `concurrency` 或 `data_bytes`（或型号级 GPU）设置额度并启用预占准入。
-- **行为**：`QuotaReservation` 携带这些扩展维度；IAM 控制器仍按 IAM DB 账本仲裁，扣减/释放预占；实际执行点分别在 CubeRouter 限流与 M3 上传/建卷路径读取 IAM 账本/用量并执行拒绝。**边界**：这些维度没有 K8s `ResourceQuota` 原子守卫，Reservation 账本是准入层唯一并发记账；若用量上报不可用，不能声称硬约束成立（见 §8 待决问题）。
+- **前置**：项目对 `concurrency`（或型号级 GPU）设置额度并启用预占准入。
+- **行为**：`QuotaReservation` 携带这些扩展维度；IAM 控制器仍按 IAM DB 账本仲裁，扣减/释放预占；实际执行点分别在 CubeRouter 限流（或型号级 GPU 执行点）读取 IAM 账本/用量并执行拒绝。**边界**：这些维度没有 K8s `ResourceQuota` 原子守卫，Reservation 账本是准入层唯一并发记账；若用量上报不可用，不能声称硬约束成立（见 §7 待决问题）。M3 数据空间的实际数据用量（CSI/Ceph 观测）不属于项目配额维度，仍由每 PVC 的 CephFS quota 约束。
 
 ## 3. 总体设计与决定
 
@@ -73,7 +73,7 @@
 | 申请 CRD | `QuotaReservation`（namespace 级，短生命周期） | 由 controller 创建；spec 表达 ownerKey、幂等键、TTL 与按维度聚合的 requests；status 由 IAM 控制器写入 phase/decision/expiresAt。 |
 | 仲裁者 | IAM K8s Controller + IAM DB Quota 模块 | 唯一写 status 与预占账本；串行化跨项目/组织/共享池的预占与释放；按版本/UID/observedGeneration 同步 `ProjectQuota`；处理 TTL/过期、崩溃恢复、对账与审计。 |
 | 最终守卫 | namespace `ResourceQuota` + K8s admission | K8s 资源维度（Pod/PVC）的最终原子约束，继续由 IAM 控制器派生；预占不替代它。 |
-| 外部系统 | M3 / CubeRouter / M5 / M11 | 非 K8s 维度用量与执行点、告警与用量账本。 |
+| 外部系统 | CubeRouter / M5 / M11（M3 负责数据空间 PVC 与用量观测） | 非 K8s 维度用量与执行点、告警与用量账本；存储实际写入由 M3/CephFS quota 约束。 |
 
 ### 3.2 已确认的决定
 
@@ -88,7 +88,7 @@
 | D7 | **不依赖 IAM HTTP API，但仍依赖 IAM 控制面。** operator 只访问 K8s API server；IAM 控制器（已有部署）watch CR 并访问 IAM DB。IAM 控制器不可用时预占停在 Pending/失败 → fail closed，不静默放行；不把配额事实源迁入 operator。 |
 | D8 | **与 `ResourceQuota` 并存，不替代。** 预占只负责创建前/并发准入的账本；Pod/PVC 实际创建仍由 `ResourceQuota` admission 最终原子守卫，admission 拒绝仍按 #671 §9.2 回退（恢复 `lastAcceptedReplicas`/0、释放预占、写 `QuotaExceeded`）。**为什么**：直接 kubectl/非 Portal BFF（Backend for Frontend）路径以及并发竞态仍可能绕过预检，K8s guard 是最后防线。 |
 | D9 | **升级是适配层切换，不迁移历史账本。** v1 的 `QuotaProvider` 读 `ResourceQuota`、无 Reservation；v2 新增两个 CRD 与 IAM 控制器 reconciler，operator 通过配置/装配切换 `QuotaProvider` 读 `ProjectQuota`、`QuotaReservation` 写 CR。Reservation 账本是 IAM DB 增量表，不影响旧 `desired/applied/used` rollout；回滚时关闭 Reservation 客户端并让 TTL 清理未决预占，`ResourceQuota` 始终保留。**为什么**：v1 已把接口与决策语义留口，v2 不改变 ISVC API/evaluator；切换是 transport/provider 适配而非配额模型重写。 |
-| D10 | **非 `ResourceQuota` 维度可复用同一账本，但必须声明执行点。** 并发数、数据用量、型号级 GPU 可使用同一 Reservation 账本与维度键；它们没有 K8s `ResourceQuota` 的最终守卫，执行由 CubeRouter/M3 等对应点承担；没有可靠用量来源的维度不得在文档/验收中声称硬约束。 |
+| D10 | **非 `ResourceQuota` 维度可复用同一账本，但必须声明执行点。** 并发数、型号级 GPU 等可使用同一 Reservation 账本与维度键；它们没有 K8s `ResourceQuota` 的最终守卫，执行由 CubeRouter/对应执行点承担；没有可靠用量来源的维度不得在文档/验收中声称硬约束。M3 数据空间实际写入不由 Reservation 记账（由每 PVC CephFS quota + `DATA_SPACE_FULL` 约束）。 |
 
 ### 3.3 CRD 设计
 
@@ -287,5 +287,5 @@ status:
 | O2 | `ProjectQuota` 是否完全取代 M7 的 `ResourceQuota` provider，还是保留两者交叉校验；是否还需要把非 K8s 维度（数据/并发/型号）投影给 operator（operator 本身不校验这些维度）。 | 与 M7 #499 实现对齐。 |
 | O3 | 预占消费/释放的触发点与 per-owner 用量归因：是否接受保守双计窗口，还是需要根据 Pod/PVC owner 标签统计 per-owner used 来缩短窗口。 | 性能/实现复杂度评审。 |
 | O4 | 默认/最大 TTL、等待超时与续租语义；是否需要单独的 `QuotaReservation` 过期事件/指标。 | 与 M7 缩容到零/PD 唤醒时长对齐（大模型冷启动可能分钟级）。 |
-| O5 | 非 K8s 维度的用量提供方与执行点：`data_bytes` 的 M3 上报/扣减、`concurrency` 的 CubeRouter 限流/租约、型号级 GPU 的归属统计；无可靠来源前是否关闭其硬约束。 | 需 M3/CubeRouter/M11 owner 确认。 |
+| O5 | 非 K8s 维度的用量提供方与执行点：`concurrency` 的 CubeRouter 限流/租约、型号级 GPU 的归属统计（项目级实际数据用量配额见 `quota-admission.md` O3，不在 v1/本设计范围）；无可靠来源前是否关闭其硬约束。 | 需 CubeRouter/M11 owner 确认。 |
 | O6 | 预占是否需要暴露给门户/审计可查询视图（配额预占时间线/释放原因），以及与 M5 告警/事件的关系。 | 产品/可观测性评审。 |
