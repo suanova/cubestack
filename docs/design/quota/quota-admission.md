@@ -3,7 +3,7 @@
 关联：
 
 - Epic：`suanova/cubestack#490`（M6 配额与准入）；Story：#491（项目配额模型与额度分配）、#492（创建前配额准入校验与释放）、#493（配额看板与高使用率告警）、#494（配额申请与审批）
-- 后续版本：[`quota-reservation.md`](quota-reservation.md)（`ProjectQuota` / `QuotaReservation` CRD 预占设计）
+- 后续版本：[`quota-reservation.md`](quota-reservation.md)（#688：`ProjectQuota` / `QuotaReservation` CRD 预占设计）
 - 相关设计：IAM《统一身份与授权设计文档》§7 Quota Allocation / §A.3.5；`docs/design/isvc/scaling.md`（M7 弹性伸缩，[PR #671](https://github.com/suanova/cubestack/pull/671)，§9 配额预检与保护）；规划文档 v3.0 M6 / M3 / M5 / M11；M1 IAM（#540、Portal 授权 #543、迁移与契约 #545）
 
 本文设计 M6 配额与准入 v1：配额模型与维度口径、创建前准入预检与释放、保底/弹性上限与共享池借用、配额看板与告警、配额申请与审批。**本期不做独立 Reservation（预占账本）**，更强并发语义与 `ProjectQuota` / `QuotaReservation` CRD 放在后续版本，见 [`quota-reservation.md`](quota-reservation.md)。

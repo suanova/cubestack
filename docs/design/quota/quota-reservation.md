@@ -2,7 +2,7 @@
 
 关联：
 
-- Epic：`suanova/cubestack#490`（M6 配额与准入）；后续版本 Story：配额预占（Reservation）与 `ProjectQuota` / `QuotaReservation` CRD
+- Epic：`suanova/cubestack#490`（M6 配额与准入）；Story：#688（配额预占（Reservation）与 `ProjectQuota` / `QuotaReservation` CRD）
 - v1 主设计：[`quota-admission.md`](quota-admission.md)（无独立 Reservation；使用无状态预检 + `ResourceQuota` 最终原子守卫）
 - M7 消费方：`docs/design/isvc/scaling.md`（[PR #671](https://github.com/suanova/cubestack/pull/671)，§9.3 `QuotaProvider` / `QuotaReservation` 接口留口，§9.2 预算/回退语义）
 - 相关契约：IAM《统一身份与授权设计文档》§7 Quota Allocation / §A.3.5；M1 IAM（#540、Portal 授权 #543、迁移与契约 #545）
