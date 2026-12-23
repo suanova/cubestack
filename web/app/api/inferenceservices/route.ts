@@ -204,6 +204,7 @@ const GPU_MODEL_LABELS: Record<string, string> = {
   metax: "metax-tech.com/gpu.product",
   nvidia: "nvidia.com/gpu.product",
   thead: "board-type",
+  amd: "amd.com/gpu.product-name",
 };
 
 /** A pod template node-selector value that is exactly one override reference. */
