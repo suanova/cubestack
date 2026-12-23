@@ -165,6 +165,27 @@ describe("GET /api/devenvironments", () => {
     expect(body.items[0].resources.gpu).toEqual({ vendor: "thead", count: 2, model: "ZW-M890P" });
   });
 
+  it("projects an AMD environment as amd, not as the default vendor", async () => {
+    listClusterCustomObject.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: "rocm-training", namespace: "project-a" },
+          spec: {
+            type: "ssh",
+            image: "harbor.isuanova.com/suanova/rocm-pytorch:latest",
+            resources: { gpu: { vendor: "amd", count: 4, model: "AMD_Instinct_MI300X_OAM" }, cpu: "32", memory: "128Gi" },
+          },
+        },
+      ],
+    });
+
+    const { GET } = await importRoute();
+    const res = await GET(await authedGet(), undefined);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.items[0].resources.gpu).toEqual({ vendor: "amd", count: 4, model: "AMD_Instinct_MI300X_OAM" });
+  });
+
   it("projects spec.volumes / ports / runtime without inventing a workspace path", async () => {
     listClusterCustomObject.mockResolvedValue({
       items: [
@@ -350,9 +371,9 @@ describe("POST /api/devenvironments", () => {
     expect(createNamespacedCustomObject).not.toHaveBeenCalled();
   });
 
-  it("rejects an accelerator that is not one of the three choices", async () => {
+  it("rejects an accelerator that is not an offered choice", async () => {
     const { POST } = await importRoute();
-    const res = await POST(await authedRequest({ method: "POST", body: JSON.stringify({ name: "ok-name", namespace: "project-a", type: "jupyter", image: "img", accelerator: "amd", gpuCount: 1 }) }), undefined);
+    const res = await POST(await authedRequest({ method: "POST", body: JSON.stringify({ name: "ok-name", namespace: "project-a", type: "jupyter", image: "img", accelerator: "bogus", gpuCount: 1 }) }), undefined);
     expect(res.status).toBe(400);
     expect(createNamespacedCustomObject).not.toHaveBeenCalled();
   });
@@ -433,6 +454,12 @@ describe("POST /api/devenvironments", () => {
     // spelling its plugin puts on the board-type label.
     expect(await postedSpec({ accelerator: "thead", gpuCount: 2, gpuModel: "ZW-M890P" })).toMatchObject({
       resources: { gpu: { vendor: "thead", count: 2, model: "ZW-M890P" } },
+    });
+
+    // AMD is accepted end to end, and its model is likewise written in the
+    // spelling its plugin puts on the product-name label.
+    expect(await postedSpec({ accelerator: "amd", gpuCount: 4, gpuModel: "AMD_Instinct_MI300X_OAM" })).toMatchObject({
+      resources: { gpu: { vendor: "amd", count: 4, model: "AMD_Instinct_MI300X_OAM" } },
     });
   });
 

@@ -88,8 +88,8 @@ interface RuntimeProfile {
  * The vendor prefix of a GPU extended resource, or null if `resourceName` is
  * not a GPU resource. A whole-card GPU resource is a `<domain>/gpu` or
  * `<domain>/ppu` name (e.g. nvidia.com/gpu, metax-tech.com/gpu,
- * alibabacloud.com/ppu) — the resource name each vendor's device plugin
- * advertises, which the operator also matches on. Distinct prefixes count as
+ * amd.com/gpu, alibabacloud.com/ppu) — the resource name each vendor's device
+ * plugin advertises, which the operator also matches on. Distinct prefixes count as
  * distinct vendors. T-Head's sliced and partitioned resources end in
  * something else (ppu-4u.4g48gb, ppu.partitioned), so they stay out: the
  * overview counts whole cards, as a DevEnvironment requests them.
