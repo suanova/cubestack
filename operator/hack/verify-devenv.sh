@@ -10,7 +10,7 @@
 # every assertion below goes through the Gateway's address rather than into the
 # cluster.
 #
-# The assertions mirror images/hack/smoke.sh — the same contract, a different
+# The assertions mirror cubestack-images/hack/smoke.sh — the same contract, a different
 # substrate: that script asserts the image alone over throwaway containers on
 # 127.0.0.1, this one asserts the same image as the platform actually runs it.
 #

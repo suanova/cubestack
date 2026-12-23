@@ -1,13 +1,13 @@
 // The development image catalog offered by the create wizard. There is no
 // ComputeProfile CR in the operator (the DevEnvironment carries compute inline
 // via spec.resources), so the list is simply the platform's own published
-// images — one name per image, under the project images/Makefile publishes to.
+// images — one name per image, under the project cubestack-images publishes to.
 //
 // Each entry also carries the runtime identity that image has to be run as.
 // Neither image's layout is discoverable from the cluster: the operator takes
 // the account, the workspace mount path and the ssh login from the
 // DevEnvironment spec, so pointing an environment at a shipped image means
-// stating what the image already is (images/README.md).
+// stating what the image already is (cubestack-images/README.md).
 //
 // The catalog is where that identity is known, so it is both what the wizard
 // pre-fills and what the create route falls back to when a client states no
@@ -32,7 +32,7 @@ export interface DevImage {
    * reason the vendor images come in pairs. CUBESTACK_IMAGE is baked into each
    * image, so one image cannot serve both a jupyter and an ssh environment: an
    * ssh image under type jupyter runs sshd with nothing serving the token the
-   * operator publishes for it (images/README.md).
+   * operator publishes for it (cubestack-images/README.md).
    */
   interface: "jupyter" | "ssh";
   /**
@@ -84,7 +84,7 @@ const DEV_IMAGE_TAGS = {
   thead: envTag("CUBESTACK_DEV_IMAGE_PPU_TAG"),
 } as const;
 
-// The platform's published set (images/README.md), CPU first and then the three
+// The platform's published set (cubestack-images/README.md), CPU first and then the three
 // vendor pairs, in the order the wizard's own accelerator select offers them.
 // The superseded base-cuda / base-maca are not here: they are bare vendor SDK
 // images with no ENTRYPOINT, no sshd and no launch chain, nothing a

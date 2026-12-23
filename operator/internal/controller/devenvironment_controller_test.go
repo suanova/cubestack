@@ -3473,7 +3473,7 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 
 		// One image serves both a notebook and an ssh environment because the
 		// controller states which one this is; the mode the image bakes at build
-		// time is only a fallback (images/common/entrypoint.sh). The value has to
+		// time is only a fallback (cubestack-images/common/entrypoint.sh). The value has to
 		// follow spec.type or the container would contradict the probe, Service and
 		// routes the controller derived from the same field.
 		DescribeTable("states the environment type to the image",
