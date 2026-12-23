@@ -56,7 +56,7 @@ async function options(): Promise<{ namespaces: Array<{ name: string }>; default
 }
 
 /** The models the wizard is sent, per vendor. */
-async function gpuModels(): Promise<{ nvidia: string[]; metax: string[]; thead: string[] }> {
+async function gpuModels(): Promise<{ nvidia: string[]; metax: string[]; thead: string[]; amd: string[] }> {
   const { GET } = await import("./route");
   const res = await GET(await authedGet(), undefined);
   expect(res.status).toBe(200);
@@ -197,7 +197,7 @@ describe("GET /api/devenvironments/options", () => {
 
     // Sorted, so the select's order does not depend on the order the API server
     // happened to return its nodes in.
-    expect(await gpuModels()).toEqual({ nvidia: ["A100", "H200"], metax: ["MXC550"], thead: [] });
+    expect(await gpuModels()).toEqual({ nvidia: ["A100", "H200"], metax: ["MXC550"], thead: [], amd: [] });
   });
 
   it("lists T-Head boards off the board-type label its plugin writes", async () => {
@@ -212,7 +212,21 @@ describe("GET /api/devenvironments/options", () => {
       { labels: { "board-type": "ZW-M890E" }, allocatable: { "alibabacloud.com/ppu": "0" } },
     ]);
 
-    expect(await gpuModels()).toEqual({ nvidia: [], metax: [], thead: ["ZW-M890P"] });
+    expect(await gpuModels()).toEqual({ nvidia: [], metax: [], thead: ["ZW-M890P"], amd: [] });
+  });
+
+  it("lists AMD cards off the product-name label its plugin writes", async () => {
+    stubNamespaces(["default"]);
+    stubNodes([
+      // AMD's device plugin spells the model label with a `-name` suffix rather
+      // than `.product`, on the same domain as its whole-card resource.
+      { labels: { "amd.com/gpu.product-name": "AMD_Instinct_MI300X_OAM" }, allocatable: { "amd.com/gpu": "8" } },
+      // A label with no card behind it is the same stale-plugin case the other
+      // vendors have: the model would pin nothing a node could serve.
+      { labels: { "amd.com/gpu.product-name": "AMD_Instinct_MI250X" }, allocatable: { "amd.com/gpu": "0" } },
+    ]);
+
+    expect(await gpuModels()).toEqual({ nvidia: [], metax: [], thead: [], amd: ["AMD_Instinct_MI300X_OAM"] });
   });
 
   it("offers no model for a vendor the cluster does not carry", async () => {
@@ -221,7 +235,7 @@ describe("GET /api/devenvironments/options", () => {
 
     // Empty rather than absent: the wizard's select offers "any" alone, which is
     // also what a cluster with no GPUs at all gets.
-    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [] });
+    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [], amd: [] });
   });
 
   it("leaves out a model only a node that cannot run a pod advertises", async () => {
@@ -245,7 +259,7 @@ describe("GET /api/devenvironments/options", () => {
     // Only the one node that would actually accept the pod. Offering the rest
     // would be offering a choice whose only outcome is an environment pinned to
     // a model no node can serve — and Pending reports no error to explain that.
-    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [] });
+    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [], amd: [] });
   });
 
   it("keeps a model a PreferNoSchedule node advertises", async () => {
@@ -254,7 +268,7 @@ describe("GET /api/devenvironments/options", () => {
 
     // A preference, not a bar: the scheduler weighs it against the rest of the
     // cluster, so hiding the model would hide one this cluster could still run.
-    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [] });
+    expect(await gpuModels()).toEqual({ nvidia: ["H200"], metax: [], thead: [], amd: [] });
   });
 
   it("lists the nodes an environment may be pinned to, in name order", async () => {
@@ -269,6 +283,8 @@ describe("GET /api/devenvironments/options", () => {
       { name: "worker-c", labels: {}, allocatable: { "nvidia.com/gpu": "4", "metax-tech.com/gpu": "4" } },
       // T-Head, whose whole-card resource is what the pin's vendors are read from.
       { name: "worker-d", labels: {}, allocatable: { "alibabacloud.com/ppu": "8" } },
+      // AMD, likewise read off its whole-card resource.
+      { name: "worker-e", labels: {}, allocatable: { "amd.com/gpu": "8" } },
     ]);
 
     // Sorted, so the select's order does not depend on the order the API server
@@ -278,6 +294,7 @@ describe("GET /api/devenvironments/options", () => {
       { name: "worker-b", vendors: ["nvidia"] },
       { name: "worker-c", vendors: ["nvidia", "metax"] },
       { name: "worker-d", vendors: ["thead"] },
+      { name: "worker-e", vendors: ["amd"] },
     ]);
   });
 
@@ -305,7 +322,7 @@ describe("GET /api/devenvironments/options", () => {
     // `list nodes` — or a flaky read — must not take the whole wizard down: a
     // CPU environment is still creatable, and the select degrades to "any".
     expect((await options()).namespaces).toEqual([{ name: "default" }]);
-    expect(await gpuModels()).toEqual({ nvidia: [], metax: [], thead: [] });
+    expect(await gpuModels()).toEqual({ nvidia: [], metax: [], thead: [], amd: [] });
     // The pin comes off the same read, so it degrades the same way: "any" alone,
     // which is the environment stating no node rather than an error.
     expect(await nodes()).toEqual([]);
