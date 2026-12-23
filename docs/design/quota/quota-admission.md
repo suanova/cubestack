@@ -34,7 +34,7 @@
 
 - **前置**：项目 `P1` 的 GPU 配额为 8 卡，已应用到 namespace `ResourceQuota`，当前 `used=8`。
 - **操作**：项目成员在门户创建需要 1 张 GPU 的开发环境（或推理服务）。
-- **行为**：BFF 在创建 CR 之前调用统一准入预检，按维度计算本次需求为 `requests.nvidia.com/gpu=1`；预检发现 `used(8) + requested(1) > effective_limit(8)`，拒绝请求，返回 `422 quota_exceeded`，结构化详情含 `project_id/name`、维度、`used=8`、`limit=8`、`requested=1`、`excess=1`；门户展示本地化文案：「项目 P1 的 GPU 配额已用 8/8 卡，本次需要 1 卡（超出 1 卡）」。
+- **行为**：Portal BFF（Backend for Frontend，面向前端的后端）在创建 CR 之前调用统一准入预检，按维度计算本次需求为 `requests.nvidia.com/gpu=1`；预检发现 `used(8) + requested(1) > effective_limit(8)`，拒绝请求，返回 `422 quota_exceeded`，结构化详情含 `project_id/name`、维度、`used=8`、`limit=8`、`requested=1`、`excess=1`；门户展示本地化文案：「项目 P1 的 GPU 配额已用 8/8 卡，本次需要 1 卡（超出 1 卡）」。
 - **失败时**：资源对象不会被创建；若预检与并发的边界情况导致对象已创建，最终由 `ResourceQuota` admission 拦截并在状态/事件中返回等价的可读原因（见 UC6）。非项目成员在调用预检前即被授权校验拒绝，错误不泄露项目/资源是否存在。
 
 ### UC2 删除资源后配额及时释放
@@ -148,7 +148,7 @@
 | 层 | 对象 | 职责 |
 | --- | --- | --- |
 | 用户 / Portal | 门户配额页、申请/审批页、创建资源页面 | 调用 IAM 授权与配额 API；创建资源前调用准入预检；展示看板、告警状态与审批流。 |
-| Portal BFF | PEP | 按 M1 IAM 校验项目成员与角色；代用户调用 IAM 配额查询/预检/申请/审批接口；执行 K8s CRUD；写操作审计。 |
+| Portal BFF（Backend for Frontend） | PEP | 按 M1 IAM 校验项目成员与角色；代用户调用 IAM 配额查询/预检/申请/审批接口；执行 K8s CRUD；写操作审计。 |
 | 配额控制面 | IAM API + IAM DB（Quota 模块） | 配额模型与账本、org 不变量、单 rollout 状态机、保底/弹性/借用记录、准入预检接口、申请审批、审计；不直接写业务 CR。 |
 | K8s 派生 | IAM K8s Controller + namespace `ResourceQuota` | Project↔Namespace、ResourceQuota 创建/更新/回写 applied/used；K8s admission 对 Pod/PVC 做最终原子守卫。 |
 | 工作负载控制面 | operator（DevEnv / VM / ISVC / 训练等） | 渲染并创建 Pod/PVC；在创建/扩容前调用预检（或读取 ResourceQuota）；处理 admission 拒绝回退与可读状态/事件；M7 保留 `QuotaProvider` / `QuotaReservation` 接口留口。 |
@@ -258,7 +258,7 @@
 
 ### 5.2 统一准入预检接口
 
-- **面向 Portal BFF（OBO）**：`POST /v1/projects/{project_id}/quota/check`
+- **面向 Portal BFF（Backend for Frontend，OBO）**：`POST /v1/projects/{project_id}/quota/check`
   - 权限：项目成员且具备资源创建权限（project_admin / project_user）；只读成员/非成员拒绝（不泄露项目存在性）。
   - 请求：
     ```json
