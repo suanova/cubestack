@@ -912,7 +912,7 @@ func validateExtendedResourceName(name string, gpuResources map[string]bool) str
 	switch name {
 	case "cpu", "memory":
 		return "must not collide with the native resource"
-	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu":
+	case "nvidia.com/gpu", "metax-tech.com/gpu", "alibabacloud.com/ppu", "amd.com/gpu":
 		return "must not collide with the vendor GPU resource gpuPerPod requests"
 	}
 	if !strings.Contains(name, "/") {
