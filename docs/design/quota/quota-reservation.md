@@ -4,7 +4,7 @@
 
 - Epic：`suanova/cubestack#490`（M6 配额与准入）；后续版本 Story：配额预占（Reservation）与 `ProjectQuota` / `QuotaReservation` CRD
 - v1 主设计：[`quota-admission.md`](quota-admission.md)（无独立 Reservation；使用无状态预检 + `ResourceQuota` 最终原子守卫）
-- M7 消费方：[`../isvc/scaling.md`](../isvc/scaling.md)（PR #671，§9.3 `QuotaProvider` / `QuotaReservation` 接口留口，§9.2 预算/回退语义）
+- M7 消费方：`docs/design/isvc/scaling.md`（[PR #671](https://github.com/suanova/cubestack/pull/671)，§9.3 `QuotaProvider` / `QuotaReservation` 接口留口，§9.2 预算/回退语义）
 - 相关契约：IAM《统一身份与授权设计文档》§7 Quota Allocation / §A.3.5；M1 IAM（#540、Portal 授权 #543、迁移与契约 #545）
 
 本文设计 M6 后续版本的配额预占：用 `ProjectQuota`（只读投影）与 `QuotaReservation`（预占申请）两个 CRD，让 operator/控制器**运行时不调用 IAM HTTP API**，通过 K8s 对象完成配额视图读取与预占/释放；IAM DB 仍是唯一事实源与仲裁账本，`ResourceQuota` 仍是 K8s 资源维度的最终原子守卫。v1 不实现本文内容。
