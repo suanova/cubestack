@@ -79,11 +79,15 @@ const (
 	// testTHeadImage is the platform's own T-Head family image: the `ppu` token
 	// in the name is what the T-Head brand rule reads.
 	testTHeadImage = "harbor.isuanova.com/suanova/ppu-pytorch:sdk2.2.1"
-	// testGPUResource is the whole card under the "<vendor>/gpu" name the two
-	// vendors that use one advertise; T-Head advertises a card under its own
+	// testROCmImage is the platform's own AMD family image: the `rocm` token in
+	// the name is what the AMD brand rule reads.
+	testROCmImage = "harbor.isuanova.com/suanova/rocm-pytorch:6.4"
+	// testGPUResource is the whole card under the "<vendor>/gpu" name that
+	// nvidia, metax and AMD advertise; T-Head advertises a card under its own
 	// resource name, spelled out beside it.
 	testGPUResource       = "nvidia.com/gpu"
 	testTHeadGPUResource  = "alibabacloud.com/ppu"
+	testAMDGPUResource    = "amd.com/gpu"
 	testDevEnvGatewayName = "test-gw"
 	testStorageSize       = "10Gi"
 	// testGatewayDataplaneNamespace is where the test Gateway's proxy pods run.
@@ -184,9 +188,9 @@ func sshKeyPairMatches(privPEM, pubOpenSSH []byte) bool {
 	return bytes.Contains(block.Bytes, blob[len(blob)-ed25519.PublicKeySize:])
 }
 
-// nvidiaGPU, metaxGPU and tHeadGPU build the requested-accelerator block the way
-// a spec would carry it, so the cases below read as the request rather than as
-// struct literals. Every case asks for one.
+// nvidiaGPU, metaxGPU, tHeadGPU and amdGPU build the requested-accelerator block
+// the way a spec would carry it, so the cases below read as the request rather
+// than as struct literals. Every case asks for one.
 func nvidiaGPU() *aiv1alpha1.GPUSpec {
 	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorNvidia, Count: ptrTo(int32(1))}
 }
@@ -197,6 +201,10 @@ func metaxGPU() *aiv1alpha1.GPUSpec {
 
 func tHeadGPU() *aiv1alpha1.GPUSpec {
 	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorTHead, Count: ptrTo(int32(1))}
+}
+
+func amdGPU() *aiv1alpha1.GPUSpec {
+	return &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorAMD, Count: ptrTo(int32(1))}
 }
 
 // validDevEnvironment mirrors the API package fixture (minus the SSH config,
@@ -1482,6 +1490,17 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			Expect(got.Requests).NotTo(HaveKey(corev1.ResourceName(testGPUResource)))
 		})
 
+		It("maps an AMD vendor to the whole-card amd.com/gpu resource", func() {
+			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
+				GPU: &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorAMD, Count: ptrTo(int32(1))},
+			}}}
+			got := desiredResources(env, "")
+			key := corev1.ResourceName(testAMDGPUResource)
+			Expect(got.Requests).To(HaveKey(key))
+			Expect(got.Limits).To(HaveKey(key))
+			Expect(got.Requests).NotTo(HaveKey(corev1.ResourceName(testGPUResource)))
+		})
+
 		It("maps optional cpu and memory to limits only", func() {
 			env := &aiv1alpha1.DevEnvironment{Spec: aiv1alpha1.DevEnvironmentSpec{Resources: aiv1alpha1.ResourcesSpec{
 				GPU: &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendorNvidia, Count: ptrTo(int32(1))}, CPU: "16", Memory: "32Gi",
@@ -1545,6 +1564,12 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			vendor, count, ok := desiredGPU(env)
 			Expect(ok).To(BeTrue())
 			Expect(vendor).To(Equal(aiv1alpha1.AcceleratorVendorTHead))
+			Expect(count).To(Equal(int32(2)))
+
+			env.Spec.Resources.GPU.Vendor = aiv1alpha1.AcceleratorVendorAMD
+			vendor, count, ok = desiredGPU(env)
+			Expect(ok).To(BeTrue())
+			Expect(vendor).To(Equal(aiv1alpha1.AcceleratorVendorAMD))
 			Expect(count).To(Equal(int32(2)))
 		})
 
@@ -1624,6 +1649,11 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			Expect(gpuModelNodeSelector(envWith(&aiv1alpha1.GPUSpec{
 				Vendor: aiv1alpha1.AcceleratorVendorTHead, Model: testGPUModelM890P,
 			}))).To(Equal(map[string]string{testProductLabelTHead: testGPUModelM890P}))
+
+			// AMD appends "-name" to the shared "<domain>/gpu.product" spelling.
+			Expect(gpuModelNodeSelector(envWith(&aiv1alpha1.GPUSpec{
+				Vendor: aiv1alpha1.AcceleratorVendorAMD, Model: testGPUModelMI300X,
+			}))).To(Equal(map[string]string{testProductLabelAMD: testGPUModelMI300X}))
 		})
 
 		// No GPU block and a block with no model both leave the placement open.
@@ -1840,12 +1870,15 @@ var _ = Describe("DevEnvironment object rendering and publishing", func() {
 			// Both entries hold, including the cuda one, which the rule used to
 			// pass because the value landed on nvidia.
 			Entry("an unrecognised vendor mismatches a cuda image",
-				testDevImage, &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendor("amd"), Count: ptrTo(int32(1))}, false),
+				testDevImage, &aiv1alpha1.GPUSpec{Vendor: testUnknownVendor, Count: ptrTo(int32(1))}, false),
 			Entry("an unrecognised vendor mismatches a maca image",
-				testBaseMacaImage, &aiv1alpha1.GPUSpec{Vendor: aiv1alpha1.AcceleratorVendor("amd"), Count: ptrTo(int32(1))}, false),
+				testBaseMacaImage, &aiv1alpha1.GPUSpec{Vendor: testUnknownVendor, Count: ptrTo(int32(1))}, false),
 			Entry("thead with a ppu-pytorch image matches", testTHeadImage, tHeadGPU(), true),
 			Entry("thead with a cuda-pytorch image mismatches", testCUDAPytorchImage, tHeadGPU(), false),
 			Entry("thead with a base-maca image mismatches", testBaseMacaImage, tHeadGPU(), false),
+			Entry("amd with a rocm-pytorch image matches", testROCmImage, amdGPU(), true),
+			Entry("amd with a cuda-pytorch image mismatches", testCUDAPytorchImage, amdGPU(), false),
+			Entry("amd with a ppu-pytorch image mismatches", testTHeadImage, amdGPU(), false),
 		)
 
 		It("names the CPU-only escape in the mismatch message", func() {

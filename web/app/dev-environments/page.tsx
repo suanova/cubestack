@@ -2084,7 +2084,7 @@ interface Draft {
   namespace: string;
   type: "jupyter" | "ssh" | "vscode";
   image: string;
-  accelerator: "none" | "nvidia" | "metax" | "thead";
+  accelerator: "none" | "nvidia" | "metax" | "thead" | "amd";
   gpuCount: number;
   // spec.resources.gpu.model, in the vendor's own spelling — the value its
   // device plugin writes to the node label. "" is "any": the absence of the
@@ -2835,6 +2835,7 @@ function CreateWizard({
                       <MenuItem value="nvidia">nvidia</MenuItem>
                       <MenuItem value="metax">metax</MenuItem>
                       <MenuItem value="thead">thead</MenuItem>
+                      <MenuItem value="amd">amd</MenuItem>
                     </Select>
                   </WizField>
                   {/* Both of the other accelerator fields exist only once one is
