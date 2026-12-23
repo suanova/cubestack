@@ -9,8 +9,8 @@ satisfy the image contract already fixed in the operator, are published to a con
 registry, and can be bundled for offline installation.
 
 In scope: the image set that now ships — **one image per (accelerator, stack) cell**: `cpu-pytorch`
-(CPU, on `ubuntu:24.04`), `maca-pytorch` (Metax), `cuda-pytorch` (NVIDIA), and `ppu-pytorch`
-(T-Head), each carrying its family's PyTorch build. The naming rule those names follow is §5.1. Each image serves **both**
+(CPU, on `ubuntu:24.04`), `maca-pytorch` (Metax), `cuda-pytorch` (NVIDIA), `ppu-pytorch`
+(T-Head) and `rocm-pytorch` (AMD), each carrying its family's PyTorch build. The naming rule those names follow is §5.1. Each image serves **both**
 runtime modes: `spec.type` is injected as `CUBSTACK_TYPE` and the entrypoint runs JupyterLab or sshd
 from it (Gap D). This supersedes the six-image set this document originally scoped — the CPU pair
 `jupyter-minimal` / `ssh-ubuntu22.04` and a jupyter/ssh pair per vendor. §6 records what shipped and
@@ -75,7 +75,7 @@ workspace without having to know what its own image bakes. That is a promise abo
 the working directory: the controller sets no `container.WorkingDir`, so a process that never reads
 `HOME` — an ssh session, say — works in the directory the image gives it.
 
-**The defaults are the operator's fallback, not a layout our images must match.** The four
+**The defaults are the operator's fallback, not a layout our images must match.** The five
 first-party images run account `ubuntu` uid/gid 1000 with home `/home/ubuntu` - the platform
 default - so a spec naming none of `spec.runtime.user`, `runAsUser`/`runAsGroup` or
 `storage.mountPath` gets the image's own layout, and only a bring-your-own image states any.
@@ -312,7 +312,7 @@ Three options were considered:
 3. **Ship `sudo`, grant it opt-in per environment.** *Decided.* The image carries the binary and no
    rule; the controller writes the rule when, and only when, the spec asks.
 
-**Decided (issue #330):** `spec.runtime.sudo: true`, default `false`. All four family images install
+**Decided (issue #330):** `spec.runtime.sudo: true`, default `false`. All five family images install
 `sudo` and grant nothing: sudo runs only for accounts a sudoers rule names, and the images name none.
 When the field is true and the container runs as a positive uid, the controller adds:
 
@@ -418,20 +418,20 @@ Jupyter launcher) is written once. They differ in the base and what the base alr
 ```
   common scripts (images/common): entrypoint - mode select + optional sshd, then hand off to the
                                   CMD; the sshd drop-in; the Jupyter launcher
-                                   | shared by all four images
-            +----------------------+----------------------+----------------------+
-            |                      |                      |                      |
-   cpu-pytorch            cuda-pytorch           maca-pytorch           ppu-pytorch
-   on ubuntu:24.04,       on the vendor's NGC    on a vendor Metax      on the vendor's
-   self-authored overlay: PyTorch base: keeps    MACA base: ships the   T-Head PPU base:
-   account, sshd,         its account (ubuntu    account (ubuntu        keeps the account
-   python3, the CPU       1000:1000              1000:1000              (ubuntu 1000:1000
-   torch build,           /home/ubuntu), torch   /home/ubuntu) and      /home/ubuntu), its
-   JupyterLab, the        and JupyterLab; the    sshd; no ENTRYPOINT    python 3.12 and the
-   shared launcher        overlay adds sshd      - the overlay adds     vendor's SAIL torch;
-                          and the launcher       the entrypoint,        the overlay adds
-                                                 drop-in and            sshd, the launcher
-                                                 JupyterLab             and JupyterLab
+                                   | shared by all five images
+            +----------------------+----------------------+----------------------+----------------------+
+            |                      |                      |                      |                      |
+   cpu-pytorch            cuda-pytorch           maca-pytorch           ppu-pytorch            rocm-pytorch
+   on ubuntu:24.04,       on the vendor's NGC    on a vendor Metax      on the vendor's        on AMD's ROCm
+   self-authored overlay: PyTorch base: keeps    MACA base: ships the   T-Head PPU base:       PyTorch base:
+   account, sshd,         its account (ubuntu    account (ubuntu        keeps the account      Ubuntu 24.04, keeps
+   python3, the CPU       1000:1000              1000:1000              (ubuntu 1000:1000      the account (ubuntu
+   torch build,           /home/ubuntu), torch   /home/ubuntu) and      /home/ubuntu), its     1000:1000 /home/ubuntu),
+   JupyterLab, the        and JupyterLab; the    sshd; no ENTRYPOINT    python 3.12 and the    its python 3.12 and
+   shared launcher        overlay adds sshd      - the overlay adds     vendor's SAIL torch;   the ROCm torch; the
+                          and the launcher       the entrypoint,        the overlay adds       overlay adds sshd,
+                                                 drop-in and            sshd, the launcher     the launcher and
+                                                 JupyterLab             and JupyterLab         JupyterLab
 ```
 
 Key points:
@@ -441,8 +441,9 @@ Key points:
   >10 GiB. Repeating a family by runtime mode is what that spent: it repeats the family's whole base
   for a delta of a few MB (the Jupyter-only layer measured 0.003 MiB on CUDA and 44.8 MiB on MACA).
   Merging each family's pair took the three families from 42.80 to **21.4 GiB**; the fourth family
-  (`ppu-pytorch`) brings the shipped four to about **26.2 GiB** by the same naive sum - the four
-  images share no layers, so that is also the union of their unique blobs. (The CPU image grew from
+  (`ppu-pytorch`) brought that to about **26.2 GiB**, and the fifth (`rocm-pytorch`, whose mirrored base
+  alone is 11.66 GiB compressed) brings the shipped five to about **37.9 GiB** by the same naive sum -
+  the five images share no layers, so that is also the union of their unique blobs. (The CPU image grew from
   0.09 GiB to 0.32 GiB when it gained its PyTorch build; see §6.)
   Bundling those blobs once remains #128's job; #332 removes the repetition, not the dedupe.
 - **Reaching the CPU image.** A CPU image is selected by **omitting `spec.resources.gpu`**. That is
@@ -454,7 +455,7 @@ Key points:
 - **What is shared is the runtime config**: the entrypoint (`images/common/entrypoint.sh` - mode
   selection, the optional sshd, and the hand-off to the image CMD), the sshd drop-in
   (`images/common/sshd/`), and the Jupyter launcher (`images/common/jupyter/start-jupyter.sh`,
-  which expands `NOTEBOOK_ARGS` into `--ServerApp.base_url` - Gap C) are copied into all four.
+  which expands `NOTEBOOK_ARGS` into `--ServerApp.base_url` - Gap C) are copied into all five.
   The drop-in carries the two per-family values as placeholders, filled by the installer beside it
   (`images/common/sshd/install-dropin.sh`) - the login account `@SSH_USER@` (`ARG SSH_USER`) and the
   session environment `@SSH_ENV@`, which the installer assembles from the variable names each
@@ -463,9 +464,9 @@ Key points:
   a fixed literal would hide whichever family's toolchain it did not name. The mount-contract paths
   (`HostKey`, the platform `AuthorizedKeysFile` entry) are absolute and outside every home, so one
   file serves every family and the shared parts cannot drift apart.
-- **Account / `HOME` are uniform across all four** (see §2 contract): account `ubuntu`, uid/gid
+- **Account / `HOME` are uniform across all five** (see §2 contract): account `ubuntu`, uid/gid
   **1000:1000**, `$HOME=/home/ubuntu`, named per environment via `spec.runtime.user`. On the CPU
-  and MACA images this is the platform layer's own choice; on the NGC PyTorch and PPU bases it is what the
+  and MACA images this is the platform layer's own choice; on the NGC PyTorch, PPU and ROCm bases it is what the
   base already ships, so the overlay keeps it instead of conforming anything. The retired
   docker-stacks-derived image (`jovyan`, gid 100, `/home/jovyan`) was the one exception, and it is
   gone: no image needs a `runAsGroup` override, and `spec.storage.mountPath` defaults to the same
@@ -515,9 +516,9 @@ Rules that follow:
    gigabytes, and two frameworks constrain each other's numpy/protobuf/torch pins, so one image
    cannot carry both.
 3. **The matrix is sparse**, not a cartesian product. A cell exists only if it can be built and
-   tested: `cpu-pytorch`, `maca-pytorch`, `cuda-pytorch` and `ppu-pytorch` ship today; `cpu-base`,
-   `maca-base`, `cuda-base`, `ppu-base`, `cpu-tensorflow`, `maca-tensorflow`, `cuda-tensorflow` and
-   `ppu-tensorflow` are reserved names, not
+   tested: `cpu-pytorch`, `maca-pytorch`, `cuda-pytorch`, `ppu-pytorch` and `rocm-pytorch` ship today; `cpu-base`,
+   `maca-base`, `cuda-base`, `ppu-base`, `rocm-base`, `cpu-tensorflow`, `maca-tensorflow`, `cuda-tensorflow`,
+   `ppu-tensorflow` and `rocm-tensorflow` are reserved names, not
    images. An absent cell is covered by bring-your-own `spec.image`.
 4. **Names carry no versions, no mode, no OS and no accelerator model.** Versions go in the tag
    (§5.2), the mode in `CUBSTACK_TYPE` at runtime, the model in a node label. The base's distro is a
@@ -526,11 +527,11 @@ Rules that follow:
 ### 5.2 Project and tags
 
 - **Project name**: `suanova` - our images publish as `harbor.isuanova.com/suanova/`
-  `{cpu-pytorch,maca-pytorch,cuda-pytorch,ppu-pytorch}`. That is the project CI already publishes operator and
+  `{cpu-pytorch,maca-pytorch,cuda-pytorch,ppu-pytorch,rocm-pytorch}`. That is the project CI already publishes operator and
   portal to (`suanova/cubestack-{operator,ui}`), so every CubeStack image lives under one project on
   the one host. **The repository names the axes a user selects on and that change slowly; the tag
   carries what changes per build.** Each repository is what the user picks on — omit
-  `spec.resources.gpu` for `cpu-pytorch`, or name the vendor for one of the other three — and each
+  `spec.resources.gpu` for `cpu-pytorch`, or name the vendor for one of the other four — and each
   moves on its own cadence (an Ubuntu LTS, an NGC release, a MACA package). The history is why the
   names were worth getting right: the CPU family was `minimal` in the original design, a name that
   described the image's size; it became `cpu-base` when the six images were merged, and
@@ -542,7 +543,7 @@ Rules that follow:
   (`ssh-maca-pytorch` next to `jupyter-maca-pytorch`, and so on), which is what the six-image set
   was. It is now selected at runtime: the controller injects `spec.type` to the image (Gap D), so a
   mode is a property of the **environment**, not of what the registry stores. Offline installs
-  surface the same four images at `harbor.local`; only the host is swapped, by
+  surface the same five images at `harbor.local`; only the host is swapped, by
   packaging/rewriting.
 - **Tags**: content-locked and reproducible. Examples:
   - `cuda-pytorch:<ngc-release>-<sha>`, e.g. `26.10-<sha>`. Here the release *is* the
@@ -568,12 +569,18 @@ Rules that follow:
     reasons the CPU bullet gives: build inputs, and a rebuild of the same stack on a new date
     would otherwise move a name that describes an unchanged stack. The SDK release is the
     compatibility contract — torch and the PPU runtime are built against it — so it leads the tag.
+  - `rocm-pytorch:<rocm-version>-py<python>-torch<ver>-<sha>`, e.g.
+    `rocm10.2.0-py312-torch2.15.0-<sha>`. The base is
+    `pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0`, of which the ROCm release, the
+    python (spelled `py312` in the tag) and the torch are the three axes a user picks between; the
+    distro and the shape words stay out for the reasons the CPU bullet gives. The ROCm release is
+    the compatibility contract — torch and the runtime are built against it — so it leads the tag.
   - `make push` defaults `TAG` to the short commit SHA, so a bare command yields a traceable,
     non-floating reference; pass an explicit tag from the schemes above to publish a release. The
     SHA names the last commit rather than the working tree, so publishing expects a committed
     tree. No image waits for that explicit tag: `CPU_TAG` reads `CPU_PYTHON` and `TORCH_VERSION`,
     `MACA_TAG` reads the three axes out of `MACA_PACKAGE`, `PPU_TAG` the three a user picks between
-    out of `PPU_PACKAGE`, and `CUDA_TAG` reads `CUDA_PACKAGE` for
+    out of `PPU_PACKAGE`, `ROCM_TAG` the three out of `ROCM_PACKAGE`, and `CUDA_TAG` reads `CUDA_PACKAGE` for
     its one axis — all derived, not written twice, so a tag cannot name a stack the image was not
     built from. The SHA still ends each one, so a re-build of the overlay on an unchanged stack
     moves the reference rather than redefining it. Each derivation is guarded: an unreadable
@@ -592,7 +599,7 @@ Rules that follow:
 
 ## 6. Image inventory and composition
 
-Four images, one per **(accelerator, stack) cell** — each is the `pytorch` cell of its accelerator —
+Five images, one per **(accelerator, stack) cell** — each is the `pytorch` cell of its accelerator —
 each serving both runtime modes:
 
 | image | base | modes | platforms | compressed |
@@ -601,12 +608,14 @@ each serving both runtime modes:
 | `cuda-pytorch` | `nvcr.io/nvidia/pytorch:<release>-py3` (mirrored) | jupyter, ssh | amd64 | 10.56 GiB |
 | `maca-pytorch` | `public-library/maca-pytorch:<ver>-<os>-<arch>` (mirrored) | jupyter, ssh | amd64 | 10.57 GiB |
 | `ppu-pytorch` | `download.t-head.cn/docker_release/pytorch:<sdk>-<torch>-ubuntu24.04-hggcrt3-py312-<date>` (mirrored) | jupyter, ssh | amd64 | ≈4.8 GiB |
+| `rocm-pytorch` | `docker.io/rocm/pytorch:<rocm-version>_ubuntu<ver>_py<ver>_pytorch_release_<torch>` (mirrored) | jupyter, ssh | amd64 | ≈11.7 GiB |
 
 The six images this replaced cost **42.80 GiB** compressed as a naive per-image sum; merging each
 family's pair took that to **21.4 GiB** across the three families (the CPU image measured 0.32 GiB
-compressed on 2026-10-20), and the fourth family - T-Head's, whose mirrored base alone is 4.74 GiB
-compressed - brings the shipped
-four to about **26.2 GiB**. They share no layers, so that sum is also the union of their unique
+compressed on 2026-10-20), the fourth family - T-Head's, whose mirrored base alone is 4.74 GiB
+compressed - brought that to about **26.2 GiB**, and the fifth - AMD's ROCm base, whose mirrored base
+alone is 11.66 GiB compressed (12,518,961,170 bytes) - brings the shipped
+five to about **37.9 GiB**. They share no layers, so that sum is also the union of their unique
 blobs. The vendor pairs had
 been repeating their base byte for byte, differing only by the Jupyter-only layer - 0.003 MiB
 (NVIDIA) and 44.8 MiB (MACA, `pip install jupyterlab`); the CPU family replaces the 0.53 GiB
@@ -715,11 +724,11 @@ six-image set did not have.
 - **Why self-build, not the stock overlay.** Docker-stacks ships `jovyan` (uid 1000, gid **100** at
   `/home/jovyan`), so keeping it stock would leave the CPU family as the one layout that differs from
   the vendor images - a `runAsGroup: 100` override on every CPU environment whose identity is named,
-  and a catalog where one of four images needs different fields. Merging the families into one image
+  and a catalog where one of five images needs different fields. Merging the families into one image
   per (accelerator, stack) cell also
-  removes the reason to keep the stock launcher: one shared launcher serves all four now, and the
+  removes the reason to keep the stock launcher: one shared launcher serves all five now, and the
   docker-stacks runtime (its `start.sh` user remapping, `NB_UID`/`NB_GID`/`NB_USER`) has no place in
-  an image whose account is fixed and named by the spec. The image is also the smallest of the four
+  an image whose account is fixed and named by the spec. The image is also the smallest of the five
   by an order of magnitude, so the overlay costs little against what the offline set already ships.
 - **Overlay**: `ca-certificates`, `openssh-server`, `python3`, `python3-pip` and `tini` from the
   Ubuntu mirror (`APT_MIRROR`), the **CPU build of PyTorch**, `numpy` (torch's array bridge, which
@@ -822,6 +831,56 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
   the base pins match the node, and that the vendor stack works for uid 1000 once an `alixpu` device
   node is present.
 
+### 6.5 `rocm-pytorch` (AMD)
+
+Shipped as `rocm-pytorch/` in the `cubestack-images` repository; the name follows §5.1 — `rocm`
+names the accelerator (the brand gate requires that token, §2 #1) and `pytorch` the stack it carries.
+
+- **Base**: AMD's official PyTorch image,
+  `docker.io/rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0`,
+  **mirrored verbatim** into `harbor.isuanova.com/mirrors/docker.io/rocm/pytorch:…` and pinned by
+  digest in `Makefile` (`ROCM_PACKAGE` / `ROCM_BASE_DIGESTS`) — the delivery the other vendor bases
+  get, with no `BASE_MIRRORS` entry in `operator/Makefile`: it is a vendor artifact the platform
+  serves rather than republishes. The mirror carries a single `linux/amd64` manifest, so the image is
+  single-platform like the other vendor images.
+- **A distro-native base**: Ubuntu 24.04 with the distribution's own python 3.12 and the ROCm build of
+  torch installed into it from AMD's wheel index; the base removed the PEP 668 `EXTERNALLY-MANAGED`
+  marker so pip installs into that interpreter. Like the other vendor bases it runs as **root** (no
+  `config.User`), has no `ENTRYPOINT` (`Cmd: ["/bin/bash"]`, which exits immediately), no sshd and no
+  JupyterLab. It does ship the platform account — uid/gid 1000 `ubuntu` at `/home/ubuntu` — and, as
+  stock `ubuntu:24.04` does, puts it in the `video` group the `/dev/kfd` device node requires; the
+  base has no `render` group. There is one interpreter on the default `PATH` and no conda tree beside
+  it, so no `PATH` correction is needed and the overlay's `pip install jupyterlab` lands in the
+  interpreter that owns the torch.
+- **That group membership is inherited by naming the account, not by numbering it**: `USER ubuntu`
+  (uid/gid 1000, from the base's own `/etc/passwd`), on §6.4's terms — a numeric `USER uid:gid` gives
+  a process no supplementary groups, while the platform's numeric `runAsUser` is resolved against the
+  image's `/etc/passwd` and merges `/etc/group`; the smoke asserts the membership through the image's
+  own default identity.
+- **Overlay**: `ca-certificates`, `openssh-server`, `sudo`, `tini`, the shared entrypoint, sshd
+  drop-in and jupyter launcher, `jupyterlab` installed into the distro's python, the `ssh-copy-id`
+  target `/home/ubuntu/.ssh`, `/run/sshd`, and the baked `CUBESTACK_IMAGE=jupyter` default. The
+  account's `sudo` group membership is dropped as on the other families: the platform grants elevation
+  through `spec.runtime.sudo` alone (Gap E). The sshd session environment is the base's `PATH` and
+  `PYTHONUNBUFFERED`; the ROCm runtime is wheel-embedded in the interpreter's site-packages rather
+  than exposed through `/opt/rocm` variables.
+- **Both modes in one image**, on §6.1's terms: `CUBSTACK_TYPE` (injected from `spec.type`, Gap D)
+  decides what runs, and in `ssh` sshd alone serves 2222 — the smoke asserts the process tree and the
+  absence of a listener on `8888` rather than the absence of a binary.
+- **Acceptance mapping**: the account's `python3` imports the ROCm torch (the wheel metadata carries
+  the `rocm` local version, `torch-2.15.0+rocm10.2.0`), the notebook kernel resolves to that same
+  interpreter, and an ssh session reaches it through the drop-in's `PATH`; the account's `video`
+  group is asserted through the image's own default identity. Also asserted: non-root 1000 in `id`
+  output, `/home/ubuntu` from `$HOME` in both modes, jupyter `8888` behind token + `base_url`, ssh
+  `2222` key-auth login with the mounted host key, the session carrying the image's environment, and
+  an `ssh`-mode container with nothing on `8888`. Device access is **not** asserted: whether uid 1000
+  can open `/dev/kfd` and `/dev/dri/renderD*` depends on the node's device plugin — the base has no
+  `render` group — and is a question for the e2e suite on an AMD node.
+- **Decision**: self-authored platform layer on the **mirrored vendor base**, with the account
+  inherited from it. What stays open is on-node and is listed in §9: that the node's driver satisfies
+  the baked ROCm runtime, and that uid 1000 can open `/dev/kfd` (and whether `/dev/dri/renderD*` needs
+  a supplementary group) once an AMD device is present.
+
 ---
 
 ## 7. Where the Dockerfiles live (decided: monorepo `images/`)
@@ -862,9 +921,9 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
 
 | Item | Owner | Recommendation | Blocks |
 |---|---|---|---|
-| A workspace writability check (uid 1000 writing the home mount: `/home/ubuntu` on all four family images) | workspace storage (cephfs-ephemeral) | **Closed controller-side**: an init container sets the claim root's mode and chowns it — recursively, but only when the owner does not already match — to the container's own identity on the way in, measured on `cephfs-ephemeral`, so the storage class needs no change (Gap A) | — |
+| A workspace writability check (uid 1000 writing the home mount: `/home/ubuntu` on all five family images) | workspace storage (cephfs-ephemeral) | **Closed controller-side**: an init container sets the claim root's mode and chowns it — recursively, but only when the owner does not already match — to the container's own identity on the way in, measured on `cephfs-ephemeral`, so the storage class needs no change (Gap A) | — |
 | B non-root sshd binding :22 | controller | **Closed image-side**: sshd listens on 2222 and the Service publishes it as 22, so no capability is ever granted. Retargeting `targetPort`/probe is #173 | base image ssh acceptance |
-| C injecting jupyter `base_url` | controller | **Closed controller-side**: `::withNotebookBaseURL` injects `NOTEBOOK_ARGS=--ServerApp.base_url=/dev/<ns>/<env>/` (replaces a `base_url` the environment declares, keeps its other flags; a `valueFrom`-fed `NOTEBOOK_ARGS` is refused) — the shared launcher expands it, and all four family images carry that launcher (`images/common/jupyter/start-jupyter.sh`, §4). An image with a launcher of its own has to expand the variable itself | — |
+| C injecting jupyter `base_url` | controller | **Closed controller-side**: `::withNotebookBaseURL` injects `NOTEBOOK_ARGS=--ServerApp.base_url=/dev/<ns>/<env>/` (replaces a `base_url` the environment declares, keeps its other flags; a `valueFrom`-fed `NOTEBOOK_ARGS` is refused) — the shared launcher expands it, and all five family images carry that launcher (`images/common/jupyter/start-jupyter.sh`, §4). An image with a launcher of its own has to expand the variable itself | — |
 | D mode env | controller | **Closed in #332**: `::desiredPodSpec` injects `CUBSTACK_TYPE` (jupyter or ssh) from `spec.type` as a controller-owned variable (a user-declared value is dropped), and the entrypoint reads it before the baked default; the value participates in the template hash, so one operator upgrade rolls every jupyter/ssh environment once. `vscode` injects nothing | — (vscode hook remains unused) |
 
 ---
@@ -873,13 +932,14 @@ requires that token, §2 #1) and `pytorch` the stack it carries.
 
 | Item | Conclusion | Status |
 |---|---|---|
-| One-image-per-cell model, one image per (accelerator, stack) cell (`cpu-pytorch`, `cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`), each serving both runtime modes - shared entrypoint, sshd drop-in and jupyter launcher; uniform account `ubuntu`/1000:1000/`$HOME=/home/ubuntu`, named per environment (`spec.runtime`, `spec.storage.mountPath`). The name grammar is §5.1 | §4, §5.1 | ✅ decided and shipped in #332; the six-image, per-mode set is retired (old repositories keep their tags) |
+| One-image-per-cell model, one image per (accelerator, stack) cell (`cpu-pytorch`, `cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`, `rocm-pytorch`), each serving both runtime modes - shared entrypoint, sshd drop-in and jupyter launcher; uniform account `ubuntu`/1000:1000/`$HOME=/home/ubuntu`, named per environment (`spec.runtime`, `spec.storage.mountPath`). The name grammar is §5.1 | §4, §5.1 | ✅ decided and shipped in #332; the six-image, per-mode set is retired (old repositories keep their tags) |
 | GPU image = self-authored platform + vendor base (layered reuse) | §4 | ✅ decided |
 | Project `suanova`, host `harbor.isuanova.com` (online) / `harbor.local` (offline) | §5 | ✅ decided |
 | Dockerfiles live in monorepo `images/` | §7 | ✅ decided — landed, with CI on both sides (smoke per PR, publish on merge); the offline export script is still open |
 | NVIDIA image: self-authored platform layer on the **mirrored** NGC PyTorch vendor base, which already supplies the account, the interpreter, torch and JupyterLab — so the "bake torch or not" and "runtime or devel" questions this row used to leave open are answered together by the base choice — plus the shared launcher; amd64-only, both modes in one `cuda-pytorch` image | §6.1 | ✅ shipped in `images/` (the earlier `base-cuda` on a bare `nvidia/cuda` runtime is superseded); ⚠️ **to confirm on an NVIDIA node**: the node's driver against the release's CUDA requirement, and the vendor stack under uid 1000 once a device is present |
 | Metax image: self-authored platform layer on the **mirrored** vendor base, plus the shared launcher (`common/jupyter/` — the vendor base ships none), amd64-only — both modes in one `maca-pytorch` image | §6.2 | ✅ shipped in `images/`; ⚠️ **to confirm on a Metax node**: driver model (the base's baked `/opt/mxdriver` vs. what the node injects) and `mx-smi`/`metax-tech.com/gpu` |
 | T-Head image: self-authored platform layer on the **mirrored** PPU vendor base, which already supplies the account, a source-built python 3.12, the vendor's SAIL build of torch and triton, and the PPU SDK — so no PATH correction is needed and JupyterLab is a pip install onto that one interpreter — plus the shared entrypoint, sshd drop-in and launcher; amd64-only; both modes in one `ppu-pytorch` image. The base's own `ENTRYPOINT` is displaced and the two runtime constants it exported (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are baked as `ENV` instead, so an ssh session or a plain `sh -c` sees what the vendor's own container did | §6.4 | ✅ authored in `images/` (#586); ⚠️ **to confirm on a PPU node**: that the driver/SDK versions the base pins match the node, that uid 1000 can open the `alixpu` device nodes (the image's account carries `video`, which the base's own comment says they require; only a device shows it working), and whether `envsetup.sh` needs to be sourced on a node (it is not) |
+| AMD image: self-authored platform layer on the **mirrored** ROCm PyTorch base, Ubuntu 24.04 with a single python 3.12 and the ROCm torch installed into it, plus the shared entrypoint, sshd drop-in and launcher and JupyterLab on that interpreter; amd64-only; both modes in one `rocm-pytorch` image; the account's `video` group kept | §6.5 | ✅ authored in `cubestack-images/` (#667); ⚠️ **to confirm on an AMD node**: that the node's driver satisfies the baked ROCm runtime, and that uid 1000 can open `/dev/kfd` and `/dev/dri/renderD*` (the base has no `render` group) |
 | CPU image: self-build on `ubuntu:24.04` with `python3`/pip, the CPU build of PyTorch and JupyterLab on the system interpreter, account `ubuntu`/`$HOME=/home/ubuntu`; multi-arch (amd64, arm64); both modes in one `cpu-pytorch` image. The stock docker-stacks overlay (`jovyan`, gid 100) is retired: it was the one layout that needed a `runAsGroup` override | §6.3 | ✅ shipped in `images/` in #332; PyTorch and the `cpu-pytorch` name added in #343; replaces both the earlier `jupyter-minimal` and `ssh-ubuntu22.04` |
 | Non-root elevation: `spec.runtime.sudo` (default `false`) grants the container's uid passwordless sudo through a controller-written sudoers drop-in. The images ship `sudo` and grant nothing; a root environment needs no grant; the field adds no Pod Security requirement | Gap E | ✅ decided and implemented (issue #330) |
 | Gaps A/B/C/D/E closure | §8, Gap E | ✅ all five closed: A and C controller-side, B and D image-side (D by #332), E by `spec.runtime.sudo` — the images ship sudo and grant nothing, and the controller writes the rule only when the spec asks (issue #330) |
