@@ -406,6 +406,7 @@ var _ = Describe("Render", func() {
 		Entry("memory collision", "memory=2"),
 		Entry("vendor GPU collision", "nvidia.com/gpu=2"),
 		Entry("T-Head GPU collision", "alibabacloud.com/ppu=2"),
+		Entry("AMD GPU collision", "amd.com/gpu=2"),
 		Entry("reserved requests. prefix", "requests.example.com/foo=2"),
 		Entry("name part longer than 63 bytes", "example.com/"+strings.Repeat("a", 64)+"=1"),
 		Entry("trailing comma leaves an empty pair", "rdma/ib_shared_devices=2,"),

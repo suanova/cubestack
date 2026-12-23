@@ -33,7 +33,7 @@ import (
 
 // AcceleratorVendor identifies the GPU vendor; the controller maps it to a
 // Kubernetes GPU extended resource name.
-// +kubebuilder:validation:Enum=metax;nvidia;thead
+// +kubebuilder:validation:Enum=metax;nvidia;thead;amd
 type AcceleratorVendor string
 
 const (
@@ -47,6 +47,11 @@ const (
 	// one whole PPU card, and to the board-type node label its device plugin
 	// names the board on.
 	AcceleratorVendorTHead AcceleratorVendor = "thead"
+
+	// AcceleratorVendorAMD maps to the amd.com/gpu extended resource, one whole
+	// card, and to the amd.com/gpu.product-name node label its device plugin
+	// names the card on.
+	AcceleratorVendorAMD AcceleratorVendor = "amd"
 )
 
 // Engine identifies the inference engine and its validated version.

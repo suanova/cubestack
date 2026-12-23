@@ -42,6 +42,8 @@ func TestValidateRDMAResource(t *testing.T) {
 		{"memory", false},
 		{"nvidia.com/gpu", false},
 		{"metax-tech.com/gpu", false},
+		{"alibabacloud.com/ppu", false},
+		{"amd.com/gpu", false},
 		{"requests.rdma/hca", false},
 	}
 	for _, c := range cases {

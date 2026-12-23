@@ -49,6 +49,8 @@ func vendorResource(vendor aiv1alpha1.AcceleratorVendor) string {
 		return "metax-tech.com/gpu"
 	case aiv1alpha1.AcceleratorVendorTHead:
 		return "alibabacloud.com/ppu"
+	case aiv1alpha1.AcceleratorVendorAMD:
+		return "amd.com/gpu"
 	}
 	return ""
 }
@@ -60,7 +62,8 @@ func vendorResource(vendor aiv1alpha1.AcceleratorVendor) string {
 // model, and an empty selector key is not a valid label, so a model pinned
 // against it fails admission rather than matching another vendor's nodes.
 // The two vendors that publish a model label spell it "<domain>/gpu.product";
-// T-Head names the board on a label of its own, board-type.
+// T-Head names the board on a label of its own, board-type, and AMD appends
+// "-name" to its model label, amd.com/gpu.product-name.
 //
 // Both helpers serve only the DevEnvironment path, whose spec names the vendor
 // as an API enum. The InferenceService path no longer uses them: its catalog
@@ -74,6 +77,8 @@ func vendorProductLabel(vendor aiv1alpha1.AcceleratorVendor) string {
 		return "metax-tech.com/gpu.product"
 	case aiv1alpha1.AcceleratorVendorTHead:
 		return "board-type"
+	case aiv1alpha1.AcceleratorVendorAMD:
+		return "amd.com/gpu.product-name"
 	}
 	return ""
 }
