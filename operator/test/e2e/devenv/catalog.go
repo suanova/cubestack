@@ -128,6 +128,19 @@ assert "sail" in v, v
 print(v)
 PY`
 
+// rocmProbe is the Stack command for the AMD family: the ROCm runtime version
+// the session's python3 torch build was compiled against. torch.version.hip is
+// empty on a CUDA or CPU build, so a non-empty value is what identifies the
+// vendor's build. The check rides in the command because a Stack command's
+// whole outcome is its exit status.
+const rocmProbe = `python3 - <<'PY'
+import torch
+
+hip = torch.version.hip
+assert hip, hip
+print(hip)
+PY`
+
 // Ref is the image reference to pull: <registry>/<repo>:<tag>, with the registry
 // and tag overridable through the environment.
 func (i Image) Ref() string {
@@ -274,6 +287,32 @@ var Images = []Image{
 		Stack: Stack{
 			Name:    "T-Head SAIL torch",
 			Command: sailProbe,
+		},
+	},
+	{
+		Key:     "rocm-pytorch-jupyter",
+		Repo:    "suanova/rocm-pytorch",
+		Type:    aiv1alpha1.DevEnvironmentTypeJupyter,
+		Account: ubuntuAccount,
+		UID:     1000,
+		GID:     1000,
+		Home:    ubuntuHome,
+		Stack: Stack{
+			Name:    "ROCm torch",
+			Command: rocmProbe,
+		},
+	},
+	{
+		Key:     "rocm-pytorch-ssh",
+		Repo:    "suanova/rocm-pytorch",
+		Type:    aiv1alpha1.DevEnvironmentTypeSSH,
+		Account: ubuntuAccount,
+		UID:     1000,
+		GID:     1000,
+		Home:    ubuntuHome,
+		Stack: Stack{
+			Name:    "ROCm torch",
+			Command: rocmProbe,
 		},
 	},
 }
