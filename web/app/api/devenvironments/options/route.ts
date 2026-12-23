@@ -42,7 +42,7 @@ export interface DevEnvImageOption {
 }
 
 /** The vendors the wizard's accelerator select offers, in its own order. */
-const GPU_VENDORS = ["nvidia", "metax", "thead"] as const;
+const GPU_VENDORS = ["nvidia", "metax", "thead", "amd"] as const;
 type GpuVendor = (typeof GPU_VENDORS)[number];
 
 /**
@@ -63,6 +63,9 @@ const GPU_NODE_ATTRS: Record<GpuVendor, { label: string; resource: string }> = {
   // under the resource's domain (board-type=ZW-M890P), and the extended resource
   // carries its parent company's prefix.
   thead: { label: "board-type", resource: "alibabacloud.com/ppu" },
+  // AMD spells its model label with a `-name` suffix rather than `.product`,
+  // and on the same domain as its whole-card resource.
+  amd: { label: "amd.com/gpu.product-name", resource: "amd.com/gpu" },
 };
 
 /**
@@ -107,8 +110,13 @@ function hostable(node: V1Node, vendor: GpuVendor): boolean {
  * vendor no node carries yields an empty list, which is the answer the wizard
  * shows as "any" alone rather than an error.
  */
-function advertisedModels(nodes: V1Node[]): { nvidia: string[]; metax: string[]; thead: string[] } {
-  const found: Record<GpuVendor, Set<string>> = { nvidia: new Set(), metax: new Set(), thead: new Set() };
+function advertisedModels(nodes: V1Node[]): { nvidia: string[]; metax: string[]; thead: string[]; amd: string[] } {
+  const found: Record<GpuVendor, Set<string>> = {
+    nvidia: new Set(),
+    metax: new Set(),
+    thead: new Set(),
+    amd: new Set(),
+  };
   for (const node of nodes) {
     for (const vendor of GPU_VENDORS) {
       if (!hostable(node, vendor)) continue;
@@ -116,7 +124,7 @@ function advertisedModels(nodes: V1Node[]): { nvidia: string[]; metax: string[];
       if (model) found[vendor].add(model);
     }
   }
-  return { nvidia: [...found.nvidia].sort(), metax: [...found.metax].sort(), thead: [...found.thead].sort() };
+  return { nvidia: [...found.nvidia].sort(), metax: [...found.metax].sort(), thead: [...found.thead].sort(), amd: [...found.amd].sort() };
 }
 
 /** One node the wizard may pin an environment to. */
@@ -128,7 +136,7 @@ export interface DevEnvNodeOption {
    * view: a CPU node picked under a GPU request is a pod no node can run, and
    * the environment reports it as nothing but Pending.
    */
-  vendors: Array<"nvidia" | "metax" | "thead">;
+  vendors: Array<"nvidia" | "metax" | "thead" | "amd">;
 }
 
 /**
@@ -163,7 +171,7 @@ export interface DevEnvOptionsResponse {
    * could not be read, which is why the select is built to show "any" on its
    * own rather than assuming a non-empty list.
    */
-  gpuModels: { nvidia: string[]; metax: string[]; thead: string[] };
+  gpuModels: { nvidia: string[]; metax: string[]; thead: string[]; amd: string[] };
   /**
    * The nodes the wizard may pin an environment to, in name order. Read off the
    * same node list as gpuModels, so it is empty for the same two reasons — a
