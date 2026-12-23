@@ -32,6 +32,7 @@ function stubCluster() {
       { metadata: { name: "worker-a", labels: { "metax-tech.com/gpu.product": "MXC500" } } },
       { metadata: { name: "worker-b", labels: { "metax-tech.com/gpu.product": "MXC550" } } },
       { metadata: { name: "worker-c", labels: { "nvidia.com/gpu.product": "H200" } } },
+      { metadata: { name: "worker-d", labels: { "amd.com/gpu.product-name": "MI300X" } } },
     ],
   });
   // getNamespacedCustomObject returns the single CR body (not a wrapped list);
@@ -490,7 +491,7 @@ describe("inference services route", () => {
               spec: {
                 modelRef: "deepseek-v4-flash-w8a8",
                 profileRef: "heterogeneous",
-                gpuTypes: { prefill: "MXC500", decode: "H200" },
+                gpuTypes: { prefill: "MXC500", decode: "MI300X" },
               },
             },
           ],
@@ -526,9 +527,9 @@ describe("inference services route", () => {
     const body = await (await GET(await authedGet(), undefined)).json();
     expect(body.items[0].gpuRoles).toEqual([
       { name: "prefill", gpuPerPod: 8, model: "MXC500", replicas: 1, groupSize: 0 },
-      { name: "decode", gpuPerPod: 8, model: "H200", replicas: 1, groupSize: 0 },
+      { name: "decode", gpuPerPod: 8, model: "MI300X", replicas: 1, groupSize: 0 },
     ]);
-    expect(body.items[0].vendor).toBe("metax / nvidia");
+    expect(body.items[0].vendor).toBe("metax / amd");
   });
 
   it("projects the controller's phase and its reason", async () => {

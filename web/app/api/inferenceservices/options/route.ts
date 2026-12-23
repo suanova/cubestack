@@ -24,6 +24,7 @@ const GPU_MODEL_LABELS: Record<string, string> = {
   metax: "metax-tech.com/gpu.product",
   nvidia: "nvidia.com/gpu.product",
   thead: "board-type",
+  amd: "amd.com/gpu.product-name",
 };
 
 /** The GPU extended resource each vendor's device plugin advertises. */
@@ -31,6 +32,7 @@ const GPU_RESOURCE_NAMES: Record<string, string> = {
   metax: "metax-tech.com/gpu",
   nvidia: "nvidia.com/gpu",
   thead: "alibabacloud.com/ppu",
+  amd: "amd.com/gpu",
 };
 
 /**
