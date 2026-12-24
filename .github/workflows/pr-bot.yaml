@@ -44,6 +44,6 @@ jobs:
     secrets:
       SUANOVA_BOT_APP_PRIVATE_KEY: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
     with:
-      runner_labels: {{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
+      runner_labels: ${{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
       bot_client_id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
       bot_repositories: ${{ github.event.repository.name }}
