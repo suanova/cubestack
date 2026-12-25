@@ -92,6 +92,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check linter configuration
         run: make lint-config
       - name: Run linter
@@ -112,6 +113,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Running Tests
         run: make test
 
@@ -140,6 +142,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Install the latest version of kind
         run: |
           KIND_VERSION=0.32.0
@@ -225,6 +228,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Install the latest version of kind
         run: |
           KIND_VERSION=0.32.0
@@ -269,6 +273,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check helm resources are in sync
         run: make helm-resources-check
         working-directory: operator
@@ -288,6 +293,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check generated code is in sync
         run: make generate-check
         working-directory: operator

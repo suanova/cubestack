@@ -216,7 +216,9 @@ DEV_ENV_PLATFORM ?= linux/$(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarc
 # nothing else in the tree is sent to the daemon.
 HELM_E2E_BIN_DIR ?= $(LOCALBIN)/helm-e2e-bin
 HELM_E2E_GOOS = $(firstword $(subst /, ,$(DEV_ENV_PLATFORM)))
-HELM_E2E_GOARCH = $(lastword $(subst /, ,$(DEV_ENV_PLATFORM)))
+# GOARCH is the second component; a platform variant (linux/amd64/v3) is not a
+# Go architecture and is passed only to the container build.
+HELM_E2E_GOARCH = $(word 2,$(subst /, ,$(DEV_ENV_PLATFORM)))
 # permissionInitImage in internal/controller/assets.go: the busybox the
 # workspace-ownership init container runs. Read out of the source rather than
 # restated, so a change there cannot leave this loading a reference nothing pulls:
@@ -458,9 +460,9 @@ helm-e2e-images-build:
 	# above was just built to name.
 	CGO_ENABLED=0 GOOS=$(HELM_E2E_GOOS) GOARCH=$(HELM_E2E_GOARCH) \
 		go build -o "$(HELM_E2E_BIN_DIR)/activity-agent" ./cmd/activity-agent/main.go
-	$(CONTAINER_TOOL) build $(call base_arg,DISTROLESS_BASE) \
+	$(CONTAINER_TOOL) build --platform $(DEV_ENV_PLATFORM) $(call base_arg,DISTROLESS_BASE) \
 		-f hack/e2e/Dockerfile.manager -t $(HELM_E2E_IMG) "$(HELM_E2E_BIN_DIR)"
-	$(CONTAINER_TOOL) build $(call base_arg,DISTROLESS_BASE) \
+	$(CONTAINER_TOOL) build --platform $(DEV_ENV_PLATFORM) $(call base_arg,DISTROLESS_BASE) \
 		-f hack/e2e/Dockerfile.activity-agent -t $(ACTIVITY_AGENT_IMAGE) "$(HELM_E2E_BIN_DIR)"
 
 .PHONY: helm-e2e-images-echo
@@ -541,6 +543,10 @@ HELM_E2E_CODEGEN_TARGETS := helm-e2e-codegen
 helm-e2e-codegen:
 	$(MAKE) -j1 manifests generate fmt vet
 endif
+
+# The host builds compile the zz_generated files `generate` writes; order them
+# after codegen so a parallel install cannot read a partly written file.
+helm-e2e-images-build: $(HELM_E2E_CODEGEN_TARGETS)
 
 .PHONY: helm-e2e-crds-sync
 # The CRD sync as helm-e2e-install needs it: after the codegen, never beside it. It is a
