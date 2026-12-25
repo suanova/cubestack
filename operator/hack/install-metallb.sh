@@ -151,8 +151,11 @@ if [ -z "${METALLB_READY}" ]; then
   "${KUBECTL}" --context "${CTX}" --request-timeout=60s apply --server-side -f "${OUT}"
 
   echo "waiting for metallb controller and speakers..."
-  "${KUBECTL}" --context "${CTX}" rollout status deployment/controller -n "${NS}" --timeout=300s
-  "${KUBECTL}" --context "${CTX}" rollout status daemonset/speaker -n "${NS}" --timeout=300s
+  # 600s, not 300s: under the runner's concurrent Harbor pulls the rollouts took
+  # 140s and 196s in one passing run, and the speaker then crossed 300s, failing
+  # the install on image-pull latency alone.
+  "${KUBECTL}" --context "${CTX}" rollout status deployment/controller -n "${NS}" --timeout=600s
+  "${KUBECTL}" --context "${CTX}" rollout status daemonset/speaker -n "${NS}" --timeout=600s
 
   # The common case. Not the whole of it — see the probe below.
   "${KUBECTL}" --context "${CTX}" wait --for=condition=Ready pod -n "${NS}" \

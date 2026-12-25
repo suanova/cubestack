@@ -5,6 +5,9 @@ inputs:
   go-version-file:
     description: Path to the sub-project go.mod, relative to the repo root
     required: true
+  cache-dependency-path:
+    description: Path to the module's go.sum, relative to the repo root, used for the cache key
+    required: true
 
 runs:
   using: composite
@@ -13,3 +16,7 @@ runs:
       uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
       with:
         go-version-file: ${{ inputs.go-version-file }}
+        # Sub-projects keep go.sum under api/ and operator/, not the repo root.
+        # Callers pass their own module's go.sum: hashing every go.sum in the
+        # repository would invalidate an unrelated sub-project's cache.
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}

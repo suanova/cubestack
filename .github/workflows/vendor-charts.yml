@@ -108,6 +108,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       # helm is preinstalled on ubuntu-24.04 runners — no install step needed.
       # Package each chart the way its own ci-*-chart.yml packages it for Harbor:
       # the OCI tag is <Chart.yaml version>-latest, and that same string is what
