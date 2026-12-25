@@ -59,11 +59,11 @@ const reasonNotScheduled = "NotScheduled"
 // container so it inherits that container's guard against running without
 // DEVENV_E2E.
 func describeAccepted() {
-	// The tier, family and shard labels sit on the container and are inherited:
-	// every case here is P0 and family E, and all of them run in one shard.
-	// The matrix is different, where the case carries them.
+	// The tier and family labels sit on the container and are inherited: every
+	// case here is P0 and family E, which is not true of the matrix, where the
+	// case is what carries them.
 	Describe("the Accepted condition contract",
-		Label(devenv.TierP0, devenv.LabelShard(devenv.ShardP3), devenv.LabelFamily("E")), func() {
+		Label(devenv.TierP0, devenv.LabelFamily("E")), func() {
 
 			// --- refusals ---
 			//

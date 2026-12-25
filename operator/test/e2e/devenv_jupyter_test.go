@@ -82,7 +82,7 @@ func describeTokenRefill() {
 		Identity: devenv.NonRoot,
 		Cases: func(open func() *devenv.Environment) {
 			It("J2 rolls the workload onto the refilled token, and the new token is the one served",
-				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP3), devenv.LabelFamily("J")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelFamily("J")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 
