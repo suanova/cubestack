@@ -726,6 +726,10 @@ DEV_ENV_IMAGE_REGISTRY ?= $(firstword $(subst /, ,$(DEV_ENV_IMAGE)))
 #
 # DEVENV_E2E_PRIORITY narrows the selection to one shard (`p0`, `p1` or `p2`);
 # empty means the whole selection. CI sets it once per parallel job.
+#
+# -ginkgo.v prints each spec's duration. It is what gives a CI run per-spec
+# timings, and the shard partition above is balanced against them rather than
+# guessed from the suite total.
 .PHONY: helm-e2e-devenv-conformance
 helm-e2e-devenv-conformance: ## Run the CPU-image conformance cases against the helm-e2e kind cluster
 	@config=$$(mktemp); trap 'rm -f "$$config"' EXIT; \
@@ -738,6 +742,7 @@ helm-e2e-devenv-conformance: ## Run the CPU-image conformance cases against the 
 	DEVENV_E2E_TAG=$(DEV_ENV_IMAGE_TAG) \
 	DEVENV_E2E_UP_TIMEOUT=$(DEVENV_E2E_CPU_UP_TIMEOUT) \
 		go test -tags=e2e ./test/e2e/ -v -timeout $(DEVENV_E2E_CPU_TIMEOUT) \
+		-ginkgo.v \
 		-ginkgo.label-filter='$(DEVENV_E2E_CPU_LABELS)'
 
 .PHONY: helm-e2e-uninstall
