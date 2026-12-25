@@ -1,0 +1,49 @@
+# Prow-style PR bot: /lgtm, /approve, /hold, OWNERS approval and auto squash-merge.
+# Implementation lives in suanova/ci-toolkit.
+
+name: pr-bot
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
+  workflow_run:
+    workflows:
+      - CI Operator
+      - CI Portal
+      - Resolve OpenCodeReview threads
+    types: [completed]
+  check_run:
+    types: [completed]
+  status:
+
+permissions: {}
+
+jobs:
+  pr-bot:
+    if: >
+      (github.event_name != 'pull_request_review' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request_review_comment' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issue_comment' ||
+       github.event.issue.pull_request != null)
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    uses: suanova/ci-toolkit/.github/workflows/pr-bot.yaml@main
+    secrets:
+      SUANOVA_BOT_APP_PRIVATE_KEY: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+    with:
+      runner_labels: ${{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
+      bot_client_id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
+      bot_repositories: ${{ github.event.repository.name }}
