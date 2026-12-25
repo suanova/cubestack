@@ -14,7 +14,7 @@ In scope: the image set that now ships — **one image per (accelerator, stack) 
 runtime modes: `spec.type` is injected as `CUBSTACK_TYPE` and the entrypoint runs JupyterLab or sshd
 from it (Gap D). This supersedes the six-image set this document originally scoped — the CPU pair
 `jupyter-minimal` / `ssh-ubuntu22.04` and a jupyter/ssh pair per vendor. §6 records what shipped and
-why the pairs were merged; `images/README.md` and `docs/design/devenv-images/image-contract.md` are
+why the pairs were merged; `cubestack-images/README.md` and `docs/design/devenv-images/image-contract.md` are
 the current description of the images themselves. Plus offline packaging / container image registry
 publishing. **Out of scope**: code-server, `DevEnvironmentTemplate`, GPU driver / RDMA bring-up
 (Installer).
@@ -90,7 +90,7 @@ users of that mechanism, not an exception to it.
 that names an account the image does not have, or a `runAsUser`/`runAsGroup` that does not match the
 uid/gid the image's own sshd and files belong to, surfaces as a failed login or an unusable home
 rather than as a rejected spec. A non-root sshd can only serve the uid it runs as, so the account, the
-numerics, and the mount path have to agree. `images/README.md` lists the correct values per shipped
+numerics, and the mount path have to agree. `cubestack-images/README.md` lists the correct values per shipped
 image.
 
 **An environment running as root is the one case where the pairing is not a constraint on the image.**
@@ -102,7 +102,7 @@ serving `root` alone regardless, because every image creates (or inherits) its f
 locked password - a leading `!` in `/etc/shadow` `useradd` leaves behind, and NGC's `ubuntu` ships the
 same way - and OpenSSH refuses a locked account. Only a root sshd can read `/etc/shadow` at all, so
 that check is skipped throughout the non-root path and is one more thing root mode turns on. The
-refusal is therefore the account's rather than this design's, and is recorded in `images/README.md`
+refusal is therefore the account's rather than this design's, and is recorded in `cubestack-images/README.md`
 for whoever changes a base image. The image still has to be *capable* of root: a root sshd needs
 `/run/sshd`, which the images now ship, and a root env needs the host key at a mode its owner accepts
 (#211). What the *launcher* needs is the controller's to supply rather than the spec's, the same way
@@ -416,7 +416,7 @@ each carrying a shared "platform layer" so that service capability (entrypoint, 
 Jupyter launcher) is written once. They differ in the base and what the base already ships:
 
 ```
-  common scripts (images/common): entrypoint - mode select + optional sshd, then hand off to the
+  common scripts (cubestack-images/common): entrypoint - mode select + optional sshd, then hand off to the
                                   CMD; the sshd drop-in; the Jupyter launcher
                                    | shared by all five images
             +----------------------+----------------------+----------------------+----------------------+
@@ -452,12 +452,12 @@ Key points:
   state a vendor without a device, and its absence is the only spelling of "no accelerator". Saying
   nothing about GPUs therefore means no GPU - a manifest that used to rely on the old `gpuCount`
   default of 1 has to name a `gpu` block to keep its accelerator.
-- **What is shared is the runtime config**: the entrypoint (`images/common/entrypoint.sh` - mode
+- **What is shared is the runtime config**: the entrypoint (`cubestack-images/common/entrypoint.sh` - mode
   selection, the optional sshd, and the hand-off to the image CMD), the sshd drop-in
-  (`images/common/sshd/`), and the Jupyter launcher (`images/common/jupyter/start-jupyter.sh`,
+  (`cubestack-images/common/sshd/`), and the Jupyter launcher (`cubestack-images/common/jupyter/start-jupyter.sh`,
   which expands `NOTEBOOK_ARGS` into `--ServerApp.base_url` - Gap C) are copied into all five.
   The drop-in carries the two per-family values as placeholders, filled by the installer beside it
-  (`images/common/sshd/install-dropin.sh`) - the login account `@SSH_USER@` (`ARG SSH_USER`) and the
+  (`cubestack-images/common/sshd/install-dropin.sh`) - the login account `@SSH_USER@` (`ARG SSH_USER`) and the
   session environment `@SSH_ENV@`, which the installer assembles from the variable names each
   Dockerfile gives it, read out of the build shell's environment, i.e. the base's own. It is a
   placeholder because sshd's `SetEnv` replaces a session's environment rather than extending it, so
@@ -628,7 +628,7 @@ this merge removes the repetition, not the need for it.
 
 ### 6.1 `cuda-pytorch` (NVIDIA)
 
-Shipped as `images/cuda-pytorch/`. This section was written as `base-cuda` on a `nvidia/cuda`
+Shipped as `cubestack-images/cuda-pytorch/`. This section was written as `base-cuda` on a `nvidia/cuda`
 **runtime** base with "bake torch or not" and "runtime or devel" both open; what ships answers both
 at once and not separately, because the base is NVIDIA's own NGC **PyTorch** image
 (`nvcr.io/nvidia/pytorch:<release>-py3`) - the vendor's torch+CUDA stack rather than a bare runtime
@@ -674,7 +674,7 @@ before the rename).
 
 ### 6.2 `maca-pytorch` (Metax)
 
-Shipped as `images/maca-pytorch/`; the name follows §5.1 — `maca` names the accelerator and
+Shipped as `cubestack-images/maca-pytorch/`; the name follows §5.1 — `maca` names the accelerator and
 `pytorch` the stack it carries. This section was written as `base-maca`, and the repository kept
 that `base` vocabulary until the whole set was renamed.
 
@@ -693,7 +693,7 @@ that `base` vocabulary until the whole set was renamed.
   base's host keys, drops the account's sudo-group membership, supplies `tini`, the shared entrypoint
   and sshd drop-in and the shared jupyter launcher, plus `jupyterlab` installed into the vendor's own
   python. It is also **single-arch** (the `-amd64` suffix is part of the package tag, not a
-  multi-arch index), so the published image is amd64-only - see `images/README.md`.
+  multi-arch index), so the published image is amd64-only - see `cubestack-images/README.md`.
 - **Software stack**: the vendor's own python and `torch+metax` build, inherited untouched - jupyterlab
   is installed into that interpreter rather than beside it; stock CUDA wheels remain unusable
   (cu-bridge recompile).
@@ -715,7 +715,7 @@ that `base` vocabulary until the whole set was renamed.
 
 ### 6.3 `cpu-pytorch` (CPU)
 
-Shipped as `images/cpu-pytorch/`, built on **`ubuntu:24.04`** and carrying the CPU build of
+Shipped as `cubestack-images/cpu-pytorch/`, built on **`ubuntu:24.04`** and carrying the CPU build of
 PyTorch. The name follows §5.1 — `cpu` says there is no accelerator, `pytorch` the stack — after a
 spell as `cpu-base` (and `minimal` in the original design). This section was written as two
 candidate CPU images - a thin overlay on docker-stacks' `minimal-notebook`, and a self-build - with
@@ -755,13 +755,13 @@ six-image set did not have.
 
 ### 6.4 `ppu-pytorch` (T-Head)
 
-Shipped as `images/ppu-pytorch/`; the name follows §5.1 — `ppu` names the accelerator (the brand gate
+Shipped as `cubestack-images/ppu-pytorch/`; the name follows §5.1 — `ppu` names the accelerator (the brand gate
 requires that token, §2 #1) and `pytorch` the stack it carries.
 
 - **Base**: the vendor's ready-made PyTorch image,
   `download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123`,
   **mirrored verbatim** into `harbor.isuanova.com/mirrors/download.t-head.cn/docker_release/…` and
-  pinned by digest in `images/Makefile` (`PPU_PACKAGE` / `PPU_BASE_DIGESTS`) — the delivery the
+  pinned by digest in `cubestack-images/ppu-pytorch/image.mk` (`PPU_PACKAGE` / `PPU_BASE_DIGESTS`) — the delivery the
   Metax and NGC packages get, and again with no `BASE_MIRRORS` entry in `operator/Makefile`: it is a
   vendor artifact the platform serves rather than republishes. The vendor publishes it per
   architecture and the mirror carries one `linux/amd64` manifest, so the image is single-platform
@@ -884,37 +884,40 @@ names the accelerator (the brand gate requires that token, §2 #1) and `pytorch`
 
 ---
 
-## 7. Where the Dockerfiles live (decided: monorepo `images/`)
+## 7. Where the Dockerfiles live (decided: separate `cubestack-images` repository)
 
-- **Decided**: a top-level **`images/`** workspace in this monorepo, alongside `operator/` and `web/`.
-  It landed with the build work and holds the shared platform layer (`images/common/`), the per-image
-  Dockerfiles, and the `Makefile` + `hack/smoke.sh` build and acceptance-smoke scripts.
-- Rationale: the operator contract and the e2e suite evolve in the same repo; layered builds (§4) need
-  same-repo references to the shared base; consistent with the existing operator/web two-stack layout.
-- Alternative: a separate Installer/image repo — not recommended (splits contract evolution from builds).
-- **CI**: two workflows, split by what they may do, mirroring how operator and portal are handled.
-  `ci-operator.yml`'s `images-smoke` job builds and smokes the images a change reaches, on any change
-  under `images/**` that is not markdown, on **pull requests** — that is what validates them, and it
-  needs neither a cluster nor registry credentials. Which images those are is answered by
-  `images/hack/changed-images.sh`, the rule the operator workflow asks; `make -C images check-deps
-  check-select` asserts the convention that answer is derived from, and runs its fixtures. Publishing
-  is `ci-images.yml`, on a push to `main` that changes `images/**` or the CI that selects what a
-  change reaches — the publish workflow and the action it delegates to — as **one job per image**,
-  selected by that same rule — the selection *is* the job matrix, so an image the merge did not
-  reach has no job at all rather than a skipped one. Each leg smokes the image it is about to
-  publish, pushes the short-SHA tag with `PUSH_LATEST=0`, and moves its own mutable `:latest` only if
-  `main`'s copy of the paths that decide that image still matches that commit. Three properties hold
-  that together, and each is load-bearing: an image's trigger paths, its gate pathspec and its
-  `retag-latest` set are all the same set — the latter two read from `changed-images.sh paths <image>`
-  rather than restated, so any later commit that could fail its gate has itself started a run that
-  would move the tag; an image's `:latest` is moved only by a run that published it; and each image
-  carries its own concurrency group, so only a run that would redo the same work can cancel one in
-  flight. The granularity is what keeps a merge touching only the CPU image from pulling a 10.5 GiB
-  vendor base on its way to publishing images it could not have changed, and the vendor legs' disk
-  reclaim and long timeout are theirs alone — a CPU image is a fraction of that base. A `vX.Y.Z` tag
-  publishes every image at the version it names and moves no `:latest` (§5).
-- **Still open**: the offline export script (§3.D) — nothing in the repo produces the bundle yet, so
-  an offline install is assembled by hand from the published images.
+- **Superseded**: the original decision was a top-level `images/` workspace in this monorepo, alongside
+  `operator/` and `web/`. The images now live in their own repository, **`suanova/cubestack-images`**,
+  and `suanova/cubestack` no longer carries an `images/` directory. That repository holds the shared
+  platform layer (`cubestack-images/common/`), the per-image `Dockerfile` and `image.mk` (base pin, tag
+  axes, publishing coordinates), the `Makefile` + `hack/` build and acceptance-smoke scripts (including
+  `changed-images.sh`), and the catalogue (`cubestack-images/README.md`, `AGENTS.md`).
+- **Ownership boundary**: `suanova/cubestack` owns the image *contract* and its consumers — this design
+  record, `docs/design/devenv-images/image-contract.md`, the operator and web, and their e2e and
+  conformance suites. `suanova/cubestack-images` owns the *images* — their Dockerfiles, the shared
+  runtime scripts, their base pins and mirror, and the CI that builds, smokes and publishes them. The
+  contract stays here because the operator and web implement it; the images repository points here
+  rather than restating it.
+- **Rationale**: the split gives the images their own CI cadence and runner budget. Image builds pull
+  and unpack multi-gigabyte vendor bases, and a change to that workflow can no longer gate or slow
+  every operator change; the two stacks also bring separate toolchains (Docker/Buildx vs
+  Go/Kubebuilder) and credentials (registry push), which are now separately scoped. Base pins are
+  independent between the two repositories and need not match — each pins what its own Dockerfiles
+  build from.
+- **What is given up**: the same-commit guarantee. A contract change that needs both an image change
+  and an operator change is now an ordered pair of changes across two repositories — the image change
+  lands and publishes first, then the operator change lands against it. The operator e2e already pulls
+  the published `cpu-pytorch` image rather than building one from this tree, so it exercises the
+  published image; an image rename is likewise a two-repo ordered change.
+- **CI** moved with the repository: `cubestack-images`' PR workflow builds and smokes the images a
+  change reaches, and its publish workflow publishes them on merge — one job per image, selected by
+  `cubestack-images/hack/changed-images.sh`, with the same three load-bearing properties (one set for
+  trigger paths, gate pathspec and `retag-latest`; `:latest` moved only by a run that published it;
+  per-image concurrency groups). A `vX.Y.Z` tag publishes every image at the version it names and
+  moves no `:latest` (§5). `make check-deps` and `make check-select` run there, with the fixtures.
+  The `images-smoke` job and `ci-images.yml` are gone from this repository.
+- **Still open**: the offline export script (§3.D) — nothing produces the bundle yet, so an offline
+  install is assembled by hand from the published images.
 
 ---
 
@@ -924,7 +927,7 @@ names the accelerator (the brand gate requires that token, §2 #1) and `pytorch`
 |---|---|---|---|
 | A workspace writability check (uid 1000 writing the home mount: `/home/ubuntu` on all five family images) | workspace storage (cephfs-ephemeral) | **Closed controller-side**: an init container sets the claim root's mode and chowns it — recursively, but only when the owner does not already match — to the container's own identity on the way in, measured on `cephfs-ephemeral`, so the storage class needs no change (Gap A) | — |
 | B non-root sshd binding :22 | controller | **Closed image-side**: sshd listens on 2222 and the Service publishes it as 22, so no capability is ever granted. Retargeting `targetPort`/probe is #173 | base image ssh acceptance |
-| C injecting jupyter `base_url` | controller | **Closed controller-side**: `::withNotebookBaseURL` injects `NOTEBOOK_ARGS=--ServerApp.base_url=/dev/<ns>/<env>/` (replaces a `base_url` the environment declares, keeps its other flags; a `valueFrom`-fed `NOTEBOOK_ARGS` is refused) — the shared launcher expands it, and all five family images carry that launcher (`images/common/jupyter/start-jupyter.sh`, §4). An image with a launcher of its own has to expand the variable itself | — |
+| C injecting jupyter `base_url` | controller | **Closed controller-side**: `::withNotebookBaseURL` injects `NOTEBOOK_ARGS=--ServerApp.base_url=/dev/<ns>/<env>/` (replaces a `base_url` the environment declares, keeps its other flags; a `valueFrom`-fed `NOTEBOOK_ARGS` is refused) — the shared launcher expands it, and all five family images carry that launcher (`cubestack-images/common/jupyter/start-jupyter.sh`, §4). An image with a launcher of its own has to expand the variable itself | — |
 | D mode env | controller | **Closed in #332**: `::desiredPodSpec` injects `CUBSTACK_TYPE` (jupyter or ssh) from `spec.type` as a controller-owned variable (a user-declared value is dropped), and the entrypoint reads it before the baked default; the value participates in the template hash, so one operator upgrade rolls every jupyter/ssh environment once. `vscode` injects nothing | — (vscode hook remains unused) |
 
 ---
@@ -936,12 +939,12 @@ names the accelerator (the brand gate requires that token, §2 #1) and `pytorch`
 | One-image-per-cell model, one image per (accelerator, stack) cell (`cpu-pytorch`, `cuda-pytorch`, `maca-pytorch`, `ppu-pytorch`, `rocm-pytorch`), each serving both runtime modes - shared entrypoint, sshd drop-in and jupyter launcher; uniform account `ubuntu`/1000:1000/`$HOME=/home/ubuntu`, named per environment (`spec.runtime`, `spec.storage.mountPath`). The name grammar is §5.1 | §4, §5.1 | ✅ decided and shipped in #332; the six-image, per-mode set is retired (old repositories keep their tags) |
 | GPU image = self-authored platform + vendor base (layered reuse) | §4 | ✅ decided |
 | Project `suanova`, host `harbor.isuanova.com` (online) / `harbor.local` (offline) | §5 | ✅ decided |
-| Dockerfiles live in monorepo `images/` | §7 | ✅ decided — landed, with CI on both sides (smoke per PR, publish on merge); the offline export script is still open |
-| NVIDIA image: self-authored platform layer on the **mirrored** NGC PyTorch vendor base, which already supplies the account, the interpreter, torch and JupyterLab — so the "bake torch or not" and "runtime or devel" questions this row used to leave open are answered together by the base choice — plus the shared launcher; amd64-only, both modes in one `cuda-pytorch` image | §6.1 | ✅ shipped in `images/` (the earlier `base-cuda` on a bare `nvidia/cuda` runtime is superseded); ⚠️ **to confirm on an NVIDIA node**: the node's driver against the release's CUDA requirement, and the vendor stack under uid 1000 once a device is present |
-| Metax image: self-authored platform layer on the **mirrored** vendor base, plus the shared launcher (`common/jupyter/` — the vendor base ships none), amd64-only — both modes in one `maca-pytorch` image | §6.2 | ✅ shipped in `images/`; ⚠️ **to confirm on a Metax node**: driver model (the base's baked `/opt/mxdriver` vs. what the node injects) and `mx-smi`/`metax-tech.com/gpu` |
-| T-Head image: self-authored platform layer on the **mirrored** PPU vendor base, which already supplies the account, a source-built python 3.12, the vendor's SAIL build of torch and triton, and the PPU SDK — so no PATH correction is needed and JupyterLab is a pip install onto that one interpreter — plus the shared entrypoint, sshd drop-in and launcher; amd64-only; both modes in one `ppu-pytorch` image. The base's own `ENTRYPOINT` is displaced and the two runtime constants it exported (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are baked as `ENV` instead, so an ssh session or a plain `sh -c` sees what the vendor's own container did | §6.4 | ✅ authored in `images/` (#586); ⚠️ **to confirm on a PPU node**: that the driver/SDK versions the base pins match the node, that uid 1000 can open the `alixpu` device nodes (the image's account carries `video`, which the base's own comment says they require; only a device shows it working), and whether `envsetup.sh` needs to be sourced on a node (it is not) |
+| Dockerfiles live in the separate `cubestack-images` repository (originally monorepo `images/`, superseded) | §7 | ✅ split landed — images, base pins and CI live in `suanova/cubestack-images` (smoke per PR, publish on merge); the offline export script is still open |
+| NVIDIA image: self-authored platform layer on the **mirrored** NGC PyTorch vendor base, which already supplies the account, the interpreter, torch and JupyterLab — so the "bake torch or not" and "runtime or devel" questions this row used to leave open are answered together by the base choice — plus the shared launcher; amd64-only, both modes in one `cuda-pytorch` image | §6.1 | ✅ shipped in `cubestack-images/` (the earlier `base-cuda` on a bare `nvidia/cuda` runtime is superseded); ⚠️ **to confirm on an NVIDIA node**: the node's driver against the release's CUDA requirement, and the vendor stack under uid 1000 once a device is present |
+| Metax image: self-authored platform layer on the **mirrored** vendor base, plus the shared launcher (`common/jupyter/` — the vendor base ships none), amd64-only — both modes in one `maca-pytorch` image | §6.2 | ✅ shipped in `cubestack-images/`; ⚠️ **to confirm on a Metax node**: driver model (the base's baked `/opt/mxdriver` vs. what the node injects) and `mx-smi`/`metax-tech.com/gpu` |
+| T-Head image: self-authored platform layer on the **mirrored** PPU vendor base, which already supplies the account, a source-built python 3.12, the vendor's SAIL build of torch and triton, and the PPU SDK — so no PATH correction is needed and JupyterLab is a pip install onto that one interpreter — plus the shared entrypoint, sshd drop-in and launcher; amd64-only; both modes in one `ppu-pytorch` image. The base's own `ENTRYPOINT` is displaced and the two runtime constants it exported (`UMD_PLATFORM_TYPE`, `HGGC_DRIVER_CANDIDATE`) are baked as `ENV` instead, so an ssh session or a plain `sh -c` sees what the vendor's own container did | §6.4 | ✅ authored in `cubestack-images/` (#586); ⚠️ **to confirm on a PPU node**: that the driver/SDK versions the base pins match the node, that uid 1000 can open the `alixpu` device nodes (the image's account carries `video`, which the base's own comment says they require; only a device shows it working), and whether `envsetup.sh` needs to be sourced on a node (it is not) |
 | AMD image: self-authored platform layer on the **mirrored** ROCm PyTorch base, Ubuntu 24.04 with a single python 3.12 and the ROCm torch installed into it, plus the shared entrypoint, sshd drop-in and launcher and JupyterLab on that interpreter; amd64-only; both modes in one `rocm-pytorch` image; the account's `video` group kept | §6.5 | ✅ authored in `cubestack-images/` (#667); ⚠️ **to confirm on an AMD node**: that the node's driver satisfies the baked ROCm runtime, and that uid 1000 can open `/dev/kfd` and `/dev/dri/renderD*` (the base has no `render` group) |
-| CPU image: self-build on `ubuntu:24.04` with `python3`/pip, the CPU build of PyTorch and JupyterLab on the system interpreter, account `ubuntu`/`$HOME=/home/ubuntu`; multi-arch (amd64, arm64); both modes in one `cpu-pytorch` image. The stock docker-stacks overlay (`jovyan`, gid 100) is retired: it was the one layout that needed a `runAsGroup` override | §6.3 | ✅ shipped in `images/` in #332; PyTorch and the `cpu-pytorch` name added in #343; replaces both the earlier `jupyter-minimal` and `ssh-ubuntu22.04` |
+| CPU image: self-build on `ubuntu:24.04` with `python3`/pip, the CPU build of PyTorch and JupyterLab on the system interpreter, account `ubuntu`/`$HOME=/home/ubuntu`; multi-arch (amd64, arm64); both modes in one `cpu-pytorch` image. The stock docker-stacks overlay (`jovyan`, gid 100) is retired: it was the one layout that needed a `runAsGroup` override | §6.3 | ✅ shipped in `cubestack-images/` in #332; PyTorch and the `cpu-pytorch` name added in #343; replaces both the earlier `jupyter-minimal` and `ssh-ubuntu22.04` |
 | Non-root elevation: `spec.runtime.sudo` (default `false`) grants the container's uid passwordless sudo through a controller-written sudoers drop-in. The images ship `sudo` and grant nothing; a root environment needs no grant; the field adds no Pod Security requirement | Gap E | ✅ decided and implemented (issue #330) |
 | Gaps A/B/C/D/E closure | §8, Gap E | ✅ all five closed: A and C controller-side, B and D image-side (D by #332), E by `spec.runtime.sudo` — the images ship sudo and grant nothing, and the controller writes the rule only when the spec asks (issue #330) |
 

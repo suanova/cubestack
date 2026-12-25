@@ -22,7 +22,7 @@ describe("DEV_IMAGES", () => {
     // Stated in full because the catalog drifted silently once already: it kept
     // offering base-cuda and base-maca after both were superseded — bare vendor
     // SDK images with no ENTRYPOINT, no sshd and no launch chain — and never
-    // offered the four vendor images the project publishes (images/README.md).
+    // offered the four vendor images the project publishes (cubestack-images/README.md).
     // Changing the set means changing this list too.
     expect(DEV_IMAGES.map((image) => image.tag)).toEqual([
       "harbor.isuanova.com/suanova/cpu-pytorch:latest",

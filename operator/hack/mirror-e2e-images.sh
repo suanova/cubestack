@@ -149,12 +149,12 @@ for pin in "${PINNED[@]}"; do
     echo "  STALE  ${ref}" >&2
     if [ -n "${got}" ]; then
       echo "         the mirrored tag is now ${got}; the build resolves the pinned ${want}." >&2
-      echo "         Upstream moved. Update BASE_MIRRORS (operator/Makefile) — and images/Makefile's" >&2
-      echo "         BASE_ARGS, for the bases it names too — to ${ref}@${got}, then re-run this script." >&2
+      echo "         Upstream moved. Update BASE_MIRRORS (operator/Makefile) to" >&2
+      echo "         ${ref}@${got}, then re-run this script." >&2
     else
       echo "         the mirrored tag does not resolve, but the build pins ${want}." >&2
-      echo "         Re-mirror it, or set BASE_MIRRORS (operator/Makefile) and images/Makefile's" >&2
-      echo "         BASE_ARGS to the digest the mirror should hold." >&2
+      echo "         Re-mirror it, or set BASE_MIRRORS (operator/Makefile) to the digest" >&2
+      echo "         the mirror should hold." >&2
     fi
     stale=$((stale + 1))
   fi
