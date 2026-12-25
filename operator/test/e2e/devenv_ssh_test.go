@@ -156,7 +156,7 @@ func describeUserKeys() {
 		},
 		Cases: func(open func() *devenv.Environment) {
 			It("I7 admits every key the user's Secret carries, and no other",
-				Label(devenv.TierP1, devenv.LabelFamily("I")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP2), devenv.LabelFamily("I")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 					sess := sshReadyWithKey(ctx, env, keyA.Signer)
@@ -188,7 +188,7 @@ func describeUserKeys() {
 				})
 
 			It("I2 reaches a running environment with a key added to the user's Secret, without rolling it",
-				Label(devenv.TierP1, devenv.LabelFamily("I")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP2), devenv.LabelFamily("I")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 					sess := sshReadyWithKey(ctx, env, keyA.Signer)
@@ -228,7 +228,7 @@ func describeUserKeys() {
 				})
 
 			It("I6 admits a key the user placed in their own $HOME, not just the platform's file",
-				Label(devenv.TierP1, devenv.LabelFamily("I")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP2), devenv.LabelFamily("I")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 					sess := sshReadyWithKey(ctx, env, keyA.Signer)
@@ -510,7 +510,7 @@ func describeLiveRemovedEntry() {
 		},
 		Cases: func(open func() *devenv.Environment) {
 			It("I5 keeps the environment's own keys when its keys Secret loses the entry",
-				Label(devenv.TierP1, devenv.LabelFamily("I")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP2), devenv.LabelFamily("I")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 					podBefore, err := env.PodUID(ctx)
