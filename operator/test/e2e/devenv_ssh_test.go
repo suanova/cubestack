@@ -367,7 +367,7 @@ func describeSSHWithdrawal() {
 		Identity: devenv.NonRoot,
 		Cases: func(open func() *devenv.Environment) {
 			It("I4 withdraws the ssh endpoint and releases its port when the exposure is turned off",
-				Label(devenv.TierP1, devenv.LabelFamily("I")), func(ctx SpecContext) {
+				Label(devenv.TierP1, devenv.LabelShard(devenv.ShardP3), devenv.LabelFamily("I")), func(ctx SpecContext) {
 					env := open()
 					running(ctx, env)
 
