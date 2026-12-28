@@ -180,6 +180,8 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 	}
 	var outcome vmRebuildOutcome
 	if problem == "" && desired.Status.Phase != nil &&
+		(desired.Status.Phase.Name != aiv1alpha1.VMPhaseFailed ||
+			desired.Status.Phase.Reason == reasonVMRebuildTimeout) &&
 		desired.Status.Phase.Name != aiv1alpha1.VMPhaseStopped &&
 		desired.Status.Phase.Name != aiv1alpha1.VMPhaseTerminating &&
 		now.Sub(state.startedAt) >= cfg.RebuildTimeout {

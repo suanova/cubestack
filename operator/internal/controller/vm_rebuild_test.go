@@ -537,7 +537,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Consistently(emitted).ShouldNot(Receive())
 	})
 
-	It("escalates a rebuild past the timeout in a non-Pending phase", func() {
+	It("preserves an unrelated Failed phase past the rebuild deadline", func() {
 		started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 		env := rebuildTestEnv()
 		env.Annotations = rebuildActiveAnnotations(started)
@@ -547,15 +547,15 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		desired := env.DeepCopy()
 		desired.Status.Phase = &aiv1alpha1.VMPhase{
 			Name:    aiv1alpha1.VMPhaseFailed,
-			Reason:  "PlatformNotReady",
-			Message: "the platform could not place the guest",
+			Reason:  "ImportFailed",
+			Message: "the system disk could not be populated",
 		}
 		_, outcome, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, started.Add(16*time.Minute))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
-		Expect(desired.Status.Phase.Reason).To(Equal(reasonVMRebuildTimeout))
-		Expect(desired.Status.Phase.Message).To(ContainSubstring("the platform could not place the guest"))
-		Expect(outcome.timeoutMessage).NotTo(BeEmpty())
+		Expect(desired.Status.Phase.Reason).To(Equal("ImportFailed"))
+		Expect(desired.Status.Phase.Message).To(Equal("the system disk could not be populated"))
+		Expect(outcome.timeoutMessage).To(BeEmpty())
 	})
 
 	It("preserves the timeout transition time when the waiting message changes", func() {

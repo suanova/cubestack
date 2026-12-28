@@ -372,10 +372,10 @@ func vmGPUPCISelectorIsMetaX(selector string) bool {
 
 // vmGPUNodeCheck reports why a node cannot give the environment its cards, or
 // "" when one matching ready, schedulable node has count free. A healthy VMI
-// already running on a Ready node keeps that node eligible even when it is
-// cordoned: only replacement placement is blocked. A node without the device
-// resource is GpuNotReadyOnNode; a node whose cards are all allocated is
-// InsufficientGpu.
+// already running on a matching Ready node keeps that node eligible even when
+// it is cordoned: only replacement placement is blocked. A node without the
+// device resource is GpuNotReadyOnNode; a node whose cards are all allocated
+// is InsufficientGpu.
 func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	cfg VMEnvironmentControllerConfig, req *vmGPURequest, vmi *unstructured.Unstructured,
 ) (string, string, error) {
@@ -396,12 +396,11 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 	matched := false
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		guest := node.Name == guestNode && vmNodeReady(node)
-		if !guest && !vmNodeMatchesSelector(node, selector) {
+		if !vmNodeMatchesSelector(node, selector) {
 			continue
 		}
 		matched = true
-		if guest || vmNodeSchedulable(node, vmGPUActive(env)) {
+		if (node.Name == guestNode && vmNodeReady(node)) || vmNodeSchedulable(node, vmGPUActive(env)) {
 			candidates = append(candidates, node)
 		}
 	}

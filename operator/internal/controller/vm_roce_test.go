@@ -734,6 +734,19 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			Expect(state.reason).To(Equal(reasonReady))
 			Expect(state.address).To(Equal(vmTestRoCEAddress))
 		})
+		It("does not count a running guest's node that no longer matches the selector", func() {
+			env := roceEnvironment()
+			env.Spec.NodeSelector = map[string]string{"example.com/zone": "old-zone"}
+			node := roceTestNode(1)
+			vmi := rebuildTestVMI(env, vmTestNodeName, nil)
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeFalse())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+		})
+
 		It("does not keep a running guest's node eligible when it is NotReady", func() {
 			env := roceEnvironment()
 			node := roceTestNode(1)

@@ -104,8 +104,8 @@ func gpuTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
 	}
 }
 
-func gpuTestLauncherPod(name, namespace, envName string) *corev1.Pod {
-	pod := gpuTestPod(name, namespace, vmLabels(envName))
+func gpuTestLauncherPod(namespace, envName string) *corev1.Pod {
+	pod := gpuTestPod("own", namespace, vmLabels(envName))
 	pod.Labels[virtLauncherLabel] = virtLauncherLabelValue
 	pod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
@@ -580,7 +580,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Spec.Unschedulable = true
-			own := gpuTestLauncherPod("own", env.Namespace, env.Name)
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
 			state, err := r.reconcileVMGPU(ctx, env, vmi)
@@ -588,11 +588,23 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(state.ready).To(BeTrue())
 		})
 
+		It("does not count a running guest's node that no longer matches the selector", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
+			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
+			state, err := r.reconcileVMGPU(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+			Expect(state.message).To(ContainSubstring("No node matches"))
+		})
+
 		It("does not keep a running guest's node eligible when it is NotReady", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
-			own := gpuTestLauncherPod("own", env.Namespace, env.Name)
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
 			state, err := r.reconcileVMGPU(ctx, env, vmi)
@@ -688,7 +700,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports Ready when the node has free cards and excludes the environment's own launcher pod", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
-			own := gpuTestLauncherPod("own", env.Namespace, env.Name)
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())

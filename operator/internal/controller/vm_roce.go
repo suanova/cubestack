@@ -383,9 +383,10 @@ func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network, r
 // resource name, an absent SR-IOV policy, or a lost node), or every advertised
 // VF on those nodes is already requested by a pod. Both leave the environment
 // Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2). A healthy
-// VMI already running on a Ready node keeps that node eligible even when it is
-// cordoned: the guest still holds its VF, and only replacement placement is
-// blocked. A NotReady guest node stays excluded.
+// VMI already running on a matching Ready node keeps that node eligible even
+// when it is cordoned: the guest still holds its VF, and only replacement
+// placement is blocked. A NotReady guest node, or one that no longer matches
+// the selector, stays excluded.
 func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured, resource string,
 ) (string, error) {
@@ -406,8 +407,11 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	var total int64
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
+		if !vmNodeMatchesSelector(node, selector) {
+			continue
+		}
 		if node.Name != guestNode || !vmNodeReady(node) {
-			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+			if !vmNodeSchedulable(node, vmGPUActive(env)) {
 				continue
 			}
 		}
