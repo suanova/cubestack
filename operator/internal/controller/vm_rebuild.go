@@ -51,6 +51,13 @@ const (
 	// still be matched after the Node object is deleted.
 	vmRebuildFromHostnameAnnotation = "ai.cubestack.io/rebuild-from-hostname"
 
+	// vmNodeHostnameAnnotation records the hostname label observed for the node
+	// the guest last ran on, paired with that node's name in
+	// vmNodeHostnameNodeAnnotation. It preserves the label when the Node object
+	// is deleted before the rebuild clock starts.
+	vmNodeHostnameAnnotation     = "ai.cubestack.io/node-hostname"
+	vmNodeHostnameNodeAnnotation = "ai.cubestack.io/node-hostname-node"
+
 	// reasonVMRebuilt is the Warning event §12.1 raises after a node-failure
 	// rebuild completes. The guest's memory state was lost.
 	reasonVMRebuilt = "Rebuilt"
@@ -147,9 +154,17 @@ func (r *VMEnvironmentReconciler) startVMRebuild(ctx context.Context, env, desir
 	started := now.UTC().Truncate(time.Second)
 	hostname, err := r.vmNodeHostname(ctx, env.Status.Node)
 	if err != nil {
+		// A failed step must not persist the node ordinary observation cleared:
+		// an empty stored node with no rebuild marker would hide the node failure
+		// from the retry.
+		desired.Status.Node = env.Status.Node
 		return result, vmRebuildOutcome{}, err
 	}
+	if hostname == "" && env.Annotations[vmNodeHostnameNodeAnnotation] == env.Status.Node {
+		hostname = env.Annotations[vmNodeHostnameAnnotation]
+	}
 	if err := r.writeVMRebuildState(ctx, env, started.Format(time.RFC3339), env.Status.Node, hostname); err != nil {
+		desired.Status.Node = env.Status.Node
 		return result, vmRebuildOutcome{}, err
 	}
 	desired.Status.Node = ""
@@ -383,6 +398,9 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 			return "", err
 		}
 		hostname = label
+		if hostname == "" && env.Annotations[vmNodeHostnameNodeAnnotation] == lostNode {
+			hostname = env.Annotations[vmNodeHostnameAnnotation]
+		}
 		if hostname == "" {
 			hostname = lostNode
 		}
@@ -415,6 +433,52 @@ func (r *VMEnvironmentReconciler) vmNodeHostname(ctx context.Context, name strin
 		return "", err
 	}
 	return node.Labels[corev1.LabelHostname], nil
+}
+
+// recordVMNodeHostname remembers the hostname label of the node the guest runs
+// on, paired with the node's name, so vmRebuildSystemDiskProblem can still
+// classify system-disk node affinity after the Node object is deleted before
+// the rebuild clock starts. It writes only when the observed pair changed.
+func (r *VMEnvironmentReconciler) recordVMNodeHostname(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	nodeName string, nodes []corev1.Node,
+) error {
+	if nodeName == "" {
+		return nil
+	}
+	hostname := ""
+	for i := range nodes {
+		if nodes[i].Name == nodeName {
+			hostname = nodes[i].Labels[corev1.LabelHostname]
+			break
+		}
+	}
+	if hostname == "" {
+		return nil
+	}
+	if env.Annotations[vmNodeHostnameNodeAnnotation] == nodeName &&
+		env.Annotations[vmNodeHostnameAnnotation] == hostname {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{metadataField: map[string]any{
+		annotationsField: map[string]any{
+			vmNodeHostnameNodeAnnotation: nodeName,
+			vmNodeHostnameAnnotation:     hostname,
+		},
+	}})
+	if err != nil {
+		return fmt.Errorf("building the node hostname patch: %w", err)
+	}
+	obj := &aiv1alpha1.VMEnvironment{ObjectMeta: metav1.ObjectMeta{Namespace: env.Namespace, Name: env.Name}}
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, body)); err != nil {
+		return fmt.Errorf("recording the node hostname on %s/%s: %w", env.Namespace, env.Name, err)
+	}
+	env.ResourceVersion = obj.ResourceVersion
+	if env.Annotations == nil {
+		env.Annotations = map[string]string{}
+	}
+	env.Annotations[vmNodeHostnameNodeAnnotation] = nodeName
+	env.Annotations[vmNodeHostnameAnnotation] = hostname
+	return nil
 }
 
 // vmPersistentVolumeNodeBound reports whether the volume is tied to the lost

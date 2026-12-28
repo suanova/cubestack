@@ -200,6 +200,60 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 			"the stored node is restored so the retry still sees the node failure")
 	})
 
+	It("keeps the stored node when the lost node's hostname cannot be read", func() {
+		env := rebuildTestEnv()
+		vm := rebuildTestVM(env)
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+			WithObjects(env, vm).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+					opts ...client.GetOption,
+				) error {
+					if _, ok := obj.(*corev1.Node); ok {
+						return errors.New("apiserver unavailable")
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		r, _, _ := newLifecycleReconciler(env)
+		r.Client, r.APIReader = c, c
+
+		desired := env.DeepCopy()
+		desired.Status.Node = ""
+		_, _, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, time.Now())
+		Expect(err).To(MatchError(ContainSubstring("apiserver unavailable")))
+		Expect(desired.Status.Node).To(Equal(vmTestNodeName),
+			"the stored node is restored so the retry still sees the node failure")
+	})
+
+	It("keeps the stored node when storing the rebuild clock fails", func() {
+		env := rebuildTestEnv()
+		vm := rebuildTestVM(env)
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+			WithObjects(env, vm).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch,
+					opts ...client.PatchOption,
+				) error {
+					if _, ok := obj.(*aiv1alpha1.VMEnvironment); ok {
+						return errors.New("apiserver unavailable")
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+		r, _, _ := newLifecycleReconciler(env)
+		r.Client, r.APIReader = c, c
+
+		desired := env.DeepCopy()
+		desired.Status.Node = ""
+		_, _, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, time.Now())
+		Expect(err).To(MatchError(ContainSubstring("apiserver unavailable")))
+		Expect(desired.Status.Node).To(Equal(vmTestNodeName),
+			"the stored node is restored so the retry still sees the node failure")
+	})
+
 	It("keeps the stored node when a reconcile step fails after observation", func() {
 		env := underlayEnvironment()
 		env.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhaseRunning, Reason: reasonReady}
@@ -485,6 +539,58 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		claim := rebuildRootClaim(env, "pv-hostname-deleted")
 		pv := &corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{Name: "pv-hostname-deleted"},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{
+					CSI: &corev1.CSIPersistentVolumeSource{Driver: rebuildRBDDriver},
+				},
+				NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{
+							Key: gpuTestHostnameLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{rebuildHostnameA},
+						}},
+					}},
+				}},
+			},
+		}
+		Expect(c.Create(ctx, claim)).To(Succeed())
+		Expect(c.Create(ctx, pv)).To(Succeed())
+
+		next := stored.DeepCopy()
+		next.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhasePending, Reason: rebuildSchedulingReason,
+			Message: rebuildSchedulingMessage}
+		_, _, err = r.reconcileVMRebuild(ctx, stored, next, ctrl.Result{}, now.Add(time.Minute))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(next.Status.Phase.Reason).To(Equal(reasonVMStorageUnavailable))
+	})
+
+	It("keeps the lost node's hostname when the Node is deleted before the rebuild clock starts", func() {
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		env := rebuildTestEnv()
+		vm := rebuildTestVM(env)
+		vmi := rebuildTestVMI(env, vmTestNodeName, nil)
+		nodeA := rebuildTestNode(vmTestNodeName, map[string]string{gpuTestHostnameLabel: rebuildHostnameA})
+		r, c, _ := newLifecycleReconciler(env, vm, vmi, nodeA)
+
+		desired := env.DeepCopy()
+		_, err := r.observeAndPublish(ctx, desired, env, vmRuntimeState{
+			vm: vm, vmi: vmi, nodes: []corev1.Node{*nodeA},
+			storagePhase: diskPhaseReady, guestAgentExpected: true,
+			ssh: vmSSHProbeState{probed: true, reachable: true},
+			now: now, bootTimeout: time.Hour,
+		}, vmRouteState{ready: true}, true, false)
+		Expect(err).NotTo(HaveOccurred())
+
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmNodeHostnameAnnotation, rebuildHostnameA))
+		Expect(stored.Annotations).To(HaveKeyWithValue(vmNodeHostnameNodeAnnotation, vmTestNodeName))
+
+		Expect(c.Delete(ctx, nodeA)).To(Succeed())
+		Expect(c.Delete(ctx, vmi)).To(Succeed())
+		claim := rebuildRootClaim(env, "pv-hostname-deleted-early")
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-hostname-deleted-early"},
 			Spec: corev1.PersistentVolumeSpec{
 				PersistentVolumeSource: corev1.PersistentVolumeSource{
 					CSI: &corev1.CSIPersistentVolumeSource{Driver: rebuildRBDDriver},

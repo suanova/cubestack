@@ -808,6 +808,9 @@ func (r *VMEnvironmentReconciler) observeAndPublish(ctx context.Context, desired
 	} else {
 		desired.Status.Node = vmiNode(state.vmi)
 	}
+	if err := r.recordVMNodeHostname(ctx, env, desired.Status.Node, state.nodes); err != nil {
+		return ctrl.Result{}, err
+	}
 	setGuestReadyCondition(&desired.Status, env, state.vmi, state.guestAgentExpected, state.ssh, phase)
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable,
 		state.liveMigratable, state.liveMigratableReason, state.liveMigratableMessage)
