@@ -348,6 +348,12 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 	}
+	// Emitted only once the transition is stored: a failed write leaves the old
+	// status in place, and the retry would announce the same transition again.
+	// It runs before the rebuild cleanup: a failed cleanup must not discard
+	// these transitions, which the stored status already makes unannounceable
+	// on the retry.
+	r.emitVMTransition(&env, desired, provisioned)
 	// Clear the rebuild marker only after the completion is stored: if the
 	// status write above failed, the retry still sees the active rebuild and
 	// reproduces the Rebuilt outcome instead of losing it.
@@ -356,9 +362,6 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 	}
-	// Emitted only once the transition is stored: a failed write leaves the old
-	// status in place, and the retry would announce the same transition again.
-	r.emitVMTransition(&env, desired, provisioned)
 	r.emitVMRebuildOutcome(&env, rebuild)
 	return result, reconcileErr
 }
@@ -1084,7 +1087,7 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 		return r.networkStepFailure(desired, platform, vmReasonUnderlayUnavailable, startWanted, err)
 	}
 	desired.Status.IP = underlay.address
-	roce, err := r.reconcileRoCE(ctx, env)
+	roce, err := r.reconcileRoCE(ctx, env, vmi)
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
 	}

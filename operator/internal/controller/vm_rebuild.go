@@ -27,8 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -99,7 +97,11 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 		return result, vmRebuildOutcome{}, err
 	}
 	state := vmRebuildStateFrom(env)
-	if r.vmRebuildSuppressed(env, desired, vm, vmi) {
+	lostNode := env.Status.Node
+	if state.active && state.fromNode != "" {
+		lostNode = state.fromNode
+	}
+	if r.vmRebuildSuppressed(env, desired, vm, vmi, lostNode) {
 		if state.active {
 			if err := r.writeVMRebuildState(ctx, env, "", ""); err != nil {
 				return result, vmRebuildOutcome{}, err
@@ -123,7 +125,7 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 func (r *VMEnvironmentReconciler) startVMRebuild(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured, result ctrl.Result, node string, cfg VMEnvironmentControllerConfig, now time.Time,
 ) (ctrl.Result, vmRebuildOutcome, error) {
-	if !vmRebuildCandidate(env, node) || vmRebuildMigrationSupersedes(env, vmi) {
+	if !vmRebuildCandidate(env, node) || vmRebuildMigrationSupersedes(env, vmi, env.Status.Node) {
 		return result, vmRebuildOutcome{}, nil
 	}
 	if node != "" {
@@ -193,7 +195,7 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 // restart or stop is in flight, the spec is refused, a recovery stop is under
 // way, or a live migration explains the instance.
 func (r *VMEnvironmentReconciler) vmRebuildSuppressed(env, desired *aiv1alpha1.VMEnvironment,
-	vm, vmi *unstructured.Unstructured,
+	vm, vmi *unstructured.Unstructured, lostNode string,
 ) bool {
 	if !env.Spec.Running || env.DeletionTimestamp != nil {
 		return true
@@ -211,7 +213,7 @@ func (r *VMEnvironmentReconciler) vmRebuildSuppressed(env, desired *aiv1alpha1.V
 	if vm != nil && !vmStoredRunning(vm) {
 		return true
 	}
-	return vmRebuildMigrationSupersedes(env, vmi)
+	return vmRebuildMigrationSupersedes(env, vmi, lostNode)
 }
 
 // vmRestartOrStopInFlight reports whether the stored VM record still carries a
@@ -244,14 +246,17 @@ func vmRebuildCandidate(env *aiv1alpha1.VMEnvironment, node string) bool {
 
 // vmRebuildMigrationSupersedes reports whether a live migration explains the
 // instance. A migration's own status record and the VMI's migrationState are
-// evidence; a node-failure rebuild leaves both absent.
-func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructured.Unstructured) bool {
+// evidence; a node-failure rebuild leaves both absent. A successful migration
+// counts only when it started from the node the guest is being rebuilt from:
+// an older record from another source node must not hide a later rebuild.
+func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructured.Unstructured, lostNode string) bool {
 	if migration := env.Status.Migration; migration != nil {
 		switch migration.State {
 		case reasonPending, reasonRunning:
 			return true
 		case vmMigrationSucceeded:
-			if vmi != nil && migration.TargetNode != "" && vmiNode(vmi) == migration.TargetNode {
+			if vmi != nil && migration.TargetNode != "" && vmiNode(vmi) == migration.TargetNode &&
+				migration.SourceNode == lostNode {
 				return true
 			}
 		}
@@ -290,13 +295,7 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 	if err != nil {
 		return "", err
 	}
-	var nodes corev1.NodeList
-	if pv.Spec.Local == nil && pv.Spec.HostPath == nil && pv.Spec.NodeAffinity != nil && pv.Spec.NodeAffinity.Required != nil {
-		if err := reader.List(ctx, &nodes); err != nil {
-			return "", err
-		}
-	}
-	if vmPersistentVolumeNodeBound(pv, nodes.Items, lostNode) {
+	if vmPersistentVolumeNodeBound(pv, lostNode) {
 		return fmt.Sprintf("The system disk's PersistentVolume %q is bound to a node and cannot be mounted on another node after a node failure", pv.Name), nil
 	}
 	return "", nil
@@ -304,86 +303,49 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 
 // vmPersistentVolumeNodeBound reports whether the volume is tied to the lost
 // node, so it cannot mount elsewhere. Local and hostPath volumes live on one
-// node. A required node affinity is only a binding when no node other than the
-// lost one matches it; a selector covering several nodes still permits a
-// rebuild onto another matching node.
-func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, nodes []corev1.Node, lostNode string) bool {
+// node. A required node affinity is a binding only when the selector names the
+// lost node itself via metadata.name or kubernetes.io/hostname: any other
+// selector may match a node that is temporarily absent or joins later, so the
+// rebuild stays pending rather than failing on an empty current match set.
+func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, lostNode string) bool {
 	if pv.Spec.Local != nil || pv.Spec.HostPath != nil {
 		return true
 	}
 	if pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
 		return false
 	}
-	for i := range nodes {
-		node := &nodes[i]
-		if node.Name == lostNode {
-			continue
-		}
-		if vmNodeMatchesNodeSelector(node, pv.Spec.NodeAffinity.Required) {
+	terms := pv.Spec.NodeAffinity.Required.NodeSelectorTerms
+	if len(terms) == 0 {
+		return false
+	}
+	for i := range terms {
+		if !vmNodeSelectorTermPinsNode(terms[i], lostNode) {
 			return false
 		}
 	}
 	return true
 }
 
-// vmNodeMatchesNodeSelector reports whether a node satisfies a node selector,
-// following the scheduler's semantics: terms are ORed, and each term's
-// expressions and fields are ANDed.
-func vmNodeMatchesNodeSelector(node *corev1.Node, selector *corev1.NodeSelector) bool {
-	for i := range selector.NodeSelectorTerms {
-		if vmNodeMatchesNodeSelectorTerm(node, selector.NodeSelectorTerms[i]) {
+// vmNodeSelectorTermPinsNode reports whether a required node-affinity term can
+// only match the named node: it requires metadata.name or kubernetes.io/hostname
+// to be exactly that name.
+func vmNodeSelectorTermPinsNode(term corev1.NodeSelectorTerm, nodeName string) bool {
+	for i := range term.MatchFields {
+		if vmNodeRequirementPinsNode(term.MatchFields[i], "metadata.name", nodeName) {
+			return true
+		}
+	}
+	for i := range term.MatchExpressions {
+		if vmNodeRequirementPinsNode(term.MatchExpressions[i], corev1.LabelHostname, nodeName) {
 			return true
 		}
 	}
 	return false
 }
 
-func vmNodeMatchesNodeSelectorTerm(node *corev1.Node, term corev1.NodeSelectorTerm) bool {
-	if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
-		return false
-	}
-	for i := range term.MatchExpressions {
-		if !vmNodeLabelsMatchRequirement(labels.Set(node.Labels), term.MatchExpressions[i]) {
-			return false
-		}
-	}
-	for i := range term.MatchFields {
-		if !vmNodeLabelsMatchRequirement(labels.Set{"metadata.name": node.Name}, term.MatchFields[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func vmNodeLabelsMatchRequirement(values labels.Set, requirement corev1.NodeSelectorRequirement) bool {
-	op, ok := vmNodeSelectorSelectionOperator(requirement.Operator)
-	if !ok {
-		return false
-	}
-	req, err := labels.NewRequirement(requirement.Key, op, requirement.Values)
-	if err != nil {
-		return false
-	}
-	return req.Matches(values)
-}
-
-func vmNodeSelectorSelectionOperator(op corev1.NodeSelectorOperator) (selection.Operator, bool) {
-	switch op {
-	case corev1.NodeSelectorOpIn:
-		return selection.In, true
-	case corev1.NodeSelectorOpNotIn:
-		return selection.NotIn, true
-	case corev1.NodeSelectorOpExists:
-		return selection.Exists, true
-	case corev1.NodeSelectorOpDoesNotExist:
-		return selection.DoesNotExist, true
-	case corev1.NodeSelectorOpGt:
-		return selection.GreaterThan, true
-	case corev1.NodeSelectorOpLt:
-		return selection.LessThan, true
-	default:
-		return "", false
-	}
+func vmNodeRequirementPinsNode(requirement corev1.NodeSelectorRequirement, key, nodeName string) bool {
+	return requirement.Key == key && requirement.Operator == corev1.NodeSelectorOpIn &&
+		len(requirement.Values) == 1 && requirement.Values[0] == nodeName
 }
 
 // setVMRebuildStorageUnavailable records a system disk that cannot follow its
@@ -427,12 +389,12 @@ func vmRebuildDurationLabel(timeout time.Duration) string {
 }
 
 // setVMRebuildTimeout escalates a pending rebuild to Failed. The stored phase
-// is reused when it is already this timeout, so repeated passes do not renew
-// LastTransitionTime.
+// is reused whenever it is already this timeout, so repeated passes do not
+// renew LastTransitionTime even when the underlying wait message changes.
 func setVMRebuildTimeout(status *aiv1alpha1.VMEnvironmentStatus, stored *aiv1alpha1.VMPhase, message string) {
-	if stored != nil && stored.Name == aiv1alpha1.VMPhaseFailed && stored.Reason == reasonVMRebuildTimeout &&
-		stored.Message == message {
+	if stored != nil && stored.Name == aiv1alpha1.VMPhaseFailed && stored.Reason == reasonVMRebuildTimeout {
 		phase := *stored
+		phase.Message = message
 		status.Phase = &phase
 		return
 	}

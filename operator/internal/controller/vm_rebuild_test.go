@@ -17,7 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
 	"maps"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -31,6 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	ipamv1alpha1 "github.com/suanova/cubestack/api/ipam/v1alpha1"
 	aiv1alpha1 "github.com/suanova/cubestack/api/v1alpha1"
@@ -60,6 +65,7 @@ func rebuildTestVM(env *aiv1alpha1.VMEnvironment) *unstructured.Unstructured {
 
 const (
 	rebuildNodeNameField     = "nodeName"
+	rebuildNodeBName         = "node-b"
 	rebuildSchedulingReason  = "Scheduling"
 	rebuildSchedulingMessage = "The guest is being scheduled"
 	rebuildRBDDriver         = "rbd.csi.ceph.com"
@@ -135,16 +141,16 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		env := rebuildTestEnv()
 		env.Annotations = rebuildActiveAnnotations(started)
 		vm := rebuildTestVM(env)
-		vmi := rebuildTestVMI(env, "node-b", nil)
+		vmi := rebuildTestVMI(env, rebuildNodeBName, nil)
 		r, c, emitted := newLifecycleReconciler(env, vm, vmi)
 
 		desired := env.DeepCopy()
 		_, outcome, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, started.Add(time.Minute))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(outcome.rebuiltFrom).To(Equal(vmTestNodeName))
-		Expect(outcome.rebuiltTo).To(Equal("node-b"))
+		Expect(outcome.rebuiltTo).To(Equal(rebuildNodeBName))
 		Expect(outcome.clearRebuildState).To(BeTrue())
-		Expect(desired.Status.Node).To(Equal("node-b"))
+		Expect(desired.Status.Node).To(Equal(rebuildNodeBName))
 
 		stored := &aiv1alpha1.VMEnvironment{}
 		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
@@ -160,7 +166,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Eventually(emitted).Should(Receive(And(
 			ContainSubstring(corev1.EventTypeWarning),
 			ContainSubstring(reasonVMRebuilt),
-			ContainSubstring("node-b"),
+			ContainSubstring(rebuildNodeBName),
 			ContainSubstring(vmTestNodeName),
 		)))
 	})
@@ -168,15 +174,15 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 	It("records an immediate rebuild when KubeVirt already moved the instance between passes", func() {
 		env := rebuildTestEnv()
 		vm := rebuildTestVM(env)
-		vmi := rebuildTestVMI(env, "node-b", nil)
+		vmi := rebuildTestVMI(env, rebuildNodeBName, nil)
 		r, c, emitted := newLifecycleReconciler(env, vm, vmi)
 
 		desired := env.DeepCopy()
 		_, outcome, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, time.Now())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(outcome.rebuiltFrom).To(Equal(vmTestNodeName))
-		Expect(outcome.rebuiltTo).To(Equal("node-b"))
-		Expect(desired.Status.Node).To(Equal("node-b"))
+		Expect(outcome.rebuiltTo).To(Equal(rebuildNodeBName))
+		Expect(desired.Status.Node).To(Equal(rebuildNodeBName))
 		Expect(desired.Status.Phase.Reason).To(Equal(reasonReady))
 
 		stored := &aiv1alpha1.VMEnvironment{}
@@ -283,7 +289,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 			},
 		}
 		nodeA := rebuildTestNode(vmTestNodeName, map[string]string{rebuildZoneLabel: rebuildZoneValue})
-		nodeB := rebuildTestNode("node-b", map[string]string{rebuildZoneLabel: rebuildZoneValue})
+		nodeB := rebuildTestNode(rebuildNodeBName, map[string]string{rebuildZoneLabel: rebuildZoneValue})
 		r, _, _ := newLifecycleReconciler(env, vm, claim, pv, nodeA, nodeB)
 
 		desired := env.DeepCopy()
@@ -317,7 +323,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 			},
 		}
 		nodeA := rebuildTestNode(vmTestNodeName, map[string]string{gpuTestHostnameLabel: vmTestNodeName})
-		nodeB := rebuildTestNode("node-b", map[string]string{gpuTestHostnameLabel: "node-b"})
+		nodeB := rebuildTestNode(rebuildNodeBName, map[string]string{gpuTestHostnameLabel: rebuildNodeBName})
 		r, _, _ := newLifecycleReconciler(env, vm, claim, pv, nodeA, nodeB)
 
 		desired := env.DeepCopy()
@@ -327,6 +333,39 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
 		Expect(desired.Status.Phase.Reason).To(Equal(reasonVMStorageUnavailable))
+	})
+
+	It("keeps a rebuild pending when the system disk's node affinity matches only the lost node", func() {
+		started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		env := rebuildTestEnv()
+		env.Annotations = rebuildActiveAnnotations(started)
+		vm := rebuildTestVM(env)
+		claim := rebuildRootClaim(env, "pv-zone-only")
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-zone-only"},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{
+					CSI: &corev1.CSIPersistentVolumeSource{Driver: rebuildRBDDriver},
+				},
+				NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{
+							Key: rebuildZoneLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{rebuildZoneValue},
+						}},
+					}},
+				}},
+			},
+		}
+		nodeA := rebuildTestNode(vmTestNodeName, map[string]string{rebuildZoneLabel: rebuildZoneValue})
+		r, _, _ := newLifecycleReconciler(env, vm, claim, pv, nodeA)
+
+		desired := env.DeepCopy()
+		desired.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhasePending, Reason: rebuildSchedulingReason,
+			Message: rebuildSchedulingMessage}
+		_, _, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, started.Add(time.Minute))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhasePending))
+		Expect(desired.Status.Phase.Reason).To(Equal(rebuildSchedulingReason))
 	})
 
 	It("allows a rebuild whose system disk is an RBD RWX volume", func() {
@@ -431,18 +470,47 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Expect(outcome.timeoutMessage).NotTo(BeEmpty())
 	})
 
+	It("preserves the timeout transition time when the waiting message changes", func() {
+		started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		transition := metav1.NewTime(started.Add(15 * time.Minute))
+		env := rebuildTestEnv()
+		env.Annotations = rebuildActiveAnnotations(started)
+		env.Status.Phase = &aiv1alpha1.VMPhase{
+			Name:               aiv1alpha1.VMPhaseFailed,
+			Reason:             reasonVMRebuildTimeout,
+			Message:            "The guest was not rebuilt on another node within 15m: no GPU card was free",
+			LastTransitionTime: &transition,
+		}
+		vm := rebuildTestVM(env)
+		r, _, _ := newLifecycleReconciler(env, vm)
+
+		desired := env.DeepCopy()
+		desired.Status.Phase = &aiv1alpha1.VMPhase{
+			Name:    aiv1alpha1.VMPhasePending,
+			Reason:  vmReasonInsufficientGpu,
+			Message: "2 GPU cards requested, 1 is free",
+		}
+		_, outcome, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, started.Add(16*time.Minute))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
+		Expect(desired.Status.Phase.Reason).To(Equal(reasonVMRebuildTimeout))
+		Expect(desired.Status.Phase.Message).To(ContainSubstring("1 is free"))
+		Expect(desired.Status.Phase.LastTransitionTime.Equal(&transition)).To(BeTrue())
+		Expect(outcome.timeoutMessage).To(BeEmpty())
+	})
+
 	It("does not claim a live migration as a rebuild or touch status.migration", func() {
 		migration := &aiv1alpha1.VMMigrationStatus{
 			State:              vmMigrationSucceeded,
 			SourceNode:         vmTestNodeName,
-			TargetNode:         "node-b",
+			TargetNode:         rebuildNodeBName,
 			Message:            "migration completed",
 			LastTransitionTime: metav1.NewTime(time.Date(2026, 12, 28, 9, 30, 0, 0, time.UTC)),
 		}
 		env := rebuildTestEnv()
 		env.Status.Migration = migration
 		vm := rebuildTestVM(env)
-		vmi := rebuildTestVMI(env, "node-b", map[string]any{
+		vmi := rebuildTestVMI(env, rebuildNodeBName, map[string]any{
 			"migrationState": map[string]any{"completed": true},
 		})
 		r, c, emitted := newLifecycleReconciler(env, vm, vmi)
@@ -474,6 +542,36 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Expect(desired2.Status.Node).To(Equal(vmTestNodeName))
 		r2.emitVMRebuildOutcome(env2, outcome2)
 		Consistently(emitted2).ShouldNot(Receive())
+	})
+
+	It("does not let a successful migration from another node suppress a later rebuild", func() {
+		started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		env := rebuildTestEnv()
+		env.Status.Node = "node-c"
+		env.Status.Migration = &aiv1alpha1.VMMigrationStatus{
+			State:              vmMigrationSucceeded,
+			SourceNode:         "node-a",
+			TargetNode:         rebuildNodeBName,
+			Message:            "migration completed",
+			LastTransitionTime: metav1.NewTime(started.Add(-time.Minute)),
+		}
+		env.Annotations = map[string]string{
+			vmRebuildStartedAnnotation:  started.UTC().Format(time.RFC3339),
+			vmRebuildFromNodeAnnotation: "node-c",
+		}
+		vm := rebuildTestVM(env)
+		vmi := rebuildTestVMI(env, rebuildNodeBName, nil)
+		r, _, emitted := newLifecycleReconciler(env, vm, vmi)
+
+		desired := env.DeepCopy()
+		_, outcome, err := r.reconcileVMRebuild(ctx, env, desired, ctrl.Result{}, started.Add(time.Minute))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(outcome.rebuiltFrom).To(Equal("node-c"))
+		Expect(outcome.rebuiltTo).To(Equal(rebuildNodeBName))
+		Expect(outcome.clearRebuildState).To(BeTrue())
+		Expect(desired.Status.Node).To(Equal(rebuildNodeBName))
+		r.emitVMRebuildOutcome(env, outcome)
+		Eventually(emitted).Should(Receive(ContainSubstring(reasonVMRebuilt)))
 	})
 
 	It("stores a timed-out rebuild and raises its Warning through a whole pass", func() {
@@ -509,6 +607,65 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		Eventually(emitted).Should(Receive(And(
 			ContainSubstring(corev1.EventTypeWarning),
 			ContainSubstring(reasonVMRebuildTimeout),
+		)))
+	})
+
+	It("still emits the Started event when clearing the rebuild marker fails", func() {
+		started := time.Now().Add(-time.Second)
+		env := underlayEnvironment()
+		env.Status.Phase = &aiv1alpha1.VMPhase{Name: aiv1alpha1.VMPhasePending, Reason: rebuildSchedulingReason,
+			Message: rebuildSchedulingMessage}
+		env.Status.Node = vmTestNodeName
+		env.Annotations = rebuildActiveAnnotations(started)
+		vm := rebuildTestVM(env)
+		vmi := rebuildTestVMI(env, rebuildNodeBName, nil)
+		clone := newSystemDiskDataVolume(env, goldenDataVolumeName(vmTestImageName), testVMDiskStorageClass)
+		clone.SetUID(types.UID("dv-" + env.Name))
+		ownedBy(clone, env)
+		Expect(unstructured.SetNestedField(clone.Object, dvPhaseSucceeded, statusField, phaseField)).To(Succeed())
+		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: vmRootDiskName(env), Namespace: env.Namespace, Labels: vmLabels(env.Name),
+		}}
+		cdiOwnsClaim(claim, clone)
+		ipClaim := underlayClaim(env, vmTestUnderlayPool)
+		setUnderlayClaimReady(ipClaim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+		objs := append(underlayPlatform(), env, ipClaim, underlayTestPool(), vm, vmi, clone, claim)
+		c := fake.NewClientBuilder().WithScheme(testScheme).
+			WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+			WithObjects(objs...).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object,
+					patch client.Patch, opts ...client.PatchOption,
+				) error {
+					data, err := patch.Data(obj)
+					if err == nil && strings.Contains(string(data), vmRebuildStartedAnnotation) {
+						return errors.New("rebuild marker write failed")
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+		r, _, emitted := newLifecycleReconciler(objs...)
+		r.Client, r.APIReader = c, c
+		mapper := meta.NewDefaultRESTMapper(nil)
+		mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPClaim"), meta.RESTScopeNamespace)
+		mapper.Add(ipamv1alpha1.GroupVersion.WithKind("IPPool"), meta.RESTScopeRoot)
+		mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+		mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+		r.RESTMapper = mapper
+		r.Config.KubeVirtNamespace = testKubeVirtNamespace
+		r.Config.KubeVirtName = testKubeVirtName
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env)})
+		Expect(err).To(MatchError(ContainSubstring("rebuild marker write failed")))
+
+		stored := &aiv1alpha1.VMEnvironment{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed())
+		Expect(stored.Status.Phase).NotTo(BeNil())
+		Expect(stored.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseRunning))
+		Expect(stored.Annotations).To(HaveKey(vmRebuildStartedAnnotation))
+		Eventually(emitted).Should(Receive(And(
+			ContainSubstring(corev1.EventTypeNormal),
+			ContainSubstring(eventReasonStarted),
 		)))
 	})
 
@@ -550,7 +707,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		node.Status.Conditions[0].Status = corev1.ConditionFalse
 		r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
 
-		state, err := r.reconcileRoCE(ctx, env)
+		state, err := r.reconcileRoCE(ctx, env, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.ready).To(BeFalse())
 		Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
@@ -631,7 +788,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		registerRoCEKind()
 		r, _ := roceReconciler(append(roceTestBaseObjects(env), holder)...)
 
-		state, err := r.reconcileRoCE(ctx, env)
+		state, err := r.reconcileRoCE(ctx, env, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state.ready).To(BeFalse())
 		Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))

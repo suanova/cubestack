@@ -176,7 +176,9 @@ func vmRoCEAttachmentFor(env *aiv1alpha1.VMEnvironment, cfg VMEnvironmentControl
 // project RoCE pool, a missing shared NAD, no node advertising the resource,
 // exhausted VFs or IPAM refusing the claim are all the administrator's to fix
 // and none is a spec error (design §5.2, §8.2, §12.2).
-func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1alpha1.VMEnvironment) (vmRoCEState, error) {
+func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) (vmRoCEState, error) {
 	if !vmRoCESpec(env) {
 		return vmRoCEState{}, nil
 	}
@@ -202,7 +204,7 @@ func (r *VMEnvironmentReconciler) reconcileRoCE(ctx context.Context, env *aiv1al
 		return vmRoCEState{requested: true, reason: vmReasonRoCEUnavailable, message: problem}, nil
 	}
 
-	problem, err = r.vmRoCECapacityCheck(ctx, env, cfg.RoCEResource)
+	problem, err = r.vmRoCECapacityCheck(ctx, env, vmi, cfg.RoCEResource)
 	if err != nil {
 		return vmRoCEState{requested: true}, err
 	}
@@ -380,8 +382,13 @@ func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network, r
 // no schedulable node matching its selector advertises the resource (a wrong
 // resource name, an absent SR-IOV policy, or a lost node), or every advertised
 // VF on those nodes is already requested by a pod. Both leave the environment
-// Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2).
-func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment, resource string) (string, error) {
+// Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2). A healthy
+// VMI already running on a node keeps that node eligible even when it is
+// cordoned: the guest still holds its VF, and only replacement placement is
+// blocked.
+func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured, resource string,
+) (string, error) {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
@@ -391,11 +398,16 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 		return "", err
 	}
 	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(r.Config))
+	guestNode := ""
+	if vmi != nil && vmiPhase(vmi) == vmiPhaseRunning {
+		guestNode = vmiNode(vmi)
+	}
 	eligible := make(map[string]struct{}, len(nodes.Items))
 	var total int64
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+		if node.Name != guestNode &&
+			(!vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env))) {
 			continue
 		}
 		eligible[node.Name] = struct{}{}

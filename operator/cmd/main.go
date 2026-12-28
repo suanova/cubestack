@@ -259,6 +259,13 @@ func main() {
 		}
 	}
 
+	// A negative rebuild timeout trips the deadline on the first pass, failing a
+	// rebuild the moment it opens. Zero keeps its "use the default" meaning.
+	if vmRebuildTimeout < 0 {
+		setupLog.Error(fmt.Errorf("--vm-rebuild-timeout must not be negative, got %s", vmRebuildTimeout), "Invalid flag")
+		os.Exit(1)
+	}
+
 	// A resource name reaches the pod verbatim. The API server would reject an
 	// unqualified one at admission — after the environment's StatefulSet exists
 	// and the failure is per-environment rather than once at startup — and a
