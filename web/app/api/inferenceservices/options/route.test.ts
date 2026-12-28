@@ -255,6 +255,28 @@ describe("inference services create options route", () => {
     ]);
   });
 
+  it("lists AMD product types off the amd.com/gpu.product-name label", async () => {
+    listNode.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: "worker-a", labels: { "amd.com/gpu.product-name": "MI300X" } },
+          status: {
+            conditions: [{ type: "Ready", status: "True" }],
+            allocatable: { "amd.com/gpu": "8" },
+          },
+        },
+      ],
+    });
+    const { GET } = await import("./route");
+    const res = await GET(await authedGet(), undefined);
+    const body = await res.json();
+    expect(body.gpuTypes).toEqual([{ vendor: "amd", model: "MI300X" }]);
+    expect(body.nodes[0].gpuModels).toEqual({ amd: "MI300X" });
+    expect(body.nodes[0].allocatable.gpu).toEqual({ amd: 8 });
+    // The AMD resource is a known GPU, not an unrecognized RDMA resource.
+    expect(body.nodes[0].allocatable.rdma.other).toEqual([]);
+  });
+
   it("returns 500 when the cluster read fails", async () => {
     listClusterCustomObject.mockRejectedValue(new Error("boom"));
     const { GET } = await import("./route");
