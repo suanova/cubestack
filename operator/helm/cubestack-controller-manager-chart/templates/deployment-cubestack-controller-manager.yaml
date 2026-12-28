@@ -64,6 +64,7 @@ spec:
         - --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}
         - --vm-stop-grace={{ .Values.vm.stopGrace }}
         - --vm-boot-timeout={{ .Values.vm.bootTimeout }}
+        - --vm-rebuild-timeout={{ .Values.vm.rebuildTimeout }}
         - --vm-dns-servers={{ join "," .Values.vm.dnsServers }}
         - --vm-ntp-servers={{ join "," .Values.vm.ntpServers }}
         - --vm-cluster-cidrs={{ join "," .Values.vm.clusterCIDRs }}

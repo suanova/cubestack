@@ -377,9 +377,10 @@ func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network, r
 }
 
 // vmRoCECapacityCheck reports why no RoCE VF can be given to the environment:
-// no node advertises the resource (a wrong resource name or an absent SR-IOV
-// policy), or every advertised VF is already requested by a pod. Both leave the
-// environment Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2).
+// no schedulable node matching its selector advertises the resource (a wrong
+// resource name, an absent SR-IOV policy, or a lost node), or every advertised
+// VF on those nodes is already requested by a pod. Both leave the environment
+// Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2).
 func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment, resource string) (string, error) {
 	reader := r.APIReader
 	if reader == nil {
@@ -389,31 +390,40 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	if err := reader.List(ctx, &nodes); err != nil {
 		return "", err
 	}
+	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(r.Config))
+	eligible := make(map[string]struct{}, len(nodes.Items))
 	var total int64
 	for i := range nodes.Items {
-		if quantity, ok := nodes.Items[i].Status.Allocatable[corev1.ResourceName(resource)]; ok {
+		node := &nodes.Items[i]
+		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+			continue
+		}
+		eligible[node.Name] = struct{}{}
+		if quantity, ok := node.Status.Allocatable[corev1.ResourceName(resource)]; ok {
 			total += quantity.Value()
 		}
 	}
 	if total == 0 {
-		return fmt.Sprintf("No node advertises the extended resource %q; check the SR-IOV node policy and the manager's --vm-roce-resource", resource), nil
+		return fmt.Sprintf("No schedulable node matching the environment's node selector advertises the extended resource %q; check the SR-IOV node policy and the manager's --vm-roce-resource", resource), nil
 	}
 	var pods corev1.PodList
 	if err := reader.List(ctx, &pods); err != nil {
 		return "", err
 	}
-	used := vmRoCERequests(&pods, env, resource)
+	used := vmRoCERequests(&pods, env, resource, eligible)
 	if used >= total {
-		return fmt.Sprintf("All %d %s device(s) advertised by the cluster's nodes are in use; no RoCE VF is free", total, resource), nil
+		return fmt.Sprintf("All %d %s device(s) advertised by the eligible nodes are in use; no RoCE VF is free", total, resource), nil
 	}
 	return "", nil
 }
 
 // vmRoCERequests sums the resource requested by pods that can still hold a
-// device: completed pods no longer occupy one, a pod the scheduler has not bound
-// to a node holds none, and the environment's own pods are excluded so a guest
+// device on an eligible node: completed pods no longer occupy one, a pod the
+// scheduler has not bound to a node holds none, a pod bound to a node that is
+// not ready or does not match the environment's selector holds none the
+// environment can use, and the environment's own pods are excluded so a guest
 // that already holds its VF still sees capacity.
-func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string) int64 {
+func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string, eligible map[string]struct{}) int64 {
 	var used int64
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -421,6 +431,9 @@ func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resourc
 			continue
 		}
 		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if _, ok := eligible[pod.Spec.NodeName]; !ok {
 			continue
 		}
 		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {

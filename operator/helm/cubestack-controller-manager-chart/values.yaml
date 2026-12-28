@@ -120,7 +120,8 @@ rdma:
 # CDI install was configured with, or the guest cannot be live-migrated. The
 # stop grace is how long a guest is given to shut down before the controller
 # destroys it; the boot timeout is how long it may take to reach the guest
-# agent before the environment reports it. dnsServers and ntpServers reach the
+# agent before the environment reports it, and the rebuild timeout is how long
+# a guest may wait to reschedule after its node failed. dnsServers and ntpServers reach the
 # guest through cloud-init and are rendered as one comma-separated flag each;
 # clusterCIDRs are the cluster's own ranges, which the pod interface of an
 # environment with an underlay routes so that a client on the cluster — the
@@ -129,6 +130,7 @@ vm:
   diskStorageClass: ceph-rbd-ephemeral   # --vm-disk-storage-class
   stopGrace: 120s                       # --vm-stop-grace
   bootTimeout: 10m                      # --vm-boot-timeout
+  rebuildTimeout: 15m                   # --vm-rebuild-timeout
   dnsServers:                           # --vm-dns-servers
     - 10.233.0.3
   ntpServers:                           # --vm-ntp-servers

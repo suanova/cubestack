@@ -394,7 +394,7 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 			continue
 		}
 		matched = true
-		if vmNodeSchedulable(node) {
+		if vmNodeSchedulable(node, vmGPUActive(env)) {
 			candidates = append(candidates, node)
 		}
 	}
@@ -453,20 +453,20 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 // vmNodeSchedulable reports whether the scheduler can place the rendered VM pod
 // on the node: the node is not cordoned, reports Ready, and carries no
 // NoSchedule or NoExecute taint the pod would need a toleration for.
-func vmNodeSchedulable(node *corev1.Node) bool {
-	return !node.Spec.Unschedulable && vmNodeReady(node) && vmNodeTaintsTolerated(node)
+func vmNodeSchedulable(node *corev1.Node, gpu bool) bool {
+	return !node.Spec.Unschedulable && vmNodeReady(node) && vmNodeTaintsTolerated(node, gpu)
 }
 
 // vmNodeTaintsTolerated reports whether the scheduler can place the rendered VM
-// pod on the node. For a GPU environment the VM template carries an explicit
+// pod on the node. Only a GPU environment's VM template carries an explicit
 // Exists/NoSchedule toleration for vmGPUDeviceResource, so a NoSchedule taint on
-// that key does not block placement. Any other NoSchedule or NoExecute taint
-// keeps the scheduler away. PreferNoSchedule is only a preference and does not
-// block placement.
-func vmNodeTaintsTolerated(node *corev1.Node) bool {
+// that key does not block placement when gpu is true. Any other NoSchedule or
+// NoExecute taint keeps the scheduler away. PreferNoSchedule is only a
+// preference and does not block placement.
+func vmNodeTaintsTolerated(node *corev1.Node, gpu bool) bool {
 	for i := range node.Spec.Taints {
 		taint := node.Spec.Taints[i]
-		if taint.Effect == corev1.TaintEffectNoSchedule && taint.Key == vmGPUDeviceResource {
+		if gpu && taint.Effect == corev1.TaintEffectNoSchedule && taint.Key == vmGPUDeviceResource {
 			continue
 		}
 		if taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute {

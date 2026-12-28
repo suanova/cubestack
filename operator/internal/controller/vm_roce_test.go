@@ -91,13 +91,16 @@ func roceTestNAD() *unstructured.Unstructured {
 	return nad
 }
 
-// roceTestNode is a node advertising the given number of RoCE VFs.
+// roceTestNode is a schedulable node advertising the given number of RoCE VFs.
 func roceTestNode(count int64) *corev1.Node {
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: vmTestNodeName},
-		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
-			corev1.ResourceName(defaultVMRoCEResource): *resource.NewQuantity(count, resource.DecimalSI),
-		}},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceName(defaultVMRoCEResource): *resource.NewQuantity(count, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
 	}
 }
 
@@ -459,6 +462,31 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			Expect(state.message).To(ContainSubstring("--vm-roce-resource"))
 		})
 
+		It("does not count a node tainted on the GPU resource for a RoCE-only environment", func() {
+			env := roceEnvironment()
+			node := roceTestNode(1)
+			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("No schedulable node"))
+		})
+
+		It("counts a node tainted on the GPU resource when the environment requests a GPU", func() {
+			env := gpuEnvironment()
+			env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeRoCE}
+			node := roceTestNode(1)
+			node.Labels = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
+			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).NotTo(Equal(vmReasonRoCEUnavailable))
+		})
+
 		It("reports RdmaUnavailable when every VF is in use", func() {
 			env := roceEnvironment()
 			holder := &corev1.Pod{
@@ -486,7 +514,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			unscheduled := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "unschedulable-pod", Namespace: testNamespace},
 				Spec: corev1.PodSpec{
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "no-such-node"},
+					NodeSelector: map[string]string{gpuTestHostnameLabel: "no-such-node"},
 					Containers: []corev1.Container{{
 						Name: launcherContainerName,
 						Resources: corev1.ResourceRequirements{

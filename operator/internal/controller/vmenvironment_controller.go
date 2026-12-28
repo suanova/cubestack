@@ -18,6 +18,7 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=udproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
@@ -125,6 +126,10 @@ const (
 	// release namespace under the fixed name the kustomize namePrefix gives them.
 	defaultVMConsoleProxyNamespace = "cubestack-system"
 	defaultVMConsoleProxyName      = "cubestack-vm-console-proxy"
+
+	// defaultVMRebuildTimeout is how long a guest may stay unscheduled after its
+	// node was lost before the environment escalates to Failed (design §4.7).
+	defaultVMRebuildTimeout = 15 * time.Minute
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
@@ -142,6 +147,7 @@ type VMEnvironmentControllerConfig struct {
 	DiskStorageClass          string
 	StopGrace                 time.Duration
 	BootTimeout               time.Duration
+	RebuildTimeout            time.Duration
 	DNSServers                []string
 	NTPServers                []string
 	ClusterCIDRs              []string
@@ -191,6 +197,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.BootTimeout == 0 {
 		c.BootTimeout = 10 * time.Minute
+	}
+	if c.RebuildTimeout == 0 {
+		c.RebuildTimeout = defaultVMRebuildTimeout
 	}
 	if !c.DNSServersConfigured {
 		c.DNSServers = []string{defaultVMDNS}
@@ -305,6 +314,19 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
 
+	// Once the pass has rendered and observed the guest, a missing or moved
+	// instance after a node failure is checked for a rebuild: its system disk,
+	// its replacement node, and the rebuild deadline (design §4.7). A failed
+	// step above already recorded its failure; the rebuild check only runs on a
+	// clean pass.
+	var rebuild vmRebuildOutcome
+	if reconcileErr == nil {
+		result, rebuild, reconcileErr = r.reconcileVMRebuild(ctx, &env, desired, result, time.Now())
+		if reconcileErr != nil {
+			result, _ = r.recordVMStepFailure(desired, reconcileErr)
+		}
+	}
+
 	// A Stopped event needs to know whether a guest exists. Resolve that before
 	// the status write: if the answer is unknown, committing Stopped now would
 	// skip the event for good, because the next pass reads Stopped as the old
@@ -326,9 +348,18 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 	}
+	// Clear the rebuild marker only after the completion is stored: if the
+	// status write above failed, the retry still sees the active rebuild and
+	// reproduces the Rebuilt outcome instead of losing it.
+	if rebuild.clearRebuildState {
+		if err := r.writeVMRebuildState(ctx, &env, "", ""); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	// Emitted only once the transition is stored: a failed write leaves the old
 	// status in place, and the retry would announce the same transition again.
 	r.emitVMTransition(&env, desired, provisioned)
+	r.emitVMRebuildOutcome(&env, rebuild)
 	return result, reconcileErr
 }
 
