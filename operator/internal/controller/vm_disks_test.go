@@ -271,7 +271,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		Expect(strategy).To(Equal("LiveMigrate"))
 	})
 
-	It("falls back to best-effort eviction when a disk blocks live migration", func() {
+	It("renders evictionStrategy None when a disk blocks live migration", func() {
 		disks := []vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, PVCName: vmTestSharedClaim,
 			VolumeMode: corev1.PersistentVolumeFilesystem,
@@ -279,7 +279,7 @@ var _ = Describe("VMEnvironment data disk rendering", func() {
 		vm := newVirtualMachineWithRoCE(env, true, disks, nil, nil, nil)
 
 		strategy, _, _ := unstructured.NestedString(vm.Object, specField, "template", specField, "evictionStrategy")
-		Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+		Expect(strategy).To(Equal("None"))
 	})
 })
 
@@ -997,24 +997,24 @@ var _ = Describe("VMEnvironment data disk storage", func() {
 
 var _ = Describe("VMEnvironment data disk migration", func() {
 	It("refuses live migration for a virtiofs disk", func() {
-		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
+		migratable, reason, _ := vmLiveMigratable(true, []vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeFilesystem,
-		}}, false)
+		}}, false, true)
 		Expect(migratable).To(BeFalse())
 		Expect(reason).To(Equal(reasonSharedFilesystem))
 	})
 
 	It("refuses live migration for a Block claim that is not ReadWriteMany", func() {
-		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
+		migratable, reason, _ := vmLiveMigratable(true, []vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-		}}, false)
+		}}, false, true)
 		Expect(migratable).To(BeFalse())
 		Expect(reason).To(Equal(reasonDiskNotShared))
 	})
 
 	It("refuses live migration for a passthrough device", func() {
-		migratable, reason, _ := vmLiveMigratable(nil, true)
+		migratable, reason, _ := vmLiveMigratable(true, nil, true, true)
 		Expect(migratable).To(BeFalse())
 		Expect(reason).To(Equal(reasonPassthroughDevices))
 
@@ -1038,14 +1038,14 @@ var _ = Describe("VMEnvironment data disk migration", func() {
 	})
 
 	It("allows live migration for a shared Block claim and for no disks", func() {
-		migratable, reason, _ := vmLiveMigratable([]vmDataDiskAttachment{{
+		migratable, reason, _ := vmLiveMigratable(true, []vmDataDiskAttachment{{
 			Name: vmTestDataDiskName, VolumeMode: corev1.PersistentVolumeBlock, Exists: true,
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
-		}}, false)
+		}}, false, true)
 		Expect(migratable).To(BeTrue())
 		Expect(reason).To(Equal("LiveMigratable"))
 
-		migratable, _, _ = vmLiveMigratable(nil, false)
+		migratable, _, _ = vmLiveMigratable(true, nil, false, true)
 		Expect(migratable).To(BeTrue())
 	})
 })

@@ -495,10 +495,10 @@ func vmNodeGPUAllocatable(node *corev1.Node) int64 {
 	return quantity.Value()
 }
 
-// vmGPUNodeChanged reports whether a node update can change a GPU
-// environment's scheduling verdict: its labels, cordon state, readiness, GPU
-// capacity, or taints. Node heartbeat updates leave these unchanged and do not
-// wake the environments.
+// vmGPUNodeChanged reports whether a node update can change a scheduling or
+// live-migration verdict: its labels (including the host-model CPU signature
+// and node selectors), cordon state, readiness, GPU capacity, or taints. Node
+// heartbeat updates leave these unchanged and do not wake the environments.
 func vmGPUNodeChanged(oldNode, newNode *corev1.Node) bool {
 	return !apiequality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
 		oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
@@ -507,12 +507,12 @@ func vmGPUNodeChanged(oldNode, newNode *corev1.Node) bool {
 		vmNodeGPUAllocatable(oldNode) != vmNodeGPUAllocatable(newNode)
 }
 
-// enqueueGPUEnvironmentsForNode maps a relevant node change to every
-// environment that requests a GPU: a node becoming ready, schedulable, matching
-// a selector, or advertising cards can satisfy one, and the reverse can break
-// another.
-func (r *VMEnvironmentReconciler) enqueueGPUEnvironmentsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
-	return r.enqueueGPUEnvironments(ctx)
+// enqueueVMEnvironmentsForNode maps a relevant node change to every
+// environment. Beyond GPU placement, a node's host-model CPU labels,
+// readiness, schedulability and pool membership decide the live-migration
+// verdict and rendered eviction strategy of CPU-only environments too.
+func (r *VMEnvironmentReconciler) enqueueVMEnvironmentsForNode(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.enqueueAllVMEnvironments(ctx, obj)
 }
 
 // enqueueForVMPod maps a pod change to the environments it affects: a

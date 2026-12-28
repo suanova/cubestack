@@ -734,6 +734,12 @@ spec:
                     description: Reason is the machine-readable cause when State is
                       Failed or Rejected.
                     type: string
+                  request:
+                    description: |-
+                      Request is the migration-request annotation value this result belongs to.
+                      A retry compares it with the current request instead of treating any
+                      stored result as the answer to it.
+                    type: string
                   sourceNode:
                     description: SourceNode is where the guest was when the migration
                       started.

@@ -270,6 +270,15 @@ rules:
 - apiGroups:
   - kubevirt.io
   resources:
+  - virtualmachineinstancemigrations
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - kubevirt.io
+  resources:
   - virtualmachineinstances
   verbs:
   - delete

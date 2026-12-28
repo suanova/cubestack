@@ -2,10 +2,12 @@
 
 The CubeStack operator chart: installs the `ai.cubestack.io` CRDs
 (ModelVersion, InferenceRuntimeProfile, InferenceService, DevEnvironment,
-Dataset), their L1 validating admission policies (VAPs) and bindings, and the
-controller manager. `Dataset` is a spec-only registry CRD without a controller.
-InferenceService workloads are LeaderWorkerSets, but the chart
-installs only the `ai.cubestack.io` CRDs — the `leaderworkerset.x-k8s.io` /
+Dataset), their L1 validating admission policies (VAPs) and bindings, the
+`ipam.cubestack.io` CRDs (`ippools.ipam.cubestack.io`,
+`ipclaims.ipam.cubestack.io`), and the controller manager. `Dataset` is a
+spec-only registry CRD without a controller. InferenceService workloads are
+LeaderWorkerSets, but the chart installs only the `ai.cubestack.io` and
+`ipam.cubestack.io` CRDs — the `leaderworkerset.x-k8s.io` /
 `disaggregatedset.x-k8s.io` CRDs come with the upstream LeaderWorkerSet
 controller prerequisite below.
 
@@ -236,7 +238,7 @@ resolution failure on rollout.
 The chart is published to the team's Harbor registry as an OCI artifact. The
 prerequisites above still apply — gateway-api CRDs and the upstream
 LeaderWorkerSet controller must already be installed (the chart installs the
-`ai.cubestack.io` CRDs only):
+`ai.cubestack.io` and `ipam.cubestack.io` CRDs only):
 
 ```bash
 helm install cubestack oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
@@ -391,7 +393,28 @@ the ones a given version adds. Apply the CRDs before upgrading:
 
 ```bash
 make -C operator helm-crds-sync
-kubectl apply --server-side -f operator/helm/cubestack-controller-manager-chart/crds/
+kubectl apply --server-side --force-conflicts -f operator/helm/cubestack-controller-manager-chart/crds/
+helm upgrade cubestack ./operator/helm/cubestack-controller-manager-chart -n cubestack-system
+```
+
+`--force-conflicts` is needed because Helm's `crds/` install field-manages the
+CRDs it creates; a server-side apply without it is rejected on an existing
+release. The `ipam.cubestack.io` CRDs come from the same `crds/` directory and
+are covered by those commands. Apply them before `helm upgrade`: the
+installer's upgrade does the same CRD pre-apply before its `helm upgrade`, and
+applying only afterwards would let the old schemas prune fields written by the
+new manager. Existing `IPPool` and `IPClaim` objects are cluster data rather than
+Helm-managed resources, so they survive the apply and the upgrade. Spell the
+CRDs by full name — `ippools.ipam.cubestack.io` and
+`ipclaims.ipam.cubestack.io` — because the bare plural `ippools` also names
+Whereabouts' `ippools.whereabouts.cni.cncf.io`. To apply just the IPAM pair:
+
+```bash
+make -C operator helm-crds-sync
+kubectl apply --server-side --force-conflicts \
+  -f operator/helm/cubestack-controller-manager-chart/crds/ipam.cubestack.io_ippools.yaml \
+  -f operator/helm/cubestack-controller-manager-chart/crds/ipam.cubestack.io_ipclaims.yaml
+kubectl get crd ippools.ipam.cubestack.io ipclaims.ipam.cubestack.io
 helm upgrade cubestack ./operator/helm/cubestack-controller-manager-chart -n cubestack-system
 ```
 
@@ -400,7 +423,7 @@ chart:
 
 ```bash
 helm show crds oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
-  --version 2.0.0 | kubectl apply --server-side -f -
+  --version 2.0.0 | kubectl apply --server-side --force-conflicts -f -
 helm upgrade cubestack oci://harbor.isuanova.com/suanova/cubestack-controller-manager-chart \
   --version 2.0.0 -n cubestack-system
 ```
@@ -728,6 +751,29 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
 The kustomize deployment (`make deploy`) carries the same two args in
 `operator/config/manager/manager.yaml`.
 
+### IPAM (IPPool / IPClaim)
+
+The chart installs the `ipam.cubestack.io/v1alpha1` CRDs alongside the
+`ai.cubestack.io` group:
+
+- `ippools.ipam.cubestack.io` — cluster-scoped address pools. It has no short
+  name; `ippools` alone is ambiguous with Whereabouts'
+  `ippools.whereabouts.cni.cncf.io`.
+- `ipclaims.ipam.cubestack.io` — namespaced address requests, optionally
+  minting a per-claim NetworkAttachmentDefinition (short name `ipc`).
+
+No extra component or flag is needed: the chart's manager Deployment runs the
+`IPPool` and `IPClaim` reconcilers, and its audit sweep is leader-elected, so
+even with `replicaCount` above 1 only the current leader runs the audit. Check
+that both CRDs exist after install:
+
+```bash
+kubectl get crd ippools.ipam.cubestack.io ipclaims.ipam.cubestack.io
+```
+
+Sample objects are in `operator/config/samples/ipam_v1alpha1_ippool.yaml` and
+`operator/config/samples/ipam_v1alpha1_ipclaim.yaml`.
+
 ### VM environments (VMEnvironment)
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
@@ -755,6 +801,18 @@ and `Block`, so a guest's disk can be attached on another node during a live
 migration. Pointing it at a class without those properties does not fail the
 install — it fails the first environment, where the clone cannot bind and the
 failure is reported in `status.systemDisk`.
+
+A live migration is offered only when the system disk is ReadWriteMany Block, no
+passthrough device or virtiofs disk is attached, and the nodes the guest can
+land on share a host-model CPU signature. P2 does not pin `cpu.model`, and
+KubeVirt's host-model migration selects a target node by the source node's
+`host-model-cpu.node.kubevirt.io/*`, required-feature and CPU-vendor labels, so
+a cross-generation pool is reported as `LiveMigratable=False` with reason
+`CpuModelUnpinned` instead of accepting a migration KubeVirt would fail (V-5).
+When every check passes the guest renders `evictionStrategy: LiveMigrate`,
+otherwise `None`; a request that fails a request-time check (`NoCompatibleNode`,
+`SubnetMismatch`, or a non-running guest) is refused in `status.migration`
+without creating a `VirtualMachineInstanceMigration`.
 
 `stopGrace` is how long a guest that was asked to stop is given to shut down
 before the manager destroys it (and records `status.lastStop.forced`). A guest
@@ -855,7 +913,7 @@ card (for MXC500, or a request that omits `model`, the selector must be
 the card away from the guest). Free capacity is computed per node against the
 scheduler's view of allocated cards, so the scheduler stays authoritative. A
 passthrough GPU guest is not live-migratable: the controller renders
-`evictionStrategy: LiveMigrateIfPossible` and sets `LiveMigratable=False` with
+`evictionStrategy: None` and sets `LiveMigratable=False` with
 reason `PassthroughDevices`.
 
 The guest driver is **not baked into any golden image**. The compatibility
@@ -902,12 +960,13 @@ helm uninstall cubestack -n cubestack-system
 Helm uninstall removes the release's objects (Deployment, RBAC, VAPs, ...) but
 **not the CRDs** — CRDs are cluster-scoped
 and intentionally left in place so custom resources survive a reinstall. Delete
-the chart's `ai.cubestack.io` CRDs explicitly if you want them gone (all custom
-resources must be removed first):
+the chart's `ai.cubestack.io` and `ipam.cubestack.io` CRDs explicitly if you want
+them gone (all custom resources must be removed first):
 
 ```bash
 kubectl delete crd modelversions.ai.cubestack.io inferenceruntimeprofiles.ai.cubestack.io \
-  inferenceservices.ai.cubestack.io devenvironments.ai.cubestack.io
+  inferenceservices.ai.cubestack.io devenvironments.ai.cubestack.io \
+  ippools.ipam.cubestack.io ipclaims.ipam.cubestack.io
 ```
 
 Uninstalling does **not** take the platform Gateway down: the chart never owned
@@ -960,9 +1019,9 @@ The `crds/` directory is NOT stored in the repo — it is populated at package
 or install time by copying `operator/config/crd/bases` into the chart
 (`make -C operator helm-crds-sync`, a prereq of `helm-package` and
 `helm-e2e-install`), so it always matches `config/` by construction. The chart
-installs only the `ai.cubestack.io` CRDs; the `leaderworkerset.x-k8s.io` /
-`disaggregatedset.x-k8s.io` CRDs come with the LeaderWorkerSet controller
-prerequisite — see above.
+installs only the `ai.cubestack.io` and `ipam.cubestack.io` CRDs; the
+`leaderworkerset.x-k8s.io` / `disaggregatedset.x-k8s.io` CRDs come with the
+LeaderWorkerSet controller prerequisite — see above.
 
 To change chart content, edit the sources under `operator/config/` and run
 `make -C operator helm-resources-update`, then commit the regenerated chart.

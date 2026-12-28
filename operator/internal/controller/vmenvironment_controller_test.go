@@ -1267,11 +1267,12 @@ var _ = Describe("VMEnvironment guest readiness", func() {
 	It("keeps polling a running SSH-enabled environment after a successful probe", func() {
 		env := vmTestEnvironment()
 		desired := env.DeepCopy()
-		result := (&VMEnvironmentReconciler{}).observeAndPublish(desired, env, vmRuntimeState{
+		result, err := (&VMEnvironmentReconciler{}).observeAndPublish(ctx, desired, env, vmRuntimeState{
 			vmi: runningVMI(true), storagePhase: diskPhaseReady,
 			guestAgentExpected: true, ssh: vmSSHProbeState{probed: true, reachable: true},
 			now: time.Now(), bootTimeout: time.Hour,
 		}, vmRouteState{ready: true}, true, false)
+		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(vmPollInterval),
 			"nothing else announces an sshd that stops later")
 		Expect(guestReady(&desired.Status).Status).To(Equal(metav1.ConditionTrue))
@@ -1657,6 +1658,79 @@ var _ = Describe("VMEnvironment spec gate", func() {
 		Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhaseFailed))
 		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).
 			To(BeTrue(), "the force-stop deadline was enforced before the Service error returned")
+	})
+
+	It("blocks a start on a failed Node list but lets a stop withdraw the guest", func() {
+		nodeErr := errors.New("the Node list could not be read")
+		newClient := func(objs ...client.Object) client.Client {
+			return fake.NewClientBuilder().WithScheme(testScheme).
+				WithStatusSubresource(&aiv1alpha1.VMEnvironment{}, &ipamv1alpha1.IPClaim{}).
+				WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.NodeList); ok {
+							return nodeErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).Build()
+		}
+		readyImage := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		meta.SetStatusCondition(&readyImage.Status.Conditions, metav1.Condition{
+			Type: aiv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonReady,
+		})
+		mapper := meta.NewDefaultRESTMapper(nil)
+		mapper.Add(virtualMachineGVK, meta.RESTScopeNamespace)
+		mapper.Add(dataVolumeGVK, meta.RESTScopeNamespace)
+		newReconciler := func(c client.Client) *VMEnvironmentReconciler {
+			r := &VMEnvironmentReconciler{
+				Client: c, APIReader: c, Scheme: testScheme, Recorder: events.NewFakeRecorder(20),
+				Config: VMEnvironmentControllerConfig{
+					DiskStorageClass:  testVMDiskStorageClass,
+					StopGrace:         time.Second,
+					KubeVirtNamespace: testKubeVirtNamespace,
+					KubeVirtName:      testKubeVirtName,
+				},
+			}
+			r.RESTMapper = mapper
+			return r
+		}
+		storageClass := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testVMDiskStorageClass}}
+
+		// A start is blocked on the read: nothing is rendered from a pass that
+		// could not evaluate the CPU verdict.
+		starting := vmTestEnvironment()
+		c := newClient(readyImage, testKubeVirtInstallation(), storageClass)
+		r := newReconciler(c)
+		desired := starting.DeepCopy()
+		_, err := r.reconcile(ctx, starting, desired)
+		Expect(err).To(MatchError(nodeErr))
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: starting.Namespace, Name: starting.Name}, newVirtualMachineObject()))).
+			To(BeTrue(), "a start blocked on the Node list renders no VirtualMachine")
+
+		// A stop still withdraws the guest and enforces an expired deadline.
+		requested := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		stopping := vmTestEnvironment()
+		stopping.Spec.Running = false
+		vm := newVirtualMachineForGuest(stopping, true, nil, nil, nil, nil, false)
+		vm.SetAnnotations(map[string]string{vmStopRequestedAnnotation: requested.Format(time.RFC3339)})
+		Expect(controllerutil.SetControllerReference(stopping, vm, testScheme)).To(Succeed())
+		vmi := newVMIObject()
+		vmi.SetName(stopping.Name)
+		vmi.SetNamespace(stopping.Namespace)
+		vmi.SetLabels(vmLabels(stopping.Name))
+		vmi.SetUID(types.UID("vm-node-list-stop-vmi"))
+		ownVMI(vmi)
+		c = newClient(readyImage, testKubeVirtInstallation(), storageClass, vm, vmi)
+		r = newReconciler(c)
+		desired = stopping.DeepCopy()
+		_, err = r.reconcile(ctx, stopping, desired)
+		Expect(err).To(MatchError(nodeErr))
+		storedVM := newVirtualMachineObject()
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+		Expect(vmStoredRunning(storedVM)).To(BeFalse(), "the stop write still lands")
+		Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(vmi), newVMIObject()))).
+			To(BeTrue(), "the stop deadline was enforced before the Node list error returned")
 	})
 
 	It("finishes the stop a refused disk change asks for", func() {
@@ -2347,7 +2421,7 @@ var _ = Describe("VMEnvironment platform preflight", func() {
 			r.RESTMapper = tc.mapper
 			env := vmTestEnvironment()
 			desired := env.DeepCopy()
-			_, _, _, _, _, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired,
+			_, _, _, _, _, _, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired,
 				nil, nil, nil, r.Config.defaulted(), nil, nil, time.Now())
 			Expect(err).NotTo(HaveOccurred(), tc.name)
 			Expect(handled).To(BeTrue(), tc.name)
