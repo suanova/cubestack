@@ -4,6 +4,7 @@
 // +kubebuilder:rbac:groups=ai.cubestack.io,resources=vmimages,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstancemigrations,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=kubevirt.io,resources=kubevirts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes/source,verbs=create
@@ -381,7 +382,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// below the gate (::reconcileStop), which returning at the gate would skip. The
 	// decision needs the disks the platform and storage step resolves, so the step
 	// makes it where they are in hand (::reconcilePlatformStorageAndNetwork).
-	platform, storage, disks, roce, result, handled, err := r.reconcilePlatformStorageAndNetwork(
+	platform, storage, disks, roce, nodes, result, handled, err := r.reconcilePlatformStorageAndNetwork(
 		ctx, env, desired, image, dv, disks, cfg, vm, vmi, now)
 	if handled {
 		return result, err
@@ -439,8 +440,12 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// (::vmUnrecordedDiskChange).
 	unrecorded, running, stopRequested := vmUnrecordedDiskChange(env, vm, vmi, disks, running, stopRequested, now)
 
-	vmDesired := newVirtualMachineForGuest(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment,
-		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cfg.GPUModelLabel)
+	systemDiskShared := vmSystemDiskShared(systemClaim)
+	cpuCompatible := vmCPUMigrationCompatible(nodes, env, cfg, vmi)
+	migratable, _, _ := vmLiveMigratable(systemDiskShared, disks,
+		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cpuCompatible)
+	vmDesired := newVirtualMachineForGuestWithMigration(env, running, disks, cfg.DNSServers, cfg.ClusterCIDRs, roceAttachment,
+		migratable, cfg.GPUModelLabel)
 	annotations := vmControllerAnnotations(vmDesired.GetAnnotations(), processed, stopRequested)
 	vmDesired.SetAnnotations(vmRecoveredRecordAnnotations(annotations, vmi, unrecorded))
 	if err := r.applyVirtualMachine(ctx, env, vm, vmDesired); err != nil {
@@ -482,11 +487,14 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	}
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, route.ready, route.reason, route.message)
 
-	// Observation and aggregation.
-	migratable, migratableReason, migratableMessage := vmLiveMigratable(disks,
-		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi))
+	// Observation and aggregation. The observation is re-derived from the
+	// refreshed instance, while the CPU verdict stays the pass's node snapshot.
+	migratable, migratableReason, migratableMessage := vmLiveMigratable(systemDiskShared, disks,
+		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cpuCompatible)
 	state := vmRuntimeState{
+		vm:                    vm,
 		vmi:                   vmi,
+		nodes:                 nodes,
 		launcher:              launcher,
 		ssh:                   ssh,
 		storagePhase:          storage.phase,
@@ -502,7 +510,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 		bootTimeout:           cfg.BootTimeout,
 		now:                   now,
 	}
-	return r.observeAndPublish(desired, env, state, route, storage.ready, stopRecorded), nil
+	return r.observeAndPublish(ctx, desired, env, state, route, storage.ready, stopRecorded)
 }
 
 // vmSpecGate evaluates the spec findings and the name conflict, records their
@@ -728,7 +736,9 @@ func hasVMFinding(findings []vmSpecFinding, reason string) bool {
 // observeAndPublish derives the phase from the objects below the environment,
 // publishes the conditions and endpoints that follow from it, and returns the
 // requeue the resulting phase asks for.
-func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VMEnvironment, state vmRuntimeState, route vmRouteState, storageReady, stopRecorded bool) ctrl.Result {
+func (r *VMEnvironmentReconciler) observeAndPublish(ctx context.Context, desired, env *aiv1alpha1.VMEnvironment,
+	state vmRuntimeState, route vmRouteState, storageReady, stopRecorded bool,
+) (ctrl.Result, error) {
 	phase, reason, message := deriveVMPhase(env, state)
 	setVMPhase(&desired.Status, phase, reason, message)
 
@@ -753,38 +763,46 @@ func (r *VMEnvironmentReconciler) observeAndPublish(desired, env *aiv1alpha1.VME
 	setVMReadyCondition(&desired.Status, phase)
 	desired.Status.Endpoints = vmEndpoints(env, phase, route)
 
+	if err := r.reconcileVMMigration(ctx, env, desired, state); err != nil {
+		return ctrl.Result{}, err
+	}
+	if vmMigrationInProgress(desired.Status.Migration) {
+		// The migration watch wakes the pass on a phase change; the poll is the
+		// fallback for a missed event and keeps a migration from wedging.
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
+	}
 	if state.resizing {
 		// No event announces the CSI finishing a volume expansion, so the pass
 		// that reported Resizing comes back to observe the new capacity.
-		return ctrl.Result{RequeueAfter: vmPollInterval}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
 	if phase == aiv1alpha1.VMPhasePending || phase == aiv1alpha1.VMPhaseFailed || !storageReady {
-		return ctrl.Result{RequeueAfter: vmPollInterval}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
 	if vmSSHEnabled(env) && state.ssh.probed {
 		// The channel is re-probed on the poll, reachable or not: no event
 		// announces an sshd that starts, stops or crashes, and Ready must not
 		// stay true on an observation nothing refreshed.
-		return ctrl.Result{RequeueAfter: vmPollInterval}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
 	if desired.Status.Stopping {
-		return ctrl.Result{RequeueAfter: vmStopPollInterval}
+		return ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
 	}
 	if stopRecorded {
 		// The stop is stored this pass; a later one clears the VM's markers.
-		return ctrl.Result{RequeueAfter: vmStopPollInterval}
+		return ctrl.Result{RequeueAfter: vmStopPollInterval}, nil
 	}
 	if state.guestAgentExpected && state.vmi != nil && !vmiAgentConnected(state.vmi) {
 		// Nothing else wakes the controller when the agent never connects, and
 		// the boot deadline is only ever evaluated on a pass.
-		return ctrl.Result{RequeueAfter: vmPollInterval}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
 	if !route.ready {
 		// Publication can fail on a condition no event announces — the pool is
 		// full, the gateway has no address — so it is retried on the poll.
-		return ctrl.Result{RequeueAfter: vmPollInterval}
+		return ctrl.Result{RequeueAfter: vmPollInterval}, nil
 	}
-	return ctrl.Result{}
+	return ctrl.Result{}, nil
 }
 
 // readVMObjects reads the objects a pass decides on. They are read once so the
@@ -1015,16 +1033,20 @@ func (r *VMEnvironmentReconciler) reconcilePlatformAndStorage(ctx context.Contex
 func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	image *aiv1alpha1.VMImage, dv *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig,
 	vm, vmi *unstructured.Unstructured, now time.Time,
-) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, vmRoCEState, ctrl.Result, bool, error) {
+) (vmPlatformState, vmStorageState, []vmDataDiskAttachment, vmRoCEState, []corev1.Node, ctrl.Result, bool, error) {
 	platform, storage, disks, result, handled := r.reconcilePlatformAndStorage(ctx, env, desired, image, dv, disks, cfg, vmi != nil)
 	if handled {
 		// Nothing below is converged, so the platform's own verdict is the one
 		// this pass reports.
 		setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady, platform.ready, platform.reason, platform.message)
-		return platform, storage, disks, vmRoCEState{}, result, true, nil
+		return platform, storage, disks, vmRoCEState{}, nil, result, true, nil
+	}
+	nodes, err := r.vmListNodes(ctx)
+	if err != nil {
+		return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, false, err
 	}
 	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, cfg, now)
-	return platform, storage, disks, roce, result, handled, err
+	return platform, storage, disks, roce, nodes, result, handled, err
 }
 
 // reconcileVMNetworkGate converges the guest's network attachments after the
@@ -1621,7 +1643,11 @@ func (r *VMEnvironmentReconciler) vmWasProvisioned(ctx context.Context, env, des
 // from "not read yet" into ready and is worth announcing. provisioned says
 // whether a Stopped event has a guest behind it (see vmWasProvisioned).
 func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEnvironment, provisioned bool) {
-	if r.Recorder == nil || desired.Status.Phase == nil {
+	if r.Recorder == nil {
+		return
+	}
+	r.emitVMMigrationTransition(env, desired)
+	if desired.Status.Phase == nil {
 		return
 	}
 	oldPhase, oldReason := aiv1alpha1.VMPhaseName(""), ""
@@ -1648,6 +1674,34 @@ func (r *VMEnvironmentReconciler) emitVMTransition(env, desired *aiv1alpha1.VMEn
 			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, desired.Status.Phase.Message)
 	}
 	r.emitVMConditionTransitions(env, desired)
+}
+
+// emitVMMigrationTransition records the events §12.1 names for a migration
+// reaching a terminal or refused state. The previous stored state makes a pass
+// that observes the same record again silent.
+func (r *VMEnvironmentReconciler) emitVMMigrationTransition(env, desired *aiv1alpha1.VMEnvironment) {
+	now := desired.Status.Migration
+	old := env.Status.Migration
+	if now == nil {
+		return
+	}
+	if old != nil && old.State == now.State {
+		if now.State != vmMigrationStateRejected || (old.Reason == now.Reason && old.Message == now.Message) {
+			return
+		}
+	}
+	switch now.State {
+	case vmMigrationStateSucceeded:
+		r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonMigrated, reasonMigrated,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, nonEmpty(now.Message, vmMigrationSucceededFallback))
+	case vmMigrationStateFailed:
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonMigrationFailed, reasonMigrationFailed,
+			"VMEnvironment %s/%s: %s", env.Namespace, env.Name, nonEmpty(now.Message, vmMigrationFailedFallback))
+	case vmMigrationStateRejected:
+		r.Recorder.Eventf(env, nil, corev1.EventTypeWarning, reasonMigrationRejected, reasonMigrationRejected,
+			"VMEnvironment %s/%s: migration rejected (%s): %s", env.Namespace, env.Name,
+			nonEmpty(now.Reason, reasonMigrationRejected), nonEmpty(now.Message, vmMigrationRejectedFallback))
+	}
 }
 
 // emitVMConditionTransitions announces the state changes of the two conditions
@@ -2374,6 +2428,16 @@ func virtualMachineInstanceKindServed(mapper meta.RESTMapper) bool {
 		return false
 	}
 	_, err := mapper.RESTMapping(virtualMachineInstanceGVK.GroupKind(), virtualMachineInstanceGVK.Version)
+	return err == nil
+}
+
+// virtualMachineInstanceMigrationKindServed reports whether the cluster serves
+// KubeVirt's VirtualMachineInstanceMigration kind.
+func virtualMachineInstanceMigrationKindServed(mapper meta.RESTMapper) bool {
+	if mapper == nil {
+		return false
+	}
+	_, err := mapper.RESTMapping(virtualMachineInstanceMigrationGVK.GroupKind(), virtualMachineInstanceMigrationGVK.Version)
 	return err == nil
 }
 
@@ -3344,6 +3408,9 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if virtualMachineInstanceKindServed(mgr.GetRESTMapper()) {
 		builder = builder.Watches(newVMIObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
+	}
+	if virtualMachineInstanceMigrationKindServed(mgr.GetRESTMapper()) {
+		builder = builder.Watches(newVMIMigrationObject(), handler.EnqueueRequestsFromMapFunc(vmEnqueueForInstance))
 	}
 	if ipClaimKindServed(mgr.GetRESTMapper()) {
 		// Owns: the claim is this environment's own child, and what it reports is

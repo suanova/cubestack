@@ -755,6 +755,18 @@ migration. Pointing it at a class without those properties does not fail the
 install — it fails the first environment, where the clone cannot bind and the
 failure is reported in `status.systemDisk`.
 
+A live migration is offered only when the system disk is ReadWriteMany Block, no
+passthrough device or virtiofs disk is attached, and the nodes the guest can
+land on share a host-model CPU signature. P2 does not pin `cpu.model`, and
+KubeVirt's host-model migration selects a target node by the source node's
+`host-model-cpu.node.kubevirt.io/*`, required-feature and CPU-vendor labels, so
+a cross-generation pool is reported as `LiveMigratable=False` with reason
+`CpuModelUnpinned` instead of accepting a migration KubeVirt would fail (V-5).
+When every check passes the guest renders `evictionStrategy: LiveMigrate`,
+otherwise `None`; a request that fails a request-time check (`NoCompatibleNode`,
+`SubnetMismatch`, or a non-running guest) is refused in `status.migration`
+without creating a `VirtualMachineInstanceMigration`.
+
 `stopGrace` is how long a guest that was asked to stop is given to shut down
 before the manager destroys it (and records `status.lastStop.forced`). A guest
 that ignores ACPI is force-stopped when the window closes; set it to the
@@ -851,7 +863,7 @@ card (for MXC500, or a request that omits `model`, the selector must be
 the card away from the guest). Free capacity is computed per node against the
 scheduler's view of allocated cards, so the scheduler stays authoritative. A
 passthrough GPU guest is not live-migratable: the controller renders
-`evictionStrategy: LiveMigrateIfPossible` and sets `LiveMigratable=False` with
+`evictionStrategy: None` and sets `LiveMigratable=False` with
 reason `PassthroughDevices`.
 
 The guest driver is **not baked into any golden image**. The compatibility

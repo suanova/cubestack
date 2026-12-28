@@ -290,6 +290,14 @@ var virtualMachineInstanceGVK = schema.GroupVersionKind{
 	Kind:    "VirtualMachineInstance",
 }
 
+// virtualMachineInstanceMigrationGVK is KubeVirt's live-migration object for a
+// running VirtualMachineInstance.
+var virtualMachineInstanceMigrationGVK = schema.GroupVersionKind{
+	Group:   kubeVirtAPIGroup,
+	Version: "v1",
+	Kind:    "VirtualMachineInstanceMigration",
+}
+
 // kubeVirtGVK is the cluster's KubeVirt installation, whose status reports the
 // running version.
 var kubeVirtGVK = schema.GroupVersionKind{
@@ -943,6 +951,16 @@ func newVirtualMachineWithRoCE(env *aiv1alpha1.VMEnvironment, running bool, disk
 func newVirtualMachineForGuest(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
 	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment, passthrough bool, gpuModelLabel ...string,
 ) *unstructured.Unstructured {
+	migratable, _, _ := vmLiveMigratable(true, disks, passthrough, true)
+	return newVirtualMachineForGuestWithMigration(env, running, disks, dnsServers, clusterCIDRs, roce, migratable, gpuModelLabel...)
+}
+
+// newVirtualMachineForGuestWithMigration renders the VirtualMachine with an
+// explicit live-migration verdict, used by the controller to choose the
+// eviction strategy from the same four checks that publish LiveMigratable.
+func newVirtualMachineForGuestWithMigration(env *aiv1alpha1.VMEnvironment, running bool, disks []vmDataDiskAttachment,
+	dnsServers, clusterCIDRs []string, roce *vmRoCEAttachment, migratable bool, gpuModelLabel ...string,
+) *unstructured.Unstructured {
 	requests := map[string]any{"memory": env.Spec.Resources.Memory}
 	if env.Spec.Resources.CPU != "" {
 		requests["cpu"] = env.Spec.Resources.CPU
@@ -1057,14 +1075,14 @@ func newVirtualMachineForGuest(env *aiv1alpha1.VMEnvironment, running bool, disk
 		devices["filesystems"] = filesystems
 	}
 
-	// A guest with a disk or passthrough device that makes it immovable must not
-	// hold a node that is being drained: the migration is attempted, and the
-	// guest is shut down instead. With no such blocker the system disk's
-	// ReadWriteMany claim keeps the guest movable, and a drain migrates it. The
-	// same verdict drives the LiveMigratable condition (::vmLiveMigratable).
+	// A guest that fails any of the four LiveMigratable checks must not hold a
+	// node that is being drained: evictionStrategy None removes it rather than
+	// attempting a migration that cannot succeed. With no blocker the system
+	// disk's ReadWriteMany claim keeps the guest movable, and a drain migrates
+	// it. The same verdict drives the LiveMigratable condition (::vmLiveMigratable).
 	eviction := "LiveMigrate"
-	if migratable, _, _ := vmLiveMigratable(disks, passthrough); !migratable {
-		eviction = "LiveMigrateIfPossible"
+	if !migratable {
+		eviction = "None"
 	}
 	templateSpec := map[string]any{
 		"domain": map[string]any{

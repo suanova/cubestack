@@ -58,6 +58,7 @@ const (
 	reasonSharedFilesystem          = "SharedFilesystem"
 	reasonDiskNotShared             = "DiskNotShared"
 	reasonPassthroughDevices        = "PassthroughDevices"
+	reasonCPUModelUnpinned          = "CpuModelUnpinned"
 	// reasonReadOnlyFilesystem refuses a combination KubeVirt cannot render:
 	// virtiofs has no read-only setting.
 	reasonReadOnlyFilesystem = "ReadOnlyFilesystemNotSupported"
@@ -535,14 +536,24 @@ func vmInstanceHasPassthroughDevices(vmi *unstructured.Unstructured) bool {
 	return false
 }
 
-// vmLiveMigratable reports whether the guest can be live-migrated with its data
-// disks and passthrough devices. A virtiofs filesystem makes the guest
-// immovable, so does a Block claim that is not shared between nodes (design
-// §7.2), and so does a GPU or RoCE VF (design §8.5).
-func vmLiveMigratable(disks []vmDataDiskAttachment, passthrough bool) (bool, string, string) {
+// vmLiveMigratable reports whether the guest can be live-migrated. The four
+// checks are the design §8.5 preconditions: no passthrough device, a compatible
+// host-model CPU, a system disk that is a ReadWriteMany Block volume, and data
+// disks that are neither virtiofs nor unshared Block claims. Each failure names
+// its reason so the LiveMigratable condition and a rejected request say what is
+// missing.
+func vmLiveMigratable(systemDiskShared bool, disks []vmDataDiskAttachment, passthrough, cpuCompatible bool) (bool, string, string) {
 	if passthrough {
 		return false, reasonPassthroughDevices,
 			"The guest has a passthrough device (GPU or RoCE VF), which cannot be live-migrated"
+	}
+	if !cpuCompatible {
+		return false, reasonCPUModelUnpinned,
+			"Target nodes have different host-model CPU models, so the guest cannot be live-migrated without a pinned CPU model"
+	}
+	if !systemDiskShared {
+		return false, reasonDiskNotShared,
+			"The system disk is not a ReadWriteMany Block claim and cannot be live-migrated"
 	}
 	for _, disk := range disks {
 		if disk.VolumeMode == corev1.PersistentVolumeFilesystem {

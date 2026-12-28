@@ -257,24 +257,24 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(vmGPUHostDevices(1_000_000_000)).To(HaveLen(int(vmGPUMaxCount)))
 		})
 
-		It("renders LiveMigrateIfPossible for a passthrough GPU guest", func() {
+		It("renders evictionStrategy None for a passthrough GPU guest", func() {
 			env := gpuEnvironment()
 			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 
 			strategy, _, err := unstructured.NestedString(vm.Object,
 				"spec", "template", "spec", "evictionStrategy")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+			Expect(strategy).To(Equal("None"))
 		})
 
-		It("keeps LiveMigrateIfPossible while a running guest still holds a passthrough device", func() {
+		It("keeps evictionStrategy None while a running guest still holds a passthrough device", func() {
 			env := vmTestEnvironment()
 			vm := newVirtualMachineForGuest(env, true, nil, nil, nil, nil, true)
 
 			strategy, _, err := unstructured.NestedString(vm.Object,
 				"spec", "template", "spec", "evictionStrategy")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+			Expect(strategy).To(Equal("None"))
 		})
 	})
 
@@ -789,7 +789,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
 		})
 
-		It("reports a ready GPU guest as not live-migratable and renders LiveMigrateIfPossible", func() {
+		It("reports a ready GPU guest as not live-migratable and renders evictionStrategy None", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			kv := gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true))
@@ -809,7 +809,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			strategy, _, err := unstructured.NestedString(stored.Object,
 				"spec", "template", "spec", "evictionStrategy")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(strategy).To(Equal("LiveMigrateIfPossible"))
+			Expect(strategy).To(Equal("None"))
 		})
 
 		It("keeps a running guest that still holds its GPU not live-migratable after the spec drops it", func() {

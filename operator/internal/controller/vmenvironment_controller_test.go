@@ -1267,11 +1267,12 @@ var _ = Describe("VMEnvironment guest readiness", func() {
 	It("keeps polling a running SSH-enabled environment after a successful probe", func() {
 		env := vmTestEnvironment()
 		desired := env.DeepCopy()
-		result := (&VMEnvironmentReconciler{}).observeAndPublish(desired, env, vmRuntimeState{
+		result, err := (&VMEnvironmentReconciler{}).observeAndPublish(ctx, desired, env, vmRuntimeState{
 			vmi: runningVMI(true), storagePhase: diskPhaseReady,
 			guestAgentExpected: true, ssh: vmSSHProbeState{probed: true, reachable: true},
 			now: time.Now(), bootTimeout: time.Hour,
 		}, vmRouteState{ready: true}, true, false)
+		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(vmPollInterval),
 			"nothing else announces an sshd that stops later")
 		Expect(guestReady(&desired.Status).Status).To(Equal(metav1.ConditionTrue))
@@ -2347,7 +2348,7 @@ var _ = Describe("VMEnvironment platform preflight", func() {
 			r.RESTMapper = tc.mapper
 			env := vmTestEnvironment()
 			desired := env.DeepCopy()
-			_, _, _, _, _, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired,
+			_, _, _, _, _, _, handled, err := r.reconcilePlatformStorageAndNetwork(ctx, env, desired,
 				nil, nil, nil, r.Config.defaulted(), nil, nil, time.Now())
 			Expect(err).NotTo(HaveOccurred(), tc.name)
 			Expect(handled).To(BeTrue(), tc.name)
