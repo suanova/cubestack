@@ -383,9 +383,9 @@ func (r *VMEnvironmentReconciler) vmRoCENADCheck(ctx context.Context, network, r
 // resource name, an absent SR-IOV policy, or a lost node), or every advertised
 // VF on those nodes is already requested by a pod. Both leave the environment
 // Pending with RdmaUnavailable (acceptance 8; design §5.2, §12.2). A healthy
-// VMI already running on a node keeps that node eligible even when it is
+// VMI already running on a Ready node keeps that node eligible even when it is
 // cordoned: the guest still holds its VF, and only replacement placement is
-// blocked.
+// blocked. A NotReady guest node stays excluded.
 func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured, resource string,
 ) (string, error) {
@@ -406,9 +406,10 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	var total int64
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if node.Name != guestNode &&
-			(!vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env))) {
-			continue
+		if node.Name != guestNode || !vmNodeReady(node) {
+			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+				continue
+			}
 		}
 		eligible[node.Name] = struct{}{}
 		if quantity, ok := node.Status.Allocatable[corev1.ResourceName(resource)]; ok {
@@ -434,12 +435,14 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 // scheduler has not bound to a node holds none, a pod bound to a node that is
 // not ready or does not match the environment's selector holds none the
 // environment can use, and the environment's own pods are excluded so a guest
-// that already holds its VF still sees capacity.
+// that already holds its VF still sees capacity. A terminating pod is counted
+// until its object is gone, because the scheduler keeps counting its request
+// until then.
 func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string, eligible map[string]struct{}) int64 {
 	var used int64
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
 		if pod.Spec.NodeName == "" {

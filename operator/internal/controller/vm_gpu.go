@@ -371,11 +371,13 @@ func vmGPUPCISelectorIsMetaX(selector string) bool {
 }
 
 // vmGPUNodeCheck reports why a node cannot give the environment its cards, or
-// "" when one matching ready, schedulable node has count free. A node without
-// the device resource is GpuNotReadyOnNode; a node whose cards are all
-// allocated is InsufficientGpu.
+// "" when one matching ready, schedulable node has count free. A healthy VMI
+// already running on a Ready node keeps that node eligible even when it is
+// cordoned: only replacement placement is blocked. A node without the device
+// resource is GpuNotReadyOnNode; a node whose cards are all allocated is
+// InsufficientGpu.
 func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	cfg VMEnvironmentControllerConfig, req *vmGPURequest,
+	cfg VMEnvironmentControllerConfig, req *vmGPURequest, vmi *unstructured.Unstructured,
 ) (string, string, error) {
 	reader := r.APIReader
 	if reader == nil {
@@ -386,15 +388,20 @@ func (r *VMEnvironmentReconciler) vmGPUNodeCheck(ctx context.Context, env *aiv1a
 		return "", "", err
 	}
 	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(cfg))
+	guestNode := ""
+	if vmi != nil && vmiPhase(vmi) == vmiPhaseRunning {
+		guestNode = vmiNode(vmi)
+	}
 	var candidates []*corev1.Node
 	matched := false
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if !vmNodeMatchesSelector(node, selector) {
+		guest := node.Name == guestNode && vmNodeReady(node)
+		if !guest && !vmNodeMatchesSelector(node, selector) {
 			continue
 		}
 		matched = true
-		if vmNodeSchedulable(node, vmGPUActive(env)) {
+		if guest || vmNodeSchedulable(node, vmGPUActive(env)) {
 			candidates = append(candidates, node)
 		}
 	}
@@ -659,7 +666,9 @@ func vmContainerGPURequest(container *corev1.Container) int64 {
 // reconcileVMGPU converges the environment's whole-card GPU availability. Every
 // failure is PlatformReady=False with one of the three diagnostics and leaves
 // the environment Pending, never Failed (design §8.1).
-func (r *VMEnvironmentReconciler) reconcileVMGPU(ctx context.Context, env *aiv1alpha1.VMEnvironment) (vmGPUState, error) {
+func (r *VMEnvironmentReconciler) reconcileVMGPU(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	vmi *unstructured.Unstructured,
+) (vmGPUState, error) {
 	req := vmGPUSpec(env)
 	if req == nil || req.vendor != string(aiv1alpha1.AcceleratorVendorMetax) {
 		return vmGPUState{}, nil
@@ -672,7 +681,7 @@ func (r *VMEnvironmentReconciler) reconcileVMGPU(ctx context.Context, env *aiv1a
 	if problem != "" {
 		return vmGPUState{requested: true, reason: vmReasonGpuUnavailable, message: problem}, nil
 	}
-	reason, message, err := r.vmGPUNodeCheck(ctx, env, cfg, req)
+	reason, message, err := r.vmGPUNodeCheck(ctx, env, cfg, req, vmi)
 	if err != nil {
 		return vmGPUState{requested: true}, err
 	}

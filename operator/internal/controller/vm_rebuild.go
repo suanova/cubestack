@@ -94,6 +94,10 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 	cfg := r.Config.defaulted()
 	vm, vmi, err := r.readGuest(ctx, env)
 	if err != nil {
+		// A transient read error must not persist the node the ordinary
+		// observation cleared: an empty stored node with no rebuild marker
+		// would hide the node failure from the retry.
+		desired.Status.Node = env.Status.Node
 		return result, vmRebuildOutcome{}, err
 	}
 	state := vmRebuildStateFrom(env)
@@ -101,7 +105,7 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 	if state.active && state.fromNode != "" {
 		lostNode = state.fromNode
 	}
-	if r.vmRebuildSuppressed(env, desired, vm, vmi, lostNode) {
+	if r.vmRebuildSuppressed(env, desired, vm, vmi, lostNode, state.startedAt) {
 		if state.active {
 			if err := r.writeVMRebuildState(ctx, env, "", ""); err != nil {
 				return result, vmRebuildOutcome{}, err
@@ -125,7 +129,7 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 func (r *VMEnvironmentReconciler) startVMRebuild(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
 	vmi *unstructured.Unstructured, result ctrl.Result, node string, cfg VMEnvironmentControllerConfig, now time.Time,
 ) (ctrl.Result, vmRebuildOutcome, error) {
-	if !vmRebuildCandidate(env, node) || vmRebuildMigrationSupersedes(env, vmi, env.Status.Node) {
+	if !vmRebuildCandidate(env, node) || vmRebuildMigrationSupersedes(env, vmi, env.Status.Node, time.Time{}) {
 		return result, vmRebuildOutcome{}, nil
 	}
 	if node != "" {
@@ -155,6 +159,11 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 		if from == "" {
 			from = env.Status.Node
 		}
+		if node == from {
+			// The instance came back on the node it was on: an ordinary
+			// recreation, not a node-failure rebuild, so no Rebuilt event.
+			return result, vmRebuildOutcome{clearRebuildState: true}, nil
+		}
 		return result, vmRebuildOutcome{rebuiltFrom: from, rebuiltTo: node, clearRebuildState: true}, nil
 	}
 	desired.Status.Node = ""
@@ -167,7 +176,7 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 		return result, vmRebuildOutcome{}, err
 	}
 	if problem != "" {
-		setVMRebuildStorageUnavailable(desired, env.Status.Phase, problem)
+		setVMRebuildStorageUnavailable(desired, &env.Status, problem)
 	}
 	var outcome vmRebuildOutcome
 	if problem == "" && desired.Status.Phase != nil &&
@@ -180,6 +189,7 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 		setVMRebuildTimeout(&desired.Status, env.Status.Phase, message)
 		desired.Status.Endpoints = nil
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+		preserveVMRebuildConditionTimes(&desired.Status, &env.Status)
 		if !alreadyTimedOut {
 			outcome.timeoutMessage = message
 		}
@@ -195,7 +205,7 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 // restart or stop is in flight, the spec is refused, a recovery stop is under
 // way, or a live migration explains the instance.
 func (r *VMEnvironmentReconciler) vmRebuildSuppressed(env, desired *aiv1alpha1.VMEnvironment,
-	vm, vmi *unstructured.Unstructured, lostNode string,
+	vm, vmi *unstructured.Unstructured, lostNode string, rebuildStarted time.Time,
 ) bool {
 	if !env.Spec.Running || env.DeletionTimestamp != nil {
 		return true
@@ -213,7 +223,7 @@ func (r *VMEnvironmentReconciler) vmRebuildSuppressed(env, desired *aiv1alpha1.V
 	if vm != nil && !vmStoredRunning(vm) {
 		return true
 	}
-	return vmRebuildMigrationSupersedes(env, vmi, lostNode)
+	return vmRebuildMigrationSupersedes(env, vmi, lostNode, rebuildStarted)
 }
 
 // vmRestartOrStopInFlight reports whether the stored VM record still carries a
@@ -247,16 +257,23 @@ func vmRebuildCandidate(env *aiv1alpha1.VMEnvironment, node string) bool {
 // vmRebuildMigrationSupersedes reports whether a live migration explains the
 // instance. A migration's own status record and the VMI's migrationState are
 // evidence; a node-failure rebuild leaves both absent. A successful migration
-// counts only when it started from the node the guest is being rebuilt from:
-// an older record from another source node must not hide a later rebuild.
-func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructured.Unstructured, lostNode string) bool {
+// counts only when it moved this instance from the node the guest is being
+// rebuilt from and did not complete before the rebuild clock opened: an older
+// record, even between the same nodes or after the instance was replaced, must
+// not hide a later rebuild.
+func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructured.Unstructured,
+	lostNode string, rebuildStarted time.Time,
+) bool {
 	if migration := env.Status.Migration; migration != nil {
 		switch migration.State {
 		case reasonPending, reasonRunning:
 			return true
 		case vmMigrationSucceeded:
 			if vmi != nil && migration.TargetNode != "" && vmiNode(vmi) == migration.TargetNode &&
-				migration.SourceNode == lostNode {
+				migration.SourceNode == lostNode &&
+				!vmRecreatedAfterMigration(vmi, migration) &&
+				(rebuildStarted.IsZero() || migration.LastTransitionTime.IsZero() ||
+					!migration.LastTransitionTime.Time.Before(rebuildStarted)) {
 				return true
 			}
 		}
@@ -264,8 +281,24 @@ func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructur
 	if vmi == nil {
 		return false
 	}
-	state, found, _ := unstructured.NestedMap(vmi.Object, statusField, "migrationState")
-	return found && len(state) > 0
+	// KubeVirt keeps completed and failed migration state on the VMI; only an
+	// in-flight migration explains a missing or moved instance.
+	state, found, _ := unstructured.NestedMap(vmi.Object, statusField, vmMigrationStateField)
+	if !found || len(state) == 0 {
+		return false
+	}
+	completed, _, _ := unstructured.NestedBool(state, vmMigrationCompletedField)
+	failed, _, _ := unstructured.NestedBool(state, vmMigrationFailedField)
+	return !completed && !failed
+}
+
+// vmRecreatedAfterMigration reports whether the VMI was created after the
+// migration completed. A fresh replacement instance cannot be the guest that
+// migration moved, so an old successful migration then does not explain it.
+func vmRecreatedAfterMigration(vmi *unstructured.Unstructured, migration *aiv1alpha1.VMMigrationStatus) bool {
+	created := vmi.GetCreationTimestamp()
+	return !created.IsZero() && !migration.LastTransitionTime.IsZero() &&
+		created.After(migration.LastTransitionTime.Time)
 }
 
 // vmRebuildSystemDiskProblem reports why the system disk cannot be mounted on
@@ -295,7 +328,18 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 	if err != nil {
 		return "", err
 	}
-	if vmPersistentVolumeNodeBound(pv, lostNode) {
+	hostname := lostNode
+	node := &corev1.Node{}
+	err = reader.Get(ctx, types.NamespacedName{Name: lostNode}, node)
+	switch {
+	case err == nil:
+		if label := node.Labels[corev1.LabelHostname]; label != "" {
+			hostname = label
+		}
+	case !apierrors.IsNotFound(err):
+		return "", err
+	}
+	if vmPersistentVolumeNodeBound(pv, lostNode, hostname) {
 		return fmt.Sprintf("The system disk's PersistentVolume %q is bound to a node and cannot be mounted on another node after a node failure", pv.Name), nil
 	}
 	return "", nil
@@ -307,7 +351,7 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 // lost node itself via metadata.name or kubernetes.io/hostname: any other
 // selector may match a node that is temporarily absent or joins later, so the
 // rebuild stays pending rather than failing on an empty current match set.
-func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, lostNode string) bool {
+func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, lostNode, lostHostname string) bool {
 	if pv.Spec.Local != nil || pv.Spec.HostPath != nil {
 		return true
 	}
@@ -319,7 +363,7 @@ func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, lostNode string) b
 		return false
 	}
 	for i := range terms {
-		if !vmNodeSelectorTermPinsNode(terms[i], lostNode) {
+		if !vmNodeSelectorTermPinsNode(terms[i], lostNode, lostHostname) {
 			return false
 		}
 	}
@@ -327,16 +371,17 @@ func vmPersistentVolumeNodeBound(pv *corev1.PersistentVolume, lostNode string) b
 }
 
 // vmNodeSelectorTermPinsNode reports whether a required node-affinity term can
-// only match the named node: it requires metadata.name or kubernetes.io/hostname
-// to be exactly that name.
-func vmNodeSelectorTermPinsNode(term corev1.NodeSelectorTerm, nodeName string) bool {
+// only match the lost node: it requires metadata.name to be the node's name or
+// kubernetes.io/hostname to be that node's hostname label, which need not equal
+// its name.
+func vmNodeSelectorTermPinsNode(term corev1.NodeSelectorTerm, nodeName, hostname string) bool {
 	for i := range term.MatchFields {
 		if vmNodeRequirementPinsNode(term.MatchFields[i], "metadata.name", nodeName) {
 			return true
 		}
 	}
 	for i := range term.MatchExpressions {
-		if vmNodeRequirementPinsNode(term.MatchExpressions[i], corev1.LabelHostname, nodeName) {
+		if vmNodeRequirementPinsNode(term.MatchExpressions[i], corev1.LabelHostname, hostname) {
 			return true
 		}
 	}
@@ -351,10 +396,10 @@ func vmNodeRequirementPinsNode(requirement corev1.NodeSelectorRequirement, key, 
 // setVMRebuildStorageUnavailable records a system disk that cannot follow its
 // guest to another node. The stored failure is reused when unchanged, so a
 // repeated pass does not renew its transition time.
-func setVMRebuildStorageUnavailable(desired *aiv1alpha1.VMEnvironment, stored *aiv1alpha1.VMPhase, message string) {
-	if stored != nil && stored.Name == aiv1alpha1.VMPhaseFailed && stored.Reason == reasonVMStorageUnavailable &&
-		stored.Message == message {
-		phase := *stored
+func setVMRebuildStorageUnavailable(desired *aiv1alpha1.VMEnvironment, stored *aiv1alpha1.VMEnvironmentStatus, message string) {
+	if stored.Phase != nil && stored.Phase.Name == aiv1alpha1.VMPhaseFailed &&
+		stored.Phase.Reason == reasonVMStorageUnavailable && stored.Phase.Message == message {
+		phase := *stored.Phase
 		desired.Status.Phase = &phase
 	} else {
 		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseFailed, reasonVMStorageUnavailable, message)
@@ -363,6 +408,22 @@ func setVMRebuildStorageUnavailable(desired *aiv1alpha1.VMEnvironment, stored *a
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionRouteReady, false, "StorageNotReady", "No route can be published")
 	desired.Status.Endpoints = nil
 	setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseFailed)
+	preserveVMRebuildConditionTimes(&desired.Status, stored)
+}
+
+// preserveVMRebuildConditionTimes copies stored transition times onto the
+// conditions whose final status, reason and message are unchanged. Ordinary
+// reconciliation sets them to the healthy state first and the rebuild outcome
+// then replaces that with the failure; without restoring the stored time every
+// pass would renew LastTransitionTime and write status again.
+func preserveVMRebuildConditionTimes(desired, stored *aiv1alpha1.VMEnvironmentStatus) {
+	for _, sc := range stored.Conditions {
+		dc := meta.FindStatusCondition(desired.Conditions, sc.Type)
+		if dc != nil && dc.Status == sc.Status && dc.Reason == sc.Reason && dc.Message == sc.Message &&
+			!sc.LastTransitionTime.IsZero() {
+			dc.LastTransitionTime = sc.LastTransitionTime
+		}
+	}
 }
 
 // vmRebuildTimeoutMessage keeps the underlying reason readable in the timeout

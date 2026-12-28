@@ -1133,7 +1133,7 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
 	}
-	gpu, err := r.reconcileVMGPU(ctx, env)
+	gpu, err := r.reconcileVMGPU(ctx, env, vmi)
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
 	}
