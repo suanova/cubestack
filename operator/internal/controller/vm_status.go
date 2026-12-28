@@ -123,8 +123,13 @@ type vmSSHProbeState struct {
 // vmRuntimeState is everything the phase derivation needs to know about the
 // objects below the environment, gathered in one pass.
 type vmRuntimeState struct {
+	// vm is the VirtualMachine record, nil when KubeVirt has none.
+	vm *unstructured.Unstructured
 	// vmi is the running instance, nil when KubeVirt has none.
 	vmi *unstructured.Unstructured
+	// nodes is the cluster's node snapshot for this pass, used by the
+	// live-migration target check.
+	nodes []corev1.Node
 	// launcher is a fault of the instance's virt-launcher pod, nil when it has
 	// none worth reporting.
 	launcher *vmLauncherFault
@@ -139,7 +144,7 @@ type vmRuntimeState struct {
 	// up with the spec; the pass must come back and check.
 	resizing bool
 	// liveMigratable is the guest's migration verdict and its reasons, derived
-	// from the attached data disks.
+	// from the system disk, data disks, passthrough devices and CPU compatibility.
 	liveMigratable        bool
 	liveMigratableReason  string
 	liveMigratableMessage string

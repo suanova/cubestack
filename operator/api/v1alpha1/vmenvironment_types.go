@@ -433,6 +433,12 @@ type VMStopRecord struct {
 
 // VMMigrationStatus records one migration request.
 type VMMigrationStatus struct {
+	// Request is the migration-request annotation value this result belongs to.
+	// A retry compares it with the current request instead of treating any
+	// stored result as the answer to it.
+	// +optional
+	Request string `json:"request,omitempty"`
+
 	// State is Pending, Running, Succeeded, Failed or Rejected.
 	State string `json:"state"`
 
