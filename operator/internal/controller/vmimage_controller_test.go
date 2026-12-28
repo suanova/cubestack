@@ -354,6 +354,15 @@ var _ = Describe("VMImage catalogue helpers", func() {
 		Expect(goldenDataVolumeName("ubuntu-22.04")).To(Equal("ubuntu-22.04-golden"))
 	})
 
+	It("imports the golden disk onto the installer's immediate storage class", func() {
+		image := testVMImage(vmImageTestName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
+		dv := newGoldenDataVolume(image)
+		storageClass, found, err := unstructured.NestedString(dv.Object, "spec", "storage", "storageClassName")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(storageClass).To(Equal("ceph-rbd-ephemeral-immediate"))
+	})
+
 	// The pair stops being a legal name once the image name is long enough for the
 	// suffix to push a label — or the whole of it — past its limit. The two names
 	// below share the whole of the prefix that survives, so only the digest keeps

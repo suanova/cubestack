@@ -47,8 +47,8 @@ import (
 const (
 	// goldenImageStorageClass binds immediately: the golden disk is imported
 	// once, ahead of any environment cloning from it, so there is no consumer
-	// to wait for (design §7.1).
-	goldenImageStorageClass = "ceph-rbd-kubevirt-immediate"
+	// to wait for (design §7.1). It is the installer-shipped immediate class.
+	goldenImageStorageClass = "ceph-rbd-ephemeral-immediate"
 
 	// goldenDataVolumeSuffix distinguishes the golden DataVolume from the PVC
 	// its source may name. CDI names the claim it creates after the

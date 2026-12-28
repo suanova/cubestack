@@ -100,7 +100,7 @@ spec:
           # destroyed, and the boot timeout is how long it may take to reach the
           # guest agent. The helm chart renders these flags from its vm.* values
           # instead.
-          - --vm-disk-storage-class=ceph-rbd-kubevirt
+          - --vm-disk-storage-class=ceph-rbd-ephemeral
           - --vm-stop-grace=120s
           - --vm-boot-timeout=10m
           - --vm-dns-servers=10.233.0.3
