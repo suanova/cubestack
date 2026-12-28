@@ -39,6 +39,7 @@ const (
 	gpuTestOtherModel    = "other-model"
 	gpuTestHostnameLabel = "kubernetes.io/hostname"
 	gpuTestSelector      = "9999:4001"
+	vmTestZoneLabel      = "example.com/zone"
 )
 
 func gpuEnvironment() *aiv1alpha1.VMEnvironment {
@@ -513,14 +514,14 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("requires a selector label to exist even when the requested value is empty", func() {
 			env := gpuEnvironment()
-			env.Spec.NodeSelector = map[string]string{"example.com/zone": ""}
+			env.Spec.NodeSelector = map[string]string{vmTestZoneLabel: ""}
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 
-			node.Labels["example.com/zone"] = ""
+			node.Labels[vmTestZoneLabel] = ""
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())

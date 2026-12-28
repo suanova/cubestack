@@ -90,6 +90,7 @@ const (
 	vmMigrationStateField             = "migrationState"
 	vmMigrationSourceNodeField        = "sourceNode"
 	vmMigrationTargetNodeField        = "targetNode"
+	vmMigrationEndTimestampField      = "endTimestamp"
 	vmMigrationCompletedField         = "completed"
 	vmMigrationFailedField            = "failed"
 	vmMigrationSucceededPhase         = "Succeeded"

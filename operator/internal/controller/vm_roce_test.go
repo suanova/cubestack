@@ -734,17 +734,36 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			Expect(state.reason).To(Equal(reasonReady))
 			Expect(state.address).To(Equal(vmTestRoCEAddress))
 		})
-		It("does not count a running guest's node that no longer matches the selector", func() {
+		It("keeps a running guest's Ready node eligible after a selector label drifts", func() {
 			env := roceEnvironment()
-			env.Spec.NodeSelector = map[string]string{"example.com/zone": "old-zone"}
+			env.Spec.NodeSelector = map[string]string{vmTestZoneLabel: "zone-a"}
+			claim := roceTestClaim(env)
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
 			node := roceTestNode(1)
+			node.Labels = map[string]string{vmTestZoneLabel: "zone-b"}
+			own := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: roceTestOwnPodName, Namespace: testNamespace,
+					Labels: vmLabels(env.Name),
+				},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
 			vmi := rebuildTestVMI(env, vmTestNodeName, nil)
-			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node, claim, own)
 
 			state, err := r.reconcileRoCE(ctx, env, vmi)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(state.ready).To(BeFalse())
-			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.ready).To(BeTrue())
+			Expect(state.reason).To(Equal(reasonReady))
+			Expect(state.address).To(Equal(vmTestRoCEAddress))
 		})
 
 		It("does not keep a running guest's node eligible when it is NotReady", func() {

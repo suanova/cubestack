@@ -314,6 +314,12 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	desired.Status.ObservedGeneration = env.Generation
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
+	if reconcileErr != nil {
+		// A failed pass must not persist the node the ordinary observation
+		// cleared before the failing step: an empty stored node with no rebuild
+		// marker would hide the node failure from the retry.
+		desired.Status.Node = env.Status.Node
+	}
 
 	// Once the pass has rendered and observed the guest, a missing or moved
 	// instance after a node failure is checked for a rebuild: its system disk,
@@ -359,7 +365,7 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// status write above failed, the retry still sees the active rebuild and
 	// reproduces the Rebuilt outcome instead of losing it.
 	if rebuild.clearRebuildState {
-		if err := r.writeVMRebuildState(ctx, &env, "", ""); err != nil {
+		if err := r.writeVMRebuildState(ctx, &env, "", "", ""); err != nil {
 			return ctrl.Result{}, err
 		}
 	}

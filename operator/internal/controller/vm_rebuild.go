@@ -46,6 +46,11 @@ const (
 	// rebuild clock started, for the Rebuilt event.
 	vmRebuildFromNodeAnnotation = "ai.cubestack.io/rebuild-from-node"
 
+	// vmRebuildFromHostnameAnnotation holds the lost node's hostname label
+	// captured when the rebuild clock started, so system-disk node affinity can
+	// still be matched after the Node object is deleted.
+	vmRebuildFromHostnameAnnotation = "ai.cubestack.io/rebuild-from-hostname"
+
 	// reasonVMRebuilt is the Warning event §12.1 raises after a node-failure
 	// rebuild completes. The guest's memory state was lost.
 	reasonVMRebuilt = "Rebuilt"
@@ -64,9 +69,10 @@ const (
 
 // vmRebuildState is the in-progress rebuild record read from annotations.
 type vmRebuildState struct {
-	active    bool
-	startedAt time.Time
-	fromNode  string
+	active       bool
+	startedAt    time.Time
+	fromNode     string
+	fromHostname string
 }
 
 // vmRebuildOutcome carries the events a pass earned. They are emitted after the
@@ -107,7 +113,7 @@ func (r *VMEnvironmentReconciler) reconcileVMRebuild(ctx context.Context, env, d
 	}
 	if r.vmRebuildSuppressed(env, desired, vm, vmi, lostNode, state.startedAt) {
 		if state.active {
-			if err := r.writeVMRebuildState(ctx, env, "", ""); err != nil {
+			if err := r.writeVMRebuildState(ctx, env, "", "", ""); err != nil {
 				return result, vmRebuildOutcome{}, err
 			}
 		}
@@ -139,11 +145,15 @@ func (r *VMEnvironmentReconciler) startVMRebuild(ctx context.Context, env, desir
 		return result, vmRebuildOutcome{rebuiltFrom: env.Status.Node, rebuiltTo: node}, nil
 	}
 	started := now.UTC().Truncate(time.Second)
-	if err := r.writeVMRebuildState(ctx, env, started.Format(time.RFC3339), env.Status.Node); err != nil {
+	hostname, err := r.vmNodeHostname(ctx, env.Status.Node)
+	if err != nil {
+		return result, vmRebuildOutcome{}, err
+	}
+	if err := r.writeVMRebuildState(ctx, env, started.Format(time.RFC3339), env.Status.Node, hostname); err != nil {
 		return result, vmRebuildOutcome{}, err
 	}
 	desired.Status.Node = ""
-	state := vmRebuildState{active: true, startedAt: started, fromNode: env.Status.Node}
+	state := vmRebuildState{active: true, startedAt: started, fromNode: env.Status.Node, fromHostname: hostname}
 	return r.continueVMRebuild(ctx, env, desired, state, result, node, cfg, now)
 }
 
@@ -171,7 +181,7 @@ func (r *VMEnvironmentReconciler) continueVMRebuild(ctx context.Context, env, de
 	if lostNode == "" {
 		lostNode = env.Status.Node
 	}
-	problem, err := r.vmRebuildSystemDiskProblem(ctx, env, lostNode)
+	problem, err := r.vmRebuildSystemDiskProblem(ctx, env, lostNode, state.fromHostname)
 	if err != nil {
 		return result, vmRebuildOutcome{}, err
 	}
@@ -283,15 +293,51 @@ func vmRebuildMigrationSupersedes(env *aiv1alpha1.VMEnvironment, vmi *unstructur
 	if vmi == nil {
 		return false
 	}
-	// KubeVirt keeps completed and failed migration state on the VMI; only an
-	// in-flight migration explains a missing or moved instance.
+	// KubeVirt keeps the last migration's state on the VMI after it ends. A
+	// migration still running explains a missing or moved instance; a completed
+	// one explains the observed move only when it names the lost node as its
+	// source and the instance's current node as its target and is not stale.
 	state, found, _ := unstructured.NestedMap(vmi.Object, statusField, vmMigrationStateField)
 	if !found || len(state) == 0 {
 		return false
 	}
 	completed, _, _ := unstructured.NestedBool(state, vmMigrationCompletedField)
 	failed, _, _ := unstructured.NestedBool(state, vmMigrationFailedField)
-	return !completed && !failed
+	if failed {
+		return false
+	}
+	if !completed {
+		return true
+	}
+	source, _, _ := unstructured.NestedString(state, vmMigrationSourceNodeField)
+	target, _, _ := unstructured.NestedString(state, vmMigrationTargetNodeField)
+	if source == "" || target == "" || source != lostNode || target != vmiNode(vmi) {
+		return false
+	}
+	if end, ok := vmMigrationStateEndTime(state); ok {
+		if !rebuildStarted.IsZero() && end.Before(rebuildStarted) {
+			return false
+		}
+		created := vmi.GetCreationTimestamp()
+		if !created.IsZero() && created.After(end) {
+			return false
+		}
+	}
+	return true
+}
+
+// vmMigrationStateEndTime reads the VMI migrationState's completion timestamp,
+// when KubeVirt recorded one.
+func vmMigrationStateEndTime(state map[string]any) (time.Time, bool) {
+	raw, _, _ := unstructured.NestedString(state, vmMigrationEndTimestampField)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	end, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return end, true
 }
 
 // vmRecreatedAfterMigration reports whether the VMI was created after the
@@ -308,7 +354,7 @@ func vmRecreatedAfterMigration(vmi *unstructured.Unstructured, migration *aiv1al
 // hostPath, or node-affinity PV) cannot follow the guest; a claim with no
 // VolumeName yet is left to the ordinary storage gate.
 func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	lostNode string,
+	lostNode, lostHostname string,
 ) (string, error) {
 	claim, err := r.currentVMClaim(ctx, env.Namespace, vmRootDiskName(env))
 	if err != nil || claim == nil {
@@ -330,21 +376,45 @@ func (r *VMEnvironmentReconciler) vmRebuildSystemDiskProblem(ctx context.Context
 	if err != nil {
 		return "", err
 	}
-	hostname := lostNode
-	node := &corev1.Node{}
-	err = reader.Get(ctx, types.NamespacedName{Name: lostNode}, node)
-	switch {
-	case err == nil:
-		if label := node.Labels[corev1.LabelHostname]; label != "" {
-			hostname = label
+	hostname := lostHostname
+	if hostname == "" {
+		label, err := r.vmNodeHostname(ctx, lostNode)
+		if err != nil {
+			return "", err
 		}
-	case !apierrors.IsNotFound(err):
-		return "", err
+		hostname = label
+		if hostname == "" {
+			hostname = lostNode
+		}
 	}
 	if vmPersistentVolumeNodeBound(pv, lostNode, hostname) {
 		return fmt.Sprintf("The system disk's PersistentVolume %q is bound to a node and cannot be mounted on another node after a node failure", pv.Name), nil
 	}
 	return "", nil
+}
+
+// vmNodeHostname reads a node's hostname label, returning "" when the node no
+// longer exists.
+func (r *VMEnvironmentReconciler) vmNodeHostname(ctx context.Context, name string) (string, error) {
+	if name == "" {
+		return "", nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if reader == nil {
+		return "", nil
+	}
+	node := &corev1.Node{}
+	err := reader.Get(ctx, types.NamespacedName{Name: name}, node)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+	return node.Labels[corev1.LabelHostname], nil
 }
 
 // vmPersistentVolumeNodeBound reports whether the volume is tied to the lost
@@ -476,26 +546,31 @@ func vmRebuildStateFrom(env *aiv1alpha1.VMEnvironment) vmRebuildState {
 		return vmRebuildState{}
 	}
 	return vmRebuildState{
-		active:    true,
-		startedAt: startedAt,
-		fromNode:  env.Annotations[vmRebuildFromNodeAnnotation],
+		active:       true,
+		startedAt:    startedAt,
+		fromNode:     env.Annotations[vmRebuildFromNodeAnnotation],
+		fromHostname: env.Annotations[vmRebuildFromHostnameAnnotation],
 	}
 }
 
 // writeVMRebuildState writes or clears the rebuild annotations with a merge
 // patch that touches nothing else on the object. A null value deletes the key.
 func (r *VMEnvironmentReconciler) writeVMRebuildState(ctx context.Context, env *aiv1alpha1.VMEnvironment,
-	startedAt, fromNode string,
+	startedAt, fromNode, fromHostname string,
 ) error {
-	var startedValue, fromValue any
+	var startedValue, fromValue, hostnameValue any
 	if startedAt != "" {
 		startedValue = startedAt
 		fromValue = fromNode
+		if fromHostname != "" {
+			hostnameValue = fromHostname
+		}
 	}
 	body, err := json.Marshal(map[string]any{metadataField: map[string]any{
 		annotationsField: map[string]any{
-			vmRebuildStartedAnnotation:  startedValue,
-			vmRebuildFromNodeAnnotation: fromValue,
+			vmRebuildStartedAnnotation:      startedValue,
+			vmRebuildFromNodeAnnotation:     fromValue,
+			vmRebuildFromHostnameAnnotation: hostnameValue,
 		},
 	}})
 	if err != nil {
@@ -511,9 +586,13 @@ func (r *VMEnvironmentReconciler) writeVMRebuildState(ctx context.Context, env *
 	}
 	delete(env.Annotations, vmRebuildStartedAnnotation)
 	delete(env.Annotations, vmRebuildFromNodeAnnotation)
+	delete(env.Annotations, vmRebuildFromHostnameAnnotation)
 	if startedAt != "" {
 		env.Annotations[vmRebuildStartedAnnotation] = startedAt
 		env.Annotations[vmRebuildFromNodeAnnotation] = fromNode
+		if fromHostname != "" {
+			env.Annotations[vmRebuildFromHostnameAnnotation] = fromHostname
+		}
 	}
 	return nil
 }
