@@ -42,14 +42,20 @@ const (
 // LabelShard moves a case out of the shard its tier names and into another.
 //
 // The tier is a statement about the case; the shard is a statement about which
-// leg its wall time lands on, and the two are not the same question. Two groups
-// disagree today. The three cases declared last in the tree — isolation, the
-// idle stop and the controller restart — are P1, but they are the suite's
+// leg its wall time lands on, and the two are not the same question. Three
+// groups disagree today. The three cases declared last in the tree — isolation,
+// the idle stop and the controller restart — are P1, but they are the suite's
 // slowest and most disruptive, so a leg of their own keeps them from setting
 // p1's wall time. Family K's six cases are P1 by the design document and
 // self-contained — one environment per container and no state another family
 // shares — so they run in that leg too: it has the slack to take them, and
 // taking them off p0 is what keeps the matrix's leg from being the long one.
+// Family I's user-keys container (I7, I2, I6) and ssh-removed-entry (I5) run
+// there for the same reason, with their cost measured under -ginkgo.v: I2
+// waits on a mounted Secret to sync (~80s) and I5 holds an Eventually and a
+// Consistently window (~40s), which had p1 longer than p0 and p2; both declare
+// their own environment, so moving them takes that time off p1 without
+// changing a leg's subject.
 // That is measured rather than counted: K's six cases add well over a minute to
 // whichever leg they are on, and p2's three finish several minutes before the
 // long one.

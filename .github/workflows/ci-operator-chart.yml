@@ -100,6 +100,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       # Package via the make target: it regenerates the chart from config/ at
       # HEAD first (helm-resources-update dependency) so the pushed artifact
       # always matches the committed sources — the generator fails loudly on

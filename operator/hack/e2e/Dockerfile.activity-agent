@@ -1,0 +1,10 @@
+# Packages the activity-agent binary compiled on the host by
+# helm-e2e-images-build. See Dockerfile.manager in this directory for why this
+# does not compile from source like operator/Dockerfile.activity-agent does.
+ARG DISTROLESS_BASE=gcr.io/distroless/static:nonroot
+FROM ${DISTROLESS_BASE}
+WORKDIR /
+COPY activity-agent .
+USER 65532:65532
+
+ENTRYPOINT ["/activity-agent"]
