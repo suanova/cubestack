@@ -183,7 +183,7 @@ awk '
   print ind "{{- end }}"
   next
 }
-/^[[:space:]]*- --vm-disk-storage-class=ceph-rbd-kubevirt$/ {
+/^[[:space:]]*- --vm-disk-storage-class=ceph-rbd-ephemeral$/ {
   if (vm_disk_class++) { print "duplicate --vm-disk-storage-class line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
   print ind "- --vm-disk-storage-class={{ .Values.vm.diskStorageClass }}"

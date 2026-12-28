@@ -93,9 +93,10 @@ const (
 	defaultKubeVirtNamespace = "kubevirt"
 	defaultKubeVirtName      = "kubevirt"
 
-	// defaultVMDiskStorageClass is the measured class for VM disks: RBD Block
-	// with exclusive-lock, so the same claim can be attached on another node.
-	defaultVMDiskStorageClass = "ceph-rbd-kubevirt"
+	// defaultVMDiskStorageClass is the installer-shipped class for VM disks:
+	// RBD Block with exclusive-lock, so the same claim can be attached on
+	// another node.
+	defaultVMDiskStorageClass = "ceph-rbd-ephemeral"
 
 	// defaultVMDNS is the platform's cluster DNS service address. A guest on
 	// the pod network reaches it through masquerade; leaving DNS to DHCP is

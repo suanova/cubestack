@@ -736,7 +736,7 @@ Nine flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
-| `vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-kubevirt` |
+| `vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-ephemeral` |
 | `vm.stopGrace` | `--vm-stop-grace` | `120s` |
 | `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
 | `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
@@ -746,12 +746,14 @@ Nine flags carry that, fed by `vm.*` values — these always render:
 | `vm.roceNetwork` | `--vm-roce-nad` | `cubestack-system/vm-roce-network` |
 | `vm.gpuModelLabel` | `--vm-gpu-model-label` | `metax-tech.com/gpu.product` |
 
-`diskStorageClass` must name the storage class the platform's KubeVirt and CDI
-install was configured with: the clone is bound `ReadWriteMany` and `Block`, so
-a guest's disk can be attached on another node during a live migration. Pointing
-it at a class without those properties does not fail the install — it fails the
-first environment, where the clone cannot bind and the failure is reported in
-`status.systemDisk`.
+`diskStorageClass` defaults to `ceph-rbd-ephemeral`, the installer's ephemeral
+RBD class; golden-image imports use its immediate sibling
+`ceph-rbd-ephemeral-immediate`. It must name the storage class the platform's
+KubeVirt and CDI install was configured with: the clone is bound `ReadWriteMany`
+and `Block`, so a guest's disk can be attached on another node during a live
+migration. Pointing it at a class without those properties does not fail the
+install — it fails the first environment, where the clone cannot bind and the
+failure is reported in `status.systemDisk`.
 
 `stopGrace` is how long a guest that was asked to stop is given to shut down
 before the manager destroys it (and records `status.lastStop.forced`). A guest

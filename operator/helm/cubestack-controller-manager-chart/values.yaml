@@ -126,7 +126,7 @@ rdma:
 # environment with an underlay routes so that a client on the cluster — the
 # console, sshd, the published ports, and the DNS service above — is answered.
 vm:
-  diskStorageClass: ceph-rbd-kubevirt   # --vm-disk-storage-class
+  diskStorageClass: ceph-rbd-ephemeral   # --vm-disk-storage-class
   stopGrace: 120s                       # --vm-stop-grace
   bootTimeout: 10m                      # --vm-boot-timeout
   dnsServers:                           # --vm-dns-servers

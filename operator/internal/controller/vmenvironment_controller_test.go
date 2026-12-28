@@ -278,6 +278,16 @@ func kubeVirtVMSchema() *apiextensions.JSONSchemaProps {
 var _ = Describe("VMEnvironment rendering", func() {
 	env := vmTestEnvironment()
 
+	It("defaults the system disk to the installer's ephemeral storage class", func() {
+		cfg := VMEnvironmentControllerConfig{}.defaulted()
+		Expect(cfg.DiskStorageClass).To(Equal("ceph-rbd-ephemeral"))
+
+		dv := newSystemDiskDataVolume(env, "golden-ubuntu", cfg.DiskStorageClass)
+		storageClass, _, err := unstructured.NestedString(dv.Object, "spec", "storage", "storageClassName")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(storageClass).To(Equal("ceph-rbd-ephemeral"))
+	})
+
 	It("clones the system disk from the golden image in the platform namespace", func() {
 		dv := newSystemDiskDataVolume(env, "golden-ubuntu", testVMDiskStorageClass)
 

@@ -180,7 +180,7 @@ func main() {
 	flag.DurationVar(&vmBootTimeout, "vm-boot-timeout", 10*time.Minute,
 		"How long a running VMEnvironment waits for its guest agent to connect before the phase "+
 			"reports GuestBootTimeout. Only images that run the agent are held to it.")
-	flag.StringVar(&vmDiskStorageClass, "vm-disk-storage-class", "ceph-rbd-kubevirt",
+	flag.StringVar(&vmDiskStorageClass, "vm-disk-storage-class", "ceph-rbd-ephemeral",
 		"StorageClass the environment's system disk is cloned onto. It must support Block volumes "+
 			"and ReadWriteMany, or the guest cannot be migrated off a draining node.")
 	flag.StringVar(&vmDNSServers, "vm-dns-servers", "10.233.0.3",
