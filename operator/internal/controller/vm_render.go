@@ -1080,10 +1080,10 @@ func newVirtualMachineForGuestWithMigration(env *aiv1alpha1.VMEnvironment, runni
 	// attempting a migration that cannot succeed. With no blocker the system
 	// disk's ReadWriteMany claim keeps the guest movable, and a drain migrates
 	// it. The same verdict drives the LiveMigratable condition (::vmLiveMigratable).
-	eviction := "LiveMigrate"
-	if !migratable {
-		eviction = "None"
-	}
+	// KubeVirt copies this strategy into the VMI when it starts and keeps it
+	// until the guest restarts; a stale value on a running guest is reported
+	// (::vmEvictionStrategyNote).
+	eviction := vmEvictionStrategyFor(migratable)
 	templateSpec := map[string]any{
 		"domain": map[string]any{
 			// The firmware UUID is also the cloud-init instance-id. Deriving it

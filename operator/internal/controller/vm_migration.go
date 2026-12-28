@@ -69,6 +69,10 @@ const (
 	vmMigrationStateFailed    = "Failed"
 	vmMigrationStateRejected  = "Rejected"
 
+	// The eviction strategies the VirtualMachine template renders.
+	vmEvictionStrategyLiveMigrate = "LiveMigrate"
+	vmEvictionStrategyNone        = "None"
+
 	// The event reasons §12.1 names for migration transitions.
 	reasonMigrated          = "Migrated"
 	reasonMigrationFailed   = "MigrationFailed"
@@ -182,26 +186,27 @@ func vmCPUMigrationCompatible(nodes []corev1.Node, env *aiv1alpha1.VMEnvironment
 	if vmi != nil {
 		sourceNode = vmiNode(vmi)
 	}
+	// The source node is resolved by name before the selector is applied: the
+	// guest still runs there if the node lost the selector label, and its CPU
+	// model is what the targets are compared against.
 	var candidates []*corev1.Node
 	var source *corev1.Node
 	for i := range nodes {
 		node := &nodes[i]
-		if !vmNodeMatchesSelector(node, selector) {
-			continue
-		}
 		if node.Name == sourceNode {
 			source = node
 		}
-		if vmNodeSchedulable(node) || node.Name == sourceNode {
-			candidates = append(candidates, node)
+		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node) {
+			continue
 		}
+		candidates = append(candidates, node)
 	}
-	if len(candidates) <= 1 {
-		return true
-	}
-	reference := candidates[0]
-	if source != nil {
-		reference = source
+	reference := source
+	if reference == nil {
+		if len(candidates) <= 1 {
+			return true
+		}
+		reference = candidates[0]
 	}
 	refSig, refKnown := vmNodeCPUSignature(reference)
 	for _, candidate := range candidates {
@@ -483,7 +488,21 @@ func (r *VMEnvironmentReconciler) reconcileVMMigration(ctx context.Context, env,
 		err := reader.Get(ctx, client.ObjectKeyFromObject(existing), existing)
 		switch {
 		case err == nil:
-			r.publishVMMigrationFromObject(desired, state, existing)
+			if !vmOwnedBy(existing, env) {
+				return &vmNameConflictError{conflict: vmNameConflict{
+					kind: virtualMachineInstanceMigrationGVK.Kind, name: existing.GetName(),
+					message: fmt.Sprintf("%s %s/%s already exists and is not controlled by this environment",
+						virtualMachineInstanceMigrationGVK.Kind, existing.GetNamespace(), existing.GetName()),
+				}}
+			}
+			if vmiName, _, _ := unstructured.NestedString(existing.Object, specField, vmMigrationVMINameField); vmiName != env.Name {
+				return &vmNameConflictError{conflict: vmNameConflict{
+					kind: virtualMachineInstanceMigrationGVK.Kind, name: existing.GetName(),
+					message: fmt.Sprintf("%s %s/%s already exists for VirtualMachineInstance %q, not %q",
+						virtualMachineInstanceMigrationGVK.Kind, existing.GetNamespace(), existing.GetName(), vmiName, env.Name),
+				}}
+			}
+			r.publishVMMigrationFromObject(desired, state, existing, request)
 			if requested != "" && processed != requested {
 				return r.markVMMigrationProcessed(ctx, env, state.vm, requested)
 			}
@@ -496,7 +515,7 @@ func (r *VMEnvironmentReconciler) reconcileVMMigration(ctx context.Context, env,
 	if requested == "" {
 		return nil
 	}
-	if requested == processed && desired.Status.Migration != nil {
+	if vmMigrationRecorded(&desired.Status, requested, processed) {
 		return nil
 	}
 	if !state.liveMigratable {
@@ -523,8 +542,27 @@ func (r *VMEnvironmentReconciler) reconcileVMMigration(ctx context.Context, env,
 		func() client.Object { return newVMIMigrationObjectFor(env, requested) }); err != nil {
 		return err
 	}
-	r.publishVMMigrationFromObject(desired, state, migration)
+	r.publishVMMigrationFromObject(desired, state, migration, requested)
 	return r.markVMMigrationProcessed(ctx, env, state.vm, requested)
+}
+
+// vmMigrationRecorded reports whether the stored migration status is the
+// result for this request, so a retry need not evaluate it again. A rejection
+// the controller could not stamp on the VM — the VM was not observed yet — is
+// still recorded in the status, and must not be accepted later unchanged.
+func vmMigrationRecorded(status *aiv1alpha1.VMEnvironmentStatus, requested, processed string) bool {
+	migration := status.Migration
+	if requested == "" || migration == nil || migration.Request != requested {
+		return false
+	}
+	if processed == requested {
+		return true
+	}
+	switch migration.State {
+	case vmMigrationStateRejected, vmMigrationStateSucceeded, vmMigrationStateFailed:
+		return true
+	}
+	return false
 }
 
 func (r *VMEnvironmentReconciler) rejectVMMigration(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
@@ -535,6 +573,7 @@ func (r *VMEnvironmentReconciler) rejectVMMigration(ctx context.Context, env, de
 		sourceNode = vmiNode(state.vmi)
 	}
 	setVMMigrationStatus(&desired.Status, aiv1alpha1.VMMigrationStatus{
+		Request:    request,
 		State:      vmMigrationStateRejected,
 		SourceNode: sourceNode,
 		Reason:     reason,
@@ -581,7 +620,7 @@ func (r *VMEnvironmentReconciler) markVMMigrationProcessed(ctx context.Context, 
 }
 
 func (r *VMEnvironmentReconciler) publishVMMigrationFromObject(desired *aiv1alpha1.VMEnvironment,
-	state vmRuntimeState, migration *unstructured.Unstructured,
+	state vmRuntimeState, migration *unstructured.Unstructured, request string,
 ) {
 	phase, _, _ := unstructured.NestedString(migration.Object, statusField, phaseField)
 	stateName := vmMigrationStateForPhase(phase)
@@ -599,7 +638,8 @@ func (r *VMEnvironmentReconciler) publishVMMigrationFromObject(desired *aiv1alph
 		sourceNode = vmiNode(state.vmi)
 	}
 	old := desired.Status.Migration
-	if old != nil && old.State == stateName {
+	sameRequest := old != nil && old.Request == request
+	if sameRequest && old.State == stateName {
 		if sourceNode == "" {
 			sourceNode = old.SourceNode
 		}
@@ -608,6 +648,7 @@ func (r *VMEnvironmentReconciler) publishVMMigrationFromObject(desired *aiv1alph
 		}
 	}
 	next := aiv1alpha1.VMMigrationStatus{
+		Request:    request,
 		State:      stateName,
 		SourceNode: sourceNode,
 		TargetNode: targetNode,
@@ -616,10 +657,47 @@ func (r *VMEnvironmentReconciler) publishVMMigrationFromObject(desired *aiv1alph
 	if stateName == vmMigrationStateFailed {
 		next.Reason = reasonMigrationFailed
 	}
+	// The target node is written only on the pass that sees the migration
+	// complete: later passes observe the guest's node from the VMI, so a stop
+	// clearing it or a restart on another node is not overwritten by a
+	// historical target.
+	justSucceeded := stateName == vmMigrationStateSucceeded &&
+		(!sameRequest || old.State != vmMigrationStateSucceeded)
 	setVMMigrationStatus(&desired.Status, next)
-	if stateName == vmMigrationStateSucceeded && targetNode != "" {
+	if justSucceeded && targetNode != "" {
 		desired.Status.Node = targetNode
 	}
+}
+
+// vmEvictionStrategyFor is the eviction strategy the VirtualMachine template
+// renders for the migration verdict.
+func vmEvictionStrategyFor(migratable bool) string {
+	if migratable {
+		return vmEvictionStrategyLiveMigrate
+	}
+	return vmEvictionStrategyNone
+}
+
+// vmEvictionStrategyNote appends the restart requirement to the migration
+// verdict message when a running guest still carries an eviction strategy
+// different from the one its template now renders. KubeVirt copies the
+// template's evictionStrategy into the VMI when it starts and keeps it for the
+// instance's lifetime, so the template update alone does not change how a node
+// drain treats this guest.
+func vmEvictionStrategyNote(vmi *unstructured.Unstructured, migratable bool, message string) string {
+	if vmi == nil || vmiPhase(vmi) != vmiPhaseRunning {
+		return message
+	}
+	actual, _, _ := unstructured.NestedString(vmi.Object, specField, "evictionStrategy")
+	if actual == "" {
+		return message
+	}
+	desired := vmEvictionStrategyFor(migratable)
+	if actual == desired {
+		return message
+	}
+	return fmt.Sprintf("%s; the running guest keeps evictionStrategy %s until it is restarted, so a restart is required to apply %s",
+		message, actual, desired)
 }
 
 func vmMigrationStateForPhase(phase string) string {

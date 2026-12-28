@@ -491,6 +491,7 @@ func (r *VMEnvironmentReconciler) reconcile(ctx context.Context, env, desired *a
 	// refreshed instance, while the CPU verdict stays the pass's node snapshot.
 	migratable, migratableReason, migratableMessage := vmLiveMigratable(systemDiskShared, disks,
 		vmHasPassthroughDevices(env, roceAttachment) || vmInstanceHasPassthroughDevices(vmi), cpuCompatible)
+	migratableMessage = vmEvictionStrategyNote(vmi, migratable, migratableMessage)
 	state := vmRuntimeState{
 		vm:                    vm,
 		vmi:                   vmi,
@@ -1043,7 +1044,7 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	}
 	nodes, err := r.vmListNodes(ctx)
 	if err != nil {
-		return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, false, err
+		return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, true, err
 	}
 	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, cfg, now)
 	return platform, storage, disks, roce, nodes, result, handled, err
@@ -1685,7 +1686,7 @@ func (r *VMEnvironmentReconciler) emitVMMigrationTransition(env, desired *aiv1al
 	if now == nil {
 		return
 	}
-	if old != nil && old.State == now.State {
+	if old != nil && old.State == now.State && old.Request == now.Request {
 		if now.State != vmMigrationStateRejected || (old.Reason == now.Reason && old.Message == now.Message) {
 			return
 		}
@@ -3389,7 +3390,7 @@ func (r *VMEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMDataplaneService)).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(vmEnqueueForDataDiskClaim)).
 		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForVMConsoleProxy)).
-		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.enqueueGPUEnvironmentsForNode),
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.enqueueVMEnvironmentsForNode),
 			ctrlbuilder.WithPredicates(predicate.Funcs{
 				UpdateFunc: func(e event.UpdateEvent) bool {
 					oldNode, okOld := e.ObjectOld.(*corev1.Node)

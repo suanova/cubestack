@@ -684,7 +684,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 	})
 
 	Describe("watch mapping", func() {
-		It("enqueues every GPU environment when a node's GPU scheduling inputs change", func() {
+		It("enqueues every environment when a node's scheduling inputs change", func() {
 			gpu := gpuEnvironment()
 			gpu.Name = "gpu-watch-env"
 			other := vmTestEnvironment()
@@ -693,10 +693,13 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(gpu, other).Build()
 			r := &VMEnvironmentReconciler{Client: c}
 
-			reqs := r.enqueueGPUEnvironmentsForNode(ctx, gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
-			Expect(reqs).To(HaveLen(1))
-			Expect(reqs[0].Name).To(Equal(gpu.Name))
-			Expect(reqs[0].Namespace).To(Equal(gpu.Namespace))
+			reqs := r.enqueueVMEnvironmentsForNode(ctx, gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			Expect(reqs).To(HaveLen(2))
+			names := []string{reqs[0].Name, reqs[1].Name}
+			Expect(names).To(ConsistOf(gpu.Name, other.Name))
+			for _, req := range reqs {
+				Expect(req.Namespace).To(Equal(gpu.Namespace))
+			}
 		})
 
 		It("ignores node updates that cannot change GPU scheduling", func() {
@@ -827,6 +830,26 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(migratable).NotTo(BeNil(), "status: %+v", desired.Status)
 			Expect(migratable.Status).To(Equal(metav1.ConditionFalse))
 			Expect(migratable.Reason).To(Equal(reasonPassthroughDevices))
+		})
+
+		It("reports a restart as required when a running guest keeps a stale eviction strategy", func() {
+			env := vmTestEnvironment()
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+			ownedBy(vm, env)
+			vmi := instanceCarryingDisks(gpuEnvironment(), nil)
+			Expect(unstructured.SetNestedField(vmi.Object, vmEvictionStrategyLiveMigrate,
+				specField, "evictionStrategy")).To(Succeed())
+			vmi.Object[statusField] = map[string]any{phaseField: vmiPhaseRunning, vmMigrationNodeNameKey: gpuTestNodeName}
+			objs := append(gpuTestPlatform(gpuTestKubeVirt()), env, vm, vmi)
+			r, _ := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			migratable := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable)
+			Expect(migratable).NotTo(BeNil(), "status: %+v", desired.Status)
+			Expect(migratable.Status).To(Equal(metav1.ConditionFalse))
+			Expect(migratable.Message).To(ContainSubstring("restart is required"))
 		})
 	})
 })

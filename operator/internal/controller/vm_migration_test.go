@@ -262,6 +262,22 @@ var _ = Describe("VMEnvironment live migration preconditions", func() {
 			Expect(vmCPUMigrationCompatible(filtered, env, VMEnvironmentControllerConfig{}, vmi)).To(BeTrue())
 		})
 
+		It("compares targets against the source node even when the source no longer matches the selector", func() {
+			env := vmTestEnvironment()
+			env.Spec.NodeSelector = map[string]string{vmMigrationPoolKey: "a"}
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			source := migrationTestNode(vmMigrationNodeA, vmMigrationUnderlayIP, cpuLabels(vmMigrationCPUModel), "16", "32Gi")
+			mismatched := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, cpuLabels(vmMigrationOtherModel), "16", "32Gi")
+			mismatched.Labels[vmMigrationPoolKey] = "a"
+			Expect(vmCPUMigrationCompatible([]corev1.Node{*source, *mismatched}, env,
+				VMEnvironmentControllerConfig{}, vmi)).To(BeFalse())
+
+			matching := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, cpuLabels(vmMigrationCPUModel), "16", "32Gi")
+			matching.Labels[vmMigrationPoolKey] = "a"
+			Expect(vmCPUMigrationCompatible([]corev1.Node{*source, *matching}, env,
+				VMEnvironmentControllerConfig{}, vmi)).To(BeTrue())
+		})
+
 		It("renders evictionStrategy LiveMigrate only when all four checks pass and None otherwise", func() {
 			env := vmTestEnvironment()
 			for _, tc := range []struct {
@@ -284,6 +300,23 @@ var _ = Describe("VMEnvironment live migration preconditions", func() {
 				Expect(err).NotTo(HaveOccurred(), tc.name)
 				Expect(strategy).To(Equal(tc.strategy), tc.name)
 			}
+		})
+
+		It("reports that a restart is required when a running guest keeps an old eviction strategy", func() {
+			env := vmTestEnvironment()
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			Expect(unstructured.SetNestedField(vmi.Object, vmEvictionStrategyLiveMigrate,
+				specField, "evictionStrategy")).To(Succeed())
+			message := vmEvictionStrategyNote(vmi, false, "The guest cannot be live-migrated")
+			Expect(message).To(ContainSubstring("The guest cannot be live-migrated"))
+			Expect(message).To(ContainSubstring("restart is required"))
+			Expect(message).To(ContainSubstring(vmEvictionStrategyLiveMigrate))
+			Expect(message).To(ContainSubstring(vmEvictionStrategyNone))
+
+			Expect(vmEvictionStrategyNote(vmi, true, "The guest can be live-migrated")).To(Equal("The guest can be live-migrated"))
+			unlabelled := migrationTestVMI(env, vmMigrationNodeA)
+			Expect(vmEvictionStrategyNote(unlabelled, false, "base")).To(Equal("base"))
+			Expect(vmEvictionStrategyNote(nil, false, "base")).To(Equal("base"))
 		})
 	})
 
@@ -647,6 +680,167 @@ var _ = Describe("VMEnvironment live migration preconditions", func() {
 			Expect(desired.Status.Migration).NotTo(BeNil())
 			Expect(desired.Status.Migration.State).To(Equal(vmMigrationStateRejected))
 			Expect(desired.Status.Migration.Reason).To(Equal(reasonMigrationNotRunning))
+		})
+
+		It("refuses an existing migration object it does not own or that targets another guest", func() {
+			env := migrationTestEnv()
+			vm := migrationTestVM(env)
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			nodeA := migrationTestNode(vmMigrationNodeA, vmMigrationUnderlayIP, nil, "16", "32Gi")
+			nodeB := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, nil, "16", "32Gi")
+
+			foreign := newVMIMigrationObjectFor(env, vmMigrationTestRequest)
+			r, c, _, creates := newMigrationReconciler(vm, foreign)
+			desired := env.DeepCopy()
+			_, err := r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(vm, vmi, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).To(HaveOccurred())
+			var conflict vmNameConflict
+			Expect(nameConflictOf(err, &conflict)).To(BeTrue())
+			Expect(desired.Status.Migration).To(BeNil())
+			Expect(creates.Load()).To(Equal(int32(0)))
+			storedVM := newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+			Expect(storedVM.GetAnnotations()[vmMigrateProcessedAnnotation]).To(BeEmpty())
+
+			mismatched := newVMIMigrationObjectFor(env, vmMigrationTestRequest)
+			Expect(ctrl.SetControllerReference(env, mismatched, testScheme)).To(Succeed())
+			Expect(unstructured.SetNestedField(mismatched.Object, "another-guest",
+				specField, vmMigrationVMINameField)).To(Succeed())
+			r, c, _, creates = newMigrationReconciler(vm, mismatched)
+			desired = env.DeepCopy()
+			_, err = r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(vm, vmi, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).To(HaveOccurred())
+			Expect(nameConflictOf(err, &conflict)).To(BeTrue())
+			Expect(desired.Status.Migration).To(BeNil())
+			Expect(creates.Load()).To(Equal(int32(0)))
+			storedVM = newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+			Expect(storedVM.GetAnnotations()[vmMigrateProcessedAnnotation]).To(BeEmpty())
+		})
+
+		It("does not let a stored result from another request stand in for a rejected one", func() {
+			env := migrationTestEnv()
+			env.Annotations[vmMigrateRequestedAnnotation] = vmMigrationTestRequest2
+			env.Status.Migration = &aiv1alpha1.VMMigrationStatus{
+				Request: vmMigrationTestRequest, State: vmMigrationStateSucceeded,
+				SourceNode: vmMigrationNodeA, TargetNode: vmMigrationNodeB,
+			}
+			vm := migrationTestVM(env)
+			annotations := vm.GetAnnotations()
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			annotations[vmMigrateProcessedAnnotation] = vmMigrationTestRequest2
+			vm.SetAnnotations(annotations)
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			r, _, _, creates := newMigrationReconciler(vm)
+
+			desired := env.DeepCopy()
+			_, err := r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(vm, vmi, nil, false, reasonPassthroughDevices,
+					"The guest has a passthrough device (GPU or RoCE VF), which cannot be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(creates.Load()).To(Equal(int32(0)))
+			Expect(desired.Status.Migration).NotTo(BeNil())
+			Expect(desired.Status.Migration.Request).To(Equal(vmMigrationTestRequest2))
+			Expect(desired.Status.Migration.State).To(Equal(vmMigrationStateRejected))
+			Expect(desired.Status.Migration.Reason).To(Equal(reasonPassthroughDevices))
+		})
+
+		It("keeps a rejection recorded in status when the VM was not observed yet", func() {
+			env := migrationTestEnv()
+			vm := migrationTestVM(env)
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			nodeA := migrationTestNode(vmMigrationNodeA, vmMigrationUnderlayIP, nil, "16", "32Gi")
+			nodeB := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, nil, "16", "32Gi")
+			r, c, _, creates := newMigrationReconciler(vm)
+
+			desired := env.DeepCopy()
+			_, err := r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(nil, nil, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(creates.Load()).To(Equal(int32(0)))
+			Expect(desired.Status.Migration).NotTo(BeNil())
+			Expect(desired.Status.Migration.State).To(Equal(vmMigrationStateRejected))
+			Expect(desired.Status.Migration.Request).To(Equal(vmMigrationTestRequest))
+			Expect(desired.Status.Migration.Reason).To(Equal(reasonMigrationNotRunning))
+
+			storedVM := newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+			Expect(storedVM.GetAnnotations()[vmMigrateProcessedAnnotation]).To(BeEmpty())
+			env2 := env.DeepCopy()
+			env2.Status = *desired.Status.DeepCopy()
+			desired2 := env2.DeepCopy()
+			_, err = r.observeAndPublish(ctx, desired2, env2,
+				migrationStateFor(storedVM, vmi, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(creates.Load()).To(Equal(int32(0)))
+			Expect(desired2.Status.Migration.State).To(Equal(vmMigrationStateRejected))
+		})
+
+		It("does not replay the historical target over later node observations", func() {
+			env := migrationTestEnv()
+			vm := migrationTestVM(env)
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			nodeA := migrationTestNode(vmMigrationNodeA, vmMigrationUnderlayIP, nil, "16", "32Gi")
+			nodeB := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, nil, "16", "32Gi")
+			nodeC := migrationTestNode(vmMigrationNodeC, "10.66.3.213", nil, "16", "32Gi")
+			r, c, _, _ := newMigrationReconciler(vm)
+
+			desired := env.DeepCopy()
+			_, err := r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(vm, vmi, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+
+			mig := newVMIMigrationObject()
+			Expect(c.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: vmMigrationObjectName(env, vmMigrationTestRequest)}, mig)).To(Succeed())
+			mig.Object[statusField] = map[string]any{
+				phaseField: vmMigrationSucceededPhase,
+				vmMigrationStateField: map[string]any{
+					vmMigrationSourceNodeField: vmMigrationNodeA,
+					vmMigrationTargetNodeField: vmMigrationNodeB,
+					vmMigrationCompletedField:  true,
+				},
+			}
+			Expect(c.Update(ctx, mig)).To(Succeed())
+			storedVM := newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+
+			envStatus := env.DeepCopy()
+			envStatus.Status = *desired.Status.DeepCopy()
+			succeeded := envStatus.DeepCopy()
+			_, err = r.observeAndPublish(ctx, succeeded, envStatus,
+				migrationStateFor(storedVM, migrationTestVMI(env, vmMigrationNodeB), []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(succeeded.Status.Migration.State).To(Equal(vmMigrationStateSucceeded))
+			Expect(succeeded.Status.Node).To(Equal(vmMigrationNodeB))
+
+			envStopped := env.DeepCopy()
+			envStopped.Status = *succeeded.Status.DeepCopy()
+			stopped := envStopped.DeepCopy()
+			_, err = r.observeAndPublish(ctx, stopped, envStopped,
+				migrationStateFor(storedVM, nil, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stopped.Status.Node).To(BeEmpty())
+
+			envRestart := env.DeepCopy()
+			envRestart.Status = *succeeded.Status.DeepCopy()
+			restarted := envRestart.DeepCopy()
+			_, err = r.observeAndPublish(ctx, restarted, envRestart,
+				migrationStateFor(storedVM, migrationTestVMI(env, vmMigrationNodeC), []corev1.Node{*nodeA, *nodeB, *nodeC}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restarted.Status.Node).To(Equal(vmMigrationNodeC))
 		})
 	})
 
