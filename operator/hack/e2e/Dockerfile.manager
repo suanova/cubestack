@@ -1,0 +1,13 @@
+# Packages the manager binary compiled on the host by helm-e2e-images-build.
+#
+# The production Dockerfile (operator/Dockerfile) compiles inside the golang
+# base; the e2e path builds on the runner instead so it can reuse the module and
+# build caches setup-go restored, then packages the result here. Keep the base
+# and runtime user in step with operator/Dockerfile.
+ARG DISTROLESS_BASE=gcr.io/distroless/static:nonroot
+FROM ${DISTROLESS_BASE}
+WORKDIR /
+COPY manager .
+USER 65532:65532
+
+ENTRYPOINT ["/manager"]
