@@ -842,6 +842,46 @@ var _ = Describe("VMEnvironment live migration preconditions", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(restarted.Status.Node).To(Equal(vmMigrationNodeC))
 		})
+
+		It("does not restore the migration target when the guest stopped before completion was observed", func() {
+			env := migrationTestEnv()
+			vm := migrationTestVM(env)
+			vmi := migrationTestVMI(env, vmMigrationNodeA)
+			nodeA := migrationTestNode(vmMigrationNodeA, vmMigrationUnderlayIP, nil, "16", "32Gi")
+			nodeB := migrationTestNode(vmMigrationNodeB, vmMigrationOutsideIP, nil, "16", "32Gi")
+			r, c, _, _ := newMigrationReconciler(vm)
+
+			desired := env.DeepCopy()
+			_, err := r.observeAndPublish(ctx, desired, env,
+				migrationStateFor(vm, vmi, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+
+			mig := newVMIMigrationObject()
+			Expect(c.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: vmMigrationObjectName(env, vmMigrationTestRequest)}, mig)).To(Succeed())
+			mig.Object[statusField] = map[string]any{
+				phaseField: vmMigrationSucceededPhase,
+				vmMigrationStateField: map[string]any{
+					vmMigrationSourceNodeField: vmMigrationNodeA,
+					vmMigrationTargetNodeField: vmMigrationNodeB,
+					vmMigrationCompletedField:  true,
+				},
+			}
+			Expect(c.Update(ctx, mig)).To(Succeed())
+			storedVM := newVirtualMachineObject()
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(vm), storedVM)).To(Succeed())
+
+			envStopped := env.DeepCopy()
+			envStopped.Status = *desired.Status.DeepCopy()
+			stopped := envStopped.DeepCopy()
+			_, err = r.observeAndPublish(ctx, stopped, envStopped,
+				migrationStateFor(storedVM, nil, []corev1.Node{*nodeA, *nodeB}, true, "LiveMigratable", "The guest can be live-migrated"),
+				vmRouteState{ready: true}, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stopped.Status.Migration.State).To(Equal(vmMigrationStateSucceeded))
+			Expect(stopped.Status.Migration.TargetNode).To(Equal(vmMigrationNodeB))
+			Expect(stopped.Status.Node).To(BeEmpty())
+		})
 	})
 
 	Describe("migration object and watch", func() {

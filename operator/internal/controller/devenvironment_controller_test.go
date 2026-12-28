@@ -47,6 +47,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -5910,9 +5911,13 @@ var _ = Describe("DevEnvironment controller", func() {
 			}, "15s", "200ms").Should(Succeed())
 
 			fresh := &aiv1alpha1.DevEnvironment{}
-			Expect(k8sClient.Get(ctx, envKey(env.Name), fresh)).To(Succeed())
-			fresh.Spec.SSH.AuthorizedKeysSecret.Name = second.Name
-			Expect(k8sClient.Update(ctx, fresh)).To(Succeed())
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := k8sClient.Get(ctx, envKey(env.Name), fresh); err != nil {
+					return err
+				}
+				fresh.Spec.SSH.AuthorizedKeysSecret.Name = second.Name
+				return k8sClient.Update(ctx, fresh)
+			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
 				sts := &appsv1.StatefulSet{}

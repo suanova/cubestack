@@ -658,10 +658,10 @@ func (r *VMEnvironmentReconciler) publishVMMigrationFromObject(desired *aiv1alph
 		next.Reason = reasonMigrationFailed
 	}
 	// The target node is written only on the pass that sees the migration
-	// complete: later passes observe the guest's node from the VMI, so a stop
-	// clearing it or a restart on another node is not overwritten by a
-	// historical target.
-	justSucceeded := stateName == vmMigrationStateSucceeded &&
+	// complete while the guest still exists: later passes observe the guest's
+	// node from the VMI, so a stop clearing it or a restart on another node is
+	// not overwritten by a historical target.
+	justSucceeded := state.vmi != nil && stateName == vmMigrationStateSucceeded &&
 		(!sameRequest || old.State != vmMigrationStateSucceeded)
 	setVMMigrationStatus(&desired.Status, next)
 	if justSucceeded && targetNode != "" {

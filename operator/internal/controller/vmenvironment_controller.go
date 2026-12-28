@@ -619,6 +619,19 @@ func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env
 	if vmEffectiveRunning(env, vm, vmi, disks, now) {
 		return false, readErr
 	}
+	if err := r.withdrawVMForStop(ctx, env, desired, vm, vmi, disks, cfg, now); err != nil {
+		return false, err
+	}
+	return false, readErr
+}
+
+// withdrawVMForStop takes a guest down when a pass has to stop before the
+// lifecycle — because a read it needs failed — while the effective decision is
+// to stop. It writes the stopped record, quarantines the guest and enforces any
+// stop deadline in flight, so an in-flight stop still reaches its deadline.
+func (r *VMEnvironmentReconciler) withdrawVMForStop(ctx context.Context, env, desired *aiv1alpha1.VMEnvironment,
+	vm, vmi *unstructured.Unstructured, disks []vmDataDiskAttachment, cfg VMEnvironmentControllerConfig, now time.Time,
+) error {
 	if !env.Spec.Running {
 		setVMPhase(&desired.Status, aiv1alpha1.VMPhaseStopped, "Stopped", "The environment is stopped")
 		setVMReadyCondition(&desired.Status, aiv1alpha1.VMPhaseStopped)
@@ -628,15 +641,12 @@ func (r *VMEnvironmentReconciler) vmConflictReadFailure(ctx context.Context, env
 		desired.Status.Stopping = false
 	}
 	if err := r.writeStoppedVMRecord(ctx, env, vm, vmi, disks, cfg); err != nil {
-		return false, err
+		return err
 	}
 	if err := r.quarantineVM(ctx, env, vm, false, now); err != nil {
-		return false, err
+		return err
 	}
-	if err := r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now); err != nil {
-		return false, err
-	}
-	return false, readErr
+	return r.finishQuarantinedVMStop(ctx, env, desired, vmi, cfg, now)
 }
 
 // vmEffectiveRunning folds the unrecorded-disk-change recovery stop into the
@@ -1044,6 +1054,15 @@ func (r *VMEnvironmentReconciler) reconcilePlatformStorageAndNetwork(ctx context
 	}
 	nodes, err := r.vmListNodes(ctx)
 	if err != nil {
+		if vmEffectiveRunning(env, vm, vmi, disks, now) {
+			return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, true, err
+		}
+		// A stop must not wait on the node read: withdraw the guest and enforce
+		// its stop deadline, then return the error so nothing is applied from a
+		// pass that could not evaluate the CPU verdict.
+		if stopErr := r.withdrawVMForStop(ctx, env, desired, vm, vmi, disks, cfg, now); stopErr != nil {
+			return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, true, stopErr
+		}
 		return platform, storage, disks, vmRoCEState{}, nil, ctrl.Result{}, true, err
 	}
 	roce, result, handled, err := r.reconcileVMNetworkGate(ctx, env, desired, platform, disks, vm, vmi, cfg, now)
