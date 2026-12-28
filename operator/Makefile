@@ -171,6 +171,13 @@ ENVOY_GATEWAY_IMAGE_TAG = $(shell echo '$(ENVOY_GATEWAY_IMAGE)' | sed -E 's/^.*:
 ENVOY_GATEWAY_CHART_TGZ ?= $(LOCALBIN)/envoy-gateway-chart-$(ENVOY_GATEWAY_VERSION).tgz
 HELM_CHART_DIR ?= helm/cubestack-controller-manager-chart
 ECHO_IMG ?= example.com/cubestack-e2e-echo:v0.0.1
+# Whether the helm-e2e install prepares the InferenceService surface: the
+# LeaderWorkerSet controller and the echo worker image. The DevEnvironment
+# conformance suite never creates an InferenceService, so its CI job sets this
+# to 0 and skips both. The LeaderWorkerSet CRDs are still installed either way:
+# the manager watches LeaderWorkerSet at startup, and registering a watch on a
+# kind the cluster does not serve aborts controller startup.
+HELM_E2E_INFERENCE ?= 1
 HELM_RELEASE ?= cubestack
 # --- DevEnvironment image the e2e environment runs ---
 # The published cpu-pytorch image, pulled from Harbor by helm-e2e-images, retagged
@@ -204,6 +211,14 @@ DEV_ENV_IMAGE_TAG ?= e2e
 # linux/amd64 only, so the environment image can only be pulled for an amd64
 # node (what CI runs). Override for the other builds deliberately.
 DEV_ENV_PLATFORM ?= linux/$(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+# Where helm-e2e-images puts the host-compiled binaries it packages. The
+# Dockerfiles in hack/e2e/ copy only the binary their build context carries, so
+# nothing else in the tree is sent to the daemon.
+HELM_E2E_BIN_DIR ?= $(LOCALBIN)/helm-e2e-bin
+HELM_E2E_GOOS = $(firstword $(subst /, ,$(DEV_ENV_PLATFORM)))
+# GOARCH is the second component; a platform variant (linux/amd64/v3) is not a
+# Go architecture and is passed only to the container build.
+HELM_E2E_GOARCH = $(word 2,$(subst /, ,$(DEV_ENV_PLATFORM)))
 # permissionInitImage in internal/controller/assets.go: the busybox the
 # workspace-ownership init container runs. Read out of the source rather than
 # restated, so a change there cannot leave this loading a reference nothing pulls:
@@ -268,8 +283,17 @@ endif
 HELM_E2E_IMAGE_REPO = $(shell echo '$(HELM_E2E_IMG)' | sed -E 's/:[^:]*$$//')
 HELM_E2E_IMAGE_TAG = $(shell echo '$(HELM_E2E_IMG)' | sed -E 's/^.*://')
 
+# The cluster bootstrap is a graph of independent pieces rather than one serial
+# recipe, so `make helm-e2e-install -jN` creates the cluster once and then lets
+# the Envoy Gateway chain, MetalLB, the LeaderWorkerSet CRDs/controller and the
+# workspace StorageClass proceed together. The Gateway waits for both its class
+# and MetalLB because its dataplane is a LoadBalancer Service; nothing else has
+# a cross-step ordering requirement.
 .PHONY: helm-e2e-setup
-helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not exist
+helm-e2e-setup: helm-e2e-setup-gateway helm-e2e-setup-storage helm-e2e-setup-lws ## Create the dedicated kind cluster and platform prerequisites
+
+.PHONY: helm-e2e-setup-kind
+helm-e2e-setup-kind: ## Create the dedicated kind cluster for helm e2e if it does not exist
 	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed. Please install Kind manually."; exit 1; }
 	@if $(KIND) get clusters | grep -Fxq "$(KIND_CLUSTER_HELM)"; then \
 		echo "Kind cluster '$(KIND_CLUSTER_HELM)' already exists. Skipping creation."; \
@@ -277,6 +301,9 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 		echo "Creating Kind cluster '$(KIND_CLUSTER_HELM)'..."; \
 		$(KIND) create cluster --name $(KIND_CLUSTER_HELM); \
 	fi
+
+.PHONY: helm-e2e-setup-crds
+helm-e2e-setup-crds: helm-e2e-setup-kind
 	@echo "Installing gateway-api CRDs (the manager watches Gateway/HTTPRoute/TCPRoute)..." ; \
 	GW_VER="$$(awk '$$1=="sigs.k8s.io/gateway-api" {print $$2}' go.mod)"; \
 	[ -n "$$GW_VER" ] || { echo "sigs.k8s.io/gateway-api not found in go.mod"; exit 1; }; \
@@ -305,8 +332,9 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 			{ buf = buf $$0 "\n"; if ($$0 == "  group: gateway.envoyproxy.io") keep = 1 } \
 			END { if (keep) printf "%s", buf }' \
 		| $(HELM_E2E_KUBECTL) apply --server-side -f -
-	@echo "Provisioning the upstream LeaderWorkerSet controller (image from the platform registry, manifests from the pinned lws go module)..." ; \
-	KIND_CLUSTER_HELM="$(KIND_CLUSTER_HELM)" KIND="$(KIND)" KUBECTL="$(KUBECTL)" hack/install-lws-controller.sh
+
+.PHONY: helm-e2e-setup-envoy-gateway
+helm-e2e-setup-envoy-gateway: helm-e2e-setup-crds
 	# The CRDs above are the API surface; this is the controller that programs
 	# the Gateway. Without it the platform Gateway applied below is accepted by
 	# the API server and never served, so nothing an environment publishes is
@@ -324,6 +352,9 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 		--namespace $(ENVOY_GATEWAY_NAMESPACE) --create-namespace \
 		--skip-crds --wait --timeout 8m ; \
 	$(HELM_E2E_KUBECTL) rollout status deployment/envoy-gateway -n $(ENVOY_GATEWAY_NAMESPACE) --timeout=3m
+
+.PHONY: helm-e2e-setup-gatewayclass
+helm-e2e-setup-gatewayclass: helm-e2e-setup-envoy-gateway
 	# The class that says what the dataplane is. A GatewayClass with no
 	# parametersRef still works, but gets Envoy Gateway's built-in defaults; the
 	# e2e points it at the EnvoyProxy above so the proxy Service is a
@@ -334,13 +365,19 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 	sed "s#__ENVOY_PROXY_IMAGE__#$(ENVOY_PROXY_IMAGE)#" test/e2e/assets/envoyproxy-gatewayclass.yaml \
 		| $(HELM_E2E_KUBECTL) apply -f - && \
 	$(HELM_E2E_KUBECTL) wait --for=condition=Accepted gatewayclass/eg --timeout=2m
+
+.PHONY: helm-e2e-setup-metallb
+helm-e2e-setup-metallb: helm-e2e-setup-kind
 	# Before the Gateway, because the Gateway needs it: the e2e EnvoyProxy's
 	# Service is a LoadBalancer, and with nothing to assign an address the
 	# dataplane never comes up and the Gateway parks at Programmed=False
 	# (AddressNotAssigned) for as long as you care to wait. Installing it here
-	# also gives its controller the length of the next two steps to become ready.
+	# lets it proceed in parallel with the Envoy Gateway install.
 	@echo "Installing MetalLB (the address the Gateway's dataplane is reachable on)..." ; \
 	KIND_CLUSTER_HELM="$(KIND_CLUSTER_HELM)" KUBECTL="$(KUBECTL)" DOCKER="$(CONTAINER_TOOL)" hack/install-metallb.sh
+
+.PHONY: helm-e2e-setup-gateway
+helm-e2e-setup-gateway: helm-e2e-setup-gatewayclass helm-e2e-setup-metallb
 	# The Gateway itself, which the chart no longer ships: without one there is
 	# nothing for the manager to publish InferenceService routes to or to attach
 	# environment ListenerSets to, and verify-devenv.sh has no address to reach an
@@ -349,15 +386,25 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 	# looks like one that followed it. Waits for Programmed, not just Accepted:
 	# the class controller accepting the object only means Envoy Gateway took it
 	# on, not that the dataplane behind it is up — and the verifies below need it
-	# serving. MetalLB was installed above for this wait's sake: the e2e
-	# EnvoyProxy's Service is a LoadBalancer, so without it Envoy Gateway parks
-	# the Gateway at Programmed=False (AddressNotAssigned) and this never passes.
+	# serving. MetalLB is a prerequisite of this target for the same wait's sake:
+	# the e2e EnvoyProxy's Service is a LoadBalancer, so without it Envoy Gateway
+	# parks the Gateway at Programmed=False (AddressNotAssigned) and this never
+	# passes.
 	@echo "Applying the platform Gateway + ClientTrafficPolicy..." ; \
 	$(HELM_E2E_KUBECTL) apply -f test/e2e/assets/gateway.yaml && \
 	$(HELM_E2E_KUBECTL) wait --for=condition=Accepted gateway/cubestack-gateway \
 		-n $(ENVOY_GATEWAY_NAMESPACE) --timeout=2m && \
 	$(HELM_E2E_KUBECTL) wait --for=condition=Programmed gateway/cubestack-gateway \
 		-n $(ENVOY_GATEWAY_NAMESPACE) --timeout=3m
+
+.PHONY: helm-e2e-setup-storage
+helm-e2e-setup-storage: helm-e2e-setup-kind
+	# kind installs local-path-provisioner with the cluster; wait for it before
+	# the script below asks whether it is Available, so this can run beside the
+	# rest of the bootstrap instead of after it.
+	@echo "Waiting for kind's local-path provisioner..." ; \
+	$(HELM_E2E_KUBECTL) rollout status deployment/local-path-provisioner \
+		-n local-path-storage --timeout=2m
 	# kind ships no cephfs; this gives the name the controller hardcodes to a
 	# provisioner kind already has, configured for the ReadWriteMany the
 	# workspace claim asks for. See the script for why a StorageClass alone is
@@ -366,27 +413,71 @@ helm-e2e-setup: ## Create the dedicated kind cluster for helm e2e if it does not
 	KIND_CLUSTER_HELM="$(KIND_CLUSTER_HELM)" KUBECTL="$(KUBECTL)" \
 		hack/install-workspace-storageclass.sh
 
-# Split in two: everything below needs a docker daemon and nothing needs a cluster, so this
-# target can run while helm-e2e-setup is still building one. The loads are the only part
-# that needs the cluster and they live in helm-e2e-images-load, which waits for both halves
-# — which is what lets CI overlap the image builds here with the cluster bootstrap by running
-# `helm-e2e-install -j2`. Serially the pair is still correct: this is an ordering that
-# permits overlap, not one that requires it.
+.PHONY: helm-e2e-setup-lws
+helm-e2e-setup-lws: helm-e2e-setup-kind
+	# The manager registers a LeaderWorkerSet watch unconditionally, and
+	# controller-runtime aborts startup when a watched kind is not served, so
+	# the CRDs are installed even when the conformance job skips the controller.
+	# Only InferenceService tests create LeaderWorkerSets, and conformance never
+	# does, so HELM_E2E_INFERENCE=0 stops after the CRDs.
+	@if [ "$(HELM_E2E_INFERENCE)" = "0" ]; then \
+		echo "Installing LeaderWorkerSet CRDs only (HELM_E2E_INFERENCE=0 skips the controller)..." ; \
+		LWS_VER="$$(awk '$$1=="sigs.k8s.io/lws" {print $$2}' go.mod)"; \
+		[ -n "$$LWS_VER" ] || { echo "sigs.k8s.io/lws not found in go.mod"; exit 1; }; \
+		go mod download sigs.k8s.io/lws; \
+		LWS_CRD_DIR="$$(go env GOMODCACHE)/sigs.k8s.io/lws@$${LWS_VER}/config/crd/bases"; \
+		[ -d "$$LWS_CRD_DIR" ] || { echo "lws CRD dir not found: $${LWS_CRD_DIR}"; exit 1; }; \
+		$(HELM_E2E_KUBECTL) apply --server-side -f "$${LWS_CRD_DIR}"; \
+	else \
+		echo "Provisioning the upstream LeaderWorkerSet controller (image from the platform registry, manifests from the pinned lws go module)..." ; \
+		KIND_CLUSTER_HELM="$(KIND_CLUSTER_HELM)" KIND="$(KIND)" KUBECTL="$(KUBECTL)" hack/install-lws-controller.sh ; \
+	fi
+
+# Everything below needs a docker daemon and nothing needs a cluster, so the
+# pieces can run while helm-e2e-setup is still building the cluster. The load
+# is the only part that needs the cluster and it lives in
+# helm-e2e-images-load, which waits for both helm-e2e-setup and every piece
+# here. Serially this is still correct: it is an ordering that permits overlap,
+# not one that requires it. CI runs `helm-e2e-install -j6` so the cluster
+# bootstrap, the Go image builds, the echo build and the image pulls overlap.
 .PHONY: helm-e2e-images
-helm-e2e-images: ## Build the manager, activity agent and echo images and pull the environment and init container images (needs a docker daemon, no cluster)
-	$(MAKE) docker-build IMG=$(HELM_E2E_IMG) \
-		BASE_ARGS="$(call base_arg,GOLANG_BASE) $(call base_arg,DISTROLESS_BASE)"
-	# The idle-timeout sidecar, from the same tree and built to name the same
-	# reference docker-build just baked into the manager. Same bases and mirrors
-	# as the manager, because it is the same static Go build in a different image.
-	$(MAKE) docker-build-activity-agent \
-		BASE_ARGS="$(call base_arg,GOLANG_BASE) $(call base_arg,DISTROLESS_BASE)"
-	@if [ -f test/e2e/assets/echo/Dockerfile ]; then \
-		docker build --platform $(DEV_ENV_PLATFORM) $(call base_arg,PYTHON_BASE) \
+helm-e2e-images: helm-e2e-images-build helm-e2e-images-echo helm-e2e-images-pull ## Build the manager and activity-agent images, build the echo image when needed, and pull the environment and init container images (needs a docker daemon, no cluster)
+
+# The Go binaries are built on the host rather than inside the golang base. CI's
+# setup-go action restores the module and build caches, so the compile here has
+# everything warm; the production Dockerfiles' builder stage has neither cache
+# and pays a full `go build -a` on every run. The packaging Dockerfiles under
+# hack/e2e/ copy just the one binary from this directory and use the same
+# distroless base the production images do.
+.PHONY: helm-e2e-images-build
+helm-e2e-images-build:
+	@[ -n "$(ACTIVITY_AGENT_IMAGE)" ] || { echo "activityAgentImage not found in internal/controller/assets.go"; exit 1; }
+	@mkdir -p "$(HELM_E2E_BIN_DIR)"
+	CGO_ENABLED=0 GOOS=$(HELM_E2E_GOOS) GOARCH=$(HELM_E2E_GOARCH) \
+		go build -ldflags "-X github.com/suanova/cubestack/internal/controller.activityAgentImage=$(ACTIVITY_AGENT_IMAGE)" \
+		-o "$(HELM_E2E_BIN_DIR)/manager" ./cmd/main.go
+	# The idle-timeout sidecar, built to name the same reference the manager
+	# above was just built to name.
+	CGO_ENABLED=0 GOOS=$(HELM_E2E_GOOS) GOARCH=$(HELM_E2E_GOARCH) \
+		go build -o "$(HELM_E2E_BIN_DIR)/activity-agent" ./cmd/activity-agent/main.go
+	$(CONTAINER_TOOL) build --platform $(DEV_ENV_PLATFORM) $(call base_arg,DISTROLESS_BASE) \
+		-f hack/e2e/Dockerfile.manager -t $(HELM_E2E_IMG) "$(HELM_E2E_BIN_DIR)"
+	$(CONTAINER_TOOL) build --platform $(DEV_ENV_PLATFORM) $(call base_arg,DISTROLESS_BASE) \
+		-f hack/e2e/Dockerfile.activity-agent -t $(ACTIVITY_AGENT_IMAGE) "$(HELM_E2E_BIN_DIR)"
+
+.PHONY: helm-e2e-images-echo
+helm-e2e-images-echo:
+	@if [ "$(HELM_E2E_INFERENCE)" = "0" ]; then \
+		echo "HELM_E2E_INFERENCE=0: skipping the echo image (only InferenceService uses it)"; \
+	elif [ -f test/e2e/assets/echo/Dockerfile ]; then \
+		$(CONTAINER_TOOL) build --platform $(DEV_ENV_PLATFORM) $(call base_arg,PYTHON_BASE) \
 			-f test/e2e/assets/echo/Dockerfile -t $(ECHO_IMG) test/e2e/assets/echo; \
 	else \
 		echo "echo image not present yet (created by a later task) — skipping echo build"; \
 	fi
+
+.PHONY: helm-e2e-images-pull
+helm-e2e-images-pull:
 	# The init container's image is hardcoded in the controller, so the tag has to
 	# be the one it names; upstream busybox carries the same tag, so pulling the
 	# platform registry's copy needs no re-tagging. Its tag is an immutable
@@ -417,13 +508,13 @@ helm-e2e-images: ## Build the manager, activity agent and echo images and pull t
 
 .PHONY: helm-e2e-images-load
 helm-e2e-images-load: helm-e2e-setup helm-e2e-images ## Load the built and pulled images into the kind cluster
-	# The echo image only exists from a later task onward and its build is skipped when the
-	# Dockerfile is absent, so the load skips on the same condition. The helper saves each
-	# image for the node's platform first: kind's own docker-image path re-exports whatever
-	# multi-arch index the tag carries, which the node cannot import when the other
-	# platforms were never fetched (see hack/load-image-into-kind.sh).
+	# The echo image is skipped when HELM_E2E_INFERENCE=0 or its Dockerfile is
+	# absent, so the load skips on the same conditions. The helper saves each
+	# image for the node's platform first: kind's own docker-image path re-exports
+	# whatever multi-arch index the tag carries, which the node cannot import when
+	# the other platforms were never fetched (see hack/load-image-into-kind.sh).
 	@images="$(HELM_E2E_IMG) $(ACTIVITY_AGENT_IMAGE) $(PERMISSION_INIT_IMAGE) $(DEV_ENV_IMAGE)"; \
-	if [ -f test/e2e/assets/echo/Dockerfile ]; then images="$(ECHO_IMG) $$images"; fi; \
+	if [ "$(HELM_E2E_INFERENCE)" != "0" ] && [ -f test/e2e/assets/echo/Dockerfile ]; then images="$(ECHO_IMG) $$images"; fi; \
 	KIND="$(KIND)" DOCKER="$(CONTAINER_TOOL)" \
 		hack/load-image-into-kind.sh "$(KIND_CLUSTER_HELM)" $$images
 
@@ -452,6 +543,10 @@ HELM_E2E_CODEGEN_TARGETS := helm-e2e-codegen
 helm-e2e-codegen:
 	$(MAKE) -j1 manifests generate fmt vet
 endif
+
+# The host builds compile the zz_generated files `generate` writes; order them
+# after codegen so a parallel install cannot read a partly written file.
+helm-e2e-images-build: $(HELM_E2E_CODEGEN_TARGETS)
 
 .PHONY: helm-e2e-crds-sync
 # The CRD sync as helm-e2e-install needs it: after the codegen, never beside it. It is a
@@ -604,7 +699,7 @@ DEVENV_E2E_SHARD_p2 = (p2 || shard:p2) && !shard:p0 && !shard:p1
 DEVENV_E2E_CPU_LABELS ?= devenv-conformance && !image:maca-pytorch-ssh && !image:maca-pytorch-jupyter && !image:cuda-pytorch-ssh && !image:cuda-pytorch-jupyter && !image:ppu-pytorch-ssh && !image:ppu-pytorch-jupyter && !image:rocm-pytorch-ssh && !image:rocm-pytorch-jupyter$(if $(DEVENV_E2E_PRIORITY), && $(DEVENV_E2E_SHARD_$(DEVENV_E2E_PRIORITY)))
 
 # Optional shard, `p0`, `p1` or `p2`. Every spec in the selection above runs in
-# exactly one of them (96, 88 and 9 of them today), so the shards partition
+# exactly one of them (96, 84 and 13 of them today), so the shards partition
 # it: CI runs one job per shard, in parallel, and the suite's wall time is the
 # longest leg rather than the whole. Empty runs the selection in one pass. A
 # spec that names no shard would silently not run, which is why the split is
@@ -637,6 +732,10 @@ DEV_ENV_IMAGE_REGISTRY ?= $(firstword $(subst /, ,$(DEV_ENV_IMAGE)))
 #
 # DEVENV_E2E_PRIORITY narrows the selection to one shard (`p0`, `p1` or `p2`);
 # empty means the whole selection. CI sets it once per parallel job.
+#
+# -ginkgo.v prints each spec's duration. It is what gives a CI run per-spec
+# timings, and the shard partition above is balanced against them rather than
+# guessed from the suite total.
 .PHONY: helm-e2e-devenv-conformance
 helm-e2e-devenv-conformance: ## Run the CPU-image conformance cases against the helm-e2e kind cluster
 	@config=$$(mktemp); trap 'rm -f "$$config"' EXIT; \
@@ -649,6 +748,7 @@ helm-e2e-devenv-conformance: ## Run the CPU-image conformance cases against the 
 	DEVENV_E2E_TAG=$(DEV_ENV_IMAGE_TAG) \
 	DEVENV_E2E_UP_TIMEOUT=$(DEVENV_E2E_CPU_UP_TIMEOUT) \
 		go test -tags=e2e ./test/e2e/ -v -timeout $(DEVENV_E2E_CPU_TIMEOUT) \
+		-ginkgo.v \
 		-ginkgo.label-filter='$(DEVENV_E2E_CPU_LABELS)'
 
 .PHONY: helm-e2e-uninstall

@@ -60,7 +60,11 @@ before the chart is helm-installed:
   controller at the version pinned in `go.mod` (LWS workloads do not
   materialize pods without it). The controller install applies the pinned lws
   module's `config/default`, which provides its own
-  `leaderworkerset.x-k8s.io` / `disaggregatedset.x-k8s.io` CRDs.
+  `leaderworkerset.x-k8s.io` / `disaggregatedset.x-k8s.io` CRDs. Setting
+  `HELM_E2E_INFERENCE=0` (what the `devenv-conformance` CI job does) installs
+  only those CRDs, because the manager's startup watch needs the kinds served,
+  and skips the controller and the echo image, which only InferenceService
+  cases use.
 
 The chart installs the `ai.cubestack.io` CRDs (ModelVersion,
 InferenceRuntimeProfile, InferenceService, DevEnvironment, Dataset — synced from

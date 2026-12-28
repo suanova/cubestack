@@ -92,6 +92,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check linter configuration
         run: make lint-config
       - name: Run linter
@@ -112,6 +113,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Running Tests
         run: make test
 
@@ -140,6 +142,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Install the latest version of kind
         run: |
           KIND_VERSION=0.32.0
@@ -149,17 +152,21 @@ jobs:
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
       - name: Install the operator via helm into a kind cluster
-        # -j2 overlaps helm-e2e-setup (cluster bootstrap) with helm-e2e-images (docker
-        # builds and image pulls). ~160s of this step needs no cluster at all, and the
-        # two are joined by helm-e2e-images-load, which waits for both before loading
-        # anything — so nothing loads into a cluster that is still being created. The
-        # environment's image is the published cpu-pytorch:latest, pulled from Harbor
-        # by helm-e2e-images and retagged locally before the load: the suite runs the
-        # image a deployment would pull, not one built from this commit. An operator
-        # change that needs a new image contract therefore lands after the image
-        # change is merged and :latest has moved. The codegen targets whose parallel
-        # execution would be unsafe are already off in this job (HELM_E2E_CODEGEN=0).
-        run: make helm-e2e-install -j2
+        # -j6 lets make overlap every independent piece: the cluster bootstrap,
+        # the host Go builds and image packaging, the echo build, and the Harbor
+        # image pulls all start together, and the bootstrap's own Envoy Gateway,
+        # MetalLB, LeaderWorkerSet and StorageClass steps run side by side after
+        # the kind cluster exists. helm-e2e-images-load is the join point: it
+        # waits for the cluster and all images before loading anything, so
+        # nothing loads into a cluster that is still being created. The
+        # environment's image is the published cpu-pytorch:latest, pulled from
+        # Harbor by helm-e2e-images and retagged locally before the load: the
+        # suite runs the image a deployment would pull, not one built from this
+        # commit. An operator change that needs a new image contract therefore
+        # lands after the image change is merged and :latest has moved. The
+        # codegen targets whose parallel execution would be unsafe are already
+        # off in this job (HELM_E2E_CODEGEN=0).
+        run: make helm-e2e-install -j6
         working-directory: operator
       - name: Verify CRDs, VAPs and RBAC
         run: make helm-e2e-crd-check
@@ -192,20 +199,25 @@ jobs:
       # As in test-e2e: generate-drift runs the same targets under the same
       # `changes` filter, so the install needs no codegen of its own.
       HELM_E2E_CODEGEN: "0"
+      # The conformance suite exercises DevEnvironments only. The
+      # InferenceService surface — the LeaderWorkerSet controller and the echo
+      # worker image — is outside its subject; only the LeaderWorkerSet CRDs are
+      # installed, because the manager watches that kind at startup.
+      HELM_E2E_INFERENCE: "0"
     strategy:
       # One shard failing must not cancel the other's diagnosis.
       fail-fast: false
       matrix:
-        # The suite's three shards, which partition the CPU selection (96, 88
-        # and 9 specs today). A case runs in its tier's shard unless it names
+        # The suite's three shards, which partition the CPU selection (96, 84
+        # and 13 specs today). A case runs in its tier's shard unless it names
         # another — see DEVENV_E2E_PRIORITY in operator/Makefile and
         # devenv.LabelShard. Three clusters rather than one: the suite's
         # namespace is per run, but the environments would share a node, and
         # each leg already needs the whole operator install. p2 is the leg with
         # slack: it holds the last-declared, slowest cases (isolation, idle
-        # stop, controller restart) so they do not set the wall time of p1, and
-        # family K runs there too, which keeps p0 — the leg the matrix fills —
-        # from being the long one.
+        # stop, controller restart), family K, and family I's user-keys and
+        # removed-entry cases, which keeps p0 — the leg the matrix fills — and
+        # p1 from being the long ones.
         priority: [p0, p1, p2]
     steps:
       - name: Clone the code
@@ -216,6 +228,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Install the latest version of kind
         run: |
           KIND_VERSION=0.32.0
@@ -225,11 +238,11 @@ jobs:
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
       - name: Install the operator via helm into a kind cluster
-        # The same install test-e2e runs, for the same -j2 reason: the cluster
-        # bootstrap overlaps the docker builds and pulls, and the environment's own
-        # image is the published cpu-pytorch:latest pulled from Harbor and retagged
-        # before the load.
-        run: make helm-e2e-install -j2
+        # The same install test-e2e runs, with the same -j6 overlap; the echo
+        # image is skipped here because HELM_E2E_INFERENCE=0 (see the job env).
+        # The environment's own image is the published cpu-pytorch:latest pulled
+        # from Harbor and retagged before the load.
+        run: make helm-e2e-install -j6
         working-directory: operator
       - name: Run the DevEnvironment conformance suite (CPU images, ${{ matrix.priority }})
         # The suite the happy-path verification samples. It runs the published
@@ -260,6 +273,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check helm resources are in sync
         run: make helm-resources-check
         working-directory: operator
@@ -279,6 +293,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: Check generated code is in sync
         run: make generate-check
         working-directory: operator

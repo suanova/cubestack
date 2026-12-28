@@ -53,6 +53,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: api/go.mod
+          cache-dependency-path: api/go.sum
       - name: Run linter
         run: make -C api lint
 
@@ -71,6 +72,7 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version-file: api/go.mod
+          cache-dependency-path: api/go.sum
       - name: Vet
         run: make -C api vet
       - name: Test
