@@ -1144,6 +1144,15 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
 	}
+	if roce.requested && roce.ready && gpu.requested && gpu.ready {
+		problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, cfg, vmi)
+		if err != nil {
+			return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
+		}
+		if problem != "" {
+			roce = vmRoCEState{requested: true, reason: vmReasonRoCEUnavailable, message: problem}
+		}
+	}
 
 	// PlatformReady carries one composed verdict, and is written once: the
 	// platform the environment needs is the platform the cluster serves, or the

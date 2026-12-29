@@ -866,6 +866,9 @@ A missing RoCE pool, shared NAD, advertised resource, free VF, or a NAD whose
 `k8s.v1.cni.cncf.io/resourceName` annotation is missing or names a different
 resource leaves the environment `Pending` with `PlatformReady=False`, reason
 `RdmaUnavailable`, and a message naming what to fix; it is not a spec error.
+When the environment also requests a GPU, one node must have both the free GPU
+cards and a free RoCE VF; otherwise it stays `Pending` with `RdmaUnavailable`
+and a message saying the two devices must be placed on the same node.
 Common guest problems: `ibv_devinfo` reports no device when the image lacks
 `mlx5_ib` — the `roce-up` script installs `linux-modules-extra` for the running
 kernel and runs `modprobe mlx5_ib`, which needs the guest to reach a package
@@ -925,9 +928,10 @@ Before a GPU environment can start, an administrator must provision:
   an entry with `resourceName` equal to that `deviceName`, the provider mode
   from the table (`externalResourceProvider: true` for NVIDIA and MetaX; unset
   or false for T-Head and AMD so KubeVirt's built-in host-device plugin serves
-  them), and a PCI selector matching the vendor id (`10de`, `9999`, `1ded`, or
-  `1002`, with or without the `0x` prefix). MetaX also needs the product id:
-  `9999:4001` for MXC500.
+  them), and a `pciVendorSelector` in `vendor-id:device-id` form (two
+  four-digit hexadecimal fields, each optionally `0x`-prefixed). The vendor id
+  is `10de` for NVIDIA, `9999` for MetaX, `1ded` for T-Head, and `1002` for
+  AMD. MetaX additionally requires the MXC500 device id: `9999:4001`.
 
 Unmet GPU prerequisites leave the environment `Pending` with
 `PlatformReady=False` and a diagnostic reason, never `Failed`:
