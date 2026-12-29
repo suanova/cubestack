@@ -502,7 +502,7 @@ func worseVMStorageState(current, next vmStorageState) vmStorageState {
 }
 
 // vmHasPassthroughDevices reports whether the guest carries a device that
-// cannot be live-migrated: a MetaX GPU host device or a RoCE SR-IOV VF
+// cannot be live-migrated: a GPU host device or a RoCE SR-IOV VF
 // (design §8.5). Both are attached to the virt-launcher pod and pinned to the
 // node, so a migration cannot move them.
 func vmHasPassthroughDevices(env *aiv1alpha1.VMEnvironment, roce *vmRoCEAttachment) bool {

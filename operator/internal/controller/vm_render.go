@@ -931,9 +931,9 @@ func vmNetworkEntry(b *strings.Builder, name, mac string, dnsServers []string, r
 // virtio-blk disk, a Filesystem claim as a virtiofs filesystem. The pod network
 // is always there; an underlay environment gets a second interface on the NAD
 // its IPClaim minted, and a RoCE VF is attached as a multus SR-IOV interface
-// with its extended resource request. A MetaX GPU request renders one
+// with its extended resource request. A supported GPU request renders one
 // hostDevices entry per whole card and pins the model's node label; InfiniBand
-// and other accelerators are refused by the spec gate. dnsServers and
+// and unsupported accelerators are refused by the spec gate. dnsServers and
 // clusterCIDRs are the platform's own values for what the guest applies once per
 // instance, and reach no further than the guest's identity
 // (::vmFirmwareUUIDWithRoCEWithRoCE).
@@ -1067,9 +1067,8 @@ func newVirtualMachineForGuestWithMigration(env *aiv1alpha1.VMEnvironment, runni
 		"disks":      deviceDisks,
 		"interfaces": interfaces,
 	}
-	if vmGPUActive(env) {
-		req := vmGPUSpec(env)
-		devices["hostDevices"] = vmGPUHostDevices(req.count)
+	if req, descriptor, ok := vmGPUActiveDescriptor(env); ok {
+		devices["hostDevices"] = vmGPUHostDevices(descriptor.deviceResource, req.count, descriptor.maxCount)
 	}
 	if len(filesystems) > 0 {
 		devices["filesystems"] = filesystems
@@ -1097,18 +1096,18 @@ func newVirtualMachineForGuestWithMigration(env *aiv1alpha1.VMEnvironment, runni
 		"volumes":          volumes,
 		"evictionStrategy": eviction,
 	}
-	modelLabel := defaultVMGPUModelLabel
-	if len(gpuModelLabel) > 0 && gpuModelLabel[0] != "" {
+	modelLabel := ""
+	if len(gpuModelLabel) > 0 {
 		modelLabel = gpuModelLabel[0]
 	}
-	if vmGPUActive(env) {
+	if _, descriptor, ok := vmGPUActiveDescriptor(env); ok {
 		// GPU hosts are commonly tainted on the device resource so only pods
 		// requesting a card land there. Render the toleration explicitly rather
 		// than relying on the ExtendedResourceToleration admission plugin, which
 		// may be disabled.
 		templateSpec["tolerations"] = []any{
 			map[string]any{
-				"key":      vmGPUDeviceResource,
+				"key":      descriptor.deviceResource,
 				"operator": "Exists",
 				"effect":   "NoSchedule",
 			},

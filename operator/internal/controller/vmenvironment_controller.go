@@ -174,7 +174,8 @@ type VMEnvironmentControllerConfig struct {
 	// those VFs back.
 	RoCEResource string
 	RoCENetwork  string
-	// GPUModelLabel is the node label key the GPU model is matched against.
+	// GPUModelLabel, when non-empty, overrides the node label key each GPU
+	// vendor's model is matched against. Empty uses the vendor's own label.
 	GPUModelLabel string
 }
 
@@ -231,9 +232,6 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.RoCENetwork == "" {
 		c.RoCENetwork = defaultVMRoCENetwork
-	}
-	if c.GPUModelLabel == "" {
-		c.GPUModelLabel = defaultVMGPUModelLabel
 	}
 	return c
 }

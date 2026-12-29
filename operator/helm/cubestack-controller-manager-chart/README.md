@@ -778,7 +778,7 @@ Sample objects are in `operator/config/samples/ipam_v1alpha1_ippool.yaml` and
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Ten flags carry that, fed by `vm.*` values — these always render:
+Nine flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
@@ -791,7 +791,12 @@ Ten flags carry that, fed by `vm.*` values — these always render:
 | `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
 | `vm.roceResource` | `--vm-roce-resource` | `mellanox.com/roce_vf` |
 | `vm.roceNetwork` | `--vm-roce-nad` | `cubestack-system/vm-roce-network` |
-| `vm.gpuModelLabel` | `--vm-gpu-model-label` | `metax-tech.com/gpu.product` |
+
+An optional tenth value, `vm.gpuModelLabel`, renders `--vm-gpu-model-label`
+only when non-empty. It overrides the node label key each GPU vendor's model is
+matched against; empty (the default) uses the vendor's own label —
+`nvidia.com/gpu.product`, `metax-tech.com/gpu.product`, `board-type` (T-Head),
+or `amd.com/gpu.product-name` (AMD).
 
 `diskStorageClass` defaults to `ceph-rbd-ephemeral`, the installer's ephemeral
 RBD class; golden-image imports use its immediate sibling
@@ -870,59 +875,81 @@ unmatched (`No node advertises the extended resource ...`) until
 
 #### GPU passthrough
 
-An environment requesting `spec.resources.gpu.vendor: metax` gets whole MXC500
-cards passed through to its guest. Whole cards are exclusive: the request
-cannot be shared, and a card is released when the environment stops. The
-controller renders one `hostDevices` entry per card (`gpu0`, `gpu1`, ...,
-`deviceName: metax-tech.com/vfio-gpu`); KubeVirt has no count field. The
-supported matrix is Ubuntu 22.04 or 24.04 LTS Server, amd64, MetaX MXC500
-only. A request for `nvidia` (the API default when `vendor` is omitted), an
-unsupported MetaX model, or a guest OS outside that matrix is rejected before
-creation with `Accepted=False`, reason `GuestDriverUnsupported`, and a message
-naming the unsupported vendor, model or guest; the requested vendor is never
-rewritten. vGPU/MIG and NUMA placement are out of scope.
+An environment requesting `spec.resources.gpu.vendor` gets whole cards passed
+through to its guest. Four vendors are supported: `nvidia`, `metax`, `thead`
+and `amd`. Omitting `vendor` defaults to `nvidia` (the API default), which is an
+active NVIDIA passthrough request — not a fallback, and the controller never
+rewrites the requested vendor. Whole cards are exclusive: the request cannot be
+shared, and a card is released when the environment stops. The controller
+renders one `hostDevices` entry per card (`gpu0`, `gpu1`, ..., with the vendor's
+device resource as `deviceName`); KubeVirt has no count field.
 
-`spec.resources.gpu.model` is optional; when set, it must be `MXC500`
-(case-insensitive). It is matched against the node label named by
-`vm.gpuModelLabel` (default `metax-tech.com/gpu.product`, the key the MetaX GPU
-operator writes). If `spec.nodeSelector` also sets that key to a different
-value, the model wins and the `Accepted` condition message says so; every
-other selector is kept as written. Set `vm.gpuModelLabel` if your cluster's GPU
-operator advertises models under another key (Q-VM6; the default follows the
-MetaX GPU operator's label key and is recorded with V-3 below).
+| Vendor | `deviceName` (resource) | Model label | PCI vendor | KubeVirt provider |
+|---|---|---|---|---|
+| `nvidia` | `nvidia.com/gpu` | `nvidia.com/gpu.product` | `10de` | external (`externalResourceProvider: true`) |
+| `metax` | `metax-tech.com/vfio-gpu` | `metax-tech.com/gpu.product` | `9999` | external (`externalResourceProvider: true`) |
+| `thead` | `alibabacloud.com/ppu` | `board-type` | `1ded` | built-in KubeVirt host-device plugin (`externalResourceProvider` unset or false) |
+| `amd` | `amd.com/gpu` | `amd.com/gpu.product-name` | `1002` | built-in KubeVirt host-device plugin (`externalResourceProvider` unset or false) |
+
+The resource and label mappings for NVIDIA, T-Head and AMD follow the
+DevEnvironment pod mappings and are **assumed** until each is verified against
+that vendor's hardware. MetaX's `metax-tech.com/vfio-gpu` resource,
+`metax-tech.com/gpu.product` label, `9999:4001` PCI selector and
+`externalResourceProvider: true` provider mode are verified on the reference
+cluster.
+
+The supported guest matrix is Ubuntu 22.04 or 24.04 LTS Server, amd64, for all
+four vendors. A request for an unsupported vendor, a MetaX model other than
+MXC500, or a guest OS outside that matrix is rejected before creation with
+`Accepted=False`, reason `GuestDriverUnsupported`, and a message naming the
+unsupported vendor, model or guest; the requested vendor is never rewritten.
+vGPU/MIG and NUMA placement are out of scope.
+
+`spec.resources.gpu.model` is optional. For MetaX it must be `MXC500`
+(case-insensitive) and an omitted model defaults to `MXC500`. For NVIDIA,
+T-Head and AMD the model string is accepted as written and matched against the
+vendor's model label (an omitted model pins no model label). The model is
+matched against the vendor label in the table above, or against
+`vm.gpuModelLabel` when that override is set. If `spec.nodeSelector` also sets
+that key to a different value, the model wins and the `Accepted` condition
+message says so; every other selector is kept as written.
 
 Before a GPU environment can start, an administrator must provision:
 
-- Host GPU binding: the MetaX GPU operator binds the cards to `vfio-pci` and
-  the device plugin advertises each card as the extended resource
-  `metax-tech.com/vfio-gpu` on its node.
+- Host GPU binding and resource advertisement: cards are bound to `vfio-pci`,
+  and each GPU node advertises the vendor's extended resource listed above
+  (`nvidia.com/gpu`, `metax-tech.com/vfio-gpu`, `alibabacloud.com/ppu`, or
+  `amd.com/gpu`). On MetaX the MetaX GPU operator binds the cards and its device
+  plugin advertises `metax-tech.com/vfio-gpu`.
 - KubeVirt `spec.configuration.permittedHostDevices.pciHostDevices` must carry
-  an entry with `resourceName: metax-tech.com/vfio-gpu`,
-  `externalResourceProvider: true`, and a MetaX PCI selector — vendor `9999`
-  (or `0x9999`) and the four-hex product id, e.g. `9999:4001` for MXC500.
+  an entry with `resourceName` equal to that `deviceName`, the provider mode
+  from the table (`externalResourceProvider: true` for NVIDIA and MetaX; unset
+  or false for T-Head and AMD so KubeVirt's built-in host-device plugin serves
+  them), and a PCI selector matching the vendor id (`10de`, `9999`, `1ded`, or
+  `1002`, with or without the `0x` prefix). MetaX also needs the product id:
+  `9999:4001` for MXC500.
 
 Unmet GPU prerequisites leave the environment `Pending` with
 `PlatformReady=False` and a diagnostic reason, never `Failed`:
 `InsufficientGpu` when the matching node's allocatable cards minus those
 already requested leave fewer than `count` free; `GpuNotReadyOnNode` when no
 ready, schedulable node matches the node selector and model label or no
-matching node advertises the GPU resource; and `GpuUnavailable` when the KubeVirt permitted list lacks
-the external-provider entry or its PCI selector does not match the requested
-card (for MXC500, or a request that omits `model`, the selector must be
-`9999:4001`; a stale `9999:4000` entry is refused rather than silently keeping
-the card away from the guest). Free capacity is computed per node against the
-scheduler's view of allocated cards, so the scheduler stays authoritative. A
-passthrough GPU guest is not live-migratable: the controller renders
-`evictionStrategy: None` and sets `LiveMigratable=False` with
-reason `PassthroughDevices`.
+matching node advertises the GPU resource; and `GpuUnavailable` when the KubeVirt
+permitted list lacks an entry for that resource and provider mode or its PCI
+selector does not match the requested card (for MetaX MXC500, or a request that
+omits `model`, the selector must be `9999:4001`; a stale `9999:4000` entry is
+refused rather than silently keeping the card away from the guest). Free
+capacity is computed per node against the scheduler's view of allocated cards,
+so the scheduler stays authoritative. A passthrough GPU guest is not
+live-migratable: the controller renders `evictionStrategy: None` and sets
+`LiveMigratable=False` with reason `PassthroughDevices`.
 
 The guest driver is **not baked into any golden image**. The compatibility
 matrix is **Guest OS × vendor × version**: this release accepts Ubuntu 22.04 or
-24.04 LTS Server (amd64) with MetaX MXC500 whole-card passthrough only, and the
-matching MetaX MACA driver packages (`metax-driver-<version>-deb-x86_64.run`,
-e.g. MACA 3.9.6 on the reference cluster) ship offline with the installer /
-internal repository alongside the host payload. Install the package in each
-GPU guest:
+24.04 LTS Server (amd64) with whole-card passthrough of any of the four vendors,
+and each vendor's driver packages ship offline with the installer / internal
+repository alongside the host payload. Install the package in each GPU guest.
+For MetaX, for example:
 
 ```bash
 sudo ./metax-driver-<version>-deb-x86_64.run -- -f   # DKMS builds the metax module
@@ -932,12 +959,16 @@ mx-smi
 
 DKMS compiles the module for the running guest kernel, so a guest kernel
 upgrade requires reinstalling the driver once. Acceptance is proven in the
-guest by `lspci -nn | grep -i 9999` (PCI passthrough succeeded) **and**
-`mx-smi` showing the attached cards (driver ready); `lspci` alone is not
-enough. Record of V-3/Q-VM6: `hostDevices` rendering and model-label mapping
-are covered by controller unit tests; the label key default is configurable
-through `vm.gpuModelLabel`, and live `lspci` + `mx-smi` verification against a
-GPU cluster remains an operational acceptance step.
+guest by `lspci -nn | grep -i <vendor-id>` (PCI passthrough succeeded) **and**
+the vendor's SMI tool showing the attached cards (driver ready); `lspci` alone
+is not enough. Record of V-3/Q-VM6: `hostDevices` rendering, per-vendor
+model-label mapping and provider-mode checks are covered by controller unit
+tests; the label key default is configurable through `vm.gpuModelLabel`, and
+live `lspci` + vendor SMI verification against NVIDIA, MetaX, T-Head and AMD
+GPU clusters remains an operational acceptance step. Hardware verification is
+still owed for the assumed NVIDIA, T-Head and AMD resource and label mappings;
+until then those three vendors are enabled on the assumption that the cluster's
+GPU operators follow the DevEnvironment mappings above.
 
 The KubeVirt install itself is a prerequisite, not part of this chart: the
 manager requires KubeVirt v1.10 or newer, CDI, and the port allocation the
@@ -948,8 +979,9 @@ helm install cubestack ./helm/cubestack-controller-manager-chart -n cubestack-sy
   --create-namespace --set vm.diskStorageClass=my-rbd-class
 ```
 
-The kustomize deployment (`make deploy`) carries the same nine args in
-`operator/config/manager/manager.yaml`.
+The kustomize deployment (`make deploy`) carries the same `vm.*` args in
+`operator/config/manager/manager.yaml`, without the optional
+`--vm-gpu-model-label` override (each vendor's own model label is used).
 
 ## Uninstall
 

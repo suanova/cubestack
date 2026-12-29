@@ -466,7 +466,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		It("does not count a node tainted on the GPU resource for a RoCE-only environment", func() {
 			env := roceEnvironment()
 			node := roceTestNode(1)
-			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			node.Spec.Taints = []corev1.Taint{{Key: gpuTestDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
 
 			state, err := r.reconcileRoCE(ctx, env, nil)
@@ -479,8 +479,8 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := gpuEnvironment()
 			env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeRoCE}
 			node := roceTestNode(1)
-			node.Labels = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
-			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			node.Labels = map[string]string{gpuTestModelLabel: gpuTestModel}
+			node.Spec.Taints = []corev1.Taint{{Key: gpuTestDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
 
 			state, err := r.reconcileRoCE(ctx, env, nil)

@@ -397,7 +397,8 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	if err := reader.List(ctx, &nodes); err != nil {
 		return "", err
 	}
-	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(r.Config))
+	selector := vmEffectiveNodeSelector(env, r.Config.GPUModelLabel)
+	tolerated := vmGPUToleratedTaintKey(env)
 	guestNode := ""
 	if vmi != nil && vmiPhase(vmi) == vmiPhaseRunning {
 		guestNode = vmiNode(vmi)
@@ -407,7 +408,7 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		if node.Name != guestNode || !vmNodeReady(node) {
-			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, tolerated) {
 				continue
 			}
 		}

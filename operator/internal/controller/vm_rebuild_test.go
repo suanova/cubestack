@@ -1187,7 +1187,7 @@ var _ = Describe("VMEnvironment node-failure rebuild", func() {
 		env := gpuEnvironment()
 		env.Status.Node = vmTestNodeName
 		env.Annotations = rebuildActiveAnnotations(started)
-		node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+		node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 		holder := gpuTestPod("other-gpu-workload", testNamespace, nil)
 		r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, holder)
 
