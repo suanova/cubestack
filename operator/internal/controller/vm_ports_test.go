@@ -330,7 +330,7 @@ func TestDesiredVMAppHTTPRoute(t *testing.T) {
 	env.Spec.Ports = []aiv1alpha1.PortSpec{
 		{Name: vmTestPortWeb, Type: aiv1alpha1.PortTypeHTTP, ContainerPort: 8080},
 		{Name: vmTestPortPostgres, Type: aiv1alpha1.PortTypeTCP, ContainerPort: 5432},
-		{Name: "metrics", ContainerPort: 9090},
+		{Name: testMetricsPortName, ContainerPort: 9090},
 	}
 	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: testGatewayName, Namespace: vmTestGatewayNamespace}}
 	route := desiredVMAppHTTPRoute(env, gw)

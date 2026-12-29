@@ -86,7 +86,7 @@ var _ = Describe("provisionAssets", func() {
 		Expect(aiv1alpha1.AddToScheme(scheme)).To(Succeed())
 
 		isvc = &aiv1alpha1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "svc-race", Namespace: "team-a", UID: "uid-1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "svc-race", Namespace: "team-a", UID: consoleTestUID},
 		}
 		profile = &aiv1alpha1.InferenceRuntimeProfile{Spec: aiv1alpha1.InferenceRuntimeProfileSpec{
 			Assets: []aiv1alpha1.Asset{{Name: testAssetName, ConfigMapRef: &aiv1alpha1.AssetConfigMapRef{Name: "metax-v0.1.0"}}},
