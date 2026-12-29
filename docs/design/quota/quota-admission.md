@@ -24,7 +24,7 @@
 - 把配额事实源迁移到 K8s 自定义资源；不新增作为事实源的配额 CRD。
 - 用自定义对象替代 `ResourceQuota` 的 K8s admission 能力；本期不改变 M7 当前「直接读 namespace `ResourceQuota` 预检」的路径。
 - M3 的存储卷 / 数据本身与 NFS / Lustre 后端纳管；M7 的伸缩策略实现；Phase 3 的队列、优先级与抢占；Phase 4 计费与预算。
-- 项目级实际数据用量配额：v1 的存储配额维度是 PVC 声明容量 `requests.storage`；每个 PVC 的实际写入由 CephFS subvolume quota 约束（超限返回 `507 DATA_SPACE_FULL`），项目级实际用量仅作 M3/M11 观测，不纳入 v1 项目配额扣减（若后续产品要求实际用量计入项目配额，需另立设计，见 §9 O3）。
+- 项目级实际数据用量配额：v1 的存储配额维度是 PVC 声明容量 `requests.storage`；每个 PVC 的实际写入由 CephFS subvolume quota 约束（超限时文件系统报 `EDQUOT`/`ENOSPC`，经数据空间文件服务的路径映射为 `507 DATA_SPACE_FULL`，PR #683），项目级实际用量仅作 M3/M11 观测，不纳入 v1 项目配额扣减（若后续产品要求实际用量计入项目配额，需另立设计，见 §9 O3）。
 - CubeRouter 侧项目额度 / 限流实现（#502 等独立工作项）；多级审批流；配额自动回收。
 
 ## 2. 典型使用场景（Use Cases）
@@ -61,7 +61,7 @@
 
 - **前置**：组织 GPU 上限 32；项目 A 保底 8，项目 B 保底 8 且开启借用开关、弹性上限 12；共享池 = 32 - Σ(保底) = 16，允许 B 最多借用 4。
 - **借用**：低峰期为 B 授予 4 卡借用，生成借用记录（来源共享池/组织、维度、数量、时间、状态 active）；B 的有效上限变为 12，经 rollout 更新 `ResourceQuota.spec.hard=12`，此后准入与 M7 预检都看到 12。
-- **归还**：B 已用回落到 4 后发起归还 4；有效上限目标回到 8，rollout 进入 `waiting_for_usage_reduction`，直到 `applied ≤ 8` 且 `used ≤ 8` 才更新/收敛，借用记录状态变为 returned，共享池恢复可用。
+- **归还**：B 已用回落到 4 后发起归还 4；有效上限目标回到 8，IAM 控制器立即把 `ResourceQuota.spec.hard` 更新为 8 并进入 `waiting_for_usage_reduction`；待 `applied ≤ 8` 且 `used ≤ 8` 后才将借用记录状态置为 `returned`，共享池恢复可用。
 - **失败时**：借用开关默认关闭；关闭时借用请求被拒；共享池不足或超过项目弹性上限时拒绝，整组织不变量校验失败返回 422。
 
 ### UC6 并发创建竞态（v1 无独立 Reservation 的边界）
@@ -97,14 +97,14 @@
 | GPU/加速器 | `requests.<resource_key>` / 卡数（如 `nvidia.com/gpu`、`metax-tech.com/gpu`） | 同上 | 同上 | 同上 | 纳入（catalog 需覆盖集群启用的 resource key） |
 | GPU 按型号（扩展） | 以 GPU 目录型号（`productLabel` / 型号标识）为键的卡数 | IAM 型号维度（扩展字段） | 由工作负载渲染出的型号归属统计（解析 CR/profile 的 gpuType/model） | 预检尽力约束；`ResourceQuota` 只能兜住同一 `resource_key` 的聚合上限；硬隔离需设备插件独立 resource key / DRA 或后续版本 Reservation | 定义模型与预检边界；原子硬约束见后续版本 |
 | 卷存储容量 | `requests.storage` / byte | IAM `applied`（`ResourceQuota.status.hard`） | `ResourceQuota.status.used`（namespace 内 PVC requests 汇总；保留 PVC 继续占容量） | 创建/扩容 PVC 前预检 + `ResourceQuota` admission | 纳入（新建 PVC 的 storage delta 计入预检；M3 数据空间 PVC 创建前调用） |
-| 数据实际用量（非项目配额维度） | 单 PVC 实际字节（M3 `usage` 观测） | 每个 PVC 的 CephFS subvolume quota（= 该 PVC `requests.storage`） | M3 经 CSI/Ceph 指标读取；未知不填 0 | 上传/写入时由 CephFS 拒绝 `EDQUOT`/`ENOSPC` → 文件服务 `507 DATA_SPACE_FULL`；`ResourceQuota` 不感知实际字节 | 仅观测展示（M3/M11）；项目级实际用量配额不在 v1 |
+| 数据实际用量（非项目配额维度） | 单 PVC 实际字节（M3 `usage` 观测） | 每个 PVC 的 CephFS subvolume quota（动态供给卷由存储后端按 PVC `requests.storage` 设置；Static 模型卷的预建 subvolume quota 可能大于 PVC request，且卷对工作负载只读） | M3 经 CSI/Ceph 指标读取；未知不填 0 | 达到 quota 时 CephFS 拒绝 `EDQUOT`/`ENOSPC`：文件服务的上传/写入路径映射为 `507 DATA_SPACE_FULL`（PR #683），容器直接写挂载卷得到文件系统错误；`ResourceQuota` 不感知实际字节 | 仅观测展示（M3/M11）；项目级实际用量配额不在 v1 |
 | 并发请求数 | `concurrency` / 并发请求数（与 M7 `Concurrency` 指标对齐） | IAM 配额维度（模型/展示） | 网关 / CubeRouter 并发或限流指标 | CubeRouter 限流/并发控制；属独立工作项（#502 等） | 定义模型与口径；enforcement 在 CubeRouter 工作项 |
 
 说明：
 
 - **不交叉串算**：各类维度独立累计与比较；不会把 CPU 的需求折算到内存或 GPU 维度。缺失/未启用的维度按 IAM 规则显式为 0，不视为无限。
 - **GPU 按型号**：多个型号共用同一扩展资源名（如多个 NVIDIA 型号都使用 `nvidia.com/gpu`）时，原生 `ResourceQuota` 无法按型号计量。本设计保留按型号的模型与预检边界；跨型号的原子硬约束不在 `ResourceQuota` 能力内，需在后续版本通过 Reservation 账本或设备资源拆分解决。
-- **存储容量与数据用量**：`ResourceQuota` 的 `requests.storage` 约束项目内所有 PVC **声明的容量之和**（保留 PVC 继续占容量），不感知文件实际字节；每个 PVC 实际写入受其 CephFS subvolume quota 约束（超限为 `DATA_SPACE_FULL`）。因此项目可能写入的数据总量上限 ≤ 所有 PVC 声明容量之和 ≤ 项目存储配额，但上传不会改变 `requests.storage` 用量，也不会扣减项目配额；原规划「数据用量计入项目配额」属于独立第三层（项目级实际用量账本 + 上传前准入），不在 v1 范围（§9 O3）。
+- **存储容量与数据用量**：`ResourceQuota` 的 `requests.storage` 约束项目内所有 PVC **声明的容量之和**（保留 PVC 继续占容量），不感知文件实际字节；每个 PVC 的写入受其 CephFS subvolume quota 约束（达到 quota 时 CephFS 报 `EDQUOT`/`ENOSPC`，文件服务路径映射为 `507 DATA_SPACE_FULL`，PR #683）。对由存储后端按 PVC `requests.storage` 设置 subvolume quota 的卷（如动态供给的 workspace / 数据空间 PVC），可写入的数据总量上限 ≤ 该 PVC 声明容量，因此这些卷合计可写入数据总量上限 ≤ 所有 PVC 声明容量之和 ≤ 项目存储配额。例外：`Static` 模型 PVC 绑定的预建 subvolume 只校验 `capacity ≤ quota`（`docs/design/isvc/api.md`），quota 可大于 PVC 声明容量；但该卷以 `ReadOnlyMany` 只读挂载，写入入口只在平台侧存储流程。上传/写入不会改变 `requests.storage` 用量，也不会扣减项目配额；原规划「数据用量计入项目配额」属于独立第三层（项目级实际用量账本 + 上传前准入），不在 v1 范围（§9 O3）。
 - **并发请求数**：与 M7 `Concurrency` 指标口径对齐（#671 O2）；Epic 明确 CubeRouter 侧项目额度为独立工作项，本设计只定义与 M6 配额模型共享的维度键与展示/准入边界，不实现网关限流。
 
 ### 3.3 有效上限、期望值与已生效值
@@ -182,7 +182,7 @@
 **释放与对账：**
 
 - 删除资源后，Pod/PVC 终止使 `ResourceQuota.status.used` 下降；IAM 控制器把 `used` 回写 IAM DB，预检与看板随即反映释放结果。M3 数据空间删除/工作区保留遵循原生 PVC 行为：保留 PVC 继续占 `requests.storage` 与 CephFS quota，删除 PVC 后容量与数据按 CSI 回收策略释放（M3 设计 §6）。
-- 文件上传/写入使单个 PVC 实际字节增长，达到该 PVC 的 CephFS quota 时返回 `507 DATA_SPACE_FULL`；它不改变 `ResourceQuota.status.used`（后者只计 `requests.storage`），也不触发项目配额释放/扣减。
+- 文件上传/写入使单个 PVC 实际字节增长，达到该 PVC 的 CephFS quota 时由 CephFS 拒绝（`EDQUOT`/`ENOSPC`）：经数据空间文件服务的上传/写入路径映射为 `507 DATA_SPACE_FULL`（PR #683）；容器进程直接写挂载的 workspace PVC 只会得到文件系统错误，不产生 HTTP 响应。无论哪种路径，它都不改变 `ResourceQuota.status.used`（后者只计 `requests.storage`），也不触发项目配额释放/扣减。
 - 本期不维护预占账本，因此没有「预占泄漏」路径；创建失败/回滚的资源在 admission 侧被拒绝或对象被回收，`used` 自然保持一致。M7 的模型 PVC 创建失败按 `QuotaExceeded` 归类，不归为 `PVCCreateFailed`。
 - 用量与集群实际对账：K8s 维度以 `ResourceQuota.status.used` 为唯一 `used` 来源；门户、告警、预检使用同一 IAM 视图，避免各自从节点/Pod 重新估算造成偏差。
 
@@ -290,7 +290,7 @@
       ]
     }
     ```
-    `limit` 为 `effective_limit`（`applied` + 生效借用）；`allowed=true` 时 `violations=[]`（无预占、无状态变化）。
+    `limit` 为 `effective_limit`（即 `applied`，已含生效借用）；`allowed=true` 时 `violations=[]`（无预占、无状态变化）。
   - 错误：项目 namespace/配额未就绪 → 503 `not_ready`；rollout 未完成且无法确定有效上限 → 409 `quota_rollout_in_progress`；依赖不可用 → 503 `unavailable`。
 - **内部 service-only（供 M7 / 后续服务复用，与 #671 §9.3 留口对齐）**：`POST /v1/internal/quota/check`（service-only，mTLS/service token）。请求可带 `namespace` 或 `project_id` + `owner_key` + `requests`（与 `QuotaRequest` 的 `Requests` 键一致）；响应同一 `QuotaDecision` 语义。**v1 中 M7 当前路径仍直接读 namespace `ResourceQuota` 预检，不依赖本接口可达性**；接口为后续 `QuotaProvider` / `QuotaReservation` 预留契约，不在 v1 引入预占。
 
