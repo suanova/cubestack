@@ -182,7 +182,8 @@ func (s vmCPUSignature) same(other vmCPUSignature) bool {
 func vmCPUMigrationCompatible(nodes []corev1.Node, env *aiv1alpha1.VMEnvironment,
 	cfg VMEnvironmentControllerConfig, vmi *unstructured.Unstructured,
 ) bool {
-	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(cfg))
+	selector := vmEffectiveNodeSelector(env, cfg.GPUModelLabel)
+	tolerated := vmGPUToleratedTaintKey(env)
 	sourceNode := ""
 	if vmi != nil {
 		sourceNode = vmiNode(vmi)
@@ -197,7 +198,7 @@ func vmCPUMigrationCompatible(nodes []corev1.Node, env *aiv1alpha1.VMEnvironment
 		if node.Name == sourceNode {
 			source = node
 		}
-		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, tolerated) {
 			continue
 		}
 		candidates = append(candidates, node)
@@ -232,11 +233,12 @@ func (r *VMEnvironmentReconciler) vmMigrationTargetRefusal(ctx context.Context, 
 	nodes []corev1.Node, sourceNode string,
 ) (string, string, error) {
 	cfg := r.Config.defaulted()
-	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(cfg))
+	selector := vmEffectiveNodeSelector(env, cfg.GPUModelLabel)
+	tolerated := vmGPUToleratedTaintKey(env)
 	var candidates []*corev1.Node
 	for i := range nodes {
 		node := &nodes[i]
-		if node.Name == sourceNode || !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+		if node.Name == sourceNode || !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, tolerated) {
 			continue
 		}
 		candidates = append(candidates, node)

@@ -213,9 +213,9 @@ var _ = Describe("VMEnvironment", func() {
 			got := &VMEnvironment{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: vme.Name, Namespace: vme.Namespace}, got)).To(Succeed())
 			Expect(got.Spec.Running).To(BeFalse())
-			// The vendor default stays nvidia even on a cluster that only has
-			// MetaX cards: the controller rejects the request rather than
-			// rewriting what the user wrote.
+			// The vendor default stays nvidia: an omitted vendor asks for NVIDIA
+			// passthrough rather than being rewritten to whichever vendor the
+			// cluster happens to offer.
 			Expect(got.Spec.Resources.GPU.Vendor).To(Equal(AcceleratorVendorNvidia))
 			Expect(got.Spec.Resources.GPU.Count).To(Equal(ptrTo(int32(1))))
 			Expect(got.Spec.SystemDisk.Retain).To(BeFalse())

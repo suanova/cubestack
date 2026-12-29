@@ -33,31 +33,87 @@ import (
 )
 
 const (
-	gpuTestNodeName      = "gpu-node-a"
-	gpuTestModel         = "MXC500"
-	gpuTestLowerModel    = "mxc500"
-	gpuTestOtherModel    = "other-model"
-	gpuTestHostnameLabel = "kubernetes.io/hostname"
-	gpuTestSelector      = "9999:4001"
-	vmTestZoneLabel      = "example.com/zone"
+	gpuTestNodeName        = "gpu-node-a"
+	gpuTestModel           = "MXC500"
+	gpuTestLowerModel      = "mxc500"
+	gpuTestOtherModel      = "other-model"
+	gpuTestHostnameLabel   = "kubernetes.io/hostname"
+	gpuTestSelector        = "9999:4001"
+	gpuTestModelLabel      = "metax-tech.com/gpu.product"
+	gpuTestDeviceResource  = "metax-tech.com/vfio-gpu"
+	gpuTestPCIProduct      = "4001"
+	gpuTestFirstHostDevice = "gpu0"
+	vmTestZoneLabel        = "example.com/zone"
 )
 
 func gpuEnvironment() *aiv1alpha1.VMEnvironment {
+	return gpuEnvironmentFor(aiv1alpha1.AcceleratorVendorMetax, gpuTestModel)
+}
+
+func gpuEnvironmentFor(vendor aiv1alpha1.AcceleratorVendor, model string) *aiv1alpha1.VMEnvironment {
 	env := vmTestEnvironment()
 	env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{
-		Vendor: aiv1alpha1.AcceleratorVendorMetax,
-		Model:  gpuTestModel,
+		Vendor: vendor,
+		Model:  model,
 		Count:  ptrTo(int32(1)),
 	}
 	return env
 }
 
-func gpuTestEntry(selector string, external bool) map[string]any {
+// gpuTestVendorModel is a representative model for each vendor; MetaX has a
+// bounded model list (MXC500), the others accept the model as named.
+func gpuTestVendorModel(vendor aiv1alpha1.AcceleratorVendor) string {
+	switch vendor {
+	case aiv1alpha1.AcceleratorVendorNvidia:
+		return "H100"
+	case aiv1alpha1.AcceleratorVendorTHead:
+		return "PPU810"
+	case aiv1alpha1.AcceleratorVendorAMD:
+		return "MI300X"
+	default:
+		return gpuTestModel
+	}
+}
+
+// gpuTestSelectorFor is a KubeVirt pciVendorSelector matching the vendor and,
+// where the descriptor pins a model to a product id, that model's product.
+func gpuTestSelectorFor(d vmGPUVendorDescriptor) string {
+	product := "2330"
+	if expected := d.expectedPCIProduct(gpuTestVendorModel(d.vendor)); expected != "" {
+		product = expected
+	}
+	return d.pciVendorID + ":" + product
+}
+
+func gpuTestEntry(selector string, external bool, deviceResource ...string) map[string]any {
+	res := gpuTestDeviceResource
+	if len(deviceResource) > 0 {
+		res = deviceResource[0]
+	}
 	return map[string]any{
 		"pciVendorSelector":        selector,
-		"resourceName":             vmGPUDeviceResource,
+		"resourceName":             res,
 		"externalResourceProvider": external,
 	}
+}
+
+// gpuTestBuiltinEntry is a KubeVirt permittedHostDevices entry for KubeVirt's
+// built-in host-device plugin: externalResourceProvider is omitted.
+func gpuTestBuiltinEntry(deviceResource, selector string) map[string]any {
+	return map[string]any{
+		"pciVendorSelector": selector,
+		"resourceName":      deviceResource,
+	}
+}
+
+// gpuTestProviderEntry is the permittedHostDevices entry a vendor's provider
+// mode requires: an external-resource entry for NVIDIA/MetaX and a built-in
+// entry for T-Head/AMD.
+func gpuTestProviderEntry(d vmGPUVendorDescriptor, selector string) map[string]any {
+	if d.externalResourceProvider {
+		return gpuTestEntry(selector, true, d.deviceResource)
+	}
+	return gpuTestBuiltinEntry(d.deviceResource, selector)
 }
 
 func gpuTestKubeVirt(entries ...map[string]any) *unstructured.Unstructured {
@@ -77,19 +133,27 @@ func gpuTestKubeVirt(entries ...map[string]any) *unstructured.Unstructured {
 	return kv
 }
 
-func gpuTestNode(cards int64, labels map[string]string) *corev1.Node {
+func gpuTestNode(cards int64, labels map[string]string, resourceName ...string) *corev1.Node {
+	res := gpuTestDeviceResource
+	if len(resourceName) > 0 {
+		res = resourceName[0]
+	}
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: gpuTestNodeName, Labels: labels},
 		Status: corev1.NodeStatus{
 			Allocatable: corev1.ResourceList{
-				corev1.ResourceName(vmGPUDeviceResource): *resource.NewQuantity(cards, resource.DecimalSI),
+				corev1.ResourceName(res): *resource.NewQuantity(cards, resource.DecimalSI),
 			},
 			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
 		},
 	}
 }
 
-func gpuTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
+func gpuTestPod(name, namespace string, labels map[string]string, resourceName ...string) *corev1.Pod {
+	res := gpuTestDeviceResource
+	if len(resourceName) > 0 {
+		res = resourceName[0]
+	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: corev1.PodSpec{
@@ -97,7 +161,7 @@ func gpuTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
 			Containers: []corev1.Container{{
 				Name: "worker",
 				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(res): resource.MustParse("1"),
 				}},
 			}},
 		},
@@ -133,6 +197,54 @@ func registerVMGPUKind() {
 var _ = Describe("VMEnvironment GPU passthrough", func() {
 	BeforeEach(registerVMGPUKind)
 
+	Describe("vendor descriptors", func() {
+		It("describes exactly the four vendors the API accepts", func() {
+			Expect(vmGPUVendorDescriptors).To(HaveLen(4))
+			vendors := make([]string, 0, len(vmGPUVendorDescriptors))
+			for i := range vmGPUVendorDescriptors {
+				vendors = append(vendors, string(vmGPUVendorDescriptors[i].vendor))
+			}
+			Expect(vendors).To(ConsistOf("nvidia", "metax", "thead", "amd"))
+			Expect(vmGPUSupportedVendors()).To(Equal("nvidia, metax, thead, amd"))
+		})
+
+		It("keeps each vendor's model label equal to the DevEnvironment mapping", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				Expect(d.modelLabel).To(Equal(vendorProductLabel(d.vendor)),
+					"vendor %s model label drifted from the DevEnvironment mapping", d.vendor)
+			}
+		})
+
+		It("keeps each vendor's resource equal to the DevEnvironment mapping except MetaX's verified VFIO resource", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				if d.vendor == aiv1alpha1.AcceleratorVendorMetax {
+					Expect(d.deviceResource).To(Equal("metax-tech.com/vfio-gpu"))
+					Expect(vendorResource(d.vendor)).To(Equal("metax-tech.com/gpu"))
+					continue
+				}
+				Expect(d.deviceResource).To(Equal(vendorResource(d.vendor)),
+					"vendor %s resource drifted from the DevEnvironment mapping", d.vendor)
+			}
+		})
+
+		It("marks NVIDIA and MetaX external and T-Head and AMD built-in", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				switch d.vendor {
+				case aiv1alpha1.AcceleratorVendorNvidia, aiv1alpha1.AcceleratorVendorMetax:
+					Expect(d.externalResourceProvider).To(BeTrue(), "%s", d.vendor)
+				case aiv1alpha1.AcceleratorVendorTHead, aiv1alpha1.AcceleratorVendorAMD:
+					Expect(d.externalResourceProvider).To(BeFalse(), "%s", d.vendor)
+				}
+				Expect(d.pciVendorID).To(MatchRegexp("^[0-9a-f]{4}$"), "%s", d.vendor)
+				Expect(d.maxCount).To(Equal(vmGPUMaxCount), "%s", d.vendor)
+				Expect(d.guestMatrix()).To(Equal("Ubuntu 22.04 and 24.04 (amd64)"), "%s", d.vendor)
+			}
+		})
+	})
+
 	Describe("rendering", func() {
 		It("renders one hostDevices entry per requested whole card", func() {
 			env := gpuEnvironment()
@@ -148,9 +260,9 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			for _, raw := range devices {
 				entry := raw.(map[string]any)
 				names = append(names, entry["name"].(string))
-				Expect(entry).To(HaveKeyWithValue("deviceName", vmGPUDeviceResource))
+				Expect(entry).To(HaveKeyWithValue("deviceName", gpuTestDeviceResource))
 			}
-			Expect(names).To(Equal([]string{"gpu0", "gpu1"}))
+			Expect(names).To(Equal([]string{gpuTestFirstHostDevice, "gpu1"}))
 		})
 
 		It("defaults an omitted count to one hostDevice", func() {
@@ -163,7 +275,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(found).To(BeTrue())
 			Expect(devices).To(HaveLen(1))
-			Expect(devices[0]).To(Equal(map[string]any{"name": "gpu0", "deviceName": vmGPUDeviceResource}))
+			Expect(devices[0]).To(Equal(map[string]any{"name": gpuTestFirstHostDevice, "deviceName": gpuTestDeviceResource}))
 		})
 
 		It("maps the GPU model onto the configured model label and keeps other selectors", func() {
@@ -175,8 +287,8 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				"spec", "template", "spec", "nodeSelector")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(selector).To(Equal(map[string]string{
-				gpuTestHostnameLabel:   gpuTestNodeName,
-				defaultVMGPUModelLabel: gpuTestModel,
+				gpuTestHostnameLabel: gpuTestNodeName,
+				gpuTestModelLabel:    gpuTestModel,
 			}))
 		})
 
@@ -188,7 +300,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			selector, _, err := unstructured.NestedStringMap(vm.Object,
 				"spec", "template", "spec", "nodeSelector")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(selector).To(Equal(map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			Expect(selector).To(Equal(map[string]string{gpuTestModelLabel: gpuTestModel}))
 		})
 
 		It("pins an omitted model to the default MXC500 selector value", func() {
@@ -199,7 +311,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			selector, _, err := unstructured.NestedStringMap(vm.Object,
 				"spec", "template", "spec", "nodeSelector")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(selector).To(Equal(map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			Expect(selector).To(Equal(map[string]string{gpuTestModelLabel: gpuTestModel}))
 		})
 
 		It("honours a chart-configured model label key", func() {
@@ -214,13 +326,13 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("lets the GPU model win over a conflicting nodeSelector entry", func() {
 			env := gpuEnvironment()
-			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: testGPUModelMXC550}
+			env.Spec.NodeSelector = map[string]string{gpuTestModelLabel: testGPUModelMXC550}
 			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
 
 			selector, _, err := unstructured.NestedStringMap(vm.Object,
 				"spec", "template", "spec", "nodeSelector")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(selector).To(Equal(map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			Expect(selector).To(Equal(map[string]string{gpuTestModelLabel: gpuTestModel}))
 		})
 
 		It("omits hostDevices for an environment without a supported GPU", func() {
@@ -242,7 +354,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(found).To(BeTrue())
 			Expect(tolerations).To(Equal([]any{map[string]any{
-				"key":      vmGPUDeviceResource,
+				"key":      gpuTestDeviceResource,
 				"operator": "Exists",
 				"effect":   "NoSchedule",
 			}}))
@@ -255,7 +367,81 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		})
 
 		It("bounds host-device expansion defensively", func() {
-			Expect(vmGPUHostDevices(1_000_000_000)).To(HaveLen(int(vmGPUMaxCount)))
+			Expect(vmGPUHostDevices(gpuTestDeviceResource, 1_000_000_000, vmGPUMaxCount)).To(HaveLen(int(vmGPUMaxCount)))
+		})
+
+		It("renders each vendor's device resource, model label and toleration key", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				env.Spec.Resources.GPU.Count = ptrTo(int32(2))
+				vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+				devices, found, err := unstructured.NestedSlice(vm.Object,
+					"spec", "template", "spec", "domain", "devices", "hostDevices")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(found).To(BeTrue(), "%s", d.vendor)
+				Expect(devices).To(HaveLen(2), "%s", d.vendor)
+				for _, raw := range devices {
+					Expect(raw.(map[string]any)).To(HaveKeyWithValue("deviceName", d.deviceResource), "%s", d.vendor)
+				}
+
+				selector, _, err := unstructured.NestedStringMap(vm.Object,
+					"spec", "template", "spec", "nodeSelector")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(selector).To(Equal(map[string]string{d.modelLabel: model}), "%s", d.vendor)
+
+				tolerations, found, err := unstructured.NestedSlice(vm.Object,
+					"spec", "template", "spec", "tolerations")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(found).To(BeTrue(), "%s", d.vendor)
+				Expect(tolerations).To(Equal([]any{map[string]any{
+					"key":      d.deviceResource,
+					"operator": "Exists",
+					"effect":   "NoSchedule",
+				}}), "%s", d.vendor)
+
+				strategy, _, err := unstructured.NestedString(vm.Object,
+					"spec", "template", "spec", "evictionStrategy")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(strategy).To(Equal("None"), "%s", d.vendor)
+			}
+		})
+
+		It("pins no model label for a non-MetaX vendor when the model is omitted", func() {
+			for _, vendor := range []aiv1alpha1.AcceleratorVendor{
+				aiv1alpha1.AcceleratorVendorNvidia,
+				aiv1alpha1.AcceleratorVendorTHead,
+				aiv1alpha1.AcceleratorVendorAMD,
+			} {
+				env := gpuEnvironmentFor(vendor, "")
+				env.Spec.NodeSelector = map[string]string{gpuTestHostnameLabel: gpuTestNodeName}
+				vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+				selector, _, err := unstructured.NestedStringMap(vm.Object,
+					"spec", "template", "spec", "nodeSelector")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(selector).To(Equal(map[string]string{gpuTestHostnameLabel: gpuTestNodeName}), "%s", vendor)
+			}
+		})
+
+		It("renders NVIDIA passthrough when the vendor is omitted", func() {
+			env := vmTestEnvironment()
+			env.Spec.Resources.GPU = &aiv1alpha1.GPUSpec{Count: ptrTo(int32(1))}
+			vm := newVirtualMachineWithRoCE(env, true, nil, nil, nil, nil)
+
+			devices, found, err := unstructured.NestedSlice(vm.Object,
+				"spec", "template", "spec", "domain", "devices", "hostDevices")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			Expect(devices).To(Equal([]any{map[string]any{
+				"name": gpuTestFirstHostDevice, "deviceName": "nvidia.com/gpu",
+			}}))
+			selector, _, err := unstructured.NestedStringMap(vm.Object,
+				"spec", "template", "spec", "nodeSelector")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selector).To(BeEmpty())
 		})
 
 		It("renders evictionStrategy None for a passthrough GPU guest", func() {
@@ -282,48 +468,52 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 	Describe("guest driver support matrix", func() {
 		image := testVMImage(vmTestImageName, aiv1alpha1.VMImageSource{Registry: vmImageTestRegistry})
 
-		It("accepts MetaX on Ubuntu 22.04 amd64", func() {
-			Expect(vmGPUFindings(gpuEnvironment(), image)).To(BeEmpty())
+		It("accepts every vendor on Ubuntu 22.04 and 24.04 amd64", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				env := gpuEnvironmentFor(d.vendor, gpuTestVendorModel(d.vendor))
+				Expect(vmGPUFindings(env, image)).To(BeEmpty(), "%s", d.vendor)
+				image24 := image.DeepCopy()
+				image24.Spec.OSVersion = "24.04"
+				Expect(vmGPUFindings(env, image24)).To(BeEmpty(), "%s", d.vendor)
+			}
 		})
 
-		It("accepts MetaX on Ubuntu 24.04 amd64", func() {
-			env := gpuEnvironment()
-			image24 := image.DeepCopy()
-			image24.Spec.OSVersion = "24.04"
-			Expect(vmGPUFindings(env, image24)).To(BeEmpty())
-		})
-
-		It("refuses nvidia without rewriting the vendor", func() {
-			env := gpuEnvironment()
-			env.Spec.Resources.GPU.Vendor = aiv1alpha1.AcceleratorVendorNvidia
-			findings := vmGPUFindings(env, image)
-			Expect(findings).To(HaveLen(1))
-			Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
-			Expect(findings[0].message).To(ContainSubstring("the VM form currently supports `vendor: metax` only"))
-			Expect(env.Spec.Resources.GPU.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorNvidia))
-		})
-
-		It("refuses an unset vendor because the API default is nvidia", func() {
+		It("accepts an unset vendor as NVIDIA passthrough and keeps it unset", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Vendor = ""
 			findings := vmSpecFindings(env, image, nil, nil, nil, nil)
-			Expect(findings).To(HaveLen(1))
-			Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
-			Expect(findings[0].message).To(ContainSubstring("the VM form currently supports `vendor: metax` only"))
+			Expect(findings).To(BeEmpty())
+			Expect(env.Spec.Resources.GPU.Vendor).To(BeEmpty())
+			Expect(vmGPUSpec(env).vendor).To(Equal("nvidia"))
+			Expect(vmGPUActive(env)).To(BeTrue())
 		})
 
-		It("refuses a guest OS outside the matrix", func() {
+		It("refuses an unknown vendor without rewriting it", func() {
 			env := gpuEnvironment()
-			for _, mutate := range []func(*aiv1alpha1.VMImage){
-				func(img *aiv1alpha1.VMImage) { img.Spec.OSVersion = "20.04" },
-				func(img *aiv1alpha1.VMImage) { img.Spec.OS = "rhel" },
-				func(img *aiv1alpha1.VMImage) { img.Spec.Architecture = "arm64" },
-			} {
-				bad := image.DeepCopy()
-				mutate(bad)
-				findings := vmGPUFindings(env, bad)
-				Expect(findings).To(HaveLen(1))
-				Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
+			env.Spec.Resources.GPU.Vendor = aiv1alpha1.AcceleratorVendor("acme")
+			findings := vmGPUFindings(env, image)
+			Expect(findings).To(HaveLen(1))
+			Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
+			Expect(findings[0].message).To(ContainSubstring("supported vendors are nvidia, metax, thead, amd"))
+			Expect(env.Spec.Resources.GPU.Vendor).To(Equal(aiv1alpha1.AcceleratorVendor("acme")))
+		})
+
+		It("refuses a guest OS outside every vendor's matrix", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				env := gpuEnvironmentFor(d.vendor, gpuTestVendorModel(d.vendor))
+				for _, mutate := range []func(*aiv1alpha1.VMImage){
+					func(img *aiv1alpha1.VMImage) { img.Spec.OSVersion = "20.04" },
+					func(img *aiv1alpha1.VMImage) { img.Spec.OS = "rhel" },
+					func(img *aiv1alpha1.VMImage) { img.Spec.Architecture = "arm64" },
+				} {
+					bad := image.DeepCopy()
+					mutate(bad)
+					findings := vmGPUFindings(env, bad)
+					Expect(findings).To(HaveLen(1), "%s", d.vendor)
+					Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported), "%s", d.vendor)
+				}
 			}
 		})
 
@@ -334,6 +524,17 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(findings).To(HaveLen(1))
 			Expect(findings[0].reason).To(Equal(reasonGuestDriverUnsupported))
 			Expect(findings[0].message).To(ContainSubstring(testGPUModelMXC550))
+		})
+
+		It("accepts any model for a vendor with an open model list", func() {
+			for _, vendor := range []aiv1alpha1.AcceleratorVendor{
+				aiv1alpha1.AcceleratorVendorNvidia,
+				aiv1alpha1.AcceleratorVendorTHead,
+				aiv1alpha1.AcceleratorVendorAMD,
+			} {
+				env := gpuEnvironmentFor(vendor, "novel-card")
+				Expect(vmGPUFindings(env, image)).To(BeEmpty(), "%s", vendor)
+			}
 		})
 
 		It("refuses a GPU count above the supported maximum", func() {
@@ -349,7 +550,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 	Describe("model and nodeSelector conflict notice", func() {
 		It("reports that the model wins on the Accepted condition message", func() {
 			env := gpuEnvironment()
-			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: testGPUModelMXC550}
+			env.Spec.NodeSelector = map[string]string{gpuTestModelLabel: testGPUModelMXC550}
 			message := vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})
 			Expect(message).To(ContainSubstring(gpuTestModel))
 			Expect(message).To(ContainSubstring(testGPUModelMXC550))
@@ -364,14 +565,14 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("does not report a conflict between a case variant and the canonical selector value", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
-			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
+			env.Spec.NodeSelector = map[string]string{gpuTestModelLabel: gpuTestModel}
 			Expect(vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})).To(Equal("The spec is applied as written"))
 		})
 
 		It("reports the canonical model when overriding a case-variant selector value", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
-			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: gpuTestLowerModel}
+			env.Spec.NodeSelector = map[string]string{gpuTestModelLabel: gpuTestLowerModel}
 			message := vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})
 			Expect(message).To(ContainSubstring(`spec.resources.gpu.model "MXC500" overrides`))
 			Expect(message).To(ContainSubstring("the model wins"))
@@ -380,7 +581,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports the default MXC500 override when the model is omitted", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = ""
-			env.Spec.NodeSelector = map[string]string{defaultVMGPUModelLabel: testGPUModelMXC550}
+			env.Spec.NodeSelector = map[string]string{gpuTestModelLabel: testGPUModelMXC550}
 			message := vmAcceptedConditionMessage(env, VMEnvironmentControllerConfig{})
 			Expect(message).To(ContainSubstring(gpuTestModel))
 			Expect(message).To(ContainSubstring("the model wins"))
@@ -404,7 +605,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeFalse())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
-			Expect(state.message).To(ContainSubstring(vmGPUDeviceResource))
+			Expect(state.message).To(ContainSubstring(gpuTestDeviceResource))
 		})
 
 		It("reports GpuUnavailable when the entry does not set externalResourceProvider", func() {
@@ -430,7 +631,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
-			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
+			Expect(state.message).To(ContainSubstring(gpuTestPCIProduct))
 		})
 
 		It("validates the MXC500 PCI selector when the model is omitted", func() {
@@ -441,13 +642,13 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
-			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
+			Expect(state.message).To(ContainSubstring(gpuTestPCIProduct))
 		})
 
 		It("accepts a model-less request with the MXC500 PCI selector and node", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = ""
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -457,7 +658,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("rejects a model-less request on a node labelled with another model", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = ""
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestOtherModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -466,7 +667,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports GpuNotReadyOnNode when the matching node has a blocking taint", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			node.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "metax", Effect: corev1.TaintEffectNoSchedule}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -488,8 +689,8 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("accepts a NoSchedule taint on the GPU resource the launcher requests", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
-			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
+			node.Spec.Taints = []corev1.Taint{{Key: gpuTestDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -505,7 +706,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("accepts a case-variant model against an MXC500 node label", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -515,7 +716,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("requires a selector label to exist even when the requested value is empty", func() {
 			env := gpuEnvironment()
 			env.Spec.NodeSelector = map[string]string{vmTestZoneLabel: ""}
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -530,7 +731,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("accepts the 0x-prefixed PCI selector form", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("0x9999:0x4001", true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -539,7 +740,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports GpuNotReadyOnNode when no matching node advertises the resource", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestOtherModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -548,7 +749,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports GpuNotReadyOnNode when the node has no allocatable GPU resource", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(0, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(0, map[string]string{gpuTestModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -557,7 +758,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports GpuNotReadyOnNode when the matching node is not Ready", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -568,7 +769,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports GpuNotReadyOnNode when the matching node is cordoned", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			node.Spec.Unschedulable = true
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -579,7 +780,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("keeps a running guest's cordoned node eligible for capacity", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			node.Spec.Unschedulable = true
 			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
@@ -591,7 +792,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("does not count a running guest's node that no longer matches the selector", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestOtherModel})
 			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
@@ -603,7 +804,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("does not keep a running guest's node eligible when it is NotReady", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
@@ -615,7 +816,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports InsufficientGpu when every card on the matching node is allocated", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -625,7 +826,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("counts a terminating pod that still holds a card", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			now := metav1.Now()
 			occupant.DeletionTimestamp = &now
@@ -638,13 +839,13 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("counts init-container and restartable-sidecar GPU requests", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			occupant.Spec.Containers = nil
 			occupant.Spec.InitContainers = []corev1.Container{{
 				Name: "loader",
 				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(gpuTestDeviceResource): resource.MustParse("1"),
 				}},
 			}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
@@ -657,7 +858,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				Name:          "sidecar",
 				RestartPolicy: &Always,
 				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(gpuTestDeviceResource): resource.MustParse("1"),
 				}},
 			}}
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
@@ -671,26 +872,26 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			pod.Spec.Containers = nil
 			pod.Spec.InitContainers = []corev1.Container{
 				{Name: "first", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(gpuTestDeviceResource): resource.MustParse("1"),
 				}}},
 				{Name: "second", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(gpuTestDeviceResource): resource.MustParse("1"),
 				}}},
 			}
-			Expect(vmPodGPURequest(pod)).To(Equal(int64(1)))
+			Expect(vmPodGPURequest(pod, gpuTestDeviceResource)).To(Equal(int64(1)))
 
 			pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{
 				Name: "third", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceName(vmGPUDeviceResource): resource.MustParse("1"),
+					corev1.ResourceName(gpuTestDeviceResource): resource.MustParse("1"),
 				}},
 			})
-			Expect(vmPodGPURequest(pod)).To(Equal(int64(1)))
+			Expect(vmPodGPURequest(pod, gpuTestDeviceResource)).To(Equal(int64(1)))
 		})
 
 		It("reports InsufficientGpu when count exceeds the free cards on one node", func() {
 			env := gpuEnvironment()
 			env.Spec.Resources.GPU.Count = ptrTo(int32(2))
-			node := gpuTestNode(2, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(2, map[string]string{gpuTestModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -700,7 +901,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports Ready when the node has free cards and excludes the environment's own launcher pod", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
@@ -711,12 +912,143 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("counts a pod that carries the environment label without being its launcher", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			foreign := gpuTestPod("foreign", env.Namespace, vmLabels(env.Name))
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, foreign)
 			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
+		})
+	})
+
+	Describe("per-vendor platform diagnostics", func() {
+		It("reports Ready for each vendor with its permitted entry and node resource", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				selector := gpuTestSelectorFor(d)
+				kv := gpuTestKubeVirt(gpuTestProviderEntry(d, selector))
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, d.deviceResource)
+				r, _, _ := newLifecycleReconciler(env, kv, node)
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.requested).To(BeTrue(), "%s", d.vendor)
+				Expect(state.ready).To(BeTrue(), "%s: %s", d.vendor, state.message)
+				Expect(state.message).To(ContainSubstring(d.deviceResource), "%s", d.vendor)
+			}
+		})
+
+		It("requires externalResourceProvider on NVIDIA and MetaX and rejects it on built-in vendors", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				selector := gpuTestSelectorFor(d)
+				if d.externalResourceProvider {
+					for _, kv := range []*unstructured.Unstructured{
+						gpuTestKubeVirt(gpuTestBuiltinEntry(d.deviceResource, selector)),
+						gpuTestKubeVirt(gpuTestEntry(selector, false, d.deviceResource)),
+					} {
+						r, _, _ := newLifecycleReconciler(env, kv)
+						state, err := r.reconcileVMGPU(ctx, env, nil)
+						Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+						Expect(state.reason).To(Equal(vmReasonGpuUnavailable), "%s", d.vendor)
+						Expect(state.message).To(ContainSubstring("externalResourceProvider: true"), "%s", d.vendor)
+					}
+					continue
+				}
+				r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(selector, true, d.deviceResource)))
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.reason).To(Equal(vmReasonGpuUnavailable), "%s", d.vendor)
+				Expect(state.message).To(ContainSubstring("built-in host-device plugin"), "%s", d.vendor)
+
+				// An explicit false is the same as omitting the field for KubeVirt's
+				// built-in plugin.
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, d.deviceResource)
+				r, _, _ = newLifecycleReconciler(env,
+					gpuTestKubeVirt(gpuTestEntry(selector, false, d.deviceResource)), node)
+				state, err = r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.ready).To(BeTrue(), "%s: %s", d.vendor, state.message)
+			}
+		})
+
+		It("refuses a PCI selector for another vendor on every vendor", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				kv := gpuTestKubeVirt(gpuTestProviderEntry(d, "1234:5678"))
+				r, _, _ := newLifecycleReconciler(env, kv)
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.reason).To(Equal(vmReasonGpuUnavailable), "%s", d.vendor)
+				Expect(state.message).To(ContainSubstring(d.pciVendorID), "%s", d.vendor)
+				Expect(state.message).To(ContainSubstring("PCI selector"), "%s", d.vendor)
+			}
+		})
+
+		It("requires the node to advertise that vendor's own device resource", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				other := vmGPUVendorDescriptors[(i+1)%len(vmGPUVendorDescriptors)]
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, other.deviceResource)
+				r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestProviderEntry(d, gpuTestSelectorFor(d))), node)
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode), "%s", d.vendor)
+				Expect(state.message).To(ContainSubstring(d.deviceResource), "%s", d.vendor)
+			}
+		})
+
+		It("tolerates a NoSchedule taint only on that vendor's own device resource", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, d.deviceResource)
+				kv := gpuTestKubeVirt(gpuTestProviderEntry(d, gpuTestSelectorFor(d)))
+
+				node.Spec.Taints = []corev1.Taint{{Key: d.deviceResource, Effect: corev1.TaintEffectNoSchedule}}
+				r, _, _ := newLifecycleReconciler(env, kv, node)
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.ready).To(BeTrue(), "%s: %s", d.vendor, state.message)
+
+				other := vmGPUVendorDescriptors[(i+1)%len(vmGPUVendorDescriptors)]
+				node.Spec.Taints = []corev1.Taint{{Key: other.deviceResource, Effect: corev1.TaintEffectNoSchedule}}
+				r, _, _ = newLifecycleReconciler(env, kv, node)
+				state, err = r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode), "%s", d.vendor)
+			}
+		})
+
+		It("counts cards allocated on that vendor's resource only", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, d.deviceResource)
+				kv := gpuTestKubeVirt(gpuTestProviderEntry(d, gpuTestSelectorFor(d)))
+
+				occupant := gpuTestPod("occupant", "other", nil, d.deviceResource)
+				r, _, _ := newLifecycleReconciler(env, kv, node, occupant)
+				state, err := r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.reason).To(Equal(vmReasonInsufficientGpu), "%s", d.vendor)
+
+				other := vmGPUVendorDescriptors[(i+1)%len(vmGPUVendorDescriptors)]
+				foreign := gpuTestPod("foreign", "other", nil, other.deviceResource)
+				r, _, _ = newLifecycleReconciler(env, kv, node, foreign)
+				state, err = r.reconcileVMGPU(ctx, env, nil)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(state.ready).To(BeTrue(), "%s: %s", d.vendor, state.message)
+			}
 		})
 	})
 
@@ -730,7 +1062,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(gpu, other).Build()
 			r := &VMEnvironmentReconciler{Client: c}
 
-			reqs := r.enqueueVMEnvironmentsForNode(ctx, gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel}))
+			reqs := r.enqueueVMEnvironmentsForNode(ctx, gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel}))
 			Expect(reqs).To(HaveLen(2))
 			names := []string{reqs[0].Name, reqs[1].Name}
 			Expect(names).To(ConsistOf(gpu.Name, other.Name))
@@ -740,7 +1072,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		})
 
 		It("ignores node updates that cannot change GPU scheduling", func() {
-			oldNode := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			oldNode := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			heartbeat := oldNode.DeepCopy()
 			heartbeat.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}
 			Expect(vmGPUNodeChanged(oldNode, heartbeat)).To(BeFalse())
@@ -762,8 +1094,16 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(vmGPUNodeChanged(oldNode, notReady)).To(BeTrue())
 
 			resized := oldNode.DeepCopy()
-			resized.Status.Allocatable[corev1.ResourceName(vmGPUDeviceResource)] = resource.MustParse("2")
+			resized.Status.Allocatable[corev1.ResourceName(gpuTestDeviceResource)] = resource.MustParse("2")
 			Expect(vmGPUNodeChanged(oldNode, resized)).To(BeTrue())
+
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				node := gpuTestNode(1, nil, d.deviceResource)
+				changed := node.DeepCopy()
+				changed.Status.Allocatable[corev1.ResourceName(d.deviceResource)] = resource.MustParse("2")
+				Expect(vmGPUNodeChanged(node, changed)).To(BeTrue(), "%s", d.vendor)
+			}
 		})
 
 		It("maps an ordinary GPU-holding pod to every GPU environment and ignores other pods", func() {
@@ -782,13 +1122,20 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			cpuPod := gpuTestPod("cpu", "other", nil)
 			cpuPod.Spec.Containers[0].Resources.Requests = nil
 			Expect(r.enqueueForVMPod(ctx, cpuPod)).To(BeEmpty())
+
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				pod := gpuTestPod("vendor-holder", "other", nil, d.deviceResource)
+				Expect(vmPodRequestsAnyGPUResource(pod)).To(BeTrue(), "%s", d.vendor)
+				Expect(r.enqueueForVMPod(ctx, pod)).To(HaveLen(1), "%s", d.vendor)
+			}
 		})
 	})
 
 	Describe("whole pass", func() {
 		It("keeps a running environment Pending with the GPU diagnostic and renders no VM", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			kv := gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true))
 			objs := append(gpuTestPlatform(kv), env, node, occupant)
@@ -807,6 +1154,27 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			stored := newVirtualMachineObject()
 			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue(),
 				"nothing is rendered while the GPU prerequisite is unmet")
+		})
+
+		It("refuses an out-of-matrix MetaX model on a stopped environment with GuestDriverUnsupported and renders no VM", func() {
+			env := gpuEnvironment()
+			env.Spec.Running = false
+			env.Spec.Resources.GPU.Model = testGPUModelMXC550
+			objs := append(gpuTestPlatform(gpuTestKubeVirt()), env)
+			r, c := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			accepted := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionAccepted)
+			Expect(accepted).NotTo(BeNil())
+			Expect(accepted.Status).To(Equal(metav1.ConditionFalse))
+			Expect(accepted.Reason).To(Equal(reasonGuestDriverUnsupported))
+			Expect(accepted.Message).To(ContainSubstring(testGPUModelMXC550))
+			Expect(desired.Spec.Resources.GPU.Vendor).To(Equal(aiv1alpha1.AcceleratorVendorMetax))
+
+			stored := newVirtualMachineObject()
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
 		})
 
 		It("refuses an excessive GPU count on a stopped environment and renders no VM", func() {
@@ -831,7 +1199,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 
 		It("reports a ready GPU guest as not live-migratable and renders evictionStrategy None", func() {
 			env := gpuEnvironment()
-			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node := gpuTestNode(1, map[string]string{gpuTestModelLabel: gpuTestModel})
 			kv := gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true))
 			objs := append(gpuTestPlatform(kv), env, node)
 			r, c := roceFullReconciler(objs...)
@@ -867,6 +1235,39 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			Expect(migratable).NotTo(BeNil(), "status: %+v", desired.Status)
 			Expect(migratable.Status).To(Equal(metav1.ConditionFalse))
 			Expect(migratable.Reason).To(Equal(reasonPassthroughDevices))
+		})
+
+		It("renders and reconciles a ready VM for each of the four vendors", func() {
+			for i := range vmGPUVendorDescriptors {
+				d := vmGPUVendorDescriptors[i]
+				model := gpuTestVendorModel(d.vendor)
+				env := gpuEnvironmentFor(d.vendor, model)
+				node := gpuTestNode(1, map[string]string{d.modelLabel: model}, d.deviceResource)
+				kv := gpuTestKubeVirt(gpuTestProviderEntry(d, gpuTestSelectorFor(d)))
+				objs := append(gpuTestPlatform(kv), env, node)
+				r, c := roceFullReconciler(objs...)
+				desired := env.DeepCopy()
+				_, err := r.reconcile(ctx, env, desired)
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+
+				migratable := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable)
+				Expect(migratable).NotTo(BeNil(), "%s", d.vendor)
+				Expect(migratable.Status).To(Equal(metav1.ConditionFalse), "%s", d.vendor)
+				Expect(migratable.Reason).To(Equal(reasonPassthroughDevices), "%s", d.vendor)
+
+				stored := newVirtualMachineObject()
+				Expect(c.Get(ctx, client.ObjectKeyFromObject(env), stored)).To(Succeed(), "%s", d.vendor)
+				devices, found, err := unstructured.NestedSlice(stored.Object,
+					"spec", "template", "spec", "domain", "devices", "hostDevices")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(found).To(BeTrue(), "%s", d.vendor)
+				Expect(devices).To(HaveLen(1), "%s", d.vendor)
+				Expect(devices[0]).To(HaveKeyWithValue("deviceName", d.deviceResource), "%s", d.vendor)
+				selector, _, err := unstructured.NestedStringMap(stored.Object,
+					"spec", "template", "spec", "nodeSelector")
+				Expect(err).NotTo(HaveOccurred(), "%s", d.vendor)
+				Expect(selector).To(HaveKeyWithValue(d.modelLabel, model), "%s", d.vendor)
+			}
 		})
 
 		It("reports a restart as required when a running guest keeps a stale eviction strategy", func() {

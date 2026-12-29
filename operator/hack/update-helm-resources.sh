@@ -114,7 +114,9 @@ sed -i 's|namespace: cubestack-system|namespace: {{ .Release.Namespace }}|g' "${
 # ConfigMap, not this chart, is what defines it. The VMEnvironment platform
 # flags (--vm-*) do too: the storage class, the stop grace, the boot timeout and
 # the DNS/NTP lists all have a value whatever the cluster, so each renders from
-# its vm.* value unconditionally.
+# its vm.* value unconditionally; --vm-gpu-model-label is optional and renders
+# only when vm.gpuModelLabel is non-empty, because empty selects each vendor's
+# own model label.
 awk '
 /^[[:space:]]*- --gateway-name=cubestack-gateway$/ {
   if (gateway_name++) { print "duplicate --gateway-name line in kustomize output" > "/dev/stderr"; exit 1 }
@@ -237,12 +239,9 @@ awk '
   if (vm_roce_nad++) { print "duplicate --vm-roce-nad line in kustomize output" > "/dev/stderr"; exit 1 }
   ind = substr($0, 1, index($0, "-") - 1)
   print ind "- --vm-roce-nad={{ .Values.vm.roceNetwork }}"
-  next
-}
-/^[[:space:]]*- --vm-gpu-model-label=metax-tech\.com\/gpu\.product$/ {
-  if (vm_gpu_model_label++) { print "duplicate --vm-gpu-model-label line in kustomize output" > "/dev/stderr"; exit 1 }
-  ind = substr($0, 1, index($0, "-") - 1)
-  print ind "- --vm-gpu-model-label={{ .Values.vm.gpuModelLabel }}"
+  print ind "{{- with .Values.vm.gpuModelLabel }}"
+  print ind "- --vm-gpu-model-label={{ . }}"
+  print ind "{{- end }}"
   next
 }
 /^[[:space:]]*- --console-proxy-namespace=cubestack-system$/ {
@@ -273,7 +272,7 @@ END {
     print "rdma resource args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
-  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_rebuild_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1 || vm_gpu_model_label != 1) {
+  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_rebuild_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1) {
     print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
@@ -619,9 +618,11 @@ expect_render proxy-replicas-set present '^  replicas: 3$' --set consoleProxy.re
 # release namespace the chart installed the proxy Service into.
 expect_render defaults present '^[[:space:]]*- --vm-roce-resource=mellanox\.com/roce_vf$'
 expect_render defaults present '^[[:space:]]*- --vm-roce-nad=cubestack-system/vm-roce-network$'
-expect_render defaults present '^[[:space:]]*- --vm-gpu-model-label=metax-tech\.com/gpu\.product$'
+expect_render defaults absent  '^[[:space:]]*- --vm-gpu-model-label='
 expect_render roce-custom present '^[[:space:]]*- --vm-roce-resource=example\.com/vf$' --set vm.roceResource=example.com/vf
 expect_render roce-custom present '^[[:space:]]*- --vm-roce-nad=roce/sriov-net$' --set vm.roceNetwork=roce/sriov-net
+# The optional model-label override renders only when set; empty uses each
+# vendor's own label.
 expect_render gpu-custom present '^[[:space:]]*- --vm-gpu-model-label=example\.com/gpu-model$' --set vm.gpuModelLabel=example.com/gpu-model
 expect_render defaults present '^[[:space:]]*- --console-proxy-namespace=cubestack-system$' --namespace cubestack-system
 expect_render ns-release present '^[[:space:]]*- --console-proxy-namespace=cubestack-prod$' --namespace cubestack-prod

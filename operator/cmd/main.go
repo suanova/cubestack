@@ -208,10 +208,12 @@ func main() {
 	flag.StringVar(&vmRoCENetwork, "vm-roce-nad", "cubestack-system/vm-roce-network",
 		"Namespace/name of the shared SR-IOV NetworkAttachmentDefinition backing the RoCE VFs. "+
 			"A VMEnvironment asking for RoCE passes it in its multus network.")
-	flag.StringVar(&vmGPUModelLabel, "vm-gpu-model-label", "metax-tech.com/gpu.product",
-		"Node label key a VMEnvironment's spec.resources.gpu.model is matched against. "+
-			"The GPU operator writes a card's model to this label; an install whose operator uses "+
-			"another key overrides it here.")
+	flag.StringVar(&vmGPUModelLabel, "vm-gpu-model-label", "",
+		"Optional node label key overriding the per-vendor label a VMEnvironment's "+
+			"spec.resources.gpu.model is matched against (nvidia.com/gpu.product, "+
+			"metax-tech.com/gpu.product, board-type, amd.com/gpu.product-name). Leave empty "+
+			"to use each vendor's own label; set it only when the cluster's GPU operators "+
+			"publish models under a different key.")
 	flag.StringVar(&consoleProxyNamespace, "console-proxy-namespace", "cubestack-system",
 		"Namespace of the vm-console-proxy Deployment and Service the VMEnvironment controller "+
 			"publishes console HTTPRoutes into and points them at. The helm chart renders it from "+

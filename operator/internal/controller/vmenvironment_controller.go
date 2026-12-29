@@ -174,7 +174,8 @@ type VMEnvironmentControllerConfig struct {
 	// those VFs back.
 	RoCEResource string
 	RoCENetwork  string
-	// GPUModelLabel is the node label key the GPU model is matched against.
+	// GPUModelLabel, when non-empty, overrides the node label key each GPU
+	// vendor's model is matched against. Empty uses the vendor's own label.
 	GPUModelLabel string
 }
 
@@ -231,9 +232,6 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.RoCENetwork == "" {
 		c.RoCENetwork = defaultVMRoCENetwork
-	}
-	if c.GPUModelLabel == "" {
-		c.GPUModelLabel = defaultVMGPUModelLabel
 	}
 	return c
 }
@@ -1145,6 +1143,15 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 	gpu, err := r.reconcileVMGPU(ctx, env, vmi)
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
+	}
+	if roce.requested && roce.ready && gpu.requested && gpu.ready {
+		problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, cfg, vmi)
+		if err != nil {
+			return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
+		}
+		if problem != "" {
+			roce = vmRoCEState{requested: true, reason: vmReasonRoCEUnavailable, message: problem}
+		}
 	}
 
 	// PlatformReady carries one composed verdict, and is written once: the

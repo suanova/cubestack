@@ -156,6 +156,32 @@ func roceTestBaseObjects(env *aiv1alpha1.VMEnvironment) []client.Object {
 	return []client.Object{env, roceTestPool(), roceTestNAD(), roceTestNode(1)}
 }
 
+// combinedPlacementEnvironment asks for both a GPU (with no model pinned) and a
+// RoCE VF, the case where the two attachments must share a node.
+func combinedPlacementEnvironment() *aiv1alpha1.VMEnvironment {
+	env := gpuEnvironmentFor(aiv1alpha1.AcceleratorVendorNvidia, "")
+	env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeRoCE}
+	return env
+}
+
+// combinedPlacementNode advertises the given GPU cards and RoCE VFs.
+func combinedPlacementNode(name string, gpus, vfs int64) *corev1.Node {
+	allocatable := corev1.ResourceList{}
+	if gpus > 0 {
+		allocatable[corev1.ResourceName("nvidia.com/gpu")] = *resource.NewQuantity(gpus, resource.DecimalSI)
+	}
+	if vfs > 0 {
+		allocatable[corev1.ResourceName(defaultVMRoCEResource)] = *resource.NewQuantity(vfs, resource.DecimalSI)
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Allocatable: allocatable,
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+}
+
 // registerRoCEKind teaches the fake client's scheme Multus's NAD kind, which the
 // in-memory tests store as an unstructured object.
 func registerRoCEKind() {
@@ -466,7 +492,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		It("does not count a node tainted on the GPU resource for a RoCE-only environment", func() {
 			env := roceEnvironment()
 			node := roceTestNode(1)
-			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			node.Spec.Taints = []corev1.Taint{{Key: gpuTestDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
 
 			state, err := r.reconcileRoCE(ctx, env, nil)
@@ -479,8 +505,8 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := gpuEnvironment()
 			env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeRoCE}
 			node := roceTestNode(1)
-			node.Labels = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
-			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			node.Labels = map[string]string{gpuTestModelLabel: gpuTestModel}
+			node.Spec.Taints = []corev1.Taint{{Key: gpuTestDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
 
 			state, err := r.reconcileRoCE(ctx, env, nil)
@@ -496,6 +522,28 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 					NodeName: vmTestNodeName,
 					Containers: []corev1.Container{{
 						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), roceTestNode(1), holder)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("no RoCE VF is free"))
+		})
+
+		It("counts an init container's VF request", func() {
+			env := roceEnvironment()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-vm-pod", Namespace: testNamespace},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					InitContainers: []corev1.Container{{
+						Name: "prepare-vf",
 						Resources: corev1.ResourceRequirements{
 							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
 						},
@@ -792,6 +840,101 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeFalse())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+		})
+	})
+
+	Describe("GPU and RoCE common node", func() {
+		It("reports no common node when the GPU and a free RoCE VF are on different nodes", func() {
+			env := combinedPlacementEnvironment()
+			r, _, _ := newLifecycleReconciler(env,
+				combinedPlacementNode("gpu-only", 1, 0),
+				combinedPlacementNode("roce-only", 0, 1))
+
+			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(problem).To(ContainSubstring("same node"))
+			Expect(problem).To(ContainSubstring("nvidia.com/gpu"))
+			Expect(problem).To(ContainSubstring(defaultVMRoCEResource))
+		})
+
+		It("accepts a node that has both a free GPU and a free RoCE VF", func() {
+			env := combinedPlacementEnvironment()
+			r, _, _ := newLifecycleReconciler(env, combinedPlacementNode("both", 1, 1))
+
+			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(problem).To(BeEmpty())
+		})
+
+		It("counts per-node VF use so global totals cannot mask a split", func() {
+			env := combinedPlacementEnvironment()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "vf-holder", Namespace: testNamespace},
+				Spec: corev1.PodSpec{
+					NodeName: "gpu-node",
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1"),
+						}},
+					}},
+				},
+			}
+			r, _, _ := newLifecycleReconciler(env,
+				combinedPlacementNode("gpu-node", 1, 1),
+				combinedPlacementNode("roce-node", 0, 1),
+				holder)
+
+			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(problem).To(ContainSubstring("same node"))
+		})
+
+		It("counts a VF held by an init container on the common node", func() {
+			env := combinedPlacementEnvironment()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-vf-holder", Namespace: testNamespace},
+				Spec: corev1.PodSpec{
+					NodeName: "both",
+					InitContainers: []corev1.Container{{
+						Name: "prepare-vf",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1"),
+						}},
+					}},
+				},
+			}
+			r, _, _ := newLifecycleReconciler(env, combinedPlacementNode("both", 1, 1), holder)
+
+			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(problem).To(ContainSubstring("same node"))
+		})
+
+		It("reports RdmaUnavailable and renders nothing when no node can host both", func() {
+			env := combinedPlacementEnvironment()
+			claim := roceTestClaim(env)
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+			platform := underlayPlatform()
+			platform[1] = gpuTestKubeVirt(gpuTestEntry("10de:2330", true, "nvidia.com/gpu"))
+			objs := append(platform, env, roceTestPool(), roceTestNAD(), claim,
+				combinedPlacementNode("gpu-only", 1, 0),
+				combinedPlacementNode("roce-only", 0, 1))
+			r, c := roceFullReconciler(objs...)
+			desired := env.DeepCopy()
+
+			_, err := r.reconcile(ctx, env, desired)
+			Expect(err).NotTo(HaveOccurred())
+
+			verdict := meta.FindStatusCondition(desired.Status.Conditions, aiv1alpha1.ConditionPlatformReady)
+			Expect(verdict).NotTo(BeNil())
+			Expect(verdict.Status).To(Equal(metav1.ConditionFalse))
+			Expect(verdict.Reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(verdict.Message).To(ContainSubstring("same node"))
+			Expect(desired.Status.Phase).NotTo(BeNil())
+			Expect(desired.Status.Phase.Name).To(Equal(aiv1alpha1.VMPhasePending))
+			stored := newVirtualMachineObject()
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(env), stored))).To(BeTrue())
 		})
 	})
 

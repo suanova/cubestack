@@ -397,7 +397,8 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	if err := reader.List(ctx, &nodes); err != nil {
 		return "", err
 	}
-	selector := vmEffectiveNodeSelector(env, vmGPUModelLabelKey(r.Config))
+	selector := vmEffectiveNodeSelector(env, r.Config.GPUModelLabel)
+	tolerated := vmGPUToleratedTaintKey(env)
 	guestNode := ""
 	if vmi != nil && vmiPhase(vmi) == vmiPhaseRunning {
 		guestNode = vmiNode(vmi)
@@ -407,7 +408,7 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		if node.Name != guestNode || !vmNodeReady(node) {
-			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
+			if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, tolerated) {
 				continue
 			}
 		}
@@ -430,14 +431,78 @@ func (r *VMEnvironmentReconciler) vmRoCECapacityCheck(ctx context.Context, env *
 	return "", nil
 }
 
+// vmGPUAndRoCECommonNodeCheck reports why no schedulable node matching the
+// environment's selector can host both its requested GPU cards and a RoCE VF,
+// or "" when at least one node can. The GPU and RoCE capacity checks each find
+// a node for their own resource; a virtual machine needs both on the same node,
+// so their eligible node sets must intersect before PlatformReady reports
+// ready. The selector and scheduling rules match those checks, and the
+// environment's own launcher pod does not count against its own capacity.
+func (r *VMEnvironmentReconciler) vmGPUAndRoCECommonNodeCheck(ctx context.Context, env *aiv1alpha1.VMEnvironment,
+	cfg VMEnvironmentControllerConfig, vmi *unstructured.Unstructured,
+) (string, error) {
+	req, descriptor, gpu := vmGPUActiveDescriptor(env)
+	if !gpu || !vmRoCESpec(env) {
+		return "", nil
+	}
+	cfg = cfg.defaulted()
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var nodes corev1.NodeList
+	if err := reader.List(ctx, &nodes); err != nil {
+		return "", err
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods); err != nil {
+		return "", err
+	}
+	selector := vmEffectiveNodeSelector(env, cfg.GPUModelLabel)
+	guestNode := ""
+	if vmi != nil && vmiPhase(vmi) == vmiPhaseRunning {
+		guestNode = vmiNode(vmi)
+	}
+	roceResource := cfg.RoCEResource
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if !vmNodeMatchesSelector(node, selector) {
+			continue
+		}
+		if node.Name != guestNode || !vmNodeReady(node) {
+			if !vmNodeSchedulable(node, descriptor.deviceResource) {
+				continue
+			}
+		}
+		gpuFree := vmNodeGPUAllocatable(node, descriptor.deviceResource) -
+			vmGPUAllocatedOnNode(&pods, env, node.Name, descriptor.deviceResource)
+		if gpuFree < int64(req.count) {
+			continue
+		}
+		roceFree := vmNodeGPUAllocatable(node, roceResource) -
+			vmRoCERequests(&pods, env, roceResource, map[string]struct{}{node.Name: {}})
+		if roceFree < 1 {
+			continue
+		}
+		return "", nil
+	}
+	selectorText := ""
+	if len(selector) > 0 {
+		selectorText = fmt.Sprintf(" matching the environment's node selector %s", vmFormatNodeSelector(selector))
+	}
+	return fmt.Sprintf("No schedulable node%s has both %d free %s card(s) and a free %s VF; the GPU and RoCE VF must be placed on the same node",
+		selectorText, req.count, descriptor.deviceResource, roceResource), nil
+}
+
 // vmRoCERequests sums the resource requested by pods that can still hold a
 // device on an eligible node: completed pods no longer occupy one, a pod the
 // scheduler has not bound to a node holds none, a pod bound to a node that is
 // not ready or does not match the environment's selector holds none the
 // environment can use, and the environment's own pods are excluded so a guest
-// that already holds its VF still sees capacity. A terminating pod is counted
-// until its object is gone, because the scheduler keeps counting its request
-// until then.
+// that already holds its VF still sees capacity. Each pod's request follows
+// the scheduler's init-container, restartable-sidecar and overhead semantics.
+// A terminating pod is counted until its object is gone, because the scheduler
+// keeps counting its request until then.
 func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string, eligible map[string]struct{}) int64 {
 	var used int64
 	for i := range pods.Items {
@@ -454,11 +519,7 @@ func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resourc
 		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {
 			continue
 		}
-		for j := range pod.Spec.Containers {
-			if quantity, ok := pod.Spec.Containers[j].Resources.Requests[corev1.ResourceName(resource)]; ok {
-				used += quantity.Value()
-			}
-		}
+		used += vmPodGPURequest(pod, resource)
 	}
 	return used
 }
