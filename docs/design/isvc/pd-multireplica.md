@@ -19,7 +19,7 @@
 
 - 不改 GPU/运行时解耦的既有决策（D1–D12）。
 - 不做跨厂商 PD 的 KV 互通。
-- 不做 HPA/自动扩缩；副本数仍由 ISVC overrides 手动给。
+- 不做自动伸缩；副本数可由 ISVC overrides 手动给，自动伸缩设计见 [`scaling.md`](scaling.md)。
 - 不为 router 之外的 role 设计通用 RBAC 授权（范围见 §5.3）。
 
 ## 2. 现状与缺口
