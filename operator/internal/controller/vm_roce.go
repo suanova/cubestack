@@ -499,9 +499,10 @@ func (r *VMEnvironmentReconciler) vmGPUAndRoCECommonNodeCheck(ctx context.Contex
 // scheduler has not bound to a node holds none, a pod bound to a node that is
 // not ready or does not match the environment's selector holds none the
 // environment can use, and the environment's own pods are excluded so a guest
-// that already holds its VF still sees capacity. A terminating pod is counted
-// until its object is gone, because the scheduler keeps counting its request
-// until then.
+// that already holds its VF still sees capacity. Each pod's request follows
+// the scheduler's init-container, restartable-sidecar and overhead semantics.
+// A terminating pod is counted until its object is gone, because the scheduler
+// keeps counting its request until then.
 func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resource string, eligible map[string]struct{}) int64 {
 	var used int64
 	for i := range pods.Items {
@@ -518,11 +519,7 @@ func vmRoCERequests(pods *corev1.PodList, env *aiv1alpha1.VMEnvironment, resourc
 		if pod.Namespace == env.Namespace && pod.Labels[vmEnvironmentLabelKey] == env.Name {
 			continue
 		}
-		for j := range pod.Spec.Containers {
-			if quantity, ok := pod.Spec.Containers[j].Resources.Requests[corev1.ResourceName(resource)]; ok {
-				used += quantity.Value()
-			}
-		}
+		used += vmPodGPURequest(pod, resource)
 	}
 	return used
 }

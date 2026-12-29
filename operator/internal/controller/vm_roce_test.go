@@ -536,6 +536,28 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			Expect(state.message).To(ContainSubstring("no RoCE VF is free"))
 		})
 
+		It("counts an init container's VF request", func() {
+			env := roceEnvironment()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-vm-pod", Namespace: testNamespace},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					InitContainers: []corev1.Container{{
+						Name: "prepare-vf",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), roceTestNode(1), holder)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("no RoCE VF is free"))
+		})
+
 		It("counts a terminating pod that still holds a VF", func() {
 			env := roceEnvironment()
 			now := metav1.Now()
@@ -862,6 +884,27 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 				combinedPlacementNode("gpu-node", 1, 1),
 				combinedPlacementNode("roce-node", 0, 1),
 				holder)
+
+			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(problem).To(ContainSubstring("same node"))
+		})
+
+		It("counts a VF held by an init container on the common node", func() {
+			env := combinedPlacementEnvironment()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-vf-holder", Namespace: testNamespace},
+				Spec: corev1.PodSpec{
+					NodeName: "both",
+					InitContainers: []corev1.Container{{
+						Name: "prepare-vf",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1"),
+						}},
+					}},
+				},
+			}
+			r, _, _ := newLifecycleReconciler(env, combinedPlacementNode("both", 1, 1), holder)
 
 			problem, err := r.vmGPUAndRoCECommonNodeCheck(ctx, env, r.Config, nil)
 			Expect(err).NotTo(HaveOccurred())
