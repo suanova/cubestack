@@ -39,6 +39,7 @@ const (
 	gpuTestOtherModel    = "other-model"
 	gpuTestHostnameLabel = "kubernetes.io/hostname"
 	gpuTestSelector      = "9999:4001"
+	vmTestZoneLabel      = "example.com/zone"
 )
 
 func gpuEnvironment() *aiv1alpha1.VMEnvironment {
@@ -104,8 +105,8 @@ func gpuTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
 	}
 }
 
-func gpuTestLauncherPod(name, namespace, envName string) *corev1.Pod {
-	pod := gpuTestPod(name, namespace, vmLabels(envName))
+func gpuTestLauncherPod(namespace, envName string) *corev1.Pod {
+	pod := gpuTestPod("own", namespace, vmLabels(envName))
 	pod.Labels[virtLauncherLabel] = virtLauncherLabelValue
 	pod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: virtualMachineInstanceGVK.GroupVersion().String(),
@@ -390,7 +391,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("does nothing when the environment requests no GPU", func() {
 			env := vmTestEnvironment()
 			r, _, _ := newLifecycleReconciler(env)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeFalse())
 		})
@@ -398,7 +399,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports GpuUnavailable when KubeVirt has no externalResourceProvider entry", func() {
 			env := gpuEnvironment()
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt())
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeFalse())
@@ -409,7 +410,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports GpuUnavailable when the entry does not set externalResourceProvider", func() {
 			env := gpuEnvironment()
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, false)))
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
 		})
@@ -417,7 +418,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports GpuUnavailable when the PCI selector does not match MetaX", func() {
 			env := gpuEnvironment()
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("10de:2330", true)))
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
 			Expect(state.message).To(ContainSubstring("PCI"))
@@ -426,7 +427,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports GpuUnavailable when the MetaX selector is a stale product id", func() {
 			env := gpuEnvironment()
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("9999:4000", true)))
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
 			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
@@ -437,7 +438,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env.Spec.Resources.GPU.Model = ""
 			node := gpuTestNode(1, nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("9999:4000", true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuUnavailable))
 			Expect(state.message).To(ContainSubstring(vmMetaxMXC500PCIProduct))
@@ -448,7 +449,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env.Spec.Resources.GPU.Model = ""
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
@@ -458,7 +459,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env.Spec.Resources.GPU.Model = ""
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 		})
@@ -468,19 +469,19 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "metax", Effect: corev1.TaintEffectNoSchedule}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 
 			node.Spec.Taints[0].Effect = corev1.TaintEffectNoExecute
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err = r.reconcileVMGPU(ctx, env)
+			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 
 			node.Spec.Taints[0].Effect = corev1.TaintEffectPreferNoSchedule
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err = r.reconcileVMGPU(ctx, env)
+			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
@@ -490,13 +491,13 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 
 			node.Spec.Taints[0].Effect = corev1.TaintEffectNoExecute
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err = r.reconcileVMGPU(ctx, env)
+			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 		})
@@ -506,23 +507,23 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env.Spec.Resources.GPU.Model = gpuTestLowerModel
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
 
 		It("requires a selector label to exist even when the requested value is empty", func() {
 			env := gpuEnvironment()
-			env.Spec.NodeSelector = map[string]string{"example.com/zone": ""}
+			env.Spec.NodeSelector = map[string]string{vmTestZoneLabel: ""}
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 
-			node.Labels["example.com/zone"] = ""
+			node.Labels[vmTestZoneLabel] = ""
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err = r.reconcileVMGPU(ctx, env)
+			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
@@ -531,7 +532,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry("0x9999:0x4001", true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeTrue())
 		})
@@ -540,7 +541,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 		})
@@ -549,7 +550,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(0, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 		})
@@ -559,7 +560,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 			Expect(state.message).To(ContainSubstring("ready, schedulable"))
@@ -570,10 +571,46 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			node.Spec.Unschedulable = true
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 			Expect(state.message).To(ContainSubstring("ready, schedulable"))
+		})
+
+		It("keeps a running guest's cordoned node eligible for capacity", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Spec.Unschedulable = true
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
+			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
+			state, err := r.reconcileVMGPU(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+		})
+
+		It("does not count a running guest's node that no longer matches the selector", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestOtherModel})
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
+			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
+			state, err := r.reconcileVMGPU(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
+			Expect(state.message).To(ContainSubstring("No node matches"))
+		})
+
+		It("does not keep a running guest's node eligible when it is NotReady", func() {
+			env := gpuEnvironment()
+			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
+			vmi := rebuildTestVMI(env, gpuTestNodeName, nil)
+			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
+			state, err := r.reconcileVMGPU(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonGpuNotReadyOnNode))
 		})
 
 		It("reports InsufficientGpu when every card on the matching node is allocated", func() {
@@ -581,7 +618,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
@@ -594,7 +631,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			occupant.DeletionTimestamp = &now
 			occupant.Finalizers = []string{"keep-for-test"}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
@@ -611,7 +648,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				}},
 			}}
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 
@@ -624,7 +661,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 				}},
 			}}
 			r, _, _ = newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
-			state, err = r.reconcileVMGPU(ctx, env)
+			state, err = r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
@@ -656,7 +693,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(2, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			occupant := gpuTestPod("occupant", "other", nil)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, occupant)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})
@@ -664,9 +701,9 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 		It("reports Ready when the node has free cards and excludes the environment's own launcher pod", func() {
 			env := gpuEnvironment()
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
-			own := gpuTestLauncherPod("own", env.Namespace, env.Name)
+			own := gpuTestLauncherPod(env.Namespace, env.Name)
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, own)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeTrue())
@@ -677,7 +714,7 @@ var _ = Describe("VMEnvironment GPU passthrough", func() {
 			node := gpuTestNode(1, map[string]string{defaultVMGPUModelLabel: gpuTestModel})
 			foreign := gpuTestPod("foreign", env.Namespace, vmLabels(env.Name))
 			r, _, _ := newLifecycleReconciler(env, gpuTestKubeVirt(gpuTestEntry(gpuTestSelector, true)), node, foreign)
-			state, err := r.reconcileVMGPU(ctx, env)
+			state, err := r.reconcileVMGPU(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonInsufficientGpu))
 		})

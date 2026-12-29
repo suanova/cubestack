@@ -778,13 +778,14 @@ Sample objects are in `operator/config/samples/ipam_v1alpha1_ippool.yaml` and
 
 A VMEnvironment's root disk is a CDI clone of its VMImage's golden disk, and the
 manager needs to know where that clone may be bound and how the guest is driven.
-Nine flags carry that, fed by `vm.*` values — these always render:
+Ten flags carry that, fed by `vm.*` values — these always render:
 
 | Key | Manager flag | Default |
 |---|---|---|
 | `vm.diskStorageClass` | `--vm-disk-storage-class` | `ceph-rbd-ephemeral` |
 | `vm.stopGrace` | `--vm-stop-grace` | `120s` |
 | `vm.bootTimeout` | `--vm-boot-timeout` | `10m` |
+| `vm.rebuildTimeout` | `--vm-rebuild-timeout` | `15m` |
 | `vm.dnsServers` | `--vm-dns-servers` | `10.233.0.3` |
 | `vm.ntpServers` | `--vm-ntp-servers` | `ntp.aliyun.com` |
 | `vm.clusterCIDRs` | `--vm-cluster-cidrs` | `10.233.0.0/18,10.233.64.0/18` |
@@ -816,7 +817,10 @@ without creating a `VirtualMachineInstanceMigration`.
 `stopGrace` is how long a guest that was asked to stop is given to shut down
 before the manager destroys it (and records `status.lastStop.forced`). A guest
 that ignores ACPI is force-stopped when the window closes; set it to the
-longest a guest you run should plausibly take. `bootTimeout` is how long an
+longest a guest you run should plausibly take. `rebuildTimeout` is how long a
+guest waiting to reschedule after its node failed stays `Pending` with the
+unavailable cause (disk, address or device) before the environment escalates to
+`Failed/RebuildTimeout` and raises a Warning event. `bootTimeout` is how long an
 environment may wait for the guest agent before it reports `GuestBootTimeout`
 instead of staying `Starting` forever.
 

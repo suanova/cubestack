@@ -43,6 +43,7 @@ const (
 	vmTestRoCEPool           = "vm-test-roce-pool"
 	vmTestRoCEAddress        = "10.57.128.21"
 	vmTestRoCEOther          = "vm-test-roce-pool-other"
+	roceTestOwnPodName       = "own-virt-launcher"
 )
 
 // roceTestAttachment is the attachment of a ready environment: a shared NAD, the
@@ -91,13 +92,16 @@ func roceTestNAD() *unstructured.Unstructured {
 	return nad
 }
 
-// roceTestNode is a node advertising the given number of RoCE VFs.
+// roceTestNode is a schedulable node advertising the given number of RoCE VFs.
 func roceTestNode(count int64) *corev1.Node {
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: vmTestNodeName},
-		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
-			corev1.ResourceName(defaultVMRoCEResource): *resource.NewQuantity(count, resource.DecimalSI),
-		}},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceName(defaultVMRoCEResource): *resource.NewQuantity(count, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
 	}
 }
 
@@ -327,7 +331,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 		It("does nothing when the environment does not ask for RoCE", func() {
 			env := vmTestEnvironment()
 			r, _, _ := underlayReconciler(env)
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeFalse())
 			Expect(state.ready).To(BeFalse())
@@ -339,7 +343,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			pool.Spec.Namespaces = []string{"another-namespace"}
 			r, c := roceReconciler(env, pool, roceTestNAD(), roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeFalse())
@@ -379,7 +383,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			pool.Labels = nil
 			r, _ := roceReconciler(env, pool, roceTestNAD(), roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 		})
@@ -390,7 +394,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			other.Name = vmTestRoCEOther
 			r, _ := roceReconciler(env, roceTestPool(), other, roceTestNAD(), roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(vmTestRoCEPool))
@@ -401,7 +405,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := roceEnvironment()
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(defaultVMRoCENetwork))
@@ -414,7 +418,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			nad.SetAnnotations(nil)
 			r, _ := roceReconciler(env, roceTestPool(), nad, roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(vmRoCENADResourceAnnotation))
@@ -427,7 +431,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			nad.SetAnnotations(map[string]string{vmRoCENADResourceAnnotation: "mellanox.com/other"})
 			r, _ := roceReconciler(env, roceTestPool(), nad, roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring("mellanox.com/other"))
@@ -441,7 +445,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			pool.Spec.Range = ipamv1alpha1.IPRange{Start: "10.57.128.10", End: "10.57.129.200"}
 			r, _ := roceReconciler(env, pool, roceTestNAD(), roceTestNode(1))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(vmTestRoCEPool))
@@ -452,11 +456,36 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := roceEnvironment()
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), roceTestNode(0))
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(defaultVMRoCEResource))
 			Expect(state.message).To(ContainSubstring("--vm-roce-resource"))
+		})
+
+		It("does not count a node tainted on the GPU resource for a RoCE-only environment", func() {
+			env := roceEnvironment()
+			node := roceTestNode(1)
+			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("No schedulable node"))
+		})
+
+		It("counts a node tainted on the GPU resource when the environment requests a GPU", func() {
+			env := gpuEnvironment()
+			env.Spec.Network = &aiv1alpha1.VMNetworkSpec{RDMAEnabled: true, RDMAType: aiv1alpha1.RDMATypeRoCE}
+			node := roceTestNode(1)
+			node.Labels = map[string]string{defaultVMGPUModelLabel: gpuTestModel}
+			node.Spec.Taints = []corev1.Taint{{Key: vmGPUDeviceResource, Effect: corev1.TaintEffectNoSchedule}}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).NotTo(Equal(vmReasonRoCEUnavailable))
 		})
 
 		It("reports RdmaUnavailable when every VF is in use", func() {
@@ -475,7 +504,33 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			}
 			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), roceTestNode(1), holder)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("no RoCE VF is free"))
+		})
+
+		It("counts a terminating pod that still holds a VF", func() {
+			env := roceEnvironment()
+			now := metav1.Now()
+			holder := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "terminating-vm-pod", Namespace: testNamespace,
+					DeletionTimestamp: &now, Finalizers: []string{"keep-for-test"},
+				},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), roceTestNode(1), holder)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring("no RoCE VF is free"))
@@ -486,7 +541,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			unscheduled := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "unschedulable-pod", Namespace: testNamespace},
 				Spec: corev1.PodSpec{
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "no-such-node"},
+					NodeSelector: map[string]string{gpuTestHostnameLabel: "no-such-node"},
 					Containers: []corev1.Container{{
 						Name: launcherContainerName,
 						Resources: corev1.ResourceRequirements{
@@ -497,7 +552,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			}
 			r, c := roceReconciler(append(roceTestBaseObjects(env), unscheduled)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(reasonPlatformNotReady))
 			var claim ipamv1alpha1.IPClaim
@@ -508,7 +563,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := roceEnvironment()
 			own := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "own-virt-launcher", Namespace: testNamespace,
+					Name: roceTestOwnPodName, Namespace: testNamespace,
 					Labels: vmLabels(env.Name),
 				},
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{
@@ -521,7 +576,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			objs := append(roceTestBaseObjects(env), own)
 			r, c := roceReconciler(objs...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).NotTo(Equal(vmReasonRoCEUnavailable))
 
@@ -533,7 +588,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			env := roceEnvironment()
 			r, c := roceReconciler(roceTestBaseObjects(env)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeFalse())
@@ -557,7 +612,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			objs := []client.Object{env, pool, roceTestNAD(), roceTestNode(1), claim}
 			r, _ := roceReconciler(objs...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.requested).To(BeTrue())
 			Expect(state.ready).To(BeTrue())
@@ -575,14 +630,14 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonReserved, "address reserved")
 			r, _ := roceReconciler(append(roceTestBaseObjects(env), claim)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.ready).To(BeFalse())
 			Expect(state.reason).To(Equal(reasonPlatformNotReady))
 
 			setUnderlayClaimReady(claim, metav1.ConditionFalse, ipamv1alpha1.ReasonRangeExhausted, "range exhausted")
 			r, _ = roceReconciler(append(roceTestBaseObjects(env), claim)...)
-			state, err = r.reconcileRoCE(ctx, env)
+			state, err = r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(ipamv1alpha1.ReasonRangeExhausted))
@@ -594,7 +649,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			claim.OwnerReferences = nil
 			r, _ := roceReconciler(append(roceTestBaseObjects(env), claim)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring("another owner"))
@@ -606,7 +661,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			claim.Spec.NAD = "some-nad"
 			r, _ := roceReconciler(append(roceTestBaseObjects(env), claim)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring("address-only"))
@@ -618,7 +673,7 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			claim.Spec.PoolRef = vmTestRoCEOther
 			r, _ := roceReconciler(append(roceTestBaseObjects(env), claim)...)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring(vmTestRoCEOther))
@@ -630,10 +685,113 @@ var _ = Describe("VMEnvironment RoCE VF passthrough", func() {
 			r, _, _ := newLifecycleReconciler(env)
 			r.RESTMapper = meta.NewDefaultRESTMapper(nil)
 
-			state, err := r.reconcileRoCE(ctx, env)
+			state, err := r.reconcileRoCE(ctx, env, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 			Expect(state.message).To(ContainSubstring("IPAM"))
+		})
+
+		It("does not count a cordoned node for a start without a running guest", func() {
+			env := roceEnvironment()
+			node := roceTestNode(1)
+			node.Spec.Unschedulable = true
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node)
+
+			state, err := r.reconcileRoCE(ctx, env, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeFalse())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
+			Expect(state.message).To(ContainSubstring("No schedulable node"))
+		})
+
+		It("keeps a running guest's cordoned node eligible for capacity", func() {
+			env := roceEnvironment()
+			claim := roceTestClaim(env)
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+			node := roceTestNode(1)
+			node.Spec.Unschedulable = true
+			own := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: roceTestOwnPodName, Namespace: testNamespace,
+					Labels: vmLabels(env.Name),
+				},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			vmi := rebuildTestVMI(env, vmTestNodeName, nil)
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node, claim, own)
+
+			state, err := r.reconcileRoCE(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+			Expect(state.reason).To(Equal(reasonReady))
+			Expect(state.address).To(Equal(vmTestRoCEAddress))
+		})
+		It("keeps a running guest's Ready node eligible after a selector label drifts", func() {
+			env := roceEnvironment()
+			env.Spec.NodeSelector = map[string]string{vmTestZoneLabel: "zone-a"}
+			claim := roceTestClaim(env)
+			setUnderlayClaimReady(claim, metav1.ConditionTrue, ipamv1alpha1.ReasonBound, "address bound")
+			node := roceTestNode(1)
+			node.Labels = map[string]string{vmTestZoneLabel: "zone-b"}
+			own := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: roceTestOwnPodName, Namespace: testNamespace,
+					Labels: vmLabels(env.Name),
+				},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			vmi := rebuildTestVMI(env, vmTestNodeName, nil)
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node, claim, own)
+
+			state, err := r.reconcileRoCE(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeTrue())
+			Expect(state.reason).To(Equal(reasonReady))
+			Expect(state.address).To(Equal(vmTestRoCEAddress))
+		})
+
+		It("does not keep a running guest's node eligible when it is NotReady", func() {
+			env := roceEnvironment()
+			node := roceTestNode(1)
+			node.Status.Conditions[0].Status = corev1.ConditionFalse
+			own := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: roceTestOwnPodName, Namespace: testNamespace,
+					Labels: vmLabels(env.Name),
+				},
+				Spec: corev1.PodSpec{
+					NodeName: vmTestNodeName,
+					Containers: []corev1.Container{{
+						Name: launcherContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceName(defaultVMRoCEResource): resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			vmi := rebuildTestVMI(env, vmTestNodeName, nil)
+			r, _ := roceReconciler(env, roceTestPool(), roceTestNAD(), node, own)
+
+			state, err := r.reconcileRoCE(ctx, env, vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ready).To(BeFalse())
+			Expect(state.reason).To(Equal(vmReasonRoCEUnavailable))
 		})
 	})
 

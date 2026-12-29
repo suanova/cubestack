@@ -90,6 +90,7 @@ const (
 	vmMigrationStateField             = "migrationState"
 	vmMigrationSourceNodeField        = "sourceNode"
 	vmMigrationTargetNodeField        = "targetNode"
+	vmMigrationEndTimestampField      = "endTimestamp"
 	vmMigrationCompletedField         = "completed"
 	vmMigrationFailedField            = "failed"
 	vmMigrationSucceededPhase         = "Succeeded"
@@ -196,7 +197,7 @@ func vmCPUMigrationCompatible(nodes []corev1.Node, env *aiv1alpha1.VMEnvironment
 		if node.Name == sourceNode {
 			source = node
 		}
-		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node) {
+		if !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
 			continue
 		}
 		candidates = append(candidates, node)
@@ -235,7 +236,7 @@ func (r *VMEnvironmentReconciler) vmMigrationTargetRefusal(ctx context.Context, 
 	var candidates []*corev1.Node
 	for i := range nodes {
 		node := &nodes[i]
-		if node.Name == sourceNode || !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node) {
+		if node.Name == sourceNode || !vmNodeMatchesSelector(node, selector) || !vmNodeSchedulable(node, vmGPUActive(env)) {
 			continue
 		}
 		candidates = append(candidates, node)

@@ -123,7 +123,7 @@ func main() {
 	var hostPortRangeStart, hostPortRangeEnd int
 	var rdmaIBResource, rdmaRoCEResource string
 	var activityAgentImage, permissionInitImage string
-	var vmStopGrace, vmBootTimeout time.Duration
+	var vmStopGrace, vmBootTimeout, vmRebuildTimeout time.Duration
 	var vmDiskStorageClass, vmDNSServers, vmNTPServers, vmClusterCIDRs string
 	var vmRoCEResource, vmRoCENetwork, vmGPUModelLabel string
 	var consoleProxyNamespace string
@@ -180,6 +180,10 @@ func main() {
 	flag.DurationVar(&vmBootTimeout, "vm-boot-timeout", 10*time.Minute,
 		"How long a running VMEnvironment waits for its guest agent to connect before the phase "+
 			"reports GuestBootTimeout. Only images that run the agent are held to it.")
+	flag.DurationVar(&vmRebuildTimeout, "vm-rebuild-timeout", 15*time.Minute,
+		"How long a VMEnvironment may wait to be rebuilt on another node after its node failed "+
+			"before the phase reports Failed/RebuildTimeout. The disk, address and devices are "+
+			"still checked on every pass, and the time reveals which one is unavailable.")
 	flag.StringVar(&vmDiskStorageClass, "vm-disk-storage-class", "ceph-rbd-ephemeral",
 		"StorageClass the environment's system disk is cloned onto. It must support Block volumes "+
 			"and ReadWriteMany, or the guest cannot be migrated off a draining node.")
@@ -253,6 +257,13 @@ func main() {
 			setupLog.Error(fmt.Errorf("--%s must be a port between 1 and 65535, got %d", f.name, f.value), "Invalid flag")
 			os.Exit(1)
 		}
+	}
+
+	// A negative rebuild timeout trips the deadline on the first pass, failing a
+	// rebuild the moment it opens. Zero keeps its "use the default" meaning.
+	if vmRebuildTimeout < 0 {
+		setupLog.Error(fmt.Errorf("--vm-rebuild-timeout must not be negative, got %s", vmRebuildTimeout), "Invalid flag")
+		os.Exit(1)
 	}
 
 	// A resource name reaches the pod verbatim. The API server would reject an
@@ -461,6 +472,7 @@ func main() {
 			DiskStorageClass:          vmDiskStorageClass,
 			StopGrace:                 vmStopGrace,
 			BootTimeout:               vmBootTimeout,
+			RebuildTimeout:            vmRebuildTimeout,
 			DNSServers:                splitList(vmDNSServers),
 			NTPServers:                splitList(vmNTPServers),
 			ClusterCIDRs:              splitList(vmClusterCIDRs),

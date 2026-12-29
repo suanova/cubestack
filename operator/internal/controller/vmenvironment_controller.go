@@ -19,6 +19,7 @@
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=udproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ipclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=ipam.cubestack.io,resources=ippools,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
@@ -126,6 +127,10 @@ const (
 	// release namespace under the fixed name the kustomize namePrefix gives them.
 	defaultVMConsoleProxyNamespace = "cubestack-system"
 	defaultVMConsoleProxyName      = "cubestack-vm-console-proxy"
+
+	// defaultVMRebuildTimeout is how long a guest may stay unscheduled after its
+	// node was lost before the environment escalates to Failed (design §4.7).
+	defaultVMRebuildTimeout = 15 * time.Minute
 )
 
 // VMEnvironmentControllerConfig is the controller's configuration: the gateway
@@ -143,6 +148,7 @@ type VMEnvironmentControllerConfig struct {
 	DiskStorageClass          string
 	StopGrace                 time.Duration
 	BootTimeout               time.Duration
+	RebuildTimeout            time.Duration
 	DNSServers                []string
 	NTPServers                []string
 	ClusterCIDRs              []string
@@ -192,6 +198,9 @@ func (c VMEnvironmentControllerConfig) defaulted() VMEnvironmentControllerConfig
 	}
 	if c.BootTimeout == 0 {
 		c.BootTimeout = 10 * time.Minute
+	}
+	if c.RebuildTimeout == 0 {
+		c.RebuildTimeout = defaultVMRebuildTimeout
 	}
 	if !c.DNSServersConfigured {
 		c.DNSServers = []string{defaultVMDNS}
@@ -305,6 +314,25 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	desired.Status.ObservedGeneration = env.Generation
 
 	result, reconcileErr := r.reconcile(ctx, &env, desired)
+	if reconcileErr != nil {
+		// A failed pass must not persist the node the ordinary observation
+		// cleared before the failing step: an empty stored node with no rebuild
+		// marker would hide the node failure from the retry.
+		desired.Status.Node = env.Status.Node
+	}
+
+	// Once the pass has rendered and observed the guest, a missing or moved
+	// instance after a node failure is checked for a rebuild: its system disk,
+	// its replacement node, and the rebuild deadline (design §4.7). A failed
+	// step above already recorded its failure; the rebuild check only runs on a
+	// clean pass.
+	var rebuild vmRebuildOutcome
+	if reconcileErr == nil {
+		result, rebuild, reconcileErr = r.reconcileVMRebuild(ctx, &env, desired, result, time.Now())
+		if reconcileErr != nil {
+			result, _ = r.recordVMStepFailure(desired, reconcileErr)
+		}
+	}
 
 	// A Stopped event needs to know whether a guest exists. Resolve that before
 	// the status write: if the answer is unknown, committing Stopped now would
@@ -329,7 +357,19 @@ func (r *VMEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// Emitted only once the transition is stored: a failed write leaves the old
 	// status in place, and the retry would announce the same transition again.
+	// It runs before the rebuild cleanup: a failed cleanup must not discard
+	// these transitions, which the stored status already makes unannounceable
+	// on the retry.
 	r.emitVMTransition(&env, desired, provisioned)
+	// Clear the rebuild marker only after the completion is stored: if the
+	// status write above failed, the retry still sees the active rebuild and
+	// reproduces the Rebuilt outcome instead of losing it.
+	if rebuild.clearRebuildState {
+		if err := r.writeVMRebuildState(ctx, &env, "", "", ""); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	r.emitVMRebuildOutcome(&env, rebuild)
 	return result, reconcileErr
 }
 
@@ -768,6 +808,9 @@ func (r *VMEnvironmentReconciler) observeAndPublish(ctx context.Context, desired
 	} else {
 		desired.Status.Node = vmiNode(state.vmi)
 	}
+	if err := r.recordVMNodeHostname(ctx, env, desired.Status.Node, state.nodes); err != nil {
+		return ctrl.Result{}, err
+	}
 	setGuestReadyCondition(&desired.Status, env, state.vmi, state.guestAgentExpected, state.ssh, phase)
 	setVMCondition(&desired.Status.Conditions, aiv1alpha1.ConditionLiveMigratable,
 		state.liveMigratable, state.liveMigratableReason, state.liveMigratableMessage)
@@ -1095,11 +1138,11 @@ func (r *VMEnvironmentReconciler) reconcileVMNetworkGate(ctx context.Context, en
 		return r.networkStepFailure(desired, platform, vmReasonUnderlayUnavailable, startWanted, err)
 	}
 	desired.Status.IP = underlay.address
-	roce, err := r.reconcileRoCE(ctx, env)
+	roce, err := r.reconcileRoCE(ctx, env, vmi)
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonRoCEUnavailable, startWanted, err)
 	}
-	gpu, err := r.reconcileVMGPU(ctx, env)
+	gpu, err := r.reconcileVMGPU(ctx, env, vmi)
 	if err != nil {
 		return r.networkStepFailure(desired, platform, vmReasonGpuUnavailable, startWanted, err)
 	}

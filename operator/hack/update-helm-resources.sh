@@ -201,6 +201,12 @@ awk '
   print ind "- --vm-boot-timeout={{ .Values.vm.bootTimeout }}"
   next
 }
+/^[[:space:]]*- --vm-rebuild-timeout=[0-9]+m$/ {
+  if (vm_rebuild_timeout++) { print "duplicate --vm-rebuild-timeout line in kustomize output" > "/dev/stderr"; exit 1 }
+  ind = substr($0, 1, index($0, "-") - 1)
+  print ind "- --vm-rebuild-timeout={{ .Values.vm.rebuildTimeout }}"
+  next
+}
 # The two list flags render as one comma-separated argument each: that is the
 # form splitList in cmd/main.go reads.
 /^[[:space:]]*- --vm-dns-servers=10\.233\.0\.3$/ {
@@ -267,7 +273,7 @@ END {
     print "rdma resource args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
-  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1 || vm_gpu_model_label != 1) {
+  if (vm_disk_class != 1 || vm_stop_grace != 1 || vm_boot_timeout != 1 || vm_rebuild_timeout != 1 || vm_dns != 1 || vm_ntp != 1 || vm_cluster_cidrs != 1 || vm_roce_resource != 1 || vm_roce_nad != 1 || vm_gpu_model_label != 1) {
     print "VM environment args not found in kustomize output — update needle in update-helm-resources.sh" > "/dev/stderr"
     exit 1
   }
