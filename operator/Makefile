@@ -837,6 +837,39 @@ devenv-e2e-cleanup: ## Delete namespaces left behind by an interrupted run
 	$(KUBECTL) --kubeconfig "$(DEVENV_E2E_KUBECONFIG)" \
 		delete namespaces -l e2e.cubestack.io/run=devenv-conformance --wait=false
 
+# The VMEnvironment P2 acceptance cases (test/e2e/vmacceptance/README.md). Like
+# devenv-e2e they run against a cluster somebody else owns and opt in twice: the
+# target sets VM_E2E=1, and TestE2E's default filter excludes vm-acceptance.
+#
+# VM_E2E_LABELS is a Ginkgo label filter over the labels declared in
+# test/e2e/vmacceptance/labels.go:
+#
+#   VM_E2E_LABELS='acceptance:01'
+#   VM_E2E_LABELS='vm-acceptance && device:gpu'
+#   VM_E2E_LABELS='vm-acceptance && !disruptive && !fault-injection'
+#
+# Everything else (VM_E2E_IMAGE, VM_E2E_PROXY, the optional fixtures) comes from
+# the environment; suite.go declares each one and its default.
+VM_E2E_KUBECONFIG ?= $(KUBECONFIG)
+VM_E2E_LABELS     ?= vm-acceptance
+VM_E2E_TIMEOUT    ?= 240m
+
+.PHONY: vm-e2e
+vm-e2e: ## Run the VMEnvironment P2 acceptance cases against an existing cluster (KUBECONFIG=...)
+	VM_E2E=1 KUBECONFIG="$(VM_E2E_KUBECONFIG)" \
+		go test -tags=e2e ./test/e2e/ -v -timeout $(VM_E2E_TIMEOUT) \
+		-ginkgo.label-filter='$(VM_E2E_LABELS)'
+
+.PHONY: vm-e2e-list
+vm-e2e-list: ## Print what a VM_E2E_LABELS filter would run, without a cluster
+	go test -tags=e2e ./test/e2e/ -v -ginkgo.dry-run -ginkgo.v \
+		-ginkgo.label-filter='$(VM_E2E_LABELS)'
+
+.PHONY: vm-e2e-cleanup
+vm-e2e-cleanup: ## Delete namespaces left behind by an interrupted VM acceptance run
+	$(KUBECTL) --kubeconfig "$(VM_E2E_KUBECONFIG)" \
+		delete namespaces -l e2e.cubestack.io/run=vm-acceptance --wait=false
+
 .PHONY: helm-crds-sync
 helm-crds-sync: ## Copy the CRDs from config/crd/bases into the chart (crds/ is not committed)
 	rm -rf $(HELM_CHART_DIR)/crds

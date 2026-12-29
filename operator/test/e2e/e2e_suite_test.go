@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/suanova/cubestack/test/e2e/devenv"
+	"github.com/suanova/cubestack/test/e2e/vmacceptance"
 	"github.com/suanova/cubestack/test/utils"
 )
 
@@ -48,6 +49,10 @@ var (
 //
 // To run the DevEnvironment conformance cases against an existing cluster instead,
 // set DEVENV_E2E=1 and KUBECONFIG — see the devenv-e2e make target.
+//
+// To run the VMEnvironment P2 acceptance cases against an existing cluster, set
+// VM_E2E=1 and KUBECONFIG — see the vm-e2e make target and
+// test/e2e/vmacceptance/README.md.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
 	_, _ = fmt.Fprintf(GinkgoWriter, "Starting cubestack e2e test suite\n")
@@ -56,10 +61,11 @@ func TestE2E(t *testing.T) {
 	if suiteConfig.LabelFilter == "" {
 		// A run that named no filter gets this suite's historical scope, which is
 		// the specs that build their own kind cluster. The conformance cases want a
-		// cluster nobody here built and pull images measured in gigabytes, so
-		// reaching them takes either a label filter or the devenv-e2e target —
-		// forgetting one has to land on the cheap side.
-		suiteConfig.LabelFilter = "!" + devenv.LabelConformance
+		// cluster nobody here built and pull images measured in gigabytes, and the
+		// VM acceptance cases boot real guests on a real cluster, so reaching either
+		// takes a label filter or its own make target — forgetting one has to land
+		// on the cheap side.
+		suiteConfig.LabelFilter = fmt.Sprintf("!%s && !%s", devenv.LabelConformance, vmacceptance.LabelAcceptance)
 	}
 	RunSpecs(t, "e2e suite", suiteConfig, reporterConfig)
 }
@@ -70,6 +76,10 @@ var _ = BeforeSuite(func() {
 		// manager image and cert-manager all belong to the other path, and building
 		// any of them would be building them for a cluster that is not being used.
 		setupDevEnvConformance()
+		return
+	}
+	if os.Getenv(envVMAcceptance) == "1" {
+		setupVMAcceptance()
 		return
 	}
 
@@ -99,6 +109,10 @@ var _ = AfterSuite(func() {
 		// already telling you something went wrong.
 		teardownDevEnvConformance()
 		reportDevEnvImageDigests()
+		return
+	}
+	if os.Getenv(envVMAcceptance) == "1" {
+		teardownVMAcceptance()
 		return
 	}
 	teardownCertManager()
