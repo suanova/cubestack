@@ -260,6 +260,29 @@ func firstLine(b []byte) string {
 	return strings.TrimSpace(string(b))
 }
 
+// TestStorageFullIsReportedAsSpaceFull covers the CephFS subvolume quota: the
+// kernel answers EDQUOT/ENOSPC on a full space, and the protocol must call that
+// a full data space rather than a generic internal failure (design §9.4).
+func TestStorageFullIsReportedAsSpaceFull(t *testing.T) {
+	for _, cause := range []error{syscall.EDQUOT, syscall.ENOSPC} {
+		root := newSpace(t, nil)
+		srv := writeServer(t, root, nil)
+		rec := httptest.NewRecorder()
+		err := &os.PathError{Op: "write", Path: filepath.Join(vfs.TempDirName, "up-1"), Err: cause}
+		srv.writeMutationError(rec, err)
+		if rec.Code != http.StatusInsufficientStorage {
+			t.Fatalf("%v: status = %d, want %d", cause, rec.Code, http.StatusInsufficientStorage)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%v: cache-control = %q, want no-store", cause, got)
+		}
+		body := decodeError(t, rec)
+		if body.Code != codeSpaceFull {
+			t.Errorf("%v: code = %q, want %q", cause, body.Code, codeSpaceFull)
+		}
+	}
+}
+
 func TestUploadNeedsItsParentToExist(t *testing.T) {
 	root := newSpace(t, nil)
 	srv := writeServer(t, root, nil)

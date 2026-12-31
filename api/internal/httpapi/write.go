@@ -310,6 +310,10 @@ func mutationError(err error) (int, string, string) {
 		return http.StatusNotFound, codeEntryMissing, err.Error()
 	case errors.Is(err, resolve.ErrTypeInvalid):
 		return http.StatusUnprocessableEntity, codeTypeInvalid, err.Error()
+	case errors.Is(err, syscall.EDQUOT), errors.Is(err, syscall.ENOSPC):
+		// The CephFS subvolume quota refused the write (design §9.4); it is a
+		// full space, not a file-service fault.
+		return http.StatusInsufficientStorage, codeSpaceFull, "the data space is full"
 	case errors.Is(err, store.ErrSourceReplaced):
 		// The entry the caller meant to rename is gone: something replaced it
 		// between the link and the unlink, and nothing was renamed.

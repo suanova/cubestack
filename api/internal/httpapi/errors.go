@@ -39,6 +39,9 @@ const (
 	codeEntryMissing = "ENTRY_NOT_FOUND"
 	codeDirLimit     = "DIRECTORY_LIMIT_EXCEEDED"
 	codeTypeInvalid  = "DATA_SPACE_TYPE_INVALID"
+	// codeSpaceFull is the backend's own quota (CephFS subvolume quota), not the
+	// project ResourceQuota checked at claim creation.
+	codeSpaceFull = "DATA_SPACE_FULL"
 )
 
 type errorBody struct {
