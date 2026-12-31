@@ -4,12 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { authedGet, bareGet } from "@/test/auth";
 import { clearGatewayCaches } from "@/lib/cubepilot/gateway";
 
-// Off-cluster with nothing to discover: the gateway module's Service lookup must
-// not reach for a real kubeconfig in a unit test.
+const { listNamespacedService } = vi.hoisted(() => ({ listNamespacedService: vi.fn() }));
 vi.mock("@/lib/kubernetes", () => ({
-  getCoreClient: () => {
-    throw new Error("no cluster in this test");
-  },
+  getCoreClient: () => ({ listNamespacedService }),
   getKubeConfig: () => ({ getCurrentCluster: () => null }),
 }));
 
@@ -19,6 +16,7 @@ describe("/api/cubepilot/playground/services", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    listNamespacedService.mockReset();
     clearGatewayCaches();
     delete process.env.SESSION_SECRET;
   });
@@ -27,8 +25,9 @@ describe("/api/cubepilot/playground/services", () => {
     expect((await GET(await bareGet(), undefined)).status).toBe(401);
   });
 
-  it("lists the gateway models and the endpoint", async () => {
+  it("fetches from the legacy override and displays the separately advertised endpoint", async () => {
     vi.stubEnv("CUBESTACK_GATEWAT_URL", "http://gw.test:8080");
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", "https://models.test:30443");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
@@ -46,7 +45,59 @@ describe("/api/cubepilot/playground/services", () => {
       { id: "qwen38-27b-fp16", ownedBy: "cubestack" },
       { id: "dsv4", ownedBy: "" },
     ]);
-    expect(body.endpoint).toBe("http://gw.test:8080");
+    expect(body.endpoint).toBe("https://models.test:30443");
+  });
+
+  it.each([
+    { publicUrl: "", displayed: null },
+    { publicUrl: "https://gateway.example:30443/", displayed: "https://gateway.example:30443" },
+    { publicUrl: "https://gateway.example/api/", displayed: "https://gateway.example/api" },
+    { publicUrl: "https://gateway.example/?token=private", displayed: null },
+    { publicUrl: "https://gateway.example/#private", displayed: null },
+    { publicUrl: "https://gateway.example/?", displayed: null },
+    { publicUrl: "https://gateway.example/#", displayed: null },
+    { publicUrl: "https://user:pass@gateway.example/", displayed: null },
+    { publicUrl: "https://gateway.envoy-gateway-system.svc.cluster.local/", displayed: null },
+    { publicUrl: "https://192.168.10.2:30443/", displayed: "https://192.168.10.2:30443" },
+    { publicUrl: "https://[fd00:1::2]:30443/", displayed: "https://[fd00:1::2]:30443" },
+    { publicUrl: "http://test.localhost.:8899/", displayed: null },
+    { publicUrl: "http://127.0.0.2/", displayed: null },
+    { publicUrl: "http://[::1]/", displayed: null },
+    { publicUrl: "http://[::ffff:127.0.0.1]/", displayed: null },
+    { publicUrl: "http://169.254.169.254/", displayed: null },
+    { publicUrl: "http://[fe90::1]/", displayed: null },
+    { publicUrl: "http://0.0.0.0:8080/", displayed: null },
+    { publicUrl: "http://[::]:8080/", displayed: null },
+  ])("keeps the internal address out of the copy field (public URL '$publicUrl')", async ({ publicUrl, displayed }) => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", publicUrl);
+    listNamespacedService.mockResolvedValue({
+      items: [{
+        metadata: { name: "internal", labels: { "cubestack.io/gateway-internal-for": "cubestack-gateway" } },
+        spec: { type: "ClusterIP", ports: [{ port: 443 }] },
+      }],
+    });
+    const fetchMock = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await GET(await authedGet(), undefined);
+    expect(await res.json()).toEqual({ models: [], endpoint: displayed });
+    expect(fetchMock).toHaveBeenCalledWith("https://internal.envoy-gateway-system.svc/v1/models", expect.anything());
+  });
+
+  it.each([
+    ["CUBESTACK_GATEWAY_URL", "http://localhost:8899"],
+    ["CUBESTACK_GATEWAY_URL", "https://192.168.10.2:30443"],
+    ["CUBESTACK_GATEWAY_URL", "https://custom.corp.example"],
+    ["CUBESTACK_GATEWAT_URL", "http://gw.test:8080"],
+  ])("fetches the configured catalog without publishing %s=%s", async (variable, upstream) => {
+    vi.stubEnv(variable, upstream);
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", "");
+    const fetchMock = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await GET(await authedGet(), undefined);
+    expect(await res.json()).toEqual({ models: [], endpoint: null });
+    expect(fetchMock).toHaveBeenCalledWith(`${upstream}/v1/models`, expect.anything());
   });
 
   it("returns 502 without the upstream detail when /v1/models fails", async () => {

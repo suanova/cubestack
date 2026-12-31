@@ -1,16 +1,15 @@
 // AI Gateway client — reaches the Envoy AI Gateway from the portal's
 // server-side route handlers. The base URL is resolved as:
-//   1. CUBESTACK_GATEWAT_URL when set (e.g. http://<node>:30880 for a
-//      NodePort, or an in-cluster DNS name);
-//   2. the dataplane Services of the platform Gateways, discovered in
-//      envoy-gateway-system by the label Envoy Gateway stamps on them. The
+//   1. CUBESTACK_GATEWAY_URL, with CUBESTACK_GATEWAT_URL as a legacy alias;
+//   2. the platform Gateways' internal HTTPS Services or Envoy dataplane
+//      Services, discovered by label in envoy-gateway-system. The
 //      platform installs one Gateway per model catalog — the public
 //      `<GATEWAY_NAME>` (cubestack-gateway) and the private
 //      `<GATEWAY_NAME>-private` (cubestack-gateway-private) — so discovery
 //      returns a list, and the model list is the union of their /v1/models
 //      answers. (The catalog *routes* are the differently named
 //      cubestack-ai-gateway / cubestack-ai-gateway-private.)
-//      - inside the cluster: plain in-cluster DNS (http://<svc>.<ns>.svc:<port>);
+//      - inside the cluster: direct Service DNS, with TLS when available;
 //      - local dev: the API-server service proxy, which works off-cluster and
 //        is authenticated with the kubeconfig credentials (client certs/token).
 //      The Service's generated name ends in a random suffix, so it is found by
@@ -25,6 +24,7 @@ import { request as httpRequest } from "node:http";
 import { Agent, request as httpsRequest } from "node:https";
 import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
+import type { V1Service } from "@kubernetes/client-node";
 
 import { getCoreClient, getKubeConfig } from "@/lib/kubernetes";
 import { logger } from "@/lib/log";
@@ -74,6 +74,14 @@ function byGatewayOrder(a: string, b: string): number {
  *  Gateway. The Service's name is `envoy-<namespace>-<gateway>-<random>`, so
  *  this label — not the name — is what identifies the one we want. */
 const GATEWAY_DATAPLANE_NAME_LABEL = "gateway.envoyproxy.io/owning-gateway-name";
+const GATEWAY_INTERNAL_FOR_LABEL = "cubestack.io/gateway-internal-for";
+
+interface GatewayService {
+  name: string;
+  namespace: string;
+  port: number;
+  scheme: "http" | "https";
+}
 
 /** A resolved gateway base plus how to reach it. */
 export interface GatewayBase {
@@ -82,13 +90,38 @@ export interface GatewayBase {
   url: string;
   /** direct: plain URL (env override / in-cluster DNS). apiserver: service proxy. */
   via: "direct" | "apiserver";
-  /** Set when CUBESTACK_GATEWAT_URL supplied the URL rather than discovery. */
+  /** Set when an explicit URL overrides discovery. */
   configured?: boolean;
   /** The dataplane Service the URL was resolved from; absent for an explicit
    *  URL. Its in-cluster DNS name and port are what a pod inside the cluster
    *  dials, however the portal itself reaches the gateway (off-cluster it goes
    *  through the API-server service proxy). */
-  service?: { name: string; namespace: string; port: number };
+  service?: GatewayService;
+}
+
+function gatewayService(svc: V1Service, internal: boolean): GatewayService | null {
+  const name = svc.metadata?.name;
+  if (!name || svc.metadata?.deletionTimestamp) return null;
+  const listeners = (svc.spec?.ports ?? []).filter((p) => !p.protocol || p.protocol === "TCP");
+  const ports = listeners.map((p) => p.port);
+  if (internal && (svc.spec?.type !== "ClusterIP" || !ports.includes(443))) return null;
+  // The companion always uses HTTPS, including with system trust or the
+  // API-server proxy. Only use the extra CA as a hint on dual-port upgrades.
+  if (ports.includes(443) && (internal || !ports.includes(80) || process.env.NODE_EXTRA_CA_CERTS?.trim())) {
+    return { name, namespace: GATEWAY_NAMESPACE, port: 443, scheme: "https" };
+  }
+  // Older HTTP gateways may expose a metrics port alongside the model listener.
+  // Prefer the named listener over a conventional fallback such as 8080.
+  const port =
+    ports.find((p) => p === 80) ??
+    listeners.find((p) => p.name === "http")?.port ??
+    ports.find((p) => p === 8080 || ports.length === 1);
+  return port ? { name, namespace: GATEWAY_NAMESPACE, port, scheme: "http" } : null;
+}
+
+function clusterEndpoint({ scheme, name, namespace, port }: GatewayService): string {
+  const suffix = scheme === "https" && port === 443 ? "" : `:${port}`;
+  return `${scheme}://${name}.${namespace}.svc${suffix}`;
 }
 
 export function inCluster(): boolean {
@@ -120,13 +153,23 @@ async function discoverGatewayBases(): Promise<GatewayBase[]> {
   try {
     const core = getCoreClient();
     const res = await core.listNamespacedService({ namespace: GATEWAY_NAMESPACE });
-    const services = (res.items ?? []).filter(
-      (s) => typeof s.metadata?.labels?.[GATEWAY_DATAPLANE_NAME_LABEL] === "string",
-    );
-    const byGateway = new Map<string, (typeof services)[number]>();
-    for (const svc of services) {
-      const name = svc.metadata?.labels?.[GATEWAY_DATAPLANE_NAME_LABEL] as string;
-      if (!byGateway.has(name)) byGateway.set(name, svc);
+    const byGateway = new Map<string, { service: GatewayService; internal: boolean }>();
+    for (const svc of res.items ?? []) {
+      const labels = svc.metadata?.labels;
+      const internalFor = labels?.[GATEWAY_INTERNAL_FOR_LABEL];
+      const name = internalFor || labels?.[GATEWAY_DATAPLANE_NAME_LABEL];
+      if (!name) continue;
+      const current = byGateway.get(name);
+      if (current && !internalFor) continue;
+      const service = gatewayService(svc, Boolean(internalFor));
+      if (!service) continue;
+      if (current?.internal) {
+        // Prefer the operator's certificate DNS name, then break ties by Service name.
+        const preferred = `${name}-internal`;
+        if (current.service.name === preferred) continue;
+        if (service.name !== preferred && current.service.name < service.name) continue;
+      }
+      byGateway.set(name, { service, internal: Boolean(internalFor) });
     }
     // An explicit list wins; otherwise every platform Gateway in the
     // namespace, public first. Discovery is by label, so the private catalog's
@@ -139,17 +182,15 @@ async function discoverGatewayBases(): Promise<GatewayBase[]> {
     if (!inCluster() && !cluster?.server) return [];
     const bases: GatewayBase[] = [];
     for (const name of names) {
-      const svc = byGateway.get(name);
-      if (!svc) continue;
-      const serviceName = svc.metadata?.name ?? "";
-      const port = svc.spec?.ports?.[0]?.port ?? 8080;
-      const service = { name: serviceName, namespace: GATEWAY_NAMESPACE, port };
+      const service = byGateway.get(name)?.service;
+      if (!service) continue;
       if (inCluster()) {
-        bases.push({ name, url: `http://${serviceName}.${GATEWAY_NAMESPACE}.svc:${port}`, via: "direct", service });
+        bases.push({ name, url: clusterEndpoint(service), via: "direct", service });
       } else {
+        const prefix = service.scheme === "https" ? "https:" : "";
         bases.push({
           name,
-          url: `${cluster!.server!.replace(/\/+$/, "")}/api/v1/namespaces/${GATEWAY_NAMESPACE}/services/${serviceName}:${port}/proxy`,
+          url: `${cluster!.server!.replace(/\/+$/, "")}/api/v1/namespaces/${GATEWAY_NAMESPACE}/services/${prefix}${service.name}:${service.port}/proxy`,
           via: "apiserver",
           service,
         });
@@ -198,16 +239,17 @@ export function clearGatewayCaches(): void {
 }
 
 /**
- * Resolve the gateway bases. CUBESTACK_GATEWAT_URL wins and yields one base;
+ * Resolve the gateway bases. An explicit URL wins and yields one base;
  * otherwise the platform Gateways' dataplane Services are discovered (see
  * discoverGatewayBases); empty when there is nothing to discover and no URL
  * was configured.
  */
 export async function resolveGatewayBases(): Promise<GatewayBase[]> {
-  const explicit = (process.env.CUBESTACK_GATEWAT_URL ?? "").trim();
+  const explicit = process.env.CUBESTACK_GATEWAY_URL?.trim() || process.env.CUBESTACK_GATEWAT_URL?.trim();
   if (explicit) {
-    logger("gateway").debug("base from CUBESTACK_GATEWAT_URL", { url: explicit });
-    return [{ url: explicit.replace(/\/+$/, ""), via: "direct", configured: true }];
+    logger("gateway").debug("using configured gateway URL");
+    const url = URL.canParse(explicit) ? new URL(explicit).href : explicit;
+    return [{ url: url.replace(/\/+$/, ""), via: "direct", configured: true }];
   }
   const cached = basesCache;
   if (cached && Date.now() - cached.loadedAt < BASE_TTL_MS) return cached.bases;
@@ -224,7 +266,7 @@ export async function resolveGatewayBases(): Promise<GatewayBase[]> {
     logger("gateway").warn("no gateway base resolved — system model list and playground chat are unavailable", {
       namespace: GATEWAY_NAMESPACE,
       gateways: pinnedGatewayNames() ?? `${GATEWAY_NAME} or ${GATEWAY_NAME}-*`,
-      hint: "set CUBESTACK_GATEWAT_URL, or point CUBESTACK_GATEWAY_NAMES / CUBESTACK_GATEWAY_NAMESPACE at the platform Gateways",
+      hint: "set CUBESTACK_GATEWAY_URL, or point CUBESTACK_GATEWAY_NAMES / CUBESTACK_GATEWAY_NAMESPACE at the platform Gateways",
     });
     basesCache = { bases: [], loadedAt: Date.now() };
     return [];
@@ -253,7 +295,7 @@ export async function resolveGatewayBase(): Promise<GatewayBase | null> {
 export async function privateGatewayClusterEndpoint(): Promise<string | null> {
   const base = (await resolveGatewayBases()).find((b) => b.name === `${GATEWAY_NAME}-private`);
   if (!base?.service) return null;
-  return `http://${base.service.name}.${base.service.namespace}.svc:${base.service.port}`;
+  return clusterEndpoint(base.service);
 }
 
 /**
@@ -304,7 +346,7 @@ async function gatewayCatalogAt(base: GatewayBase, timeoutMs: number): Promise<G
       // silent empty list used to hide a gateway that was down for days.
       logger("gateway").warn("model catalog unavailable", {
         gateway: base.name ?? "-",
-        url: base.url,
+        url: base.configured ? undefined : base.url,
         error: String(e),
       });
     }
@@ -507,18 +549,18 @@ async function fetchAtBase(base: GatewayBase, path: string, init: RequestInit = 
   if (base.configured && token.Authorization && !base.url.startsWith("https://")) {
     // Logged as well as thrown: some callers treat a gateway failure as "no
     // models" and would otherwise swallow the reason.
-    logger("gateway").warn("refusing to send CUBESTACK_GATEWAY_TOKEN over a non-HTTPS CUBESTACK_GATEWAT_URL", {
-      url: base.url,
+    logger("gateway").warn("refusing to send CUBESTACK_GATEWAY_TOKEN over a non-HTTPS gateway URL", {
       hint: "use an https:// gateway URL, or unset CUBESTACK_GATEWAY_TOKEN",
     });
-    throw new Error(
-      `refusing to send CUBESTACK_GATEWAY_TOKEN to ${base.url}: CUBESTACK_GATEWAT_URL is not https`,
-    );
+    throw new Error("refusing to send CUBESTACK_GATEWAY_TOKEN: configured gateway URL is not https");
   }
   warnIfTokenOverPlainHttp(base.url, token);
   const headers = { ...token, ...(init.headers as Record<string, string> | undefined) };
   const url = base.url + path;
-  return base.via === "apiserver" ? apiServerFetch(url, { ...init, headers }) : fetch(url, { ...init, headers });
+  // A redirect could send a chat POST to an external port or change its method.
+  return base.via === "apiserver"
+    ? apiServerFetch(url, { ...init, headers })
+    : fetch(url, { ...init, headers, redirect: "error" });
 }
 
 /**
@@ -527,6 +569,7 @@ async function fetchAtBase(base: GatewayBase, path: string, init: RequestInit = 
  * existing `/v1` is normalised, never doubled.
  */
 export function gatewayOpenAiBaseOf(base: GatewayBase): string {
+  if (base.service) return `${clusterEndpoint(base.service)}/v1`;
   let url = base.url.trim().replace(/\/+$/, "");
   const suffix = "/chat/completions";
   if (url.toLowerCase().endsWith(suffix)) url = url.slice(0, -suffix.length).replace(/\/+$/, "");
@@ -562,7 +605,7 @@ export function platformProviderNameOf(base: GatewayBase): string {
 
 function noGatewayError(): Error {
   return new Error(
-    `AI gateway not found: no dataplane Service for the Gateways in ${GATEWAY_NAMESPACE} — set CUBESTACK_GATEWAT_URL, or CUBESTACK_GATEWAY_NAMES / CUBESTACK_GATEWAY_NAMESPACE`,
+    `AI gateway not found: no dataplane Service for the Gateways in ${GATEWAY_NAMESPACE} — set CUBESTACK_GATEWAY_URL, or CUBESTACK_GATEWAY_NAMES / CUBESTACK_GATEWAY_NAMESPACE`,
   );
 }
 
