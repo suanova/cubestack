@@ -4,12 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { authedGet, bareGet } from "@/test/auth";
 import { clearGatewayCaches } from "@/lib/cubepilot/gateway";
 
-// Off-cluster with nothing to discover: the gateway module's Service lookup must
-// not reach for a real kubeconfig in a unit test.
+const { listNamespacedService } = vi.hoisted(() => ({ listNamespacedService: vi.fn() }));
 vi.mock("@/lib/kubernetes", () => ({
-  getCoreClient: () => {
-    throw new Error("no cluster in this test");
-  },
+  getCoreClient: () => ({ listNamespacedService }),
   getKubeConfig: () => ({ getCurrentCluster: () => null }),
 }));
 
@@ -19,6 +16,7 @@ describe("/api/cubepilot/playground/services", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    listNamespacedService.mockReset();
     clearGatewayCaches();
     delete process.env.SESSION_SECRET;
   });
@@ -47,6 +45,26 @@ describe("/api/cubepilot/playground/services", () => {
       { id: "dsv4", ownedBy: "" },
     ]);
     expect(body.endpoint).toBe("http://gw.test:8080");
+  });
+
+  it.each([
+    { publicUrl: "", displayed: null },
+    { publicUrl: "https://gateway.example:30443/", displayed: "https://gateway.example:30443" },
+  ])("keeps the internal address out of the copy field (public URL '$publicUrl')", async ({ publicUrl, displayed }) => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", publicUrl);
+    listNamespacedService.mockResolvedValue({
+      items: [{
+        metadata: { name: "internal", labels: { "cubestack.io/gateway-internal-for": "cubestack-gateway" } },
+        spec: { type: "ClusterIP", ports: [{ port: 443 }] },
+      }],
+    });
+    const fetchMock = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await GET(await authedGet(), undefined);
+    expect(await res.json()).toEqual({ models: [], endpoint: displayed });
+    expect(fetchMock).toHaveBeenCalledWith("https://internal.envoy-gateway-system.svc/v1/models", expect.anything());
   });
 
   it("returns 502 without the upstream detail when /v1/models fails", async () => {

@@ -122,11 +122,12 @@ agentApiUrl: ""
 # AI Gateway: the model catalog (chat tab + 系统默认 model source) and the
 # playground chat upstream.
 gateway:
-  # Base URL, e.g. http://ai-gateway.envoy-gateway-system.svc:18080. Empty =
-  # discover the ai-gateway Service in `namespace` (in-cluster: direct DNS).
+  # A single base URL overrides discovery of all platform catalogs.
   # With `token` set, a URL set here must be https:// — a token is never sent
   # to a cleartext URL the operator configured.
   url: ""
+  # External base displayed in Playground. Omit /v1.
+  publicUrl: ""
   # Namespace the gateway Service lives in. Empty = envoy-gateway-system.
   namespace: ""
   # Bearer token sent as Authorization on every gateway call. Prefer an existing
@@ -134,6 +135,13 @@ gateway:
   token:
     existingSecret: ""
     existingSecretKey: "token"
+
+# The operator distributes the CA certificate in this namespace and updates
+# the digest on CA rotation so Node reloads its trust store on startup.
+platformCA:
+  enabled: false
+  configMapName: cubestack-platform-ca
+  digest: ""
 
 # Portal log verbosity: error | warn | info | debug.
 # - info (default): one line per API request, plus warnings/errors.

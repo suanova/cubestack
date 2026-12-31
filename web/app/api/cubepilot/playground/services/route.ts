@@ -1,11 +1,7 @@
 // /api/cubepilot/playground/services — the models served by the AI Gateways,
-// from their OpenAI-compatible GET /v1/models endpoints. The platform installs
-// two Gateways (cubestack-ai-gateway and cubestack-ai-gateway-private), and
-// the list is the union of both. The gateway base URLs come from
-// CUBESTACK_GATEWAT_URL or service discovery in envoy-gateway-system (see
-// lib/cubepilot/gateway.ts). `endpoint` is the user-visible base URL of the
-// primary (public) gateway (null when it is reached through the API-server
-// proxy, which is not usable outside the cluster).
+// from their OpenAI-compatible GET /v1/models endpoints. The model list is
+// the union of the public and private catalogs. The copy field uses the
+// public address independently of the internal route used by the portal.
 
 import { gatewayCatalog, resolveGatewayBase } from "@/lib/cubepilot/gateway";
 import { logger } from "@/lib/log";
@@ -21,11 +17,23 @@ export const dynamic = "force-dynamic";
  *  cause goes to the log. */
 const NO_CATALOG = "model catalog unavailable";
 
+function displayEndpoint(configuredBase?: string): string | null {
+  const candidate = process.env.CUBESTACK_GATEWAY_PUBLIC_URL?.trim() || configuredBase;
+  if (!candidate || !URL.canParse(candidate)) return null;
+  const url = new URL(candidate);
+  // Keep existing explicit external URLs usable, but never show Service
+  // DNS, embedded credentials or a discovered API-server proxy URL.
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /\.svc(\.|$)/i.test(url.hostname)) {
+    return null;
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
 export const GET = withAuth(async () => {
   const base = await resolveGatewayBase();
   if (!base) {
     logger("gateway").warn("model catalog unavailable: no gateway base resolved", {
-      hint: "set CUBESTACK_GATEWAT_URL, or install the gateway in the configured namespace",
+      hint: "set CUBESTACK_GATEWAY_URL, or install the gateway in the configured namespace",
     });
     return Response.json({ models: [], endpoint: null, error: NO_CATALOG }, { status: 503 });
   }
@@ -35,5 +43,5 @@ export const GET = withAuth(async () => {
   if (!models) {
     return Response.json({ models: [], endpoint: null, error: NO_CATALOG }, { status: 502 });
   }
-  return Response.json({ models, endpoint: base.via === "direct" ? base.url : null });
+  return Response.json({ models, endpoint: displayEndpoint(base.configured ? base.url : undefined) });
 });

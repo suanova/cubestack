@@ -33,6 +33,9 @@ spec:
         {{- if .Values.podAnnotations }}
         {{- toYaml .Values.podAnnotations | nindent 8 }}
         {{- end }}
+        {{- if .Values.platformCA.enabled }}
+        cubestack.io/platform-ca-digest: {{ .Values.platformCA.digest | quote }}
+        {{- end }}
       labels:
         app.kubernetes.io/name: {{ include "cubestack-portal-chart.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
@@ -126,8 +129,16 @@ spec:
         {{- end }}
         {{- if .Values.gateway.url }}
         # AI Gateway base (model catalog / playground chat).
-        - name: CUBESTACK_GATEWAT_URL
+        - name: CUBESTACK_GATEWAY_URL
           value: {{ .Values.gateway.url | quote }}
+        {{- end }}
+        {{- with .Values.gateway.publicUrl }}
+        - name: CUBESTACK_GATEWAY_PUBLIC_URL
+          value: {{ . | quote }}
+        {{- end }}
+        {{- if .Values.platformCA.enabled }}
+        - name: NODE_EXTRA_CA_CERTS
+          value: /etc/cubestack-ca/ca.crt
         {{- end }}
         {{- if .Values.gateway.namespace }}
         # Namespace the AI Gateway Service is discovered in.
@@ -175,4 +186,17 @@ spec:
           {{- toYaml .Values.resources | nindent 10 }}
         securityContext:
           {{- toYaml .Values.securityContext | nindent 10 }}
+        {{- if .Values.platformCA.enabled }}
+        volumeMounts:
+        - name: platform-ca
+          mountPath: /etc/cubestack-ca
+          readOnly: true
+      volumes:
+      - name: platform-ca
+        configMap:
+          name: {{ .Values.platformCA.configMapName | quote }}
+          items:
+          - key: ca.crt
+            path: ca.crt
+      {{- end }}
       restartPolicy: Always

@@ -50,7 +50,15 @@ describe("lib/cubepilot/gateway", () => {
     clearGatewayCaches();
   });
 
-  it("resolveGatewayBase prefers CUBESTACK_GATEWAT_URL and strips trailing slashes", async () => {
+  it("prefers the corrected URL variable over the legacy spelling and discovery", async () => {
+    vi.stubEnv("CUBESTACK_GATEWAY_URL", " https://new.test:443/ ");
+    vi.stubEnv("CUBESTACK_GATEWAT_URL", "https://old.test");
+    expect(await resolveGatewayBases()).toEqual([{ url: "https://new.test", via: "direct", configured: true }]);
+    expect(listNamespacedService).not.toHaveBeenCalled();
+  });
+
+  it("accepts the old spelling when CUBESTACK_GATEWAY_URL is blank", async () => {
+    vi.stubEnv("CUBESTACK_GATEWAY_URL", " ");
     vi.stubEnv("CUBESTACK_GATEWAT_URL", "http://gw.test:8080/");
     const base = await resolveGatewayBase();
     expect(base).toEqual({ url: "http://gw.test:8080", via: "direct", configured: true });
@@ -75,12 +83,12 @@ describe("lib/cubepilot/gateway", () => {
     expect(seen.headers).toEqual({ Authorization: "Bearer tok-123" });
   });
 
-  it("refuses to send the token to a configured non-HTTPS base", async () => {
-    vi.stubEnv("CUBESTACK_GATEWAT_URL", "http://gw.test:8080");
+  it.each(["CUBESTACK_GATEWAY_URL", "CUBESTACK_GATEWAT_URL"])("refuses to send a token over HTTP for %s", async (key) => {
+    vi.stubEnv(key, "http://gw.test:8080");
     vi.stubEnv("CUBESTACK_GATEWAY_TOKEN", "tok-123");
     const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-    await expect(gatewayFetch("/v1/models")).rejects.toThrow(/CUBESTACK_GATEWAT_URL is not https/);
+    await expect(gatewayFetch("/v1/models")).rejects.toThrow(/not https/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -122,6 +130,7 @@ describe("lib/cubepilot/gateway", () => {
         name: "envoy-envoy-gateway-system-cubestack-gateway-27dc8f39",
         namespace: "envoy-gateway-system",
         port: 8080,
+        scheme: "http",
       },
     });
   });
@@ -136,6 +145,84 @@ describe("lib/cubepilot/gateway", () => {
   const PRIVATE_SERVICE = dataplaneService({
     name: "envoy-envoy-gateway-system-cubestack-gateway-private-bbbbbbbb",
     gateway: "cubestack-gateway-private",
+  });
+  const INTERNAL_SERVICE = {
+    metadata: {
+      name: "cubestack-gateway-internal",
+      labels: { "cubestack.io/gateway-internal-for": "cubestack-gateway" },
+    },
+    spec: { type: "ClusterIP", ports: [{ port: 443, targetPort: 10443 }] },
+  };
+  const internalBase = "https://cubestack-gateway-internal.envoy-gateway-system.svc";
+
+  it.each([true, false])("prefers the internal HTTPS Service (listed first: %s) and keeps private HTTP", async (first) => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    const items = [INTERNAL_SERVICE, PRIVATE_SERVICE, PUBLIC_SERVICE];
+    listNamespacedService.mockResolvedValue({ items: first ? items : items.reverse() });
+    const bases = await resolveGatewayBases();
+    expect(bases.map((b) => b.url)).toEqual([
+      internalBase,
+      `http://${PRIVATE_SERVICE.metadata.name}.envoy-gateway-system.svc:8080`,
+    ]);
+    expect(bases.map(platformProviderNameOf)).toEqual(["cubestack", "cubestack-private"]);
+    expect(gatewayOpenAiBaseOf(bases[0])).toBe(internalBase + "/v1");
+  });
+
+  it("ignores mislabeled Services without a TCP 443 ClusterIP listener", async () => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    listNamespacedService.mockResolvedValue({
+      items: [
+        PUBLIC_SERVICE,
+        { ...INTERNAL_SERVICE, spec: { type: "NodePort", ports: [{ port: 443 }] } },
+        { ...INTERNAL_SERVICE, spec: { type: "ClusterIP", ports: [{ port: 443, protocol: "UDP" }] } },
+      ],
+    });
+    expect((await resolveGatewayBase())?.service?.name).toBe(PUBLIC_SERVICE.metadata.name);
+  });
+
+  it.each([
+    { ports: [80, 443], ca: "", expected: "http://public.envoy-gateway-system.svc:80" },
+    { ports: [443, 80], ca: "", expected: "http://public.envoy-gateway-system.svc:80" },
+    { ports: [80, 443], ca: "/ca.crt", expected: "https://public.envoy-gateway-system.svc" },
+    { ports: [443, 80], ca: "/ca.crt", expected: "https://public.envoy-gateway-system.svc" },
+    { ports: [443], ca: "", expected: "https://public.envoy-gateway-system.svc" },
+    { ports: [80], ca: "/ca.crt", expected: "http://public.envoy-gateway-system.svc:80" },
+  ])("selects $expected for ports $ports and CA '$ca' without a companion", async ({ ports, ca, expected }) => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    vi.stubEnv("NODE_EXTRA_CA_CERTS", ca);
+    const svc = dataplaneService({ name: "public" });
+    svc.spec.ports = ports.map((port) => ({ port }));
+    listNamespacedService.mockResolvedValue({ items: [svc] });
+    expect((await resolveGatewayBase())?.url).toBe(expected);
+  });
+
+  it("uses the HTTPS API-server proxy locally but saves only the cluster DNS for agents", async () => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "");
+    listNamespacedService.mockResolvedValue({ items: [INTERNAL_SERVICE, PRIVATE_SERVICE] });
+    const [pub, priv] = await resolveGatewayBases();
+    expect(pub.url).toBe(
+      "https://k8s.test/api/v1/namespaces/envoy-gateway-system/services/https:cubestack-gateway-internal:443/proxy",
+    );
+    expect(pub.service?.scheme).toBe("https");
+    expect(gatewayOpenAiBaseOf(pub)).toBe(internalBase + "/v1");
+    expect(priv.url).toContain("/services/" + PRIVATE_SERVICE.metadata.name + ":8080/proxy");
+    expect(gatewayOpenAiBaseOf(priv)).toBe((await privateGatewayClusterEndpoint()) + "/v1");
+  });
+
+  it("never retries a failed HTTPS request on the HTTP dataplane", async () => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
+    listNamespacedService.mockResolvedValue({ items: [PUBLIC_SERVICE, INTERNAL_SERVICE] });
+    const fetchMock = vi.fn().mockRejectedValue(new Error("untrusted certificate"));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(gatewayFetch("/v1/models")).rejects.toThrow("untrusted certificate");
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      internalBase + "/v1/models",
+      expect.objectContaining({ redirect: "error" }),
+    );
   });
 
   it("discovers both catalog Gateways, public first", async () => {

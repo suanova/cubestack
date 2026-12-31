@@ -93,10 +93,16 @@ operatorNamespace: ""
 agentApiUrl: ""
 gateway:
   url: ""
+  publicUrl: ""
   namespace: ""
   token:
     existingSecret: ""
     existingSecretKey: "token"
+
+platformCA:
+  enabled: false
+  configMapName: cubestack-platform-ca
+  digest: ""
 
 # error | warn | info | debug — debug logs every cluster/gateway call.
 logLevel: info

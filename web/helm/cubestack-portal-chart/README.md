@@ -56,13 +56,45 @@ The following table lists the configurable parameters of the Portal chart and th
 | `adminUsers` | Usernames allowed to change the portal logo on the 设置 page; empty hides the 设置 entry for everyone | `[]` |
 | `operatorNamespace` | Namespace holding the operator CRs (AgentTemplate / AgentInstance / Skill / Task*); empty = `namespace` | `""` |
 | `agentApiUrl` | CubePilot agent API base; empty = `http://cubepilot-api.<operatorNamespace>.svc:8080` | `""` |
-| `gateway.url` | AI Gateway base; empty = discover the `ai-gateway` Service in `gateway.namespace`. Must be `https://` when a token is set | `""` |
+| `gateway.url` | Single Gateway override (`CUBESTACK_GATEWAY_URL`). Leave empty to discover all catalogs. Use HTTPS when a token is set | `""` |
+| `gateway.publicUrl` | External base for the Playground copy field (`CUBESTACK_GATEWAY_PUBLIC_URL`), without `/v1` | `""` |
+| `platformCA.enabled` | Mount the platform CA bundle and set `NODE_EXTRA_CA_CERTS` | `false` |
+| `platformCA.configMapName` | ConfigMap containing `ca.crt` in the Portal namespace | `cubestack-platform-ca` |
+| `platformCA.digest` | CA certificate digest used to roll Portal pods when trust changes | `""` |
 | `gateway.namespace` | Namespace the gateway Service lives in | `""` (= `envoy-gateway-system`) |
 | `gateway.token.existingSecret` / `.existingSecretKey` | Existing Secret holding the gateway bearer token (`CUBESTACK_GATEWAY_TOKEN`) | `""` / `token` |
 | `logLevel` | Portal log verbosity: `error` \| `warn` \| `info` \| `debug` (`debug` logs every cluster/gateway call) | `info` |
 | `secrets.htpasswd.content` | Pre-hashed htpasswd content (raw `user:bcrypt-hash` line, not base64) | `""` |
 | `secrets.htpasswd.secretName` | Secret holding the htpasswd file (deployment `HTPASSWD_SECRET_NAME`; the Role grants `get` on exactly this name) | `cubestack-htpasswd` |
 | `secrets.htpasswd.key` | Data key inside that Secret (deployment `HTPASSWD_SECRET_KEY`) | `htpasswd` |
+
+### Internal Gateway HTTPS
+
+On a TLS-enabled installation, CubeStack Operator provides the above CA
+values and public URL. Keep `gateway.url` empty. Portal prefers the ClusterIP
+Service labeled `cubestack.io/gateway-internal-for: cubestack-gateway` and
+connects to `https://cubestack-gateway-internal.envoy-gateway-system.svc`
+directly, regardless of the external HTTP redirect setting. The private
+catalog keeps its own HTTP Service.
+
+Without a companion Service, Portal checks each Gateway independently. It
+uses HTTPS on port 443 if port 80 is missing or `NODE_EXTRA_CA_CERTS` is
+set. Otherwise it keeps using HTTP during an upgrade. A failed TLS connection
+never triggers an HTTP retry. Local development uses the Kubernetes Service
+proxy while AgentTemplate providers always use in-cluster addresses.
+
+For a standalone Helm install, create a ConfigMap containing only the public
+CA certificate under `ca.crt` in the Portal namespace. Set `platformCA.enabled`
+and supply the certificate SHA-256 as `platformCA.digest`. Update the digest
+on rotation so the rolling update reloads `/etc/cubestack-ca/ca.crt` at Node
+startup. Never copy a CA private key into the Portal namespace.
+
+`CUBESTACK_GATEWAY_URL` overrides discovery for all catalogs. The legacy
+`CUBESTACK_GATEWAT_URL` still works if the new variable is empty. Set
+`gateway.publicUrl` to an externally reachable base such as
+`https://models.example.org:30443` to show it in Playground. Without one,
+Portal can display an explicit external override but hides discovered
+Service DNS and API-server proxy URLs.
 
 ### Environment Variables
 
