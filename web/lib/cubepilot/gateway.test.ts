@@ -169,6 +169,20 @@ describe("lib/cubepilot/gateway", () => {
     expect(gatewayOpenAiBaseOf(bases[0])).toBe(internalBase + "/v1");
   });
 
+  it.each([
+    { names: ["aaa", INTERNAL_SERVICE.metadata.name, "zzz"], expected: INTERNAL_SERVICE.metadata.name },
+    { names: ["zzz", INTERNAL_SERVICE.metadata.name, "aaa"], expected: INTERNAL_SERVICE.metadata.name },
+    { names: ["aaa", "zzz"], expected: "aaa" },
+    { names: ["zzz", "aaa"], expected: "aaa" },
+  ])("selects $expected consistently among internal Services $names", async ({ names, expected }) => {
+    const companions = names.map((name) => ({
+      ...INTERNAL_SERVICE,
+      metadata: { ...INTERNAL_SERVICE.metadata, name },
+    }));
+    listNamespacedService.mockResolvedValue({ items: [PUBLIC_SERVICE, ...companions] });
+    expect((await resolveGatewayBase())?.service?.name).toBe(expected);
+  });
+
   it("ignores mislabeled Services without a TCP 443 ClusterIP listener", async () => {
     vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
     vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");

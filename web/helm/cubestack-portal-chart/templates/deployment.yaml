@@ -194,7 +194,7 @@ spec:
       volumes:
       - name: platform-ca
         configMap:
-          name: {{ .Values.platformCA.configMapName | quote }}
+          name: {{ required "platformCA.configMapName is required when platformCA.enabled is true" (.Values.platformCA.configMapName | default "" | trim) | quote }}
           items:
           - key: ca.crt
             path: ca.crt

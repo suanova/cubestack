@@ -153,14 +153,23 @@ async function discoverGatewayBases(): Promise<GatewayBase[]> {
   try {
     const core = getCoreClient();
     const res = await core.listNamespacedService({ namespace: GATEWAY_NAMESPACE });
-    const byGateway = new Map<string, GatewayService>();
+    const byGateway = new Map<string, { service: GatewayService; internal: boolean }>();
     for (const svc of res.items ?? []) {
       const labels = svc.metadata?.labels;
       const internalFor = labels?.[GATEWAY_INTERNAL_FOR_LABEL];
       const name = internalFor || labels?.[GATEWAY_DATAPLANE_NAME_LABEL];
-      if (!name || (!internalFor && byGateway.has(name))) continue;
+      if (!name) continue;
+      const current = byGateway.get(name);
+      if (current && !internalFor) continue;
       const service = gatewayService(svc, Boolean(internalFor));
-      if (service) byGateway.set(name, service);
+      if (!service) continue;
+      if (current?.internal) {
+        // Prefer the operator's certificate DNS name, then break ties by Service name.
+        const preferred = `${name}-internal`;
+        if (current.service.name === preferred) continue;
+        if (service.name !== preferred && current.service.name < service.name) continue;
+      }
+      byGateway.set(name, { service, internal: Boolean(internalFor) });
     }
     // An explicit list wins; otherwise every platform Gateway in the
     // namespace, public first. Discovery is by label, so the private catalog's
@@ -173,7 +182,7 @@ async function discoverGatewayBases(): Promise<GatewayBase[]> {
     if (!inCluster() && !cluster?.server) return [];
     const bases: GatewayBase[] = [];
     for (const name of names) {
-      const service = byGateway.get(name);
+      const service = byGateway.get(name)?.service;
       if (!service) continue;
       if (inCluster()) {
         bases.push({ name, url: clusterEndpoint(service), via: "direct", service });
