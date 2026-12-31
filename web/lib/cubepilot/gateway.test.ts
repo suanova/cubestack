@@ -189,6 +189,10 @@ describe("lib/cubepilot/gateway", () => {
     { ports: [443, 80], ca: "/ca.crt", expected: "https://public.envoy-gateway-system.svc" },
     { ports: [443], ca: "", expected: "https://public.envoy-gateway-system.svc" },
     { ports: [80], ca: "/ca.crt", expected: "http://public.envoy-gateway-system.svc:80" },
+    { ports: [8080, 9090], ca: "", expected: "http://public.envoy-gateway-system.svc:8080" },
+    { ports: [9090, 8080], ca: "/ca.crt", expected: "http://public.envoy-gateway-system.svc:8080" },
+    { ports: [8080, 80], ca: "", expected: "http://public.envoy-gateway-system.svc:80" },
+    { ports: [8080, 443], ca: "", expected: "https://public.envoy-gateway-system.svc" },
   ])("selects $expected for ports $ports and CA '$ca' without a companion", async ({ ports, ca, expected }) => {
     vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
     vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
@@ -197,6 +201,12 @@ describe("lib/cubepilot/gateway", () => {
     svc.spec.ports = ports.map((port) => ({ port }));
     listNamespacedService.mockResolvedValue({ items: [svc] });
     expect((await resolveGatewayBase())?.url).toBe(expected);
+  });
+
+  it("prefers the named HTTP listener on a legacy Service with an auxiliary port", async () => {
+    const svc = { ...PUBLIC_SERVICE, spec: { ports: [{ name: "metrics", port: 8080 }, { name: "http", port: 8181 }] } };
+    listNamespacedService.mockResolvedValue({ items: [svc] });
+    expect((await resolveGatewayBase())?.service).toMatchObject({ port: 8181, scheme: "http" });
   });
 
   it("uses the HTTPS API-server proxy locally but saves only the cluster DNS for agents", async () => {

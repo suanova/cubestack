@@ -102,15 +102,20 @@ export interface GatewayBase {
 function gatewayService(svc: V1Service, internal: boolean): GatewayService | null {
   const name = svc.metadata?.name;
   if (!name || svc.metadata?.deletionTimestamp) return null;
-  const ports = (svc.spec?.ports ?? []).filter((p) => !p.protocol || p.protocol === "TCP").map((p) => p.port);
+  const listeners = (svc.spec?.ports ?? []).filter((p) => !p.protocol || p.protocol === "TCP");
+  const ports = listeners.map((p) => p.port);
   if (internal && (svc.spec?.type !== "ClusterIP" || !ports.includes(443))) return null;
   // During staged upgrades a dual-port dataplane may be present before the
   // portal has the CA mounted. The companion always serves HTTPS.
   if (ports.includes(443) && (internal || !ports.includes(80) || process.env.NODE_EXTRA_CA_CERTS?.trim())) {
     return { name, namespace: GATEWAY_NAMESPACE, port: 443, scheme: "https" };
   }
-  // Preserve older HTTP installs with a single non-standard port.
-  const port = ports.find((p) => p === 80 || ports.length === 1);
+  // Older HTTP gateways may expose a metrics port alongside the model listener.
+  // Prefer the named listener over a conventional fallback such as 8080.
+  const port =
+    ports.find((p) => p === 80) ??
+    listeners.find((p) => p.name === "http")?.port ??
+    ports.find((p) => p === 8080 || ports.length === 1);
   return port ? { name, namespace: GATEWAY_NAMESPACE, port, scheme: "http" } : null;
 }
 
