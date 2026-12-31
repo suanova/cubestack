@@ -53,8 +53,20 @@ describe("/api/cubepilot/playground/services", () => {
     { publicUrl: "https://gateway.example/api/", displayed: "https://gateway.example/api" },
     { publicUrl: "https://gateway.example/?token=private", displayed: null },
     { publicUrl: "https://gateway.example/#private", displayed: null },
+    { publicUrl: "https://gateway.example/?", displayed: null },
+    { publicUrl: "https://gateway.example/#", displayed: null },
     { publicUrl: "https://user:pass@gateway.example/", displayed: null },
     { publicUrl: "https://gateway.envoy-gateway-system.svc.cluster.local/", displayed: null },
+    { publicUrl: "https://192.168.10.2:30443/", displayed: "https://192.168.10.2:30443" },
+    { publicUrl: "https://[fd00:1::2]:30443/", displayed: "https://[fd00:1::2]:30443" },
+    { publicUrl: "http://test.localhost.:8899/", displayed: null },
+    { publicUrl: "http://127.0.0.2/", displayed: null },
+    { publicUrl: "http://[::1]/", displayed: null },
+    { publicUrl: "http://[::ffff:127.0.0.1]/", displayed: null },
+    { publicUrl: "http://169.254.169.254/", displayed: null },
+    { publicUrl: "http://[fe90::1]/", displayed: null },
+    { publicUrl: "http://0.0.0.0:8080/", displayed: null },
+    { publicUrl: "http://[::]:8080/", displayed: null },
   ])("keeps the internal address out of the copy field (public URL '$publicUrl')", async ({ publicUrl, displayed }) => {
     vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
     vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
@@ -70,6 +82,15 @@ describe("/api/cubepilot/playground/services", () => {
     const res = await GET(await authedGet(), undefined);
     expect(await res.json()).toEqual({ models: [], endpoint: displayed });
     expect(fetchMock).toHaveBeenCalledWith("https://internal.envoy-gateway-system.svc/v1/models", expect.anything());
+  });
+
+  it("still fetches the configured local catalog without publishing its URL", async () => {
+    vi.stubEnv("CUBESTACK_GATEWAY_URL", "http://localhost:8899");
+    const fetchMock = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await GET(await authedGet(), undefined);
+    expect(await res.json()).toEqual({ models: [], endpoint: null });
+    expect(fetchMock).toHaveBeenCalledWith("http://localhost:8899/v1/models", expect.anything());
   });
 
   it("returns 502 without the upstream detail when /v1/models fails", async () => {
