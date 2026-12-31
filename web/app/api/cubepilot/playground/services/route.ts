@@ -29,8 +29,9 @@ localAddresses.addAddress("::", "ipv6");
 localAddresses.addAddress("::1", "ipv6");
 localAddresses.addSubnet("fe80::", 10, "ipv6");
 
-function displayEndpoint(configuredBase?: string): string | null {
-  const candidate = process.env.CUBESTACK_GATEWAY_PUBLIC_URL?.trim() || configuredBase;
+function displayEndpoint(): string | null {
+  // A transport override can be private even when it looks like a public DNS name.
+  const candidate = process.env.CUBESTACK_GATEWAY_PUBLIC_URL?.trim();
   if (!candidate || !URL.canParse(candidate)) return null;
   const url = new URL(candidate);
   // Only expose a public base URL. Credentials, query strings and fragments
@@ -59,5 +60,5 @@ export const GET = withAuth(async () => {
   if (!models) {
     return Response.json({ models: [], endpoint: null, error: NO_CATALOG }, { status: 502 });
   }
-  return Response.json({ models, endpoint: displayEndpoint(base.configured ? base.url : undefined) });
+  return Response.json({ models, endpoint: displayEndpoint() });
 });

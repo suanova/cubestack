@@ -25,8 +25,9 @@ describe("/api/cubepilot/playground/services", () => {
     expect((await GET(await bareGet(), undefined)).status).toBe(401);
   });
 
-  it("lists the gateway models and the endpoint", async () => {
+  it("fetches from the legacy override and displays the separately advertised endpoint", async () => {
     vi.stubEnv("CUBESTACK_GATEWAT_URL", "http://gw.test:8080");
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", "https://models.test:30443");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
@@ -44,7 +45,7 @@ describe("/api/cubepilot/playground/services", () => {
       { id: "qwen38-27b-fp16", ownedBy: "cubestack" },
       { id: "dsv4", ownedBy: "" },
     ]);
-    expect(body.endpoint).toBe("http://gw.test:8080");
+    expect(body.endpoint).toBe("https://models.test:30443");
   });
 
   it.each([
@@ -84,13 +85,19 @@ describe("/api/cubepilot/playground/services", () => {
     expect(fetchMock).toHaveBeenCalledWith("https://internal.envoy-gateway-system.svc/v1/models", expect.anything());
   });
 
-  it("still fetches the configured local catalog without publishing its URL", async () => {
-    vi.stubEnv("CUBESTACK_GATEWAY_URL", "http://localhost:8899");
+  it.each([
+    ["CUBESTACK_GATEWAY_URL", "http://localhost:8899"],
+    ["CUBESTACK_GATEWAY_URL", "https://192.168.10.2:30443"],
+    ["CUBESTACK_GATEWAY_URL", "https://custom.corp.example"],
+    ["CUBESTACK_GATEWAT_URL", "http://gw.test:8080"],
+  ])("fetches the configured catalog without publishing %s=%s", async (variable, upstream) => {
+    vi.stubEnv(variable, upstream);
+    vi.stubEnv("CUBESTACK_GATEWAY_PUBLIC_URL", "");
     const fetchMock = vi.fn(async () => Response.json({ data: [] }));
     vi.stubGlobal("fetch", fetchMock);
     const res = await GET(await authedGet(), undefined);
     expect(await res.json()).toEqual({ models: [], endpoint: null });
-    expect(fetchMock).toHaveBeenCalledWith("http://localhost:8899/v1/models", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(`${upstream}/v1/models`, expect.anything());
   });
 
   it("returns 502 without the upstream detail when /v1/models fails", async () => {

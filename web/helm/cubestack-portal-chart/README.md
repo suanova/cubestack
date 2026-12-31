@@ -95,9 +95,10 @@ startup. Never copy a CA private key into the Portal namespace.
 `CUBESTACK_GATEWAT_URL` still works if the new variable is empty. Set
 `gateway.publicUrl` to an externally reachable base such as
 `https://models.example.org:30443` to show it in Playground. Without one,
-Portal can display an explicit external override but hides discovered
-Service DNS and API-server proxy URLs. The copy field also hides URLs
-containing credentials, query strings or fragments.
+Playground hides the copy field. Neither transport override is published
+automatically. Private VIPs and NodePorts can be advertised explicitly.
+The copy field hides Service DNS names, loopback, link-local and unspecified
+addresses, and URLs containing credentials, query strings or fragments.
 
 ### Environment Variables
 
