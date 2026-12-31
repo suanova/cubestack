@@ -83,7 +83,9 @@ set. Otherwise it keeps using HTTP during an upgrade. A failed TLS connection
 never triggers an HTTP retry. Local development uses the Kubernetes Service
 proxy while AgentTemplate providers always use in-cluster addresses.
 
-For a standalone Helm install, create a ConfigMap containing only the public
+The platform operator enables the CA mount when TLS is configured. A
+standalone Portal must trust the companion certificate before using it.
+For a private CA outside system trust, create a ConfigMap containing only the public
 CA certificate under `ca.crt` in the Portal namespace. Set `platformCA.enabled`
 and supply the certificate SHA-256 as `platformCA.digest`. Update the digest
 on rotation so the rolling update reloads `/etc/cubestack-ca/ca.crt` at Node
@@ -94,7 +96,8 @@ startup. Never copy a CA private key into the Portal namespace.
 `gateway.publicUrl` to an externally reachable base such as
 `https://models.example.org:30443` to show it in Playground. Without one,
 Portal can display an explicit external override but hides discovered
-Service DNS and API-server proxy URLs.
+Service DNS and API-server proxy URLs. The copy field also hides URLs
+containing credentials, query strings or fragments.
 
 ### Environment Variables
 

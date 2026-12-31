@@ -21,11 +21,10 @@ function displayEndpoint(configuredBase?: string): string | null {
   const candidate = process.env.CUBESTACK_GATEWAY_PUBLIC_URL?.trim() || configuredBase;
   if (!candidate || !URL.canParse(candidate)) return null;
   const url = new URL(candidate);
-  // Keep existing explicit external URLs usable, but never show Service
-  // DNS, embedded credentials or a discovered API-server proxy URL.
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /\.svc(\.|$)/i.test(url.hostname)) {
-    return null;
-  }
+  // Only expose a public base URL. Credentials, query strings and fragments
+  // can carry secrets even when the gateway itself is publicly reachable.
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (!["http:", "https:"].includes(url.protocol) || /\.svc(\.|$)/i.test(url.hostname)) return null;
   return url.href.replace(/\/+$/, "");
 }
 

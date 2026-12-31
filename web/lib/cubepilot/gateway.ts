@@ -105,8 +105,8 @@ function gatewayService(svc: V1Service, internal: boolean): GatewayService | nul
   const listeners = (svc.spec?.ports ?? []).filter((p) => !p.protocol || p.protocol === "TCP");
   const ports = listeners.map((p) => p.port);
   if (internal && (svc.spec?.type !== "ClusterIP" || !ports.includes(443))) return null;
-  // During staged upgrades a dual-port dataplane may be present before the
-  // portal has the CA mounted. The companion always serves HTTPS.
+  // The companion always uses HTTPS, including with system trust or the
+  // API-server proxy. Only use the extra CA as a hint on dual-port upgrades.
   if (ports.includes(443) && (internal || !ports.includes(80) || process.env.NODE_EXTRA_CA_CERTS?.trim())) {
     return { name, namespace: GATEWAY_NAMESPACE, port: 443, scheme: "https" };
   }
@@ -337,7 +337,7 @@ async function gatewayCatalogAt(base: GatewayBase, timeoutMs: number): Promise<G
       // silent empty list used to hide a gateway that was down for days.
       logger("gateway").warn("model catalog unavailable", {
         gateway: base.name ?? "-",
-        url: base.url,
+        url: base.configured ? undefined : base.url,
         error: String(e),
       });
     }
@@ -541,7 +541,6 @@ async function fetchAtBase(base: GatewayBase, path: string, init: RequestInit = 
     // Logged as well as thrown: some callers treat a gateway failure as "no
     // models" and would otherwise swallow the reason.
     logger("gateway").warn("refusing to send CUBESTACK_GATEWAY_TOKEN over a non-HTTPS gateway URL", {
-      url: base.url,
       hint: "use an https:// gateway URL, or unset CUBESTACK_GATEWAY_TOKEN",
     });
     throw new Error("refusing to send CUBESTACK_GATEWAY_TOKEN: configured gateway URL is not https");

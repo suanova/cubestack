@@ -50,6 +50,11 @@ describe("/api/cubepilot/playground/services", () => {
   it.each([
     { publicUrl: "", displayed: null },
     { publicUrl: "https://gateway.example:30443/", displayed: "https://gateway.example:30443" },
+    { publicUrl: "https://gateway.example/api/", displayed: "https://gateway.example/api" },
+    { publicUrl: "https://gateway.example/?token=private", displayed: null },
+    { publicUrl: "https://gateway.example/#private", displayed: null },
+    { publicUrl: "https://user:pass@gateway.example/", displayed: null },
+    { publicUrl: "https://gateway.envoy-gateway-system.svc.cluster.local/", displayed: null },
   ])("keeps the internal address out of the copy field (public URL '$publicUrl')", async ({ publicUrl, displayed }) => {
     vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
     vi.stubEnv("KUBERNETES_SERVICE_PORT", "443");
