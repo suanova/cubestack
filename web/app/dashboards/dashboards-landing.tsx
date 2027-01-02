@@ -106,34 +106,29 @@ export function DashboardsLanding({
   const selected = dashboards.find((d) => d.metadata.name === selectedName) ?? null;
 
   return (
-    <Box sx={{ p: 3, width: "100%" }}>
-      <Typography
-        sx={{
-          fontSize: 22,
-          fontWeight: 650,
-          letterSpacing: "-0.015em",
-          lineHeight: 1.2,
-          mb: "22px",
-          color: "text.primary",
-        }}
-      >
-        {t("nav.monitoring")}
-      </Typography>
+    <Box className="frame" sx={{ p: "30px 0 64px" }}>
+      <div className="page-head" data-od-id="page-head">
+        <div>
+          <h1>{t("nav.monitoring")}</h1>
+        </div>
+      </div>
 
       {listError ? (
-        <Typography color="error">{t("dash.loadError", { error: listError })}</Typography>
+        <div className="empty" role="alert" style={{ color: "var(--red)", textAlign: "left", paddingInline: 0 }}>
+          {t("dash.loadError", { error: listError })}
+        </div>
       ) : !loaded ? (
-        <CircularProgress />
+        <div className="wl-loading">
+          <CircularProgress size={26} />
+        </div>
       ) : dashboards.length === 0 ? (
-        <Typography sx={{ color: "text.secondary" }}>{t("dash.empty")}</Typography>
+        <div className="empty">{t("dash.empty")}</div>
       ) : (
         <>
           {selected?.spec.display?.description ? (
-            <Typography
-              sx={{ mb: "16px", fontSize: 12.5, lineHeight: 1.5, color: "text.secondary" }}
-            >
+            <p className="muted" style={{ marginBottom: 16, fontSize: 13.5, lineHeight: 1.6 }}>
               {selected.spec.display.description}
-            </Typography>
+            </p>
           ) : null}
           {/* The island spans the full width so the panels start at the content's
               left edge; the picker is overlaid on the variable toolbar's left and

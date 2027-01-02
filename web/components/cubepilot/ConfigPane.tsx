@@ -502,7 +502,7 @@ export function ConfigPane() {
       {config.templateMissing ? (
         <Box
           data-od-id="cp-config-template-missing"
-          sx={{ mb: "14px", border: 1, borderColor: "color-mix(in oklch, #e0a13a 45%, var(--border))", bgcolor: "color-mix(in oklch, #e0a13a 8%, transparent)", borderRadius: "8px", p: "12px 14px", fontSize: 12.5, lineHeight: 1.7 }}
+          sx={{ mb: "14px", border: 1, borderColor: "color-mix(in oklch, var(--warn) 45%, var(--border))", bgcolor: "color-mix(in oklch, var(--warn) 8%, transparent)", borderRadius: "8px", p: "12px 14px", fontSize: 12.5, lineHeight: 1.7 }}
         >
           <Box sx={{ fontWeight: 650, mb: "3px" }}>{t("cubepilot.config.templateMissing")}</Box>
           {/* The hint names env vars and custom resources: worth keeping for
@@ -517,7 +517,7 @@ export function ConfigPane() {
       {loadError ? (
         <Box
           data-od-id="cp-config-load-error"
-          sx={{ mb: "14px", border: 1, borderColor: "color-mix(in oklch, #e15c5c 45%, var(--border))", bgcolor: "color-mix(in oklch, #e15c5c 8%, transparent)", borderRadius: "8px", p: "12px 14px", fontSize: 12.5, lineHeight: 1.7, wordBreak: "break-word" }}
+          sx={{ mb: "14px", border: 1, borderColor: "color-mix(in oklch, var(--danger) 45%, var(--border))", bgcolor: "color-mix(in oklch, var(--danger) 8%, transparent)", borderRadius: "8px", p: "12px 14px", fontSize: 12.5, lineHeight: 1.7, wordBreak: "break-word" }}
         >
           <Box sx={{ fontWeight: 650, mb: "3px" }}>{t("cubepilot.config.loadFailed")}</Box>
           <Box sx={{ ...monoSx, fontSize: 11.5 }}>{loadError}</Box>
@@ -595,7 +595,7 @@ export function ConfigPane() {
                     models stand in for a missing platform entry, so the warning
                     would be contradicted by a usable select beside it. */}
                 {loaded && !loadError && providers.length === 0 && modelOptions.length === 0 ? (
-                  <Box sx={{ fontSize: 12, color: "#e15c5c" }} data-od-id="cp-config-model-empty">
+                  <Box sx={{ fontSize: 12, color: "var(--danger)" }} data-od-id="cp-config-model-empty">
                     {t("cubepilot.config.noModels")}
                   </Box>
                 ) : null}
@@ -925,7 +925,7 @@ export function ConfigPane() {
                 {status.modelConfigured === false ? (
                   <InstRow
                     k={t("cubepilot.config.instModel")}
-                    v={<Box sx={{ fontSize: 12, color: "#e0a13a" }} data-od-id="cp-config-model-condition">{status.modelMessage || "—"}</Box>}
+                    v={<Box sx={{ fontSize: 12, color: "var(--warn)" }} data-od-id="cp-config-model-condition">{status.modelMessage || "—"}</Box>}
                   />
                 ) : null}
               </>
@@ -1063,7 +1063,7 @@ function AllowlistTagGroup({
               maxWidth: "100%",
               border: 1,
               borderColor: r.owned ? "color-mix(in oklch, var(--accent) 40%, var(--border))" : "divider",
-              bgcolor: r.owned ? "var(--accent-soft)" : "var(--surface)",
+              bgcolor: r.owned ? "var(--accent-soft)" : "var(--soft)",
               borderRadius: 999,
               p: "3px 9px",
             }}

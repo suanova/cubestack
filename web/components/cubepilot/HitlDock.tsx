@@ -156,7 +156,7 @@ export function ApprovalCard({
                 lineHeight: 1.6,
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-all",
-                bgcolor: "var(--surface)",
+                bgcolor: "var(--soft)",
                 border: "1px solid var(--border)",
                 borderRadius: 2,
                 p: "7px 10px",

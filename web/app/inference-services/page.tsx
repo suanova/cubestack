@@ -9,7 +9,12 @@
 // best-effort Prometheus data and show an empty state when absent.
 
 import { Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Menu, MenuItem, Select, Switch, TextField, Typography, Stepper, Step, StepLabel } from "@mui/material";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+
+import { Icon } from "@/components/ui/Icon";
+import { ModelGlyph } from "@/components/ui/ModelGlyph";
+import { DetailDrawer } from "@/components/ui/DetailDrawer";
 
 import type { CreateOptionsResponse } from "@/app/api/inferenceservices/options/route";
 import { envError, type EnvVar } from "@/lib/inferenceservices/env";
@@ -221,26 +226,13 @@ const qpsFmt = (n: number | null): string =>
 // to the first match and could scale the wrong namespace's service.
 const svcKey = (s: { namespace: string; name: string }): string => `${s.namespace}/${s.name}`;
 
-/** Where the selected service survives a refresh (see SEL_STORAGE_KEY usage). */
-const SEL_STORAGE_KEY = "cubestack.inference-services.selected";
-
 export default function InferenceServicesPage() {
   const { t } = useI18n();
 
   const [items, setItems] = useState<InferenceServiceSummary[]>([]);
-  // Carry the selection across a refresh in localStorage (same convention as
-  // the locale), so reopening the page lands on the service the reader was on
-  // instead of silently jumping back to the first one.
-  const [selKey, setSelKey] = useState<string | null>(() => {
-    // Storage can be denied by browser policy, and the getter itself can throw;
-    // a read failure is just "no remembered selection", not a crashing page.
-    if (typeof window === "undefined") return null;
-    try {
-      return window.localStorage.getItem(SEL_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  });
+  // The detail drawer opens only when the reader picks a service (or after a
+  // deploy selects the new one); the page never auto-opens it on arrival.
+  const [selKey, setSelKey] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
@@ -254,6 +246,10 @@ export default function InferenceServicesPage() {
   // a failure lands in a dialog of its own.
   const [pendingDelete, setPendingDelete] = useState<InferenceServiceSummary | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [nsFilter, setNsFilter] = useState("");
+  const [order, setOrder] = useState("");
+  const [view, setView] = useState<"gallery" | "list">("gallery");
 
   // After a successful deploy, select the just-created service on the next
   // reload (the ref is consumed by load()). Holds the composite namespace/name
@@ -268,13 +264,13 @@ export default function InferenceServicesPage() {
         setLoading(false);
         setFailed(false);
         setErrorMsg("");
-        // Keep the selection stable across refreshes; honor a pending select
-        // (from a just-created service) and fall back to the first item.
+        // Keep an open drawer on its service across polls; honor a pending
+        // select (a just-deployed service) and otherwise stay closed.
         setSelKey((prev) => {
           if (selectAfterLoad.current && d.items.some((s) => svcKey(s) === selectAfterLoad.current)) {
             return selectAfterLoad.current;
           }
-          return prev && d.items.some((s) => svcKey(s) === prev) ? prev : d.items[0] ? svcKey(d.items[0]) : null;
+          return prev && d.items.some((s) => svcKey(s) === prev) ? prev : null;
         });
         selectAfterLoad.current = null;
       })
@@ -321,42 +317,64 @@ export default function InferenceServicesPage() {
 
   const selected = items.find((s) => svcKey(s) === selKey) ?? null;
 
-  // Keep the selection in step with what is stored so a refresh (or a reload
-  // after opening a second service) lands back on the same one, not the first.
-  useEffect(() => {
-    // Don't fire while the list is still loading: an empty items on the first
-    // pass means "not loaded yet", not "nothing exists", and wiping the storage
-    // then would drop the selection a previous visit stored.
-    if (loading) return;
-    // A failed request is not an empty list either: items still describes the
-    // last successful response, so only a successful response may drop the key.
-    if (failed) return;
-    // Persist the choice once the list has settled; if the service is gone
-    // (including a last-item delete, where an empty list is a real answer not an
-    // in-flight state) drop the stored key so the page never reopens a deleted
-    // one.
-    try {
-      if (selKey && items.some((s) => svcKey(s) === selKey)) {
-        window.localStorage.setItem(SEL_STORAGE_KEY, selKey);
-      } else {
-        window.localStorage.removeItem(SEL_STORAGE_KEY);
-      }
-    } catch {
-      // Storage may be full or denied; a failed write must not change the
-      // in-memory selection nor interrupt the page.
-    }
-  }, [failed, loading, selKey, items]);
-
-  const visible = items.filter((s) => {
-    if (filter === "ready") return s.phase === "Ready";
-    // 准备中 is "not settled": neither ready nor given up on. A service the
-    // controller has not reached a verdict on yet carries no phase at all
-    // (the API spells Pending as an absent field, like a null ready did
-    // before), and it is certainly still preparing — so it belongs here too,
-    // and no row is ever hidden from every filtered tab.
-    if (filter === "progressing") return s.phase !== "Ready" && s.phase !== "Failed";
+  // 准备中 is "not settled": neither ready nor given up on. A service the
+  // controller has not reached a verdict on yet carries no phase at all
+  // (the API spells Pending as an absent field, like a null ready did
+  // before), and it is certainly still preparing — so it belongs here too,
+  // and no row is ever hidden from every filtered tab.
+  const matchesPhase = (s: InferenceServiceSummary, f: Filter) => {
+    if (f === "ready") return s.phase === "Ready";
+    if (f === "progressing") return s.phase !== "Ready" && s.phase !== "Failed";
     return true;
-  });
+  };
+  const counts: Record<Filter, number> = {
+    all: items.length,
+    ready: items.filter((s) => matchesPhase(s, "ready")).length,
+    progressing: items.filter((s) => matchesPhase(s, "progressing")).length,
+  };
+  const namespaces = Array.from(new Set(items.map((s) => s.namespace))).sort();
+  const query = search.trim().toLowerCase();
+  const visible = items
+    .filter((s) => matchesPhase(s, filter))
+    .filter((s) => !nsFilter || s.namespace === nsFilter)
+    .filter(
+      (s) =>
+        !query ||
+        [s.name, s.modelRef ?? "", s.engine ?? "", s.namespace, ...s.gpuRoles.map((r) => r.model ?? "")]
+          .join(" ")
+          .toLowerCase()
+          .includes(query),
+    );
+  if (order) {
+    const [key, dir] = order.split("-");
+    const sign = dir === "desc" ? -1 : 1;
+    const metric = (s: InferenceServiceSummary): string | number => {
+      if (key === "name") return s.name;
+      if (key === "qps") return s.metrics?.qps ?? -1;
+      if (key === "p95") return s.metrics?.p95 ?? -1;
+      if (key === "count") return gpuRoleFacts(s).reduce((n, r) => n + gpuRoleCards(r), 0);
+      return "";
+    };
+    visible.sort((a, b) => {
+      const va = metric(a);
+      const vb = metric(b);
+      const cmp =
+        typeof va === "number" && typeof vb === "number"
+          ? va - vb
+          : String(va).localeCompare(String(vb), "zh-CN", { numeric: true });
+      return cmp * sign;
+    });
+  }
+  const totalQps = Math.round(items.reduce((n, s) => n + (s.metrics?.qps ?? 0), 0));
+  const replicaCounts = items.reduce(
+    (acc, s) => {
+      const n = s.gpuRoles.reduce((a, r) => a + r.replicas, 0);
+      acc.total += n;
+      if (s.phase === "Ready") acc.ready += n;
+      return acc;
+    },
+    { ready: 0, total: 0 },
+  );
 
   const handleApply = useCallback(
     (overrides: Record<string, OverrideValue>, env: EnvVar[]) => {
@@ -405,163 +423,219 @@ export default function InferenceServicesPage() {
 
   return (
     <>
-    <Box sx={{ p: "26px 28px 64px", width: "100%", mx: "auto" }}>
-      <Box
-        data-od-id="page-head"
-        sx={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "20px", mb: "22px" }}
-      >
-        <Box>
-          <Typography sx={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.015em", color: "text.primary" }}>
-            {t("nav.inference")}
-          </Typography>
-          <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>{t("inf.sub")}</Typography>
-        </Box>
-        <Box sx={{ display: "flex", gap: "10px", alignItems: "center" }}>
-          <Button
-            variant="contained"
-            disableElevation
-            data-od-id="deploy-btn"
-            onClick={() => setDeployOpen(true)}
-            sx={{ textTransform: "none", fontSize: 13, fontWeight: 550 }}
-          >
-            {t("inf.deploy.button")}
-          </Button>
-        </Box>
-      </Box>
+      <div className="wl-page">
+        <div className="page-head" data-od-id="page-head">
+          <div>
+            <h1>{t("nav.inference")}</h1>
+            <p>
+              {t("inf.summary", {
+                qps: totalQps.toLocaleString(),
+                ready: String(replicaCounts.ready),
+                total: String(replicaCounts.total),
+              })}
+            </p>
+          </div>
+          <div className="row wrap">
+            <Link className="btn wl-monitor" href="/dashboards?dashboard=inference-service-dashboard">
+              <Icon name="activity" size={16} />
+              {t("inf.watch")}
+            </Link>
+            <button type="button" className="btn primary" data-od-id="deploy-btn" onClick={() => setDeployOpen(true)}>
+              <Icon name="plus" size={17} />
+              {t("inf.deploy.button")}
+            </button>
+          </div>
+        </div>
 
-      {failed ? (
-        <Box
-          data-od-id="infsvc-error"
-          sx={{ border: 1, borderColor: "divider", borderRadius: "var(--radius)", bgcolor: "background.paper", p: "32px 20px", textAlign: "center" }}
-        >
-          <Typography sx={{ fontSize: 13, color: "text.secondary" }}>{t("inf.loadError", { error: errorMsg })}</Typography>
-          <Button
-            size="small"
-            variant="outlined"
-            onClick={() => {
-              setLoading(true);
-              setFailed(false);
-              setReloadKey((k) => k + 1);
-            }}
-            sx={{ mt: "12px", textTransform: "none", fontSize: 12.5 }}
-          >
-            {t("inf.retry")}
-          </Button>
-        </Box>
-      ) : loading ? (
-        <Box data-od-id="infsvc-loading" sx={{ p: "48px 20px", textAlign: "center", fontSize: 13, color: "text.secondary" }}>
-          {t("inf.loading")}
-        </Box>
-      ) : (
-        <>
-          <Box
-            data-od-id="svc-toolbar"
-            sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "14px", mb: "12px" }}
-          >
-            <Box
-              role="tablist"
-              aria-label={t("inf.filter.label")}
-              sx={{
-                display: "inline-flex",
-                border: 1,
-                borderColor: "divider",
-                borderRadius: "var(--radius)",
-                p: "2px",
-                gap: "2px",
-                bgcolor: "background.paper",
+        {failed ? (
+          <div data-od-id="infsvc-error" className="wl-empty">
+            <Icon name="circle-alert" size={26} />
+            <p>{t("inf.loadError", { error: errorMsg })}</p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setLoading(true);
+                setFailed(false);
+                setReloadKey((k) => k + 1);
               }}
             >
-              {(
-                [
-                  ["all", t("inf.filter.all")],
-                  ["ready", t("inf.filter.ready")],
-                  ["progressing", t("inf.filter.progressing")],
-                ] as Array<[Filter, string]>
-              ).map(([key, label]) => {
-                const on = filter === key;
-                return (
-                  <Box
+              {t("inf.retry")}
+            </button>
+          </div>
+        ) : loading ? (
+          <div data-od-id="infsvc-loading" className="wl-loading">
+            {t("inf.loading")}
+          </div>
+        ) : (
+          <>
+            <div className="wl-tools" data-od-id="svc-toolbar">
+              <div className="wl-filter-tabs" role="tablist" aria-label={t("inf.filter.label")}>
+                {(
+                  [
+                    ["all", t("inf.filter.all")],
+                    ["ready", t("inf.filter.ready")],
+                    ["progressing", t("inf.filter.progressing")],
+                  ] as Array<[Filter, string]>
+                ).map(([key, label]) => (
+                  <button
                     key={key}
-                    component="button"
                     type="button"
                     role="tab"
-                    aria-selected={on}
+                    aria-selected={filter === key}
+                    aria-pressed={filter === key}
                     onClick={() => setFilter(key)}
-                    sx={{
-                      border: 0,
-                      appearance: "none",
-                      WebkitAppearance: "none",
-                      backgroundImage: "none",
-                      background: "transparent",
-                      color: on ? "var(--bg)" : "var(--muted)",
-                      bgcolor: on ? "var(--fg)" : "transparent",
-                      fontWeight: on ? 550 : 500,
-                      px: "13px",
-                      py: "5px",
-                      borderRadius: "6px",
-                      fontSize: 12.5,
-                      lineHeight: 1.4,
-                      cursor: "pointer",
-                      whiteSpace: "nowrap",
-                      transition: "background-color .15s ease, color .15s ease",
-                      "&:hover": {
-                        color: on ? "var(--bg)" : "var(--fg)",
-                        bgcolor: on ? "var(--fg)" : "var(--surface)",
-                      },
-                    }}
                   >
-                    {label}
-                  </Box>
-                );
-              })}
-            </Box>
-            <Typography component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-              {t("inf.list.meta", { shown: String(visible.length), total: String(items.length) })}
-            </Typography>
-          </Box>
+                    {label} <span>{counts[key]}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="wl-tools-right">
+                <label className="wl-search">
+                  <Icon name="search" size={16} />
+                  <input
+                    className="input"
+                    type="search"
+                    placeholder={t("inf.search.placeholder")}
+                    aria-label={t("inf.search.aria")}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </label>
+                <select
+                  className="select wl-space"
+                  aria-label={t("inf.ns.label")}
+                  value={nsFilter}
+                  onChange={(e) => setNsFilter(e.target.value)}
+                >
+                  <option value="">{t("inf.ns.all")}</option>
+                  {namespaces.map((ns) => (
+                    <option key={ns} value={ns}>
+                      {ns}
+                    </option>
+                  ))}
+                </select>
+                <label className={"wl-order" + (order ? " is-sorted" : "")} title={t("inf.sort.label")}>
+                  <Icon name="arrow-down-wide-narrow" size={17} />
+                  <select aria-label={t("inf.sort.label")} value={order} onChange={(e) => setOrder(e.target.value)}>
+                    <option value="">{t("inf.sort.default")}</option>
+                    {[
+                      ["name-asc", `${t("inf.sort.name")} ${t("inf.sort.asc")}`],
+                      ["name-desc", `${t("inf.sort.name")} ${t("inf.sort.desc")}`],
+                      ["qps-desc", `QPS ${t("inf.sort.desc")}`],
+                      ["qps-asc", `QPS ${t("inf.sort.asc")}`],
+                      ["p95-desc", `P95 ${t("inf.sort.desc")}`],
+                      ["p95-asc", `P95 ${t("inf.sort.asc")}`],
+                      ["count-desc", `${t("inf.col.gpu")} ${t("inf.sort.desc")}`],
+                      ["count-asc", `${t("inf.col.gpu")} ${t("inf.sort.asc")}`],
+                    ].map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="wl-view" role="group" aria-label={t("inf.view.label")}>
+                  <button
+                    type="button"
+                    title={t("inf.view.gallery")}
+                    aria-label={t("inf.view.gallery")}
+                    aria-pressed={view === "gallery"}
+                    onClick={() => setView("gallery")}
+                  >
+                    <Icon name="layout-grid" size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    title={t("inf.view.list")}
+                    aria-label={t("inf.view.list")}
+                    aria-pressed={view === "list"}
+                    onClick={() => setView("list")}
+                  >
+                    <Icon name="list" size={16} />
+                  </button>
+                </div>
+              </div>
+            </div>
 
-          {/* Only the table: the detail is disclosed inside it, under the row
-              it belongs to, so there is no second column to give it. Clicking
-              the open row closes it again. */}
-          <ServiceTable
-            items={visible}
-            total={items.length}
-            selectedKey={selected ? svcKey(selected) : null}
-            onSelect={(key) => setSelKey((prev) => (prev === key ? null : key))}
-            // The row's button only names the target; the dialog mounted below
-            // asks. Deleting cannot be taken back, so the request waits for its
-            // answer rather than firing under the click.
-            onDelete={setPendingDelete}
+            <ServiceTable
+              items={visible}
+              total={items.length}
+              selectedKey={selected ? svcKey(selected) : null}
+              onSelect={(key) => setSelKey((prev) => (prev === key ? null : key))}
+              onDelete={setPendingDelete}
+              view={view}
+            />
+          </>
+        )}
+      </div>
+
+      {selected ? (
+        <DetailDrawer
+          title={t("inf.detail.title")}
+          onClose={() => setSelKey(null)}
+          testId={`svc-detail-${selected.name}`}
+          footer={
+            <div className="wl-foot row between">
+              <button
+                type="button"
+                className="btn danger"
+                data-od-id="drawer-delete"
+                onClick={() => setPendingDelete(selected)}
+              >
+                <Icon name="trash-2" size={15} />
+                {t("inf.act.delete")}
+              </button>
+              <div className="row">
+                <Link className="btn" href="/dashboards?dashboard=inference-service-dashboard">
+                  <Icon name="activity" size={15} />
+                  {t("inf.watch")}
+                </Link>
+              </div>
+            </div>
+          }
+        >
+          <div className="wl-hero row">
+            <ModelGlyph name={selected.modelRef || selected.name} size={43} />
+            <div>
+              <h3>{selected.name}</h3>
+              <span className="small muted">
+                {selected.namespace} · {selected.modelRef ?? "—"}
+              </span>
+            </div>
+            <StatusChip phase={selected.phase} />
+          </div>
+          <DetailPanel
+            s={selected}
             nodes={nodes}
             busy={scaleBusy}
             msg={scaleMsg}
             err={scaleErr}
             onApply={handleApply}
           />
-        </>
-      )}
-    </Box>
+        </DetailDrawer>
+      ) : null}
 
-    {pendingDelete ? (
-      <DeleteServiceDialog
-        s={pendingDelete}
-        onClose={() => setPendingDelete(null)}
-        onConfirm={confirmDelete}
+      {pendingDelete ? (
+        <DeleteServiceDialog
+          s={pendingDelete}
+          onClose={() => setPendingDelete(null)}
+          onConfirm={confirmDelete}
+        />
+      ) : null}
+      {actionError ? <ErrorDialog message={actionError} onClose={() => setActionError(null)} /> : null}
+
+      <DeployWizard
+        key={deployOpen ? "open" : "closed"}
+        open={deployOpen}
+        services={items}
+        onClose={() => setDeployOpen(false)}
+        onCreated={(namespace, name) => {
+          selectAfterLoad.current = `${namespace}/${name}`;
+          setDeployOpen(false);
+          load();
+        }}
       />
-    ) : null}
-    {actionError ? <ErrorDialog message={actionError} onClose={() => setActionError(null)} /> : null}
-
-    <DeployWizard
-      key={deployOpen ? "open" : "closed"}
-      open={deployOpen}
-      services={items}
-      onClose={() => setDeployOpen(false)}
-      onCreated={(namespace, name) => {
-        selectAfterLoad.current = `${namespace}/${name}`;
-        setDeployOpen(false);
-        load();
-      }}
-    />
     </>
   );
 }
@@ -670,7 +744,7 @@ function RowActions({
           borderRadius: "6px",
           bgcolor: "background.paper",
           color: "text.primary",
-          "&:hover": { borderColor: "text.primary", bgcolor: "var(--surface)" },
+          "&:hover": { borderColor: "text.primary", bgcolor: "var(--soft)" },
         }}
       >
         <Box component="svg" viewBox="0 0 16 16" aria-hidden sx={{ width: 16, height: 16, fill: "currentColor" }}>
@@ -713,153 +787,255 @@ function ServiceTable({
   selectedKey,
   onSelect,
   onDelete,
-  nodes,
-  busy,
-  msg,
-  err,
-  onApply,
+  view,
 }: {
   items: InferenceServiceSummary[];
   total: number;
   selectedKey: string | null;
   onSelect: (key: string) => void;
   onDelete: (s: InferenceServiceSummary) => void;
-  // The schedulable nodes the detail panel's node pickers offer.
-  nodes: CreateOptionsResponse["nodes"];
-  // The detail panel's own state, threaded straight through: the table is what
-  // renders the panel, inside the row it belongs to.
-  busy: boolean;
-  msg: string | null;
-  err: string | null;
-  onApply: (overrides: Record<string, OverrideValue>, env: EnvVar[]) => void;
+  view: "gallery" | "list";
 }) {
   const { t } = useI18n();
-  const thSx = {
-    textAlign: "left" as const,
-    fontFamily: "var(--font-mono)",
-    fontSize: 10.5,
-    letterSpacing: "0.08em",
-    textTransform: "uppercase" as const,
-    color: "var(--muted)",
-    fontWeight: 500,
-    padding: "10px 14px",
-    borderBottom: "1px solid var(--border)",
-    whiteSpace: "nowrap" as const,
-  };
-  return (
-    <Box data-od-id="svc-table" sx={{ border: 1, borderColor: "divider", borderRadius: "var(--radius)", bgcolor: "background.paper", overflow: "hidden" }}>
-      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", px: "18px", py: "13px", borderBottom: 1, borderColor: "divider" }}>
-        <Typography sx={{ fontSize: 14, fontWeight: 600 }}>{t("inf.list.title")}</Typography>
-        <Typography component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-          {t("inf.list.meta", { shown: String(items.length), total: String(items.length) })}
-        </Typography>
-      </Box>
-      <Box sx={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 840 }}>
-          <thead>
-            <tr>
-              <th style={{ ...thSx, width: "26%" }}>{t("inf.col.service")}</th>
-              <th style={thSx}>{t("inf.col.status")}</th>
-              <th style={thSx}>{t("inf.col.engine")}</th>
-              <th style={thSx}>{t("inf.col.gpu")}</th>
-              <th style={thSx}>{t("inf.col.replicas")}</th>
-              <th style={thSx}>{t("inf.col.qps")}</th>
-              <th style={thSx}>{t("inf.col.p95")}</th>
-              <th style={thSx}>{t("inf.col.model")}</th>
-              <th style={{ ...thSx, textAlign: "right" }}>{t("inf.col.ops")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((s) => {
-              const sel = svcKey(s) === selectedKey;
-              const row = (
-                <tr
-                  key={svcKey(s)}
-                  data-od-id={`svc-row-${s.name}`}
-                  tabIndex={0}
-                  aria-selected={sel}
-                  // The row discloses the detail below it rather than pointing at
-                  // a block beside the table, so its open state is announced the
-                  // way a disclosure's is.
-                  aria-expanded={sel}
-                  onClick={() => onSelect(svcKey(s))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelect(svcKey(s));
-                    }
-                  }}
-                  style={{
-                    cursor: "pointer",
-                    background: sel ? "var(--accent-soft)" : "transparent",
-                  }}
-                  onMouseEnter={(e) => {
-                    if (!sel) (e.currentTarget as HTMLElement).style.background = "var(--surface)";
-                  }}
-                  onMouseLeave={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = sel ? "var(--accent-soft)" : "transparent";
-                  }}
-                >
-                  <td style={tdSx}>
-                    <Box sx={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                      <Caret open={sel} />
-                      <Box sx={{ minWidth: 0 }}>
-                        <Box sx={{ fontWeight: 600, fontSize: 13.5 }}>{s.name}</Box>
-                        <Box sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", mt: "2px" }}>{s.namespace}</Box>
-                      </Box>
-                    </Box>
-                  </td>
-                  <td style={tdSx}>
-                    <StatusCell s={s} />
-                  </td>
-                  <td style={tdSx}>{s.engine ?? "—"}</td>
-                  <td style={{ ...tdSx, whiteSpace: "nowrap" }}>{gpuText(s)}</td>
-                  <td style={tdSx}>
-                    <ReplicaRows s={s} />
-                  </td>
-                  <td style={{ ...tdSx, fontFamily: "var(--font-mono)", fontSize: 12.5, whiteSpace: "nowrap" }}>
-                    {s.metrics ? qpsFmt(s.metrics.qps) : "—"}
-                  </td>
-                  <td style={{ ...tdSx, fontFamily: "var(--font-mono)", fontSize: 12.5, whiteSpace: "nowrap" }}>
-                    {s.metrics && s.metrics.p95 != null ? `${Math.round(s.metrics.p95)} ms` : "—"}
-                  </td>
-                  <td style={tdSx}>{s.modelRef}</td>
-                  <td style={{ ...tdSx, textAlign: "right" }}>
-                    <RowActions s={s} onDelete={onDelete} open={sel} />
-                  </td>
-                </tr>
-              );
-              if (!sel) return [row];
-              // The detail, in the table rather than in a stack below it: the
-              // panel keeps the service's own row in view while it is read, and
-              // its row stays outside the `svc-row-` family the table counts.
-              return [
-                row,
-                <tr key={`${svcKey(s)}/detail`} data-od-id={`svc-detail-${s.name}`}>
-                  <td
-                    colSpan={9}
-                    style={{ padding: 0, background: "var(--surface)", borderBottom: "1px solid var(--border)" }}
-                  >
-                    <Box sx={{ p: "18px 20px 20px" }}>
-                      <DetailPanel s={s} nodes={nodes} busy={busy} msg={msg} err={err} onApply={onApply} />
-                    </Box>
-                  </td>
-                </tr>,
-              ];
-            })}
-            {items.length === 0 && (
+  if (items.length === 0) {
+    return (
+      <div data-od-id="svc-table">
+        <div className="wl-empty">
+          <Icon name={total === 0 ? "inbox" : "search"} size={26} />
+          <p>{total === 0 ? t("inf.empty") : t("inf.filter.none")}</p>
+        </div>
+      </div>
+    );
+  }
+  const count = (
+    <div className="wl-count small muted" aria-live="polite">
+      {t("inf.count", { shown: String(items.length) })}
+    </div>
+  );
+
+  if (view === "list") {
+    return (
+      <div data-od-id="svc-table">
+        <div className="table-wrap wl-table wl-inf">
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 840 }}>
+            <thead>
               <tr>
-                <td colSpan={9} style={{ ...tdSx, textAlign: "center", borderBottom: 0 }}>
-                  <Box sx={{ py: "20px", fontSize: 13, color: "text.secondary" }}>
-                    {total === 0 ? t("inf.empty") : t("inf.filter.none")}
-                  </Box>
-                </td>
+                <th>{t("inf.col.service")}</th>
+                <th>{t("inf.col.status")}</th>
+                <th>{t("inf.col.engine")}</th>
+                <th>{t("inf.col.gpu")}</th>
+                <th>{t("inf.col.replicas")}</th>
+                <th>{t("inf.col.qps")}</th>
+                <th>{t("inf.col.p95")}</th>
+                <th>{t("inf.col.model")}</th>
+                <th style={{ textAlign: "right" }}>{t("inf.col.ops")}</th>
               </tr>
-            )}
-          </tbody>
-        </table>
-      </Box>
-    </Box>
+            </thead>
+            <tbody>
+              {items.map((s) => {
+                const sel = svcKey(s) === selectedKey;
+                return (
+                  <tr
+                    key={svcKey(s)}
+                    data-od-id={`svc-row-${s.name}`}
+                    tabIndex={0}
+                    aria-selected={sel}
+                    aria-expanded={sel}
+                    onClick={() => onSelect(svcKey(s))}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelect(svcKey(s));
+                      }
+                    }}
+                    style={{ cursor: "pointer", background: sel ? "var(--accent-soft)" : "transparent" }}
+                  >
+                    <td>
+                      <Box sx={{ display: "flex", alignItems: "center", gap: "9px" }}>
+                        <ModelGlyph name={s.modelRef || s.name} size={26} />
+                        <Box sx={{ minWidth: 0 }}>
+                          <Box sx={{ fontWeight: 600, fontSize: 13.5 }}>{s.name}</Box>
+                          <Box sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", mt: "2px" }}>
+                            {s.namespace}
+                          </Box>
+                        </Box>
+                      </Box>
+                    </td>
+                    <td>
+                      <StatusCell s={s} />
+                    </td>
+                    <td>{s.engine ?? "—"}</td>
+                    <td style={{ whiteSpace: "nowrap" }}>{gpuText(s)}</td>
+                    <td>
+                      <ReplicaRows s={s} />
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, whiteSpace: "nowrap" }}>
+                      {s.metrics ? qpsFmt(s.metrics.qps) : "—"}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, whiteSpace: "nowrap" }}>
+                      {s.metrics && s.metrics.p95 != null ? `${Math.round(s.metrics.p95)} ms` : "—"}
+                    </td>
+                    <td>{s.modelRef}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <RowActions s={s} onDelete={onDelete} open={sel} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {count}
+      </div>
+    );
+  }
+
+  return (
+    <div data-od-id="svc-table">
+      <div className="wl-gallery">
+        {items.map((s) => {
+          const sel = svcKey(s) === selectedKey;
+          const roles = gpuRoleFacts(s);
+          const totalRep = roles.reduce((n, r) => n + r.replicas, 0);
+          const readyRep = s.phase === "Ready" ? totalRep : 0;
+          const qps = s.metrics ? qpsFmt(s.metrics.qps) : "—";
+          const p95 = s.metrics && s.metrics.p95 != null ? `${Math.round(s.metrics.p95)} ms` : "—";
+          return (
+            <article
+              key={svcKey(s)}
+              className="wl-card wl-service"
+              data-od-id={`svc-row-${s.name}`}
+              tabIndex={0}
+              aria-selected={sel}
+              aria-expanded={sel}
+              onClick={() => onSelect(svcKey(s))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelect(svcKey(s));
+                }
+              }}
+              style={{ cursor: "pointer", background: sel ? "var(--accent-soft)" : undefined }}
+            >
+              <div className="wl-service-head">
+                <ModelGlyph name={s.modelRef || s.name} size={32} />
+                <div>
+                  <h2>
+                    <button
+                      type="button"
+                      title={s.name}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(svcKey(s));
+                      }}
+                    >
+                      {s.name}
+                    </button>
+                  </h2>
+                  <p title={s.modelRef ?? ""}>{s.modelRef ?? "—"}</p>
+                </div>
+                <StatusCell s={s} />
+              </div>
+              <div className="wl-service-meta">
+                <span>{s.engine ?? "—"}</span>
+                <span>{gpuText(s)}</span>
+                <span title={s.namespace}>{s.namespace}</span>
+              </div>
+              {s.overrides.some((o) => o.type === "integer") ? (
+                <div className="wl-replica-line">
+                  <ReplicaRows s={s} />
+                </div>
+              ) : null}
+              <div className="wl-telemetry">
+                <dl>
+                  <div>
+                    <dt>{t("inf.card.qps")}</dt>
+                    <dd>{qps}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("inf.card.p95")}</dt>
+                    <dd>{p95}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("inf.card.replicas")}</dt>
+                    <dd>
+                      {readyRep}
+                      <small>/ {totalRep}</small>
+                    </dd>
+                  </div>
+                </dl>
+                <ServiceGraph s={s} />
+              </div>
+              <footer onClick={(e) => e.stopPropagation()}>
+                <RowActions s={s} onDelete={onDelete} open={sel} />
+                <button
+                  type="button"
+                  className="wl-next"
+                  onClick={() => onSelect(svcKey(s))}
+                >
+                  {t("inf.card.detail")}
+                  <Icon name="arrow-up-right" size={15} />
+                </button>
+              </footer>
+            </article>
+          );
+        })}
+      </div>
+      {count}
+    </div>
+  );
+}
+
+/** The card's throughput curve: the controller's recent samples when the
+ *  service is ready, otherwise a striped wait box for the phase it is in. */
+function ServiceGraph({ s }: { s: InferenceServiceSummary }) {
+  const { t } = useI18n();
+  if (s.phase === "Pending") {
+    return (
+      <div className="wl-wait">
+        <Icon name="clock" size={16} />
+        {t("inf.card.waitPending")}
+      </div>
+    );
+  }
+  if (s.phase === "Progressing") {
+    return (
+      <div className="wl-wait">
+        <Icon name="loader" size={16} />
+        {t("inf.card.waitLoading")}
+      </div>
+    );
+  }
+  const spark = s.metrics?.spark ?? [];
+  if (spark.length > 1) {
+    const max = Math.max(...spark, 1);
+    const min = Math.min(...spark) * 0.85;
+    const last = spark.length - 1;
+    const pts = spark.map((v, i) => {
+      const x = (i / last) * 300;
+      const y = 44 - (39 * (v - min)) / Math.max(max - min, 1);
+      return [x, y] as const;
+    });
+    const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    return (
+      <div className="wl-graph" role="img" aria-label={`QPS ${qpsFmt(s.metrics?.qps ?? null)}`}>
+        <svg viewBox="0 0 300 50" preserveAspectRatio="none" aria-hidden="true">
+          <path fill="var(--accent-soft)" d={`${line} L300 50 L0 50 Z`} />
+          <path d="M0 23H300" stroke="var(--line)" strokeDasharray="3 3" strokeWidth="1" fill="none" />
+          <path d={line} stroke="currentColor" strokeWidth="1.75" vectorEffect="non-scaling-stroke" fill="none" />
+        </svg>
+        <i style={{ top: `${pts[pts.length - 1][1] * 2}%` }} />
+        {(s.metrics?.qps ?? 0) === 0 ? <small>{t("inf.card.noData")}</small> : null}
+      </div>
+    );
+  }
+  return (
+    <div className="wl-graph is-idle" aria-hidden="true">
+      <svg viewBox="0 0 300 50" preserveAspectRatio="none">
+        <path d="M0 23H300" stroke="var(--line)" strokeDasharray="3 3" strokeWidth="1" fill="none" />
+      </svg>
+      <i style={{ top: "46%" }} />
+    </div>
   );
 }
 
@@ -959,24 +1135,12 @@ function DetailPanel({
 }) {
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
-      {/* The three the row is opened to read: where the service answers, how it
-          is doing, and what turns the knobs. One row of three equal widths, so
-          they are compared at a glance instead of scrolled past. Below lg there
-          is no width for a third column and they stack as they did before. */}
-      <Box
-        sx={{
-          display: "grid",
-          gridTemplateColumns: { xs: "1fr", lg: "repeat(3, minmax(0, 1fr))" },
-          gap: "14px",
-          // Stretched, not start-aligned: the three are read as a row, so they
-          // end together — a card whose content is short leaves the space at the
-          // bottom rather than letting its border stop short of its neighbours'.
-        }}
-      >
-        <EndpointsCard s={s} />
-        <MetricsCard s={s} />
-        <ScaleCard s={s} nodes={nodes} busy={busy} msg={msg} err={err} onApply={onApply} />
-      </Box>
+      {/* The drawer is a single 568px column, so the cards stack: a three-up row
+          inside the drawer would squeeze every address and metric into a third
+          of the space it needs. */}
+      <EndpointsCard s={s} />
+      <MetricsCard s={s} />
+      <ScaleCard s={s} nodes={nodes} busy={busy} msg={msg} err={err} onApply={onApply} />
       <ParamsCard s={s} />
       <ConditionsCard s={s} />
     </Box>
@@ -997,18 +1161,14 @@ function Card({ title, meta, children }: { title: string; meta?: string; childre
 
 function Kvs({ rows }: { rows: Array<[string, string]> }) {
   return (
-    // Two columns of rows, filled left to right: with the card this wide a single
-    // column would set every value the width of the table away from its label.
-    // The dashed rule separates rows within a column, so it is absent from the
-    // first grid row — and that is a different set of items per breakpoint, since
-    // below lg the grid is one column and only the first item starts a row.
+    // One label/value column: the drawer is narrow, and a long value wrapping in
+    // a half-width cell would push its label off the row.
     <Box
       sx={{
         px: "18px",
         py: "4px",
         display: "grid",
-        gridTemplateColumns: { xs: "1fr", lg: "1fr 1fr" },
-        columnGap: "28px",
+        gridTemplateColumns: "1fr",
       }}
     >
       {rows.map(([k, v], i) => (
@@ -1021,10 +1181,7 @@ function Kvs({ rows }: { rows: Array<[string, string]> }) {
             gap: "14px",
             py: "7px",
             fontSize: 13,
-            borderTop: {
-              xs: i === 0 ? "none" : "1px dashed var(--border)",
-              lg: i < 2 ? "none" : "1px dashed var(--border)",
-            },
+            borderTop: i === 0 ? "none" : "1px dashed var(--border)",
           }}
         >
           <Box component="span" sx={{ color: "text.secondary", flex: "none" }}>{k}</Box>
@@ -1089,7 +1246,7 @@ function EndpointRow({ label, value, hint }: { label: string; value: string; hin
     // stacking and side by side are spaced by the same number.
     <Box>
       <Typography sx={{ fontSize: 11, color: "text.secondary", mb: "8px" }}>{label}</Typography>
-      <Box sx={{ display: "flex", alignItems: "center", gap: "10px", fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "6px", px: "9px", py: "5px", overflow: "hidden" }}>
+      <Box sx={{ display: "flex", alignItems: "center", gap: "10px", fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", background: "var(--soft)", border: "1px solid var(--border)", borderRadius: "6px", px: "9px", py: "5px", overflow: "hidden" }}>
         <Box component="span" sx={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>{value}</Box>
         {value !== "—" ? (
           <Button
@@ -1251,7 +1408,7 @@ function ScaleInput({
           padding: "8px 10px",
           font: "inherit",
           fontSize: 13,
-          background: "var(--bg)",
+          background: "var(--surface)",
           color: "var(--fg)",
           outline: "none",
         }}
@@ -1283,7 +1440,7 @@ function ScaleInput({
           padding: "8px 10px",
           font: "inherit",
           fontSize: 13,
-          background: "var(--bg)",
+          background: "var(--surface)",
           color: "var(--fg)",
           outline: "none",
         }}
@@ -1455,7 +1612,7 @@ function NumberInput({ value, min, max, onChange }: { value: number; min?: numbe
         font: "inherit",
         fontFamily: "var(--font-mono)",
         fontSize: 13,
-        background: "var(--bg)",
+        background: "var(--surface)",
         color: "var(--fg)",
         outline: "none",
       }}

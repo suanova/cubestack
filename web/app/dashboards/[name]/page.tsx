@@ -57,15 +57,16 @@ export default function DashboardPage({ params }: { params: Promise<{ name: stri
   const title = dashboard?.spec.display?.name ?? name ?? "";
 
   return (
-    <Box sx={{ p: 3, mx: "auto", width: "100%" }}>
+    <Box className="frame" sx={{ p: "30px 0 64px" }}>
       <Typography
+        component="h1"
         sx={{
-          fontSize: 22,
-          fontWeight: 650,
-          letterSpacing: "-0.015em",
+          fontSize: { xs: 24, md: 28 },
+          fontWeight: 625,
+          letterSpacing: "-0.7px",
           lineHeight: 1.2,
-          mb: "22px",
-          color: "text.primary",
+          mb: "20px",
+          color: "var(--heading)",
         }}
       >
         {title}

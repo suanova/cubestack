@@ -1267,7 +1267,7 @@ export function FloatingChat() {
             height: "min(680px, calc(100dvh - 120px))",
             display: "flex",
             flexDirection: "column",
-            bgcolor: "background.default",
+            bgcolor: "background.paper",
             color: "text.primary",
             border: 1,
             borderColor: "divider",
@@ -1289,7 +1289,7 @@ export function FloatingChat() {
               py: "11px",
               borderBottom: 1,
               borderColor: "divider",
-              bgcolor: "var(--surface)",
+              bgcolor: "var(--soft)",
               flex: "none",
             }}
           >
@@ -1374,7 +1374,7 @@ export function FloatingChat() {
               display: "flex",
               flexDirection: "column",
               gap: "12px",
-              bgcolor: "var(--surface)",
+              bgcolor: "var(--soft)",
             }}
           >
             {agentNotice ? (
@@ -1456,12 +1456,12 @@ export function FloatingChat() {
                   border: 1,
                   borderColor:
                     agentStatus?.phase === "Failed"
-                      ? "color-mix(in oklch, #e15c5c 45%, var(--border))"
-                      : "color-mix(in oklch, #e0a13a 45%, var(--border))",
+                      ? "color-mix(in oklch, var(--danger) 45%, var(--border))"
+                      : "color-mix(in oklch, var(--warn) 45%, var(--border))",
                   bgcolor:
                     agentStatus?.phase === "Failed"
-                      ? "color-mix(in oklch, #e15c5c 8%, transparent)"
-                      : "color-mix(in oklch, #e0a13a 8%, transparent)",
+                      ? "color-mix(in oklch, var(--danger) 8%, transparent)"
+                      : "color-mix(in oklch, var(--warn) 8%, transparent)",
                   borderRadius: "8px",
                   p: "8px 10px",
                 }}
@@ -1523,7 +1523,7 @@ export function FloatingChat() {
                 border: 1,
                 borderColor: "divider",
                 borderRadius: "14px",
-                bgcolor: "background.default",
+                bgcolor: "background.paper",
                 p: "6px 8px",
                 "&:focus-within": { borderColor: "var(--accent)" },
               }}

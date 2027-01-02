@@ -1,9 +1,10 @@
 "use client";
 
-// Shared platform chrome for every portal page: the 232px sidebar + sticky
-// topbar from the static prototypes (public/overview.html), plus the MUI
-// ThemeProvider that pages previously built for themselves. Rendered once from
-// the root layout; pages just provide content into the `main` slot.
+// Shared platform chrome for every portal page: the interactive-design
+// prototype's dark masthead (top navigation) plus the section strip for the
+// hash-sectioned pages, and the MUI ThemeProvider pages previously built for
+// themselves. Rendered once from the root layout; pages just provide content
+// into the `main` slot.
 
 import { Box, CssBaseline, ThemeProvider } from "@mui/material";
 import { usePathname } from "next/navigation";
@@ -16,8 +17,7 @@ import {
   subscribePaneObject,
 } from "@/components/cubepilot/paneObject";
 import { getServerTabSnapshot, getTabSnapshot, subscribeTab } from "@/components/cubepilot/tabStore";
-import { Sidebar } from "@/components/shell/Sidebar";
-import { Topbar } from "@/components/shell/Topbar";
+import { Masthead } from "@/components/shell/Masthead";
 import { buildPlatformMuiTheme, usePlatformTheme } from "@/lib/perses/theme";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -50,28 +50,28 @@ export function AppShell({ children }: { children: ReactNode }) {
         <>
           <Box
             sx={{
-              display: "grid",
-              gridTemplateColumns: "232px 1fr",
+              display: "flex",
+              flexDirection: "column",
               minHeight: "100vh",
-              bgcolor: "background.default",
-              color: "text.primary",
+              bgcolor: "var(--bg)",
+              color: "var(--fg)",
             }}
           >
-            <Sidebar />
-            <Box sx={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
-              <Topbar />
-              <Box
-                component="main"
-                sx={{
-                  flexGrow: 1,
-                  minHeight: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  width: "100%",
-                }}
-              >
-                {children}
-              </Box>
+            <Masthead />
+            <Box
+              component="main"
+              className={pathname === "/" ? undefined : "frame"}
+              sx={{
+                flexGrow: 1,
+                minHeight: 0,
+                display: "flex",
+                flexDirection: "column",
+                width: pathname === "/" ? "100%" : undefined,
+                py: pathname === "/" ? 0 : "30px",
+                pb: pathname === "/" ? 0 : "42px",
+              }}
+            >
+              {children}
             </Box>
           </Box>
           {showFloatingChat ? <FloatingChat /> : null}

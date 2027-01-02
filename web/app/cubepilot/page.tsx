@@ -8,7 +8,7 @@
 // conversation surface for inference models and the CubePilot agent
 // (public/chat.html).
 
-import { Box, Typography } from "@mui/material";
+import { Box } from "@mui/material";
 import { useSyncExternalStore, useState } from "react";
 
 import { ChatPane } from "@/components/cubepilot/ChatPane";
@@ -67,33 +67,25 @@ export default function CubepilotPage() {
       }}
     >
       {headless ? null : (
-        <>
-          <Box
-            data-od-id="page-head"
-            sx={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "20px", mb: "18px" }}
-          >
-            <Box>
-              <Typography sx={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.015em", lineHeight: 1.2, color: "text.primary" }}>
-                {t("nav.cubepilot")}
-              </Typography>
-              <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>{t("cubepilot.sub")}</Typography>
-            </Box>
-          </Box>
-          {/* Its own row, as on every page here: the room's height comes from
-              the card's own expand control, not from folding the tabs into
-              the title's row. */}
-          <Box
+        // The prototype's .pt-header: title block and tab row share one line
+        // over a hairline. Tabs stay a sibling of page-head (their own element,
+        // not nested in it) — page-head is only the title block.
+        <div className="pt-header row between wrap" style={{ marginBottom: 20 }}>
+          <div data-od-id="page-head">
+            <h1>{t("nav.cubepilot")}</h1>
+            <p className="muted" style={{ fontSize: 13.5, marginTop: 6 }}>{t("cubepilot.sub")}</p>
+          </div>
+          <div
             role="tablist"
             aria-label={t("nav.cubepilot")}
             data-od-id="cubepilot-tabs"
-            sx={{ display: "flex", borderBottom: 1, borderColor: "divider", mb: "18px" }}
+            className="pt-tabs"
           >
             {tabItems.map((item) => {
               const active = tab === item.id;
               return (
-                <Box
+                <button
                   key={item.id}
-                  component="button"
                   type="button"
                   role="tab"
                   id={`tab-${item.id}`}
@@ -101,37 +93,15 @@ export default function CubepilotPage() {
                   aria-controls={`pane-${item.id}`}
                   onClick={() => setStoredTab(item.id)}
                   data-od-id={`cp-tab-${item.id}`}
-                  sx={{
-                    border: 0,
-                    bgcolor: "transparent",
-                    padding: "9px 0",
-                    marginRight: "24px",
-                    cursor: "pointer",
-                    fontFamily: "var(--font-mono)",
-                    fontSize: 11.5,
-                    letterSpacing: "0.07em",
-                    textTransform: "uppercase",
-                    color: active ? "text.primary" : "text.secondary",
-                    fontWeight: active ? 650 : 450,
-                    position: "relative",
-                    "&:hover": { color: "text.primary" },
-                    "&::after": {
-                      content: '""',
-                      position: "absolute",
-                      left: 0,
-                      right: 0,
-                      bottom: "-1px",
-                      height: 2,
-                      background: active ? "var(--accent)" : "transparent",
-                    },
-                  }}
+                  className={active ? "active" : undefined}
+                  style={{ border: 0, cursor: "pointer", fontFamily: "inherit" }}
                 >
                   {item.label}
-                </Box>
+                </button>
               );
             })}
-          </Box>
-        </>
+          </div>
+        </div>
       )}
 
       <Box

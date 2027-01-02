@@ -309,7 +309,7 @@ export function TasksPane() {
           borderRadius: "var(--radius)",
           overflow: "hidden",
           mb: "14px",
-          bgcolor: "background.default",
+          bgcolor: "background.paper",
         }}
       >
         {(["list", "templates"] as const).map((tab) => (
@@ -517,10 +517,10 @@ export function TasksPane() {
                             gap: "8px",
                             color:
                               selectedReport.status === "failed"
-                                ? "#e15c5c"
+                                ? "var(--danger)"
                                 : selectedReport.status === "running"
                                   ? "var(--accent)"
-                                  : "#27c37b",
+                                  : "var(--green)",
                           }}
                         >
                           {selectedReport.status === "running" ? <Spinner /> : null}
@@ -638,7 +638,7 @@ export function TasksPane() {
               maxWidth: 560,
               maxHeight: "90vh",
               overflowY: "auto",
-              bgcolor: "background.default",
+              bgcolor: "background.paper",
               border: 1,
               borderColor: "divider",
               borderRadius: "10px",
@@ -719,7 +719,7 @@ export function TasksPane() {
                   </Box>
                   <Box sx={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                     <Box component="label" sx={{ fontSize: 12.5, color: "text.secondary", fontWeight: 550 }}>{t("cubepilot.dialog.preview")}</Box>
-                    <Box sx={{ ...monoSx, fontSize: 12, lineHeight: 1.6, whiteSpace: "pre-wrap", maxHeight: 160, overflowY: "auto", border: 1, borderColor: "divider", borderRadius: "6px", p: "10px", bgcolor: "var(--surface)" }}>
+                    <Box sx={{ ...monoSx, fontSize: 12, lineHeight: 1.6, whiteSpace: "pre-wrap", maxHeight: 160, overflowY: "auto", border: 1, borderColor: "divider", borderRadius: "6px", p: "10px", bgcolor: "var(--soft)" }}>
                       {previewPrompt || t("cubepilot.dialog.emptyInstruction")}
                     </Box>
                   </Box>
@@ -759,9 +759,9 @@ export function TasksPane() {
                   <Box component="label" sx={{ fontSize: 12.5, color: "text.secondary", fontWeight: 550 }}>{t("cubepilot.dialog.schedule")}</Box>
                   <CpInput aria-label={t("cubepilot.dialog.schedule")} value={form.cron} onChange={(e) => setForm((f) => ({ ...f, cron: e.target.value }))} sx={{ ...monoSx }} data-od-id="cp-tasks-dialog-cron" />
                   {dialogCron.error ? (
-                    <Box sx={{ fontSize: 12, color: "#e15c5c" }}>{dialogCron.error}</Box>
+                    <Box sx={{ fontSize: 12, color: "var(--danger)" }}>{dialogCron.error}</Box>
                   ) : dialogCron.text ? (
-                    <Box sx={{ fontSize: 12, color: "#27c37b" }}>{t("cubepilot.dialog.runsAt", { text: dialogCron.text })}</Box>
+                    <Box sx={{ fontSize: 12, color: "var(--green)" }}>{t("cubepilot.dialog.runsAt", { text: dialogCron.text })}</Box>
                   ) : (
                     <Box sx={{ fontSize: 12, color: "text.secondary" }}>{t("cubepilot.dialog.noSchedule")}</Box>
                   )}
@@ -770,8 +770,8 @@ export function TasksPane() {
                   ) : null}
                 </Box>
               ) : null}
-              <Box sx={{ display: "flex", gap: "9px", alignItems: "flex-start", p: "10px 12px", border: 1, borderColor: "color-mix(in oklch, #e0a13a 40%, var(--border))", borderRadius: "6px", bgcolor: "color-mix(in oklch, #e0a13a 8%, transparent)", fontSize: 12.5, lineHeight: 1.6 }}>
-                <Box sx={{ flex: "none", color: "#e0a13a", display: "flex", mt: "1px" }}>{Icons.warn({ size: 14 })}</Box>
+              <Box sx={{ display: "flex", gap: "9px", alignItems: "flex-start", p: "10px 12px", border: 1, borderColor: "color-mix(in oklch, var(--warn) 40%, var(--border))", borderRadius: "6px", bgcolor: "color-mix(in oklch, var(--warn) 8%, transparent)", fontSize: 12.5, lineHeight: 1.6 }}>
+                <Box sx={{ flex: "none", color: "var(--warn)", display: "flex", mt: "1px" }}>{Icons.warn({ size: 14 })}</Box>
                 <Box>{t("cubepilot.dialog.notice")}</Box>
               </Box>
             </Box>
@@ -793,7 +793,7 @@ function StatBox({ label, value, sub, badge }: { label: string; value: ReactNode
   return (
     <Box
       sx={{
-        bgcolor: "var(--surface)",
+        bgcolor: "var(--soft)",
         border: 1,
         borderColor: "divider",
         borderRadius: "8px",

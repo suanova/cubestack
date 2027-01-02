@@ -1,435 +1,99 @@
 "use client";
 
-// Overview landing, rebuilt from the static prototype (public/overview.html):
-// a KPI row plus the GPU utilization trend and allocation cards. The prototype's
-// 活跃告警 KPI is replaced by active nodes. Every value is read live from the
-// cluster via /api/overview (nodes, the operator's InferenceService /
-// DevEnvironment / InferenceRuntimeProfile CRs, and Prometheus through the
-// perses datasource proxy); nothing is hardcoded.
+// Compute Console landing (工作台), rebuilt to mirror the CubeStack
+// interactive-design prototype: full-bleed hero with the cluster illustration
+// and live stats, the workloads panel (services / environments / VMs) and the
+// GPU allocation + attention panels. Every number is read from the cluster
+// through /api/overview, /api/inferenceservices and /api/devenvironments.
 
-import { Box, Button, Typography } from "@mui/material";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
+import type { DevEnvironmentSummary } from "@/app/api/devenvironments/route";
+import type { InferenceServiceSummary } from "@/app/api/inferenceservices/route";
 import type { OverviewSummary } from "@/app/api/overview/route";
-import { apiFetch } from "@/lib/base-path";
-import { dictionaries } from "@/lib/i18n/dictionaries";
-import { MessageKey, useI18n } from "@/lib/i18n";
+import { useBranding, DEFAULT_BRAND } from "@/components/shell/brandingStore";
+import { Icon, type UiIconName } from "@/components/ui/Icon";
+import { ModelGlyph } from "@/components/ui/ModelGlyph";
+import { apiFetch, withBasePath } from "@/lib/base-path";
+import { useI18n } from "@/lib/i18n";
 import { DEFAULT_DASHBOARD_NAME } from "@/lib/perses/config";
-import { platformPalette, usePlatformTheme } from "@/lib/perses/theme";
+import { initialVMs } from "@/lib/vmSeed";
 
-// Platform chart hues derived from the accent in the prototype (overview.html);
-// matching values live in PLATFORM_CHART_COLORS in lib/perses/theme.ts.
-const VIOLET = "#8b5cf6";
-const CYAN = "#00b3a4";
+const WORK_PAGE_SIZE = 5;
+type WorkTab = 0 | 1 | 2;
 
-const TREND_GRID = [0, 25, 50, 75, 100];
-
-interface Kpi {
-  dataOdId: string;
+interface PoolChip {
+  color: string;
+  hint: string;
   label: string;
-  /** Top-right meta text; hidden while null (e.g. vendor count still loading). */
-  meta: string | null;
-  value: number;
-  unit: string;
-  /** Optional foot line; hidden when null (e.g. no trend data for the GPU card). */
-  footKey: MessageKey | null;
-  footParams: Record<string, string> | null;
-  /**
-   * Optional href the card navigates to when clicked, pointing at the /dashboards
-   * landing with the corresponding dashboard preselected via ?dashboard=.
-   */
-  href?: string;
 }
 
-/**
- * Renders a localized foot template, bolding the interpolated {params} like the
- * prototype's `<b class="num">`. The template is read raw from the dictionary so
- * the placeholders are still present to split on.
- */
-function Foot({
-  templateKey,
-  params,
-}: {
-  templateKey: MessageKey;
-  params: Record<string, string>;
-}) {
-  const { locale } = useI18n();
-  const template = dictionaries[locale][templateKey];
-  const parts = template.split(/(\{[^}]+\})/g);
-  return (
-    <>
-      {parts.map((part, i) =>
-        /^\{[^}]+\}$/.test(part) ? (
-          <Box
-            key={i}
-            component="b"
-            sx={{
-              color: "text.primary",
-              fontWeight: 550,
-              fontFamily: "var(--font-mono)",
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            {params[part.slice(1, -1)]}
-          </Box>
-        ) : (
-          <span key={i}>{part}</span>
-        ),
-      )}
-    </>
-  );
+function relativeAge(iso: string | null, en: boolean): string {
+  if (!iso) return "—";
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const days = Math.max(0, Math.floor(ms / 86_400_000));
+  if (days === 0) return en ? "today" : "今天";
+  return en ? `${days}d ago` : `${days} 天前`;
 }
 
-function KpiCard({ kpi }: { kpi: Kpi }) {
-  const content = (
-    <>
-      <Typography
-        sx={{
-          fontSize: 12.5,
-          color: "text.secondary",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 2,
-        }}
-      >
-        {kpi.label}
-        {kpi.meta !== null ? (
-          <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-            {kpi.meta}
-          </Box>
-        ) : null}
-      </Typography>
-      <Typography
-        sx={{
-          fontFamily: "var(--font-mono)",
-          fontVariantNumeric: "tabular-nums",
-          fontSize: 30,
-          fontWeight: 650,
-          letterSpacing: "-0.03em",
-          mt: "8px",
-          lineHeight: 1,
-          color: "text.primary",
-        }}
-      >
-        {kpi.value}
-        <Box component="small" sx={{ fontSize: 14, color: "text.secondary", fontWeight: 400, ml: "4px" }}>
-          {kpi.unit}
-        </Box>
-      </Typography>
-      {kpi.footKey && kpi.footParams ? (
-        <Typography sx={{ fontSize: 12, color: "text.secondary", mt: "8px" }}>
-          <Foot templateKey={kpi.footKey} params={kpi.footParams} />
-        </Typography>
-      ) : null}
-    </>
-  );
-  const cardSx = {
-    p: "16px 18px",
-    border: 1,
-    borderColor: "divider",
-    borderRadius: "var(--radius)",
-    bgcolor: "background.paper",
-    transition: "transform .18s ease, box-shadow .18s ease, border-color .18s ease",
-    "&:hover": {
-      transform: "translateY(-2px)",
-      borderColor: "var(--accent-soft)",
-      boxShadow: "0 12px 28px color-mix(in oklch, var(--fg) 12%, transparent)",
-    },
-  };
-  if (kpi.href) {
-    return (
-      <Box
-        component={Link}
-        href={kpi.href}
-        data-od-id={kpi.dataOdId}
-        sx={{ ...cardSx, textDecoration: "none" }}
-      >
-        {content}
-      </Box>
-    );
-  }
+function Sparkline({ values }: { values: number[] }) {
+  if (values.length < 2) return null;
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values);
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * 96;
+      const y = 27 - ((v - min) / (max - min || 1)) * 21;
+      return `${x.toFixed(1)} ${y.toFixed(1)}`;
+    })
+    .join(" L");
   return (
-    <Box data-od-id={kpi.dataOdId} sx={cardSx}>
-      {content}
-    </Box>
-  );
-}
-
-function CardHead({ title, meta }: { title: string; meta: string }) {
-  return (
-    <Box
-      sx={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "12px",
-        padding: "14px 20px",
-        borderBottom: 1,
-        borderColor: "divider",
-      }}
-    >
-      <Typography sx={{ fontSize: 14, fontWeight: 600, letterSpacing: "-0.005em", color: "text.primary" }}>
-        {title}
-      </Typography>
-      <Typography component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-        {meta}
-      </Typography>
-    </Box>
-  );
-}
-
-// The prototype's utilization chart is hand-drawn canvas (public/overview.html);
-// ported as-is so it tracks the platform palette and redraws on resize / theme.
-// The series come from the live overview payload; without them the card shows
-// an empty state instead of the canvas.
-function TrendCard({ series }: { series: { util: number[]; mem: number[] } | null }) {
-  const { t } = useI18n();
-  const mode = usePlatformTheme();
-  const p = platformPalette[mode];
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  const draw = useCallback(() => {
-    if (!series) return;
-    const cv = canvasRef.current;
-    if (!cv) return;
-    const ctx = cv.getContext("2d");
-    if (!ctx) return;
-    // Resolve inside the callback so its only deps are `mode` and `series` (not
-    // the derived `p` object the legend below also uses).
-    const p = platformPalette[mode];
-    const fontMono =
-      getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() ||
-      "ui-monospace, Menlo, monospace";
-    const dpr = window.devicePixelRatio || 1;
-    const w = cv.clientWidth;
-    const h = cv.clientHeight;
-    if (!w || !h) return;
-    cv.width = w * dpr;
-    cv.height = h * dpr;
-    // Non-null alias for the nested path() closure below (TS doesn't narrow
-    // captured bindings into nested functions).
-    const g = ctx;
-    g.scale(dpr, dpr);
-    g.clearRect(0, 0, w, h);
-
-    const padL = 34;
-    const padR = 10;
-    const padT = 12;
-    const padB = 24;
-    const iw = w - padL - padR;
-    const ih = h - padT - padB;
-
-    // gridlines + y labels
-    ctx.font = `10px ${fontMono}`;
-    ctx.fillStyle = p.muted;
-    ctx.strokeStyle = p.border;
-    ctx.lineWidth = 1;
-    TREND_GRID.forEach((g) => {
-      const y = padT + ih - (g / 100) * ih;
-      ctx.beginPath();
-      ctx.moveTo(padL, y + 0.5);
-      ctx.lineTo(w - padR, y + 0.5);
-      ctx.stroke();
-      ctx.fillText(String(g), 6, y + 3);
-    });
-    // x labels: real hours over the rolling 24h window (oldest -> now)
-    const hour = (hoursAgo: number) => {
-      const d = new Date(Date.now() - hoursAgo * 3600 * 1000);
-      return `${String(d.getHours()).padStart(2, "0")}:00`;
-    };
-    [24, 18, 12, 6, 0].forEach((hoursAgo, i) => {
-      const x = padL + (iw * i) / 4;
-      ctx.fillText(hour(hoursAgo), i === 0 ? x : x - 14, h - 8);
-    });
-
-    function path(data: number[]) {
-      g.beginPath();
-      data.forEach((v, i) => {
-        const x = padL + (i / (data.length - 1)) * iw;
-        const y = padT + ih - (v / 100) * ih;
-        if (i === 0) g.moveTo(x, y);
-        else g.lineTo(x, y);
-      });
-    }
-
-    // memory (violet, mid)
-    path(series.mem);
-    ctx.strokeStyle = VIOLET;
-    ctx.globalAlpha = 0.6;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    // utilization: filled area + line
-    path(series.util);
-    ctx.lineTo(padL + iw, padT + ih);
-    ctx.lineTo(padL, padT + ih);
-    ctx.closePath();
-    ctx.fillStyle = p.accent;
-    ctx.globalAlpha = 0.12;
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    path(series.util);
-    ctx.strokeStyle = p.accent;
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-
-    // current point
-    const current = series.util[series.util.length - 1];
-    const lx = padL + iw;
-    const ly = padT + ih - (current / 100) * ih;
-    ctx.beginPath();
-    ctx.arc(lx, ly, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = p.accent;
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(lx, ly, 7, 0, Math.PI * 2);
-    ctx.strokeStyle = p.accent;
-    ctx.globalAlpha = 0.3;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-  }, [mode, series]);
-
-  useEffect(() => {
-    if (!series) return;
-    draw();
-    const cv = canvasRef.current;
-    const parent = cv?.parentElement;
-    if (!parent || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(draw);
-    ro.observe(parent);
-    return () => ro.disconnect();
-  }, [draw, series]);
-
-  return (
-    <Box
-      data-od-id="gpu-trend-card"
-      sx={{ border: 1, borderColor: "divider", borderRadius: "var(--radius)", bgcolor: "background.paper" }}
-    >
-      <CardHead title={t("ov.trend.title")} meta={t("ov.trend.source")} />
-      <Box sx={{ display: "flex", gap: "18px", padding: "12px 20px 0", fontSize: 12, color: "text.secondary" }}>
-        <Box component="span" sx={{ display: "inline-flex", alignItems: "center" }}>
-          <Box component="i" sx={{ width: 8, height: 8, borderRadius: "2px", bgcolor: p.accent, display: "inline-block", mr: "6px" }} />
-          {t("ov.trend.legend.util", { value: series ? String(Math.round(series.util[series.util.length - 1] ?? 0)) : "" })}
-        </Box>
-        <Box component="span" sx={{ display: "inline-flex", alignItems: "center" }}>
-          <Box component="i" sx={{ width: 8, height: 8, borderRadius: "2px", bgcolor: VIOLET, opacity: 0.6, display: "inline-block", mr: "6px" }} />
-          {t("ov.trend.legend.mem", { value: series ? String(Math.round(series.mem[series.mem.length - 1] ?? 0)) : "" })}
-        </Box>
-      </Box>
-      {series ? (
-        <Box sx={{ p: "12px 20px 16px" }}>
-          <canvas ref={canvasRef} aria-label={t("ov.trend.title")} style={{ width: "100%", height: 220, display: "block" }} />
-        </Box>
-      ) : (
-        <Box
-          data-od-id="trend-empty"
-          sx={{ p: "64px 20px", textAlign: "center", fontSize: 13, color: "text.secondary" }}
-        >
-          {t("ov.trend.empty")}
-        </Box>
-      )}
-    </Box>
-  );
-}
-
-function AllocationCard({
-  total,
-  compute,
-  inference,
-  free,
-}: {
-  total: number;
-  compute: number;
-  inference: number;
-  free: number;
-}) {
-  const { t } = useI18n();
-  const mode = usePlatformTheme();
-  const p = platformPalette[mode];
-  const assigned = compute + inference;
-  const pct = (n: number) => (total === 0 ? 0 : Math.round((n / total) * 100));
-  const pcCompute = pct(compute);
-  const pcInference = pct(inference);
-  const pcFree = pct(free);
-
-  return (
-    <Box
-      data-od-id="gpu-alloc-card"
-      sx={{
-        display: "flex",
-        flexDirection: "column",
-        border: 1,
-        borderColor: "divider",
-        borderRadius: "var(--radius)",
-        bgcolor: "background.paper",
-      }}
-    >
-      <CardHead title={t("ov.alloc.title")} meta={t("ov.alloc.total", { total: String(total) })} />
-      <Box sx={{ flex: 1, display: "flex", alignItems: "center", gap: "20px", p: "18px 20px" }}>
-        <Box
-          role="img"
-          aria-label={t("ov.alloc.aria", {
-            compute: String(pcCompute),
-            inference: String(pcInference),
-            free: String(pcFree),
-          })}
-          sx={{
-            position: "relative",
-            width: 132,
-            height: 132,
-            borderRadius: "50%",
-            flex: "none",
-            background: `conic-gradient(${p.accent} 0 ${pcCompute}%, ${CYAN} ${pcCompute}% ${pcCompute + pcInference}%, ${p.border} ${pcCompute + pcInference}% 100%)`,
-          }}
-        >
-          <Box sx={{ position: "absolute", inset: 26, borderRadius: "50%", bgcolor: "background.paper" }} />
-          <Box sx={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", textAlign: "center" }}>
-            <Box>
-              <Box component="b" sx={{ display: "block", fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 650, lineHeight: 1.1, color: "text.primary" }}>
-                {assigned}
-              </Box>
-              <Box component="span" sx={{ fontSize: 10.5, color: "text.secondary" }}>
-                {t("ov.alloc.assigned")}
-              </Box>
-            </Box>
-          </Box>
-        </Box>
-        <Box sx={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: 12.5, flex: 1, color: "text.primary" }}>
-          <AllocLegend swatch={p.accent} label={t("ov.alloc.compute")} value={String(compute)} />
-          <AllocLegend swatch={CYAN} label={t("ov.alloc.inference")} value={String(inference)} />
-          <AllocLegend swatch={p.border} label={t("ov.alloc.free")} value={String(free)} />
-        </Box>
-      </Box>
-    </Box>
-  );
-}
-
-function AllocLegend({ swatch, label, value }: { swatch: string; label: string; value: string }) {
-  return (
-    <Box sx={{ display: "flex", alignItems: "center", gap: "8px" }}>
-      <Box sx={{ width: 9, height: 9, borderRadius: "2px", flex: "none", bgcolor: swatch }} />
-      <Box component="span">{label}</Box>
-      <Box component="span" sx={{ ml: "auto", fontFamily: "var(--font-mono)", color: "text.primary" }}>
-        {value}
-      </Box>
-    </Box>
+    <span className="mini-number">
+      <svg viewBox="0 0 96 30" aria-hidden="true">
+        <path d={`M${pts} L96 30 L0 30 Z`} fill="currentColor" opacity="0.12" />
+        <path d={`M${pts}`} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </span>
   );
 }
 
 export default function OverviewPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const en = locale !== "zh-CN";
+  const { title, subtitle } = useBranding();
+
   const [data, setData] = useState<OverviewSummary | null>(null);
   const [failed, setFailed] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  const [services, setServices] = useState<InferenceServiceSummary[]>([]);
+  const [environments, setEnvironments] = useState<DevEnvironmentSummary[]>([]);
 
-  // Refetch on mount, then every 30s (the overview claims live data). The
-  // interval pauses while the tab is hidden so we don't keep hitting the
-  // cluster in the background. `reloadKey` (the retry button) restarts both.
+  const [workTab, setWorkTab] = useState<WorkTab>(0);
+  const [workPage, setWorkPage] = useState(1);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [term, setTerm] = useState("");
+  const [newOpen, setNewOpen] = useState(false);
+  const [clusterOpen, setClusterOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const newMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const loadOverview = useCallback(() => {
+    apiFetch("/api/overview")
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((d: OverviewSummary) => {
+        setData(d);
+        setFailed(false);
+        setErrorMsg("");
+      })
+      .catch((err: Error) => {
+        setErrorMsg(err.message);
+        setFailed(true);
+      });
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -453,6 +117,19 @@ export default function OverviewPage() {
     load();
     timer = setInterval(load, 30_000);
 
+    apiFetch("/api/inferenceservices")
+      .then((res) => (res.ok ? res.json() : { items: [] }))
+      .then((body: { items?: InferenceServiceSummary[] }) => {
+        if (!cancelled) setServices(Array.isArray(body.items) ? body.items : []);
+      })
+      .catch(() => undefined);
+    apiFetch("/api/devenvironments")
+      .then((res) => (res.ok ? res.json() : { items: [] }))
+      .then((body: { items?: DevEnvironmentSummary[] }) => {
+        if (!cancelled) setEnvironments(Array.isArray(body.items) ? body.items : []);
+      })
+      .catch(() => undefined);
+
     const onVisibility = () => {
       if (document.hidden) {
         if (timer) clearInterval(timer);
@@ -470,157 +147,600 @@ export default function OverviewPage() {
     };
   }, [reloadKey]);
 
+  useEffect(() => {
+    if (searchOpen) inputRef.current?.focus();
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!newOpen) return;
+    const handler = (event: MouseEvent) => {
+      if (newMenuRef.current && !newMenuRef.current.contains(event.target as Node)) setNewOpen(false);
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, [newOpen]);
+
   const trendLast = (arr?: number[]): number | null => {
     if (!arr || arr.length === 0) return null;
     return Math.round(arr[arr.length - 1]);
   };
+  const utilLast = trendLast(data?.trend?.util);
+  const memLast = trendLast(data?.trend?.mem);
+  const allocated = data ? data.gpu.allocated : 0;
+  const totalCards = data ? data.gpu.totalCards : 0;
 
-  const kpis: Kpi[] = data
+  const dashHref = (name = DEFAULT_DASHBOARD_NAME) => `/dashboards?dashboard=${name}`;
+
+  const stats: Array<{ id: string; icon: UiIconName; label: string; value: string; unit: string; href: string }> = [
+    {
+      id: "kpi-util",
+      icon: "gauge",
+      label: t("ov.stat.util"),
+      value: utilLast === null ? "—" : String(utilLast),
+      unit: utilLast === null ? "" : "%",
+      href: dashHref("resource-overview-dashboard"),
+    },
+    {
+      id: "kpi-mem",
+      icon: "memory-stick",
+      label: t("ov.stat.mem"),
+      value: memLast === null ? "—" : String(memLast),
+      unit: memLast === null ? "" : "%",
+      href: dashHref("resource-overview-dashboard"),
+    },
+    {
+      id: "kpi-alloc",
+      icon: "layers",
+      label: t("ov.stat.alloc"),
+      value: String(allocated),
+      unit: `/ ${totalCards}`,
+      href: dashHref("resource-overview-dashboard"),
+    },
+    {
+      id: "kpi-nodes",
+      icon: "server",
+      label: t("ov.stat.nodes"),
+      value: String(data?.nodes.ready ?? "—"),
+      unit: `/ ${data?.nodes.total ?? "—"}`,
+      href: dashHref("resource-overview-dashboard"),
+    },
+  ];
+
+  // ── Workload rows ────────────────────────────────────────────────────────
+  interface WorkRow {
+    key: string;
+    name: string;
+    sub: string;
+    glyph: string;
+    status: { label: string; tone: string };
+    spec: string;
+    end: React.ReactNode;
+    href: string;
+  }
+
+  const phaseStatus = (phase: string | null | undefined, running?: boolean) => {
+    const p = (phase ?? "").toLowerCase();
+    if (p === "ready" || running) return { label: t("ov.status.ready"), tone: "green" };
+    if (p === "running") return { label: t("ov.status.running"), tone: "green" };
+    if (p === "progressing") return { label: t("ov.status.progressing"), tone: "blue" };
+    if (p === "pending") return { label: t("ov.status.pending"), tone: "orange" };
+    if (p === "starting") return { label: t("ov.status.starting"), tone: "orange" };
+    if (p === "failed" || p === "error") return { label: t("ov.status.error"), tone: "red" };
+    return { label: "—", tone: "" };
+  };
+
+  const inferenceRows: WorkRow[] = useMemo(
+    () =>
+      services.map((s) => {
+        const total = s.gpuRoles?.length
+          ? s.gpuRoles.reduce((sum, r) => sum + (r.gpuPerPod || 0) * (r.groupSize || 1) * (r.replicas || 1), 0)
+          : s.gpuPerPod ?? 0;
+        const qps = s.metrics?.qps;
+        return {
+          key: `${s.namespace}/${s.name}`,
+          name: s.name,
+          sub: `${s.engine ?? "—"} · ${s.namespace}`,
+          glyph: s.modelRef || s.name,
+          status: phaseStatus(s.phase),
+          spec: `${total || "—"} × GPU`,
+          end:
+            qps != null ? (
+              <span className="mini-number">
+                <b>{Math.round(qps)}</b>
+                {s.metrics?.spark?.length ? <Sparkline values={s.metrics.spark} /> : null}
+              </span>
+            ) : (
+              <span className="muted">—</span>
+            ),
+          href: "/inference-services",
+        };
+      }),
+    [services, t],
+  );
+
+  const devRows: WorkRow[] = useMemo(
+    () =>
+      environments.map((d) => {
+        const typeLabel = d.type === "jupyter" ? "JupyterLab" : d.type === "ssh" ? "SSH" : "VS Code";
+        const status = d.running
+          ? { label: t("ov.status.running"), tone: "green" }
+          : { label: t("ov.status.stopped"), tone: "" };
+        return {
+          key: `${d.namespace}/${d.name}`,
+          name: d.name,
+          sub: `${typeLabel} · ${d.namespace}`,
+          glyph: typeLabel,
+          status,
+          spec: `${d.resources?.cpu ?? "—"} 核 / ${(d.resources?.memory ?? "—").replace("Gi", "")} GiB`,
+          end: <span className="muted">{relativeAge(d.createdAt, en)}</span>,
+          href: "/dev-environments",
+        };
+      }),
+    [environments, t, en],
+  );
+
+  const vmRows: WorkRow[] = useMemo(
+    () =>
+      initialVMs.map((vm) => ({
+        key: `${vm.namespace}/${vm.name}`,
+        name: vm.name,
+        sub: `${vm.os} · ${vm.namespace}`,
+        glyph: vm.os,
+        status:
+          vm.status === "Running"
+            ? { label: t("ov.status.running"), tone: "green" }
+            : vm.status === "Stopped"
+              ? { label: t("ov.status.stopped"), tone: "" }
+              : vm.status === "Starting"
+                ? { label: t("ov.status.starting"), tone: "orange" }
+                : { label: t("ov.status.error"), tone: "red" },
+        spec: `${vm.cpu} 核 / ${vm.memory} GiB`,
+        end: <span className="muted">{vm.ip}</span>,
+        href: "/virtual-machines#vms",
+      })),
+    [t],
+  );
+
+  const tabMeta = [
+    { label: t("nav.inference"), rows: inferenceRows, href: "/inference-services", heading: t("ov.col.name"), end: t("ov.col.inf.end"), spec: t("ov.col.inf.spec") },
+    { label: t("nav.devenv"), rows: devRows, href: "/dev-environments", heading: t("ov.col.dev.name"), end: t("ov.col.dev.end"), spec: t("ov.col.dev.spec") },
+    { label: t("nav.vms"), rows: vmRows, href: "/virtual-machines#vms", heading: t("ov.col.vm.name"), end: t("ov.col.vm.end"), spec: t("ov.col.vm.spec") },
+  ];
+  const meta = tabMeta[workTab];
+  const filtered = meta.rows.filter((r) =>
+    `${r.name} ${r.sub} ${r.spec}`.toLowerCase().includes(term.trim().toLowerCase()),
+  );
+  const pageCount = Math.max(1, Math.ceil(filtered.length / WORK_PAGE_SIZE));
+  const safePage = Math.min(workPage, pageCount);
+  const visibleRows = filtered.slice((safePage - 1) * WORK_PAGE_SIZE, safePage * WORK_PAGE_SIZE);
+
+  const selectTab = (i: WorkTab) => {
+    setWorkTab(i);
+    setTerm("");
+    setWorkPage(1);
+  };
+
+  // ── GPU pool ─────────────────────────────────────────────────────────────
+  const pool = data?.gpu;
+  const chips: PoolChip[] = useMemo(() => {
+    if (!pool) return [];
+    const make = (count: number, color: string, label: string) =>
+      Array.from({ length: Math.max(0, count) }, (_, i) => ({
+        color,
+        label,
+        hint: t("ov.pool.cellHint", { name: label, state: `#${i + 1}` }),
+      }));
+    return [
+      ...make(pool.compute, "var(--pool-a)", t("ov.pool.computeShort")),
+      ...make(pool.inference, "var(--pool-b)", t("ov.pool.inferenceShort")),
+      ...make(pool.free, "var(--idle)", t("ov.pool.freeShort")),
+    ];
+  }, [pool, t]);
+  const allocPct = totalCards > 0 ? Math.round((allocated / totalCards) * 100) : 0;
+
+  const inbox = data
     ? [
-        {
-          dataOdId: "kpi-nodes",
-          label: t("ov.kpi.nodes.label"),
-          meta: t("ov.kpi.nodes.meta"),
-          value: data.nodes.total,
-          unit: t("ov.kpi.nodes.unit"),
-          footKey: "ov.kpi.nodes.foot",
-          footParams: {
-            ready: String(data.nodes.ready),
-            notReady: String(data.nodes.total - data.nodes.ready),
-          },
-          // Nodes drill into the /dashboards landing with Resource Overview
-          // preselected: the full per-node CPU/GPU/Memory/RDMA usage rows.
-          href: `/dashboards?dashboard=${DEFAULT_DASHBOARD_NAME}`,
-        },
-        {
-          dataOdId: "kpi-gpu",
-          label: t("ov.kpi.gpu.label"),
-          meta: t("ov.kpi.gpu.meta", { count: String(data.gpu.vendors) }),
-          value: data.gpu.totalCards,
-          unit: t("ov.kpi.gpu.unit"),
-          footKey: data.trend ? "ov.kpi.gpu.foot" : null,
-          footParams: data.trend
-            ? { util: `${trendLast(data.trend.util)}%`, mem: `${trendLast(data.trend.mem)}%` }
-            : null,
-          // The GPU card lands on the same full Resource Overview. The node
-          // rows are only hidden once a specific GPU is picked, so arriving
-          // here with gpu=All still shows every panel.
-          href: `/dashboards?dashboard=${DEFAULT_DASHBOARD_NAME}`,
-        },
-        {
-          dataOdId: "kpi-inference",
-          label: t("ov.kpi.inf.label"),
-          meta: t("ov.kpi.inf.meta"),
-          value: data.inference.total,
-          unit: t("ov.kpi.inf.unit"),
-          footKey: "ov.kpi.inf.foot",
-          footParams: {
-            ready: String(data.inference.ready),
-            progressing: String(data.inference.progressing),
-          },
-          href: "/dashboards?dashboard=inference-service-dashboard",
-        },
-        {
-          dataOdId: "kpi-devenv",
-          label: t("ov.kpi.dev.label"),
-          meta: t("ov.kpi.dev.meta"),
-          value: data.devenv.total,
-          unit: t("ov.kpi.dev.unit"),
-          footKey: "ov.kpi.dev.foot",
-          footParams: {
-            running: String(data.devenv.running),
-            stopped: String(data.devenv.stopped),
-          },
-          // Dev environments land on the /dashboards landing with the Dev
-          // Environment dashboard preselected (cluster-wide per-node GPU, CPU,
-          // memory, network and storage usage).
-          href: "/dashboards?dashboard=dev-environment-dashboard",
-        },
-      ]
+        data.nodes.ready < data.nodes.total
+          ? {
+              icon: "triangle-alert" as const,
+              tone: "orange",
+              title: t("ov.inbox.nodes"),
+              sub: t("ov.inbox.nodesSub", { ready: data.nodes.ready, total: data.nodes.total }),
+              href: "/virtual-machines",
+            }
+          : null,
+        data.inference.ready < data.inference.total
+          ? {
+              icon: "box" as const,
+              tone: "teal",
+              title: t("ov.inbox.inference"),
+              sub: t("ov.inbox.inferenceSub", { count: data.inference.total - data.inference.ready }),
+              href: "/inference-services",
+            }
+          : null,
+        data.devenv.stopped > 0
+          ? {
+              icon: "square-terminal" as const,
+              tone: "purple",
+              title: t("ov.inbox.devenv"),
+              sub: t("ov.inbox.devenvSub", { count: data.devenv.stopped }),
+              href: "/dev-environments",
+            }
+          : null,
+      ].filter(Boolean)
     : [];
 
-  return (
-    <Box sx={{ p: "26px 28px 64px", mx: "auto", width: "100%" }}>
-      <Box
-        data-od-id="page-head"
-        sx={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "20px", mb: "22px" }}
-      >
-        <Box>
-          <Typography sx={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.015em", lineHeight: 1.2, color: "text.primary" }}>
-            {t("nav.overview")}
-          </Typography>
-          <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>
-            {data ? t("ov.sub", { version: data.nodes.version ?? "—", nodes: String(data.nodes.total) }) : ""}
-          </Typography>
-        </Box>
-      </Box>
+  const openNotifications = () => window.dispatchEvent(new CustomEvent("cs:open-notifications"));
 
-      {failed ? (
-        <Box
-          data-od-id="overview-error"
-          sx={{
-            border: 1,
-            borderColor: "divider",
-            borderRadius: "var(--radius)",
-            bgcolor: "background.paper",
-            p: "32px 20px",
-            textAlign: "center",
+  return (
+    <>
+      <section className="hero" data-od-id="page-head">
+        <div className="frame hero-in">
+          <div className="h-scene" aria-hidden="true">
+            <div className="h-board">
+              <img src={withBasePath("/cluster-board.svg")} alt="" />
+            </div>
+          </div>
+          <div className="hero-info">
+            <div className="h-title">
+              <h1>{t("ov.hero.title")}</h1>
+              {failed ? (
+                <span
+                  data-od-id="overview-error"
+                  className="cluster-label"
+                  role="status"
+                  style={{ borderColor: "#ffb33c66", background: "#ffb33c14", color: "#ffd9c9" }}
+                >
+                  <i style={{ background: "var(--orange)", boxShadow: "none" }} />
+                  {t("ov.loadError", { error: errorMsg })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setData(null);
+                      setFailed(false);
+                      setErrorMsg("");
+                      setReloadKey((k) => k + 1);
+                      loadOverview();
+                    }}
+                    style={{ color: "#fff", fontWeight: 600, marginLeft: 4 }}
+                  >
+                    {t("ov.retry")}
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  data-od-id={data ? "cluster-label" : "overview-loading"}
+                  className="cluster-label"
+                  title={t("ov.cluster.title")}
+                  onClick={() => data && setClusterOpen(true)}
+                >
+                  <i />
+                  {data ? t("ov.sub", { version: data.nodes.version ?? "—", nodes: String(data.nodes.total) }) : t("ov.loading")}
+                  <Icon name="chevron-down" size={14} />
+                </button>
+              )}
+            </div>
+            <div className="h-stats" data-od-id="kpi-row">
+              {stats.map((stat) => (
+                <Link
+                  key={stat.id}
+                  href={stat.href}
+                  data-od-id={stat.id}
+                  title={t("ov.stat.view", { label: stat.label })}
+                  className="h-stat"
+                >
+                  <span>
+                    <Icon name={stat.icon} size={16} />
+                    {stat.label}
+                  </span>
+                  <strong>
+                    {stat.value}
+                    {stat.unit ? (
+                      stat.unit.startsWith("%") ? (
+                        <small>{stat.unit}</small>
+                      ) : (
+                        <em>{stat.unit}</em>
+                      )
+                    ) : null}
+                  </strong>
+                </Link>
+              ))}
+            </div>
+            <div className="hero-actions">
+              <div className="menu-box" ref={newMenuRef}>
+                <button
+                  type="button"
+                  className="h-create"
+                  aria-expanded={newOpen}
+                  onClick={() => setNewOpen((v) => !v)}
+                >
+                  <Icon name="plus" size={18} />
+                  {t("ov.action.create")}
+                  <Icon name="chevron-down" size={15} />
+                </button>
+                <div className="menu-pop" hidden={!newOpen}>
+                  <Link href="/inference-services" onClick={() => setNewOpen(false)}>
+                    <Icon name="boxes" size={17} />
+                    {t("ov.action.inference")}
+                  </Link>
+                  <Link href="/dev-environments" onClick={() => setNewOpen(false)}>
+                    <Icon name="square-terminal" size={17} />
+                    {t("ov.action.devenv")}
+                  </Link>
+                  <Link href="/virtual-machines#vms" onClick={() => setNewOpen(false)}>
+                    <Icon name="monitor" size={17} />
+                    {t("ov.action.vm")}
+                  </Link>
+                </div>
+              </div>
+              <Link className="h-watch" href="/dashboards">
+                <Icon name="activity" size={17} />
+                {t("ov.action.monitor")}
+              </Link>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div className="frame home-deck">
+        <section className="panel" data-od-id="workloads-panel">
+          <div className="work-title">
+            <h2>{t("ov.workloads.title")}</h2>
+            <div className="row">
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("ov.workloads.search", { type: meta.label })}
+                aria-label={t("ov.workloads.search", { type: meta.label })}
+                onClick={() => {
+                  setSearchOpen((v) => !v);
+                  setTerm("");
+                }}
+              >
+                <Icon name={searchOpen ? "x" : "search"} size={17} />
+              </button>
+              <span className="w-vertical" />
+              <Link className="h-all" href={meta.href}>
+                {t("ov.workloads.all")}
+                <Icon name="arrow-up-right" size={15} />
+              </Link>
+            </div>
+          </div>
+          {searchOpen ? (
+            <div className="work-lookup">
+              <Icon name="search" size={16} />
+              <input
+                ref={inputRef}
+                type="search"
+                value={term}
+                placeholder={t("ov.workloads.searchPlaceholder", { type: meta.label })}
+                aria-label={t("ov.workloads.searchPlaceholder", { type: meta.label })}
+                onChange={(event) => {
+                  setTerm(event.target.value);
+                  setWorkPage(1);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    setSearchOpen(false);
+                    setTerm("");
+                  }
+                }}
+              />
+            </div>
+          ) : (
+            <div className="work-tabs" role="tablist">
+              {tabMeta.map((tab, i) => (
+                <button
+                  key={tab.label}
+                  type="button"
+                  role="tab"
+                  aria-pressed={workTab === i}
+                  aria-selected={workTab === i}
+                  onClick={() => selectTab(i as WorkTab)}
+                >
+                  {tab.label} <b>{tab.rows.length}</b>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="work-labels">
+            <span>{meta.heading}</span>
+            <span>{t("ov.col.status")}</span>
+            <span>{meta.spec}</span>
+            <span>{meta.end}</span>
+            <span />
+          </div>
+          {visibleRows.length ? (
+            visibleRows.map((row) => (
+              <Link key={row.key} href={row.href} className="work-line">
+                <span className="work-entity">
+                  <span className="work-logo">
+                    <ModelGlyph name={row.glyph} size={26} />
+                  </span>
+                  <span className="work-txt">
+                    <b>{row.name}</b>
+                    <small>{row.sub}</small>
+                  </span>
+                </span>
+                <div className="work-phase">
+                  <span className={`status${row.status.tone ? ` status-${row.status.tone}` : ""}`}>{row.status.label}</span>
+                </div>
+                <span className="work-spec">{row.spec}</span>
+                <div className="work-end">{row.end}</div>
+                <span className="icon-btn more-work" aria-label={t("ov.workloads.more", { name: row.name })}>
+                  <Icon name="ellipsis" size={19} />
+                </span>
+              </Link>
+            ))
+          ) : (
+            <div className="empty">{t("ov.workloads.empty", { type: meta.label })}</div>
+          )}
+          <div className="work-foot row between">
+            <span>{t("ov.workloads.total", { count: filtered.length })}</span>
+            {pageCount > 1 ? (
+              <div className="row">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t("ov.workloads.prev")}
+                  disabled={safePage === 1}
+                  onClick={() => setWorkPage((p) => Math.max(1, p - 1))}
+                >
+                  <Icon name="chevron-left" size={16} />
+                </button>
+                {safePage} / {pageCount}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t("ov.workloads.next")}
+                  disabled={safePage === pageCount}
+                  onClick={() => setWorkPage((p) => Math.min(pageCount, p + 1))}
+                >
+                  <Icon name="chevron-right" size={16} />
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </section>
+
+        <aside>
+          <section className="panel home-pool">
+            <div className="row between">
+              <h2>{t("ov.pool.title")}</h2>
+              <Link className="h-all" href={dashHref()}>
+                {t("ov.pool.detail")}
+                <Icon name="arrow-up-right" size={15} />
+              </Link>
+            </div>
+            <div className="pool-percent">
+              <b>
+                {totalCards > 0 ? allocPct : "—"}
+                {totalCards > 0 ? <small>%</small> : null}
+              </b>
+              <span>{t("ov.pool.allocated", { used: allocated, total: totalCards })}</span>
+            </div>
+            <div className="pool-cells" role="group" aria-label={t("ov.pool.title")}>
+              {chips.map((chip, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  style={{ "--cell": chip.color } as CSSProperties}
+                  data-hint={chip.hint}
+                  aria-label={chip.hint}
+                  title={chip.hint}
+                />
+              ))}
+            </div>
+            <div className="pool-key">
+              <Link href={dashHref()}>
+                <i style={{ background: "var(--pool-a)" }} />
+                {t("ov.pool.computeShort")} <b>{pool?.compute ?? 0}</b>
+              </Link>
+              <Link href={dashHref()}>
+                <i style={{ background: "var(--pool-b)" }} />
+                {t("ov.pool.inferenceShort")} <b>{pool?.inference ?? 0}</b>
+              </Link>
+              <Link href={dashHref()}>
+                <i style={{ background: "var(--idle)" }} />
+                {t("ov.pool.freeShort")} <b>{pool?.free ?? 0}</b>
+              </Link>
+            </div>
+          </section>
+
+          <section className="panel home-inbox">
+            <div className="row between">
+              <h2>
+                {t("ov.inbox.title")} <small>{inbox.length}</small>
+              </h2>
+              <button type="button" className="h-all" onClick={openNotifications}>
+                {t("ov.inbox.center")}
+                <Icon name="arrow-up-right" size={15} />
+              </button>
+            </div>
+            {inbox.length ? (
+              inbox.map((item) =>
+                item ? (
+                  <Link key={item.title} href={item.href} className="inbox-item">
+                    <i style={{ "--c": `var(--${item.tone})` } as CSSProperties}>
+                      <Icon name={item.icon} size={18} />
+                    </i>
+                    <div>
+                      <b>{item.title}</b>
+                      <small>{item.sub}</small>
+                    </div>
+                    <Icon name="chevron-right" size={16} />
+                  </Link>
+                ) : null,
+              )
+            ) : (
+              <div className="empty" style={{ padding: "20px 0", fontSize: 13 }}>
+                {data ? t("ov.inbox.ok") : t("ov.loading")}
+              </div>
+            )}
+          </section>
+        </aside>
+      </div>
+
+      <footer className="frame h-tail">
+        <span>
+          {title || DEFAULT_BRAND}
+          {subtitle ? ` · ${subtitle}` : ""} · {t("ov.foot.env")}
+        </span>
+        <a href={withBasePath("/docs")} style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "inherit" }}>
+          <Icon name="circle-help" size={15} />
+          {t("ov.foot.help")}
+        </a>
+      </footer>
+
+      {clusterOpen && data ? (
+        <div
+          className="shade"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setClusterOpen(false);
           }}
         >
-          <Typography sx={{ fontSize: 13, color: "text.secondary" }}>
-            {t("ov.loadError", { error: errorMsg })}
-          </Typography>
-          <Button
-            size="small"
-            variant="outlined"
-            onClick={() => {
-              setData(null);
-              setFailed(false);
-              setErrorMsg("");
-              setReloadKey((k) => k + 1);
-            }}
-            sx={{ mt: "12px", textTransform: "none", fontSize: 12.5 }}
-          >
-            {t("ov.retry")}
-          </Button>
-        </Box>
-      ) : !data ? (
-        <Box
-          data-od-id="overview-loading"
-          sx={{ p: "48px 20px", textAlign: "center", fontSize: 13, color: "text.secondary" }}
-        >
-          {t("ov.loading")}
-        </Box>
-      ) : (
-        <>
-          <Box
-            data-od-id="kpi-row"
-            sx={{
-              display: "grid",
-              gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)", md: "repeat(4, 1fr)" },
-              gap: "14px",
-              mb: "14px",
-            }}
-          >
-            {kpis.map((kpi) => (
-              <KpiCard key={kpi.dataOdId} kpi={kpi} />
-            ))}
-          </Box>
-
-          <Box
-            data-od-id="usage-section"
-            sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", lg: "2fr 1fr" }, gap: "14px" }}
-          >
-            <TrendCard series={data.trend} />
-            <AllocationCard
-              total={data.gpu.totalCards}
-              compute={data.gpu.compute}
-              inference={data.gpu.inference}
-              free={data.gpu.free}
-            />
-          </Box>
-        </>
-      )}
-    </Box>
+          <section className="modal" style={{ width: 410 }} role="dialog" aria-modal="true" aria-label={t("ov.cluster.title")}>
+            <header className="modal-title">
+              <h2>{t("ov.cluster.title")}</h2>
+              <button type="button" className="icon-btn" aria-label={t("shell.close")} onClick={() => setClusterOpen(false)}>
+                <Icon name="x" size={19} />
+              </button>
+            </header>
+            <div className="modal-body">
+              <div className="stack">
+                <div className="row between">
+                  <span>{t("ov.cluster.status")}</span>
+                  <span className="status status-green">{t("ov.cluster.healthy")}</span>
+                </div>
+                <div className="row between">
+                  <span>{t("ov.cluster.version")}</span>
+                  <b>{data.nodes.version ?? "—"}</b>
+                </div>
+                <div className="row between">
+                  <span>{t("ov.cluster.nodeReady")}</span>
+                  <b>
+                    {data.nodes.ready} / {data.nodes.total}
+                  </b>
+                </div>
+                <div className="row between">
+                  <span>{t("ov.cluster.gpu")}</span>
+                  <b>{t("ov.cluster.gpuValue", { total: data.gpu.totalCards })}</b>
+                </div>
+                <div className="row between">
+                  <span>{t("ov.cluster.pools")}</span>
+                  <b>{t("ov.cluster.poolsValue")}</b>
+                </div>
+              </div>
+            </div>
+            <footer className="modal-foot">
+              <Link className="btn primary" href="/dashboards" onClick={() => setClusterOpen(false)}>
+                {t("ov.cluster.openDash")}
+              </Link>
+            </footer>
+          </section>
+        </div>
+      ) : null}
+    </>
   );
 }

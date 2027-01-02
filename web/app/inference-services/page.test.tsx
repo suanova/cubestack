@@ -39,6 +39,19 @@ describe("inference services page", () => {
     return { container, root };
   }
 
+  /**
+   * Open the first service's detail drawer. The page no longer auto-opens a
+   * detail; specs that read the first row's panel click it here.
+   */
+  async function openFirstDetail(container: HTMLElement) {
+    if (container.querySelector('[data-od-id^="svc-detail-"]')) return;
+    const row = container.querySelector('[data-od-id^="svc-row-"]') as HTMLElement | null;
+    expect(row).not.toBeNull();
+    await act(async () => {
+      (row as HTMLElement).click();
+    });
+  }
+
   function stubData(items: unknown[], ok = true) {
     vi.stubGlobal(
       "fetch",
@@ -79,10 +92,11 @@ describe("inference services page", () => {
     act(() => root.unmount());
   });
 
-  it("renders the service table and defaults to the first service's detail", async () => {
+  it("renders the service table and opens the first service's detail on click", async () => {
     stubData(inferenceServiceList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // Service rows from real data.
     const rows = container.querySelectorAll('[data-od-id^="svc-row-"]');
@@ -134,6 +148,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const row = container.querySelector('[data-od-id="svc-row-qwen38-27b"]') as HTMLElement;
     expect(row.textContent).toContain("8 × MXC550");
@@ -164,6 +179,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const row = container.querySelector('[data-od-id="svc-row-dsv4-flash-multinode"]') as HTMLElement;
     expect(row.textContent).toContain("16 × MXC550");
@@ -208,6 +224,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // Locate the row in the parameters card rather than searching the page:
     // the replicas table renders the same integer, so a page-wide match would
@@ -235,6 +252,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.textContent).toContain("集群内端点(AI Gateway)");
     expect(container.textContent).toContain(
@@ -335,42 +353,36 @@ describe("inference services page", () => {
     act(() => root.unmount());
   });
 
-  it("keeps the stored service when the initial list request fails", async () => {
+  it("starts with no detail open, ignoring any stored selection", async () => {
     localStorage.setItem("cubestack.inference-services.selected", "project-a/dsv4-flash-pd");
-    stubData([], false);
-    const { root } = renderPage();
+    stubData(inferenceServiceList());
+    const { container, root } = renderPage();
     await act(async () => {});
 
-    // A 500 says nothing about whether the service still exists, so the key
-    // must survive for the next successful load to restore.
+    // Arriving on the page shows the gallery only: no detail drawer opens until
+    // a card or row is clicked, and an old stored selection does not reopen one.
+    expect(container.querySelector('[data-od-id^="svc-detail-"]')).toBeNull();
+    expect(container.querySelector('[data-od-id="detail-drawer"]')).toBeNull();
+    expect(container.textContent).not.toContain("访问端点");
+    const row = container.querySelector('[data-od-id="svc-row-dsv4-flash-pd"]') as HTMLElement;
+    expect(row.getAttribute("aria-expanded")).toBe("false");
     expect(localStorage.getItem("cubestack.inference-services.selected")).toBe("project-a/dsv4-flash-pd");
 
     act(() => root.unmount());
   });
 
-  it("survives a storage getter that throws, and renders with no selection", async () => {
+  it("still renders when storage access throws", async () => {
     const real = Storage.prototype.getItem;
-    const realSet = Storage.prototype.setItem;
-    const realRemove = Storage.prototype.removeItem;
-    // Only the selection key is denied: the locale read must keep working or the
-    // page renders in English and the assertions below target the wrong strings.
     vi.spyOn(Storage.prototype, "getItem").mockImplementation((key: string) => {
       if (key === "cubestack.inference-services.selected") throw new Error("denied");
       return real.call(window.localStorage, key);
-    });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation((key: string, value: string) => {
-      if (key === "cubestack.inference-services.selected") throw new Error("denied");
-      return realSet.call(window.localStorage, key, value);
-    });
-    vi.spyOn(Storage.prototype, "removeItem").mockImplementation((key: string) => {
-      if (key === "cubestack.inference-services.selected") throw new Error("denied");
-      return realRemove.call(window.localStorage, key);
     });
     try {
       stubData(inferenceServiceList());
       const { container, root } = renderPage();
       await act(async () => {});
       expect(container.textContent).toContain("dsv4-flash-pd");
+      expect(container.querySelector('[data-od-id^="svc-detail-"]')).toBeNull();
       act(() => root.unmount());
     } finally {
       vi.restoreAllMocks();
@@ -475,6 +487,7 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const input = container.querySelector('[data-od-id="scale-env-value-0"] input') as HTMLInputElement;
     expect(input).not.toBeNull();
@@ -516,6 +529,7 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     await act(async () => {
       (container.querySelector('[data-od-id="scale-env-delete-0"]') as HTMLElement).click();
@@ -561,6 +575,7 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const numInput = container.querySelector('input[type="number"]') as HTMLInputElement;
     await act(async () => {
@@ -593,6 +608,7 @@ describe("inference services page", () => {
     stubData(list);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The select shows the first declared entry (an enum select needs a value
     // inside the set) and renders it as text; a free-text input would show none.
@@ -628,6 +644,7 @@ describe("inference services page", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const numInput = container.querySelector('input[type="number"]') as HTMLInputElement;
     await act(async () => {
@@ -670,8 +687,9 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
-    const inputs = container.querySelectorAll("input");
+    const inputs = container.querySelectorAll('input:not([type="search"])');
     expect(inputs).toHaveLength(2);
     const setValue = async (el: HTMLInputElement, v: string) => {
       await act(async () => {
@@ -722,8 +740,9 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
-    const inputs = container.querySelectorAll("input");
+    const inputs = container.querySelectorAll('input:not([type="search"])');
     expect(inputs).toHaveLength(2);
     const applyBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "应用");
     const setValue = async (el: HTMLInputElement, v: string) => {
@@ -796,6 +815,7 @@ describe("inference services page", () => {
     );
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const picker = container.querySelector('[data-od-id="scale-prefill_nodeSelector"]') as HTMLElement;
     expect(picker).not.toBeNull();
@@ -894,6 +914,7 @@ describe("inference services page", () => {
     stubData(list);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.querySelector('[data-od-id="metrics-empty"]')).toBeNull();
     // QPS value renders in the metrics grid.
@@ -936,6 +957,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.querySelector('[data-od-id="cond-note-RouteReady"]')?.textContent).toBe(
       ": Routes are published on the gateway",
@@ -977,6 +999,7 @@ describe("inference services page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const pill = (type: string) => container.querySelector(`[data-od-id="cond-${type}"]`);
     // A settled Progressing (False) wears the same success tint as a True
@@ -991,6 +1014,7 @@ describe("inference services page", () => {
     stubData(inferenceServiceList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The open row has the width to lay the action out, so it is a button.
     const openAct = container.querySelector('[data-od-id="act-del-dsv4-pro-pd"]');
@@ -1016,6 +1040,7 @@ describe("inference services page", () => {
     const calls = stubDeleteFetch(inferenceServiceList(), { ok: true });
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     await act(async () => {
       (container.querySelector('[data-od-id="act-del-dsv4-pro-pd"]') as HTMLElement).click();
@@ -1049,6 +1074,7 @@ describe("inference services page", () => {
     });
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     await act(async () => {
       (container.querySelector('[data-od-id="act-del-dsv4-pro-pd"]') as HTMLElement).click();

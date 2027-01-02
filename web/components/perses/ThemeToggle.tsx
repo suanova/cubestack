@@ -39,7 +39,7 @@ function SunIcon() {
   );
 }
 
-/** Theme toggle styled like the static prototype pages' `.theme-tog`. */
+/** Theme toggle styled as the masthead's round icon button (prototype .mast-ico). */
 export function ThemeToggle() {
   const mode = usePlatformTheme();
   const { t } = useI18n();
@@ -50,16 +50,13 @@ export function ThemeToggle() {
       title={t("theme.toggleTitle")}
       onClick={togglePlatformTheme}
       sx={{
-        width: 28,
-        height: 28,
+        width: 34,
+        height: 34,
         padding: 0,
-        border: 1,
-        borderColor: "divider",
-        borderRadius: 1,
-        color: "text.primary",
-        bgcolor: "background.paper",
-        "&:hover": { borderColor: "text.primary", bgcolor: "background.paper" },
-        "& svg": { width: 14, height: 14 },
+        borderRadius: "50%",
+        color: "#d3e2ff",
+        "&:hover": { background: "#82bdff24" },
+        "& svg": { width: 18, height: 18 },
       }}
     >
       {mode === "dark" ? <SunIcon /> : <MoonIcon />}

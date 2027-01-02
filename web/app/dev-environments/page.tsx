@@ -32,7 +32,12 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+
+import { DetailDrawer } from "@/components/ui/DetailDrawer";
+import { Icon } from "@/components/ui/Icon";
+import { ModelGlyph } from "@/components/ui/ModelGlyph";
 
 import type { DevEnvironmentSummary } from "@/app/api/devenvironments/route";
 import type { DevEnvImageOption, DevEnvOptionsResponse } from "@/app/api/devenvironments/options/route";
@@ -135,9 +140,6 @@ function StatusChip({ phase }: { phase: string | null }) {
 
 const envKey = (e: { namespace: string; name: string }) => `${e.namespace}/${e.name}`;
 
-/** Where the selected environment survives a refresh (SEL_STORAGE_KEY). */
-const SEL_STORAGE_KEY = "cubestack.dev-environments.selected";
-
 function fmtAge(createdAt: string | null): string {
   if (!createdAt) return "—";
   const diff = Date.now() - new Date(createdAt).getTime();
@@ -152,19 +154,9 @@ export default function DevEnvironmentsPage() {
   const { t } = useI18n();
 
   const [items, setItems] = useState<DevEnvironmentSummary[]>([]);
-  // Carry the selection across a refresh in localStorage (same convention as the
-  // locale), so reopening the page lands on the environment the reader was on
-  // rather than silently jumping back to the first one.
-  const [selKey, setSelKey] = useState<string | null>(() => {
-    // Storage can be denied by browser policy, and the getter itself can throw;
-    // a read failure is just "no remembered selection", not a crashing page.
-    if (typeof window === "undefined") return null;
-    try {
-      return window.localStorage.getItem(SEL_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  });
+  // The detail drawer opens only when the reader picks an environment (or
+  // after a create selects the new one); never auto-opened on arrival.
+  const [selKey, setSelKey] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
@@ -182,6 +174,10 @@ export default function DevEnvironmentsPage() {
   // start, stop and delete alike: only one action can be in flight at a time, so
   // a queue of them would be a queue of one.
   const [actionError, setActionError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [nsFilter, setNsFilter] = useState("");
+  const [order, setOrder] = useState("");
+  const [view, setView] = useState<"gallery" | "list">("gallery");
 
   // After a successful create, select the just-created env on next reload.
   const selectAfterLoad = useRef<string | null>(null);
@@ -209,7 +205,7 @@ export default function DevEnvironmentsPage() {
           if (justCreated && d.items.some((s) => envKey(s) === justCreated)) {
             return justCreated;
           }
-          return prev && d.items.some((s) => envKey(s) === prev) ? prev : d.items[0] ? envKey(d.items[0]) : null;
+          return prev && d.items.some((s) => envKey(s) === prev) ? prev : null;
         });
       })
       .catch((err: Error) => {
@@ -249,37 +245,51 @@ export default function DevEnvironmentsPage() {
 
   const selected = items.find((e) => envKey(e) === selKey) ?? null;
 
-  // Mirror the selection into storage so a refresh reopens the same
-  // environment instead of resetting to the first.
-  useEffect(() => {
-    // Don't fire while the list is still loading: an empty items on the
-    // first pass means "not loaded yet", not "nothing exists", and wiping the
-    // storage then would drop the selection a previous visit stored.
-    if (loading) return;
-    // A failed request is not an empty list either: items still describes the
-    // last successful response, so only a successful response may drop the key.
-    if (failed) return;
-    // Persist the choice once the list has settled; if the environment is gone
-    // (including a last-item delete, where an empty list is a real answer not an
-    // in-flight state) drop the stored key so the page never reopens a deleted
-    // one.
-    try {
-      if (selKey && items.some((e) => envKey(e) === selKey)) {
-        window.localStorage.setItem(SEL_STORAGE_KEY, selKey);
-      } else {
-        window.localStorage.removeItem(SEL_STORAGE_KEY);
-      }
-    } catch {
-      // Storage may be full or denied; a failed write must not change the
-      // in-memory selection nor interrupt the page.
-    }
-  }, [failed, loading, selKey, items]);
-
-  const visible = items.filter((e) => {
-    if (filter === "Running") return e.phase === "Running";
-    if (filter === "Stopped") return e.phase === "Stopped";
+  const matchesPhase = (e: DevEnvironmentSummary, f: Filter) => {
+    if (f === "Running") return e.phase === "Running";
+    if (f === "Stopped") return e.phase === "Stopped";
     return true;
-  });
+  };
+  const counts: Record<Filter, number> = {
+    all: items.length,
+    Running: items.filter((e) => matchesPhase(e, "Running")).length,
+    Stopped: items.filter((e) => matchesPhase(e, "Stopped")).length,
+  };
+  const namespaces = Array.from(new Set(items.map((e) => e.namespace))).sort();
+  const query = search.trim().toLowerCase();
+  const visible = items
+    .filter((e) => matchesPhase(e, filter))
+    .filter((e) => !nsFilter || e.namespace === nsFilter)
+    .filter((e) => {
+      if (!query) return true;
+      const gpu = e.resources.gpu;
+      return [e.name, e.namespace, e.image, e.type, gpu?.vendor ?? "", gpu?.model ?? ""]
+        .join(" ")
+        .toLowerCase()
+        .includes(query);
+    });
+  if (order) {
+    const [key, dir] = order.split("-");
+    const sign = dir === "desc" ? -1 : 1;
+    const metric = (e: DevEnvironmentSummary): string | number => {
+      if (key === "name") return e.name;
+      if (key === "cpu") return parseFloat(e.resources.cpu) || 0;
+      if (key === "count") return e.resources.gpu?.count ?? 0;
+      return "";
+    };
+    visible.sort((a, b) => {
+      const va = metric(a);
+      const vb = metric(b);
+      const cmp =
+        typeof va === "number" && typeof vb === "number"
+          ? va - vb
+          : String(va).localeCompare(String(vb), "zh-CN", { numeric: true });
+      return cmp * sign;
+    });
+  }
+  const runningItems = items.filter((e) => e.phase === "Running");
+  const runningCpu = runningItems.reduce((n, e) => n + (parseFloat(e.resources.cpu) || 0), 0);
+  const runningGpu = runningItems.reduce((n, e) => n + (e.resources.gpu?.count ?? 0), 0);
 
   /**
    * The row's click only marks the target. What deleting does to the workspace
@@ -337,152 +347,211 @@ export default function DevEnvironmentsPage() {
 
   return (
     <>
-      <Box sx={{ p: "26px 28px 64px", width: "100%", mx: "auto" }}>
-        <Box
-          data-od-id="page-head"
-          sx={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "20px", mb: "22px" }}
-        >
-          <Box>
-            <Typography sx={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.015em", color: "text.primary" }}>
-              {t("nav.devenv")}
-            </Typography>
-            <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>{t("dev.sub")}</Typography>
-          </Box>
-          <Box sx={{ display: "flex", gap: "10px", alignItems: "center" }}>
-            <Button
-              variant="contained"
-              disableElevation
+      <div className="wl-page">
+        <div className="page-head" data-od-id="page-head">
+          <div>
+            <h1>{t("nav.devenv")}</h1>
+            <p>
+              {t("dev.summary", {
+                running: String(runningItems.length),
+                cpu: String(runningCpu),
+                gpu: String(runningGpu),
+              })}
+            </p>
+          </div>
+          <div className="row wrap">
+            <Link className="btn wl-monitor" href="/dashboards?dashboard=dev-environment-dashboard">
+              <Icon name="activity" size={16} />
+              {t("dev.watch")}
+            </Link>
+            <button
+              type="button"
+              className="btn primary"
               data-od-id="create-env-btn"
               onClick={() => setWizardOpen(true)}
-              sx={{ textTransform: "none", fontSize: 13, fontWeight: 550 }}
             >
+              <Icon name="plus" size={17} />
               {t("dev.create.button")}
-            </Button>
-          </Box>
-        </Box>
+            </button>
+          </div>
+        </div>
 
         {failed ? (
-          <Box
-            data-od-id="dev-error"
-            sx={{ border: 1, borderColor: "divider", borderRadius: "var(--radius)", bgcolor: "background.paper", p: "32px 20px", textAlign: "center" }}
-          >
-            <Typography sx={{ fontSize: 13, color: "text.secondary" }}>{t("dev.loadError", { error: errorMsg })}</Typography>
-            <Button
-              size="small"
-              variant="outlined"
+          <div data-od-id="dev-error" className="wl-empty">
+            <Icon name="circle-alert" size={26} />
+            <p>{t("dev.loadError", { error: errorMsg })}</p>
+            <button
+              type="button"
+              className="btn"
               onClick={() => {
                 setLoading(true);
                 setFailed(false);
                 setReloadKey((k) => k + 1);
               }}
-              sx={{ mt: "12px", textTransform: "none", fontSize: 12.5 }}
             >
               {t("dev.retry")}
-            </Button>
-          </Box>
+            </button>
+          </div>
         ) : loading ? (
-          <Box data-od-id="dev-loading" sx={{ p: "48px 20px", textAlign: "center", fontSize: 13, color: "text.secondary" }}>
+          <div data-od-id="dev-loading" className="wl-loading">
             {t("dev.loading")}
-          </Box>
+          </div>
         ) : (
           <>
             {successNote ? (
-              <Box
-                data-od-id="dev-created-note"
-                role="status"
-                sx={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  mb: "12px",
-                  border: 1,
-                  borderColor: soft(STATUS_OK, 45),
-                  borderRadius: "8px",
-                  bgcolor: soft(STATUS_OK, 8),
-                  px: "12px",
-                  py: "8px",
-                  fontSize: 13,
-                  color: "text.primary",
-                }}
-              >
-                <Box component="span" sx={{ color: STATUS_OK }} aria-hidden="true">✓</Box>
+              <div data-od-id="dev-created-note" role="status" className="dev-created-note">
+                <Icon name="circle-check" size={16} />
                 {successNote}
-              </Box>
+              </div>
             ) : null}
-            <Box
-              data-od-id="dev-toolbar"
-              sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "14px", mb: "12px" }}
-            >
-              <Box
-                role="tablist"
-                aria-label={t("dev.filter.label")}
-                sx={{
-                  display: "inline-flex",
-                  border: 1,
-                  borderColor: "divider",
-                  borderRadius: "var(--radius)",
-                  p: "2px",
-                  gap: "2px",
-                  bgcolor: "background.paper",
-                }}
-              >
+            <div className="wl-tools" data-od-id="dev-toolbar">
+              <div className="wl-filter-tabs" role="tablist" aria-label={t("dev.filter.label")}>
                 {(
                   [
                     ["all", t("dev.filter.all")],
                     ["Running", t("dev.filter.running")],
                     ["Stopped", t("dev.filter.stopped")],
                   ] as Array<[Filter, string]>
-                ).map(([key, label]) => {
-                  const on = filter === key;
-                  return (
-                    <Box
-                      key={key}
-                      component="button"
-                      type="button"
-                      role="tab"
-                      aria-selected={on}
-                      onClick={() => setFilter(key)}
-                      sx={{
-                        border: 0,
-                        appearance: "none",
-                        background: "transparent",
-                        color: on ? "var(--bg)" : "var(--muted)",
-                        bgcolor: on ? "var(--fg)" : "transparent",
-                        fontWeight: on ? 550 : 500,
-                        px: "13px",
-                        py: "5px",
-                        borderRadius: "6px",
-                        fontSize: 12.5,
-                        lineHeight: 1.4,
-                        cursor: "pointer",
-                        whiteSpace: "nowrap",
-                        transition: "background-color .15s ease, color .15s ease",
-                        "&:hover": { color: on ? "var(--bg)" : "var(--fg)", bgcolor: on ? "var(--fg)" : "var(--surface)" },
-                      }}
-                    >
-                      {label}
-                    </Box>
-                  );
-                })}
-              </Box>
-              <Typography component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-                {t("dev.list.meta", { shown: String(visible.length), total: String(items.length) })}
-              </Typography>
-            </Box>
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === key}
+                    aria-pressed={filter === key}
+                    onClick={() => setFilter(key)}
+                  >
+                    {label} <span>{counts[key]}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="wl-tools-right">
+                <label className="wl-search">
+                  <Icon name="search" size={16} />
+                  <input
+                    className="input"
+                    type="search"
+                    placeholder={t("dev.search.placeholder")}
+                    aria-label={t("dev.search.aria")}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </label>
+                <select
+                  className="select wl-space"
+                  aria-label={t("dev.ns.label")}
+                  value={nsFilter}
+                  onChange={(e) => setNsFilter(e.target.value)}
+                >
+                  <option value="">{t("dev.ns.all")}</option>
+                  {namespaces.map((ns) => (
+                    <option key={ns} value={ns}>
+                      {ns}
+                    </option>
+                  ))}
+                </select>
+                <label className={"wl-order" + (order ? " is-sorted" : "")} title={t("dev.sort.label")}>
+                  <Icon name="arrow-down-wide-narrow" size={17} />
+                  <select aria-label={t("dev.sort.label")} value={order} onChange={(e) => setOrder(e.target.value)}>
+                    <option value="">{t("dev.sort.default")}</option>
+                    {[
+                      ["name-asc", `${t("dev.sort.name")} ${t("inf.sort.asc")}`],
+                      ["name-desc", `${t("dev.sort.name")} ${t("inf.sort.desc")}`],
+                      ["cpu-desc", `${t("dev.sort.cpu")} ${t("inf.sort.desc")}`],
+                      ["cpu-asc", `${t("dev.sort.cpu")} ${t("inf.sort.asc")}`],
+                      ["count-desc", `${t("dev.sort.count")} ${t("inf.sort.desc")}`],
+                      ["count-asc", `${t("dev.sort.count")} ${t("inf.sort.asc")}`],
+                    ].map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="wl-view" role="group" aria-label={t("dev.view.label")}>
+                  <button
+                    type="button"
+                    title={t("dev.view.gallery")}
+                    aria-label={t("dev.view.gallery")}
+                    aria-pressed={view === "gallery"}
+                    onClick={() => setView("gallery")}
+                  >
+                    <Icon name="layout-grid" size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    title={t("dev.view.list")}
+                    aria-label={t("dev.view.list")}
+                    aria-pressed={view === "list"}
+                    onClick={() => setView("list")}
+                  >
+                    <Icon name="list" size={16} />
+                  </button>
+                </div>
+              </div>
+            </div>
 
-            {/* The table carries the detail itself, under the row it belongs to,
-                so a row click is a disclosure: a second click on the open row
-                closes it again. */}
             <EnvTable
               items={visible}
               total={items.length}
               selectedKey={selected ? envKey(selected) : null}
               onSelect={(key) => setSelKey((prev) => (prev === key ? null : key))}
               onAct={runAction}
+              view={view}
             />
           </>
         )}
-      </Box>
+      </div>
+
+      {selected ? (
+        <DetailDrawer
+          title={t("dev.detail.title")}
+          onClose={() => setSelKey(null)}
+          testId={`dev-detail-${selected.name}`}
+          footer={
+            <div className="wl-foot row between">
+              <button
+                type="button"
+                className="btn danger"
+                data-od-id="drawer-delete"
+                onClick={() => runAction(selected, "del")}
+              >
+                <Icon name="trash-2" size={15} />
+                {t("dev.act.delete")}
+              </button>
+              <div className="row">
+                <Link className="btn" href="/dashboards?dashboard=dev-environment-dashboard">
+                  <Icon name="activity" size={15} />
+                  {t("dev.watch")}
+                </Link>
+                <button
+                  type="button"
+                  className="btn primary"
+                  data-od-id="drawer-power"
+                  onClick={() => runAction(selected, selected.phase === "Running" ? "stop" : "start")}
+                >
+                  {selected.phase === "Running" ? t("dev.act.stop") : t("dev.act.start")}
+                </button>
+              </div>
+            </div>
+          }
+        >
+          <div className="wl-hero row">
+            <ModelGlyph
+              name={selected.type === "jupyter" ? "J" : selected.type === "ssh" ? "S" : "V"}
+              size={43}
+            />
+            <div>
+              <h3>{selected.name}</h3>
+              <span className="small muted">
+                {selected.namespace} · {t(TYPE_LABEL[selected.type])}
+              </span>
+            </div>
+            <StatusChip phase={selected.phase} />
+          </div>
+          <DetailPanel e={selected} onAct={runAction} />
+        </DetailDrawer>
+      ) : null}
 
       <CreateWizard
         key={wizardOpen ? "open" : "closed"}
@@ -491,10 +560,6 @@ export default function DevEnvironmentsPage() {
         onClose={() => setWizardOpen(false)}
         onCreated={(namespace, name) => {
           selectAfterLoad.current = `${namespace}/${name}`;
-          // The new row may not match the active filter (a Stopped filter hides a
-          // Pending/Running environment, leaving the table on "no matches" while
-          // the object exists). Cut back to All so the created one is visible
-          // where the user was looking.
           setFilter("all");
           setSuccessNote(t("dev.created", { namespace, name }));
           if (noteTimer.current) clearTimeout(noteTimer.current);
@@ -504,8 +569,6 @@ export default function DevEnvironmentsPage() {
         }}
       />
 
-      {/* Mounted only while there is something to delete, so the prompt cannot
-          outlive the environment it names. */}
       {pendingDelete ? (
         <DeleteEnvDialog
           e={pendingDelete}
@@ -629,6 +692,7 @@ function EnvTable({
   selectedKey,
   onSelect,
   onAct,
+  view,
 }: {
   items: DevEnvironmentSummary[];
   /** How many environments exist before the filter: the table is empty because
@@ -638,140 +702,232 @@ function EnvTable({
   selectedKey: string | null;
   onSelect: (key: string) => void;
   onAct: (e: DevEnvironmentSummary, act: string) => void;
+  view: "gallery" | "list";
 }) {
   const { t } = useI18n();
-  const thSx = {
-    textAlign: "left" as const,
-    fontFamily: "var(--font-mono)",
-    fontSize: 10.5,
-    letterSpacing: "0.08em",
-    textTransform: "uppercase" as const,
-    color: "var(--muted)",
-    fontWeight: 500,
-    padding: "10px 14px",
-    borderBottom: "1px solid var(--border)",
-    whiteSpace: "nowrap" as const,
+  if (items.length === 0) {
+    return (
+      <div data-od-id="dev-table">
+        <div className="wl-empty">
+          <Icon name={total === 0 ? "inbox" : "search"} size={26} />
+          <p>{total === 0 ? t("dev.empty") : t("dev.filter.none")}</p>
+        </div>
+      </div>
+    );
+  }
+  const gpuOf = (e: DevEnvironmentSummary): string => {
+    const gpu = e.resources.gpu;
+    const vendor = gpu && gpu.vendor !== "nvidia" ? gpu.vendor : "GPU";
+    return gpu ? `${gpu.count} × ${vendor}${gpu.model ? ` · ${gpu.model}` : ""}` : t("dev.gpu.none");
   };
-  return (
-    <Box data-od-id="dev-table" sx={{ border: 1, borderColor: "divider", borderRadius: "var(--radius)", bgcolor: "background.paper", overflow: "hidden" }}>
-      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", px: "18px", py: "13px", borderBottom: 1, borderColor: "divider" }}>
-        <Typography sx={{ fontSize: 14, fontWeight: 600 }}>{t("dev.list.title")}</Typography>
-        <Typography component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-          {t("dev.list.meta", { shown: String(items.length), total: String(items.length) })}
-        </Typography>
-      </Box>
-      <Box sx={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
-          <thead>
-            <tr>
-              <th style={{ ...thSx, width: "26%" }}>{t("dev.col.env")}</th>
-              <th style={thSx}>{t("dev.col.resources")}</th>
-              <th style={thSx}>{t("dev.col.gpu")}</th>
-              <th style={thSx}>{t("dev.col.status")}</th>
-              <th style={thSx}>{t("dev.col.node")}</th>
-              <th style={{ ...thSx, textAlign: "right" }}>{t("dev.col.ops")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.flatMap((e) => {
-              const sel = envKey(e) === selectedKey;
-              // The accelerator cell: "2 × nvidia · H200", or the no-accelerator
-              // label when the environment carries no spec.resources.gpu block.
-              // The model is appended only when one was pinned — an environment
-              // that left it open says so by saying nothing. NVIDIA is the only
-              // vendor the cell calls by a generic name; every vendor added since
-              // is named, so it cannot silently read as just "GPU".
-              const gpu = e.resources.gpu;
-              const gpuVendor = gpu && gpu.vendor !== "nvidia" ? gpu.vendor : "GPU";
-              const gpuText = gpu
-                ? `${gpu.count} × ${gpuVendor}${gpu.model ? ` · ${gpu.model}` : ""}`
-                : t("dev.gpu.none");
-              const row = (
-                <tr
-                  key={envKey(e)}
-                  data-od-id={`dev-row-${e.name}`}
-                  tabIndex={0}
-                  aria-selected={sel}
-                  // The row discloses the detail below it rather than pointing at
-                  // a column beside the table, so its open state is announced the
-                  // way a disclosure's is.
-                  aria-expanded={sel}
-                  onClick={() => onSelect(envKey(e))}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter" || ev.key === " ") {
-                      ev.preventDefault();
-                      onSelect(envKey(e));
-                    }
-                  }}
-                  style={{ cursor: "pointer", background: sel ? "var(--accent-soft)" : "transparent" }}
-                  onMouseEnter={(ev) => {
-                    if (!sel) (ev.currentTarget as HTMLElement).style.background = "var(--surface)";
-                  }}
-                  onMouseLeave={(ev) => {
-                    (ev.currentTarget as HTMLElement).style.background = sel ? "var(--accent-soft)" : "transparent";
-                  }}
-                >
-                  <td style={tdSx}>
-                    <Box sx={{ display: "flex", alignItems: "center", gap: "9px", fontWeight: 600, fontSize: 13.5 }}>
-                      <Caret open={sel} />
-                      {e.name}
-                      <TypeBadge type={e.type} />
-                    </Box>
-                  </td>
-                  <td style={tdSx}>
-                    <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
-                      {t("dev.cpu.cores", { n: e.resources.cpu })} / {e.resources.memory}
-                    </Box>
-                  </td>
-                  <td style={tdSx}>
-                    <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 12, whiteSpace: "nowrap" }}>
-                      {gpuText}
-                    </Box>
-                  </td>
-                  <td style={tdSx}>
-                    <StatusChip phase={e.phase} />
-                  </td>
-                  <td style={tdSx}>
-                    <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
-                      {e.namespace} · {fmtAge(e.createdAt)}
-                    </Box>
-                  </td>
-                  <td style={{ ...tdSx, textAlign: "right" }}>
-                    <RowActions e={e} onAct={onAct} open={sel} />
-                  </td>
-                </tr>
-              );
-              if (!sel) return [row];
-              // The detail, in the table rather than in a column beside it: the
-              // panel keeps the environment's own row in view while it is read,
-              // and its row stays outside the `dev-row-` family the table counts.
-              return [
-                row,
-                <tr key={`${envKey(e)}/detail`} data-od-id={`dev-detail-${e.name}`}>
-                  <td
-                    colSpan={6}
-                    style={{ padding: 0, background: "var(--surface)", borderBottom: "1px solid var(--border)" }}
-                  >
-                    <Box sx={{ p: "18px 20px 20px" }}>
-                      <DetailPanel e={e} onAct={onAct} />
-                    </Box>
-                  </td>
-                </tr>,
-              ];
-            })}
-            {items.length === 0 && (
+  const memOf = (memory: string): string => {
+    const m = /^(\d+(?:\.\d+)?)Gi$/.exec(memory);
+    return m ? `${m[1]} GiB` : memory;
+  };
+  const sizeOf = (size: string): { value: string; unit: string } => {
+    const m = /^(\d+(?:\.\d+)?)Gi$/.exec(size);
+    return m ? { value: m[1], unit: "GiB" } : { value: size, unit: "" };
+  };
+  const count = (
+    <div className="wl-count small muted" aria-live="polite">
+      {t("dev.count", { shown: String(items.length) })}
+    </div>
+  );
+
+  if (view === "list") {
+    return (
+      <div data-od-id="dev-table">
+        <div className="table-wrap wl-table wl-dev">
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
+            <thead>
               <tr>
-                <td colSpan={6} style={{ ...tdSx, textAlign: "center", borderBottom: 0 }}>
-                  <Box sx={{ py: "20px", fontSize: 13, color: "text.secondary" }}>
-                    {total === 0 ? t("dev.empty") : t("dev.filter.none")}
-                  </Box>
-                </td>
+                <th>{t("dev.col.env")}</th>
+                <th>{t("dev.col.resources")}</th>
+                <th>{t("dev.col.gpu")}</th>
+                <th>{t("dev.col.status")}</th>
+                <th>{t("dev.col.node")}</th>
+                <th style={{ textAlign: "right" }}>{t("dev.col.ops")}</th>
               </tr>
-            )}
-          </tbody>
-        </table>
-      </Box>
-    </Box>
+            </thead>
+            <tbody>
+              {items.map((e) => {
+                const sel = envKey(e) === selectedKey;
+                return (
+                  <tr
+                    key={envKey(e)}
+                    data-od-id={`dev-row-${e.name}`}
+                    tabIndex={0}
+                    aria-selected={sel}
+                    aria-expanded={sel}
+                    onClick={() => onSelect(envKey(e))}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        onSelect(envKey(e));
+                      }
+                    }}
+                    style={{ cursor: "pointer", background: sel ? "var(--accent-soft)" : "transparent" }}
+                  >
+                    <td>
+                      <Box sx={{ display: "flex", alignItems: "center", gap: "9px", fontWeight: 600, fontSize: 13.5 }}>
+                        <ModelGlyph name={e.type === "jupyter" ? "J" : e.type === "ssh" ? "S" : "V"} size={26} />
+                        {e.name}
+                        <TypeBadge type={e.type} />
+                      </Box>
+                    </td>
+                    <td>
+                      <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
+                        {t("dev.cpu.cores", { n: e.resources.cpu })} / {e.resources.memory}
+                      </Box>
+                    </td>
+                    <td>
+                      <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 12, whiteSpace: "nowrap" }}>
+                        {gpuOf(e)}
+                      </Box>
+                    </td>
+                    <td>
+                      <StatusChip phase={e.phase} />
+                    </td>
+                    <td>
+                      <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary" }}>
+                        {e.namespace} · {fmtAge(e.createdAt)}
+                      </Box>
+                    </td>
+                    <td style={{ textAlign: "right" }}>
+                      <RowActions e={e} onAct={onAct} open={sel} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {count}
+      </div>
+    );
+  }
+
+  return (
+    <div data-od-id="dev-table">
+      <div className="wl-gallery">
+        {items.map((e, index) => {
+          const sel = envKey(e) === selectedKey;
+          const storage = e.storage ? sizeOf(e.storage.size) : null;
+          return (
+            <article
+              key={envKey(e)}
+              className="wl-card wl-workspace"
+              data-od-id={`dev-row-${e.name}`}
+              tabIndex={0}
+              aria-selected={sel}
+              aria-expanded={sel}
+              onClick={() => onSelect(envKey(e))}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  onSelect(envKey(e));
+                }
+              }}
+              style={{ cursor: "pointer", background: sel ? "var(--accent-soft)" : undefined }}
+            >
+              <div className={`wl-cover wl-tone-${index % 5}`}>
+                {terrain(e.name)}
+                <span>
+                  <ModelGlyph
+                    name={e.type === "jupyter" ? "J" : e.type === "ssh" ? "S" : "V"}
+                    size={27}
+                  />
+                  {t(TYPE_LABEL[e.type])}
+                </span>
+                <StatusChip phase={e.phase} />
+              </div>
+              <div className="wl-props">
+                <h2>
+                  <button
+                    type="button"
+                    title={e.name}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onSelect(envKey(e));
+                    }}
+                  >
+                    {e.name}
+                  </button>
+                </h2>
+                <p>
+                  {e.namespace} <span>·</span> {t("dev.card.created", { age: fmtAge(e.createdAt) })}
+                </p>
+                <dl>
+                  <div>
+                    <dt>{t("dev.card.cpu")}</dt>
+                    <dd>
+                      {e.resources.cpu}
+                      <small>{t("dev.card.cores")}</small>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t("dev.card.mem")}</dt>
+                    <dd>{memOf(e.resources.memory)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("dev.card.gpu")}</dt>
+                    <dd title={gpuOf(e)}>{gpuOf(e)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("dev.card.storage")}</dt>
+                    <dd>
+                      {storage ? (
+                        <>
+                          {storage.value}
+                          {storage.unit ? <small>{storage.unit}</small> : null}
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+              <footer onClick={(ev) => ev.stopPropagation()}>
+                <RowActions e={e} onAct={onAct} open={sel} />
+                <button
+                  type="button"
+                  className="wl-next"
+                  onClick={() => onSelect(envKey(e))}
+                >
+                  {e.phase === "Running" ? t("dev.card.connect") : t("dev.card.detail")}
+                  <Icon name="arrow-up-right" size={15} />
+                </button>
+              </footer>
+            </article>
+          );
+        })}
+      </div>
+      {count}
+    </div>
+  );
+}
+
+/** Deterministic terrain curves for the workspace cover (prototype .wl-terrain). */
+function terrain(name: string) {
+  const seed = [...name].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) % 997, 7);
+  const w = seed % 72;
+  const h = seed % 42;
+  const curves = Array.from({ length: 19 }, (_, i) => {
+    const y0 = 95 - i * 1.35;
+    return `M0 ${y0}C${98 + w} ${56 + h - i * 1.1} ${148 + w - i * 2.3} ${114 - i * 6.7} ${243 + w - i * 0.5} ${70 - i * 2.8}S${355 + w - i * 2.6} ${-30 + h + i * 5.5} 460 ${2 + i * 2.2}`;
+  }).join("");
+  return (
+    <svg
+      className="wl-terrain"
+      viewBox="0 0 430 78"
+      preserveAspectRatio="none"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: `<path d="${curves}"/>` }}
+    />
   );
 }
 
@@ -880,7 +1036,7 @@ function RowActions({ e, onAct, open }: { e: DevEnvironmentSummary; onAct: (e: D
           borderRadius: "6px",
           bgcolor: "background.paper",
           color: "text.primary",
-          "&:hover": { borderColor: "text.primary", bgcolor: "var(--surface)" },
+          "&:hover": { borderColor: "text.primary", bgcolor: "var(--soft)" },
         }}
       >
         <Box component="svg" viewBox="0 0 16 16" aria-hidden sx={{ width: 16, height: 16, fill: "currentColor" }}>
@@ -1033,7 +1189,7 @@ const CONN_ROW_SX = {
   fontFamily: "var(--font-mono)",
   fontSize: 11,
   color: "text.secondary",
-  background: "var(--surface)",
+  background: "var(--soft)",
   border: "1px solid var(--border)",
   borderRadius: "6px",
   px: "9px",
@@ -3270,7 +3426,7 @@ function WizSection({ odId, title, badge, children }: { odId: string; title: str
         <Box sx={{ fontSize: 13, fontWeight: 600 }}>{title}</Box>
         {/* The CRD path this section writes, as the mono badge the security
             section already carries — so a value can be traced to its field. */}
-        <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "6px", px: "9px", py: "5px" }}>
+        <Box component="span" sx={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "text.secondary", background: "var(--soft)", border: "1px solid var(--border)", borderRadius: "6px", px: "9px", py: "5px" }}>
           {badge}
         </Box>
       </Box>

@@ -26,18 +26,15 @@ export function DocsButton() {
         title={t("docs.open")}
         onClick={() => setOpen(true)}
         sx={{
-          width: 28,
-          height: 28,
+          width: 34,
+          height: 34,
           padding: 0,
-          border: 1,
-          borderColor: "divider",
-          borderRadius: 1,
-          color: "text.primary",
-          bgcolor: "background.paper",
-          "&:hover": { borderColor: "text.primary", bgcolor: "background.paper" },
+          borderRadius: "50%",
+          color: "#d3e2ff",
+          "&:hover": { background: "#82bdff24" },
         }}
       >
-        <NavIcon name="help" size={14} />
+        <NavIcon name="help" size={17} />
       </IconButton>
       <Dialog
         open={open}

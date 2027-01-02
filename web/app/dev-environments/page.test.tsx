@@ -87,6 +87,19 @@ describe("dev environments page", () => {
     return { container, root };
   }
 
+  /**
+   * Open the first environment's detail drawer. The page no longer auto-opens a
+   * detail; specs that read the first row's panel click it here.
+   */
+  async function openFirstDetail(container: HTMLElement) {
+    if (container.querySelector('[data-od-id^="dev-detail-"]')) return;
+    const row = container.querySelector('[data-od-id^="dev-row-"]') as HTMLElement | null;
+    expect(row).not.toBeNull();
+    await act(async () => {
+      (row as HTMLElement).click();
+    });
+  }
+
   function stubData(items: unknown[], ok = true, pod: { failure?: unknown; error?: string } = { failure: null }) {
     tokenRequests.length = 0;
     keyRequests.length = 0;
@@ -187,10 +200,11 @@ describe("dev environments page", () => {
     act(() => root.unmount());
   });
 
-  it("renders the environment table and defaults to the first environment's detail", async () => {
+  it("renders the environment table and opens the first environment's detail on click", async () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const rows = container.querySelectorAll('[data-od-id^="dev-row-"]');
     expect(rows).toHaveLength(2);
@@ -254,10 +268,11 @@ describe("dev environments page", () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     // The detail's env-values fetch resolves a tick after the list's.
     await act(async () => {});
 
-    // The selected environment states everything: storage shows the mount path
+    // The opened environment states everything: storage shows the mount path
     // the CR carries, and each new section gets a row of its own.
     expect(container.textContent).toContain("200Gi · /home/ubuntu");
     expect(container.textContent).toContain("data-cache → /data");
@@ -296,6 +311,7 @@ describe("dev environments page", () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The endpoint is a URL, so it opens the container's own UI instead of
     // asking the user to select and paste it — and the copy button stays, for
@@ -341,6 +357,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The status is the whole point of the row and it used to be carried by a 6px
     // dot alone: `Ready=False` and `Ready=True` rendered as the same word.
@@ -367,6 +384,7 @@ describe("dev environments page", () => {
     });
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The conditions stop where the controller's knowledge stops; this line is
     // the pod's own account of the same failure. The reason and message are the
@@ -386,6 +404,7 @@ describe("dev environments page", () => {
     stubData([devEnvironmentSummary({ name: "healthy-env" })]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // A healthy pod has nothing to add: the conditions above already say it is
     // up, and a line repeating that would read as a second problem.
@@ -405,6 +424,7 @@ describe("dev environments page", () => {
     stubData([devEnvironmentSummary({ name: "pulling-env" })], true, pod);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(podRequests).toEqual(["project-a/pulling-env"]);
     expect(container.querySelector('[data-od-id="pod-reason"]')).toBeNull();
@@ -430,6 +450,7 @@ describe("dev environments page", () => {
     stubData([devEnvironmentSummary({ name: "opaque-env" })], true, { error: "podUnreadable" });
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.querySelector('[data-od-id="pod-reason"]')).toBeNull();
     expect(container.querySelector('[data-od-id="pod-reason-error"]')?.textContent).toBe(
@@ -448,6 +469,7 @@ describe("dev environments page", () => {
     stubData([devEnvironmentSummary({ name: "opaque-env" })], true, pod);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     act(() => setPlatformLocale("en"));
     pod.error = "podUnreadable";
@@ -475,6 +497,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const pill = (type: string) => container.querySelector(`[data-od-id="cond-${type}"]`);
     // A settled Progressing (False) wears the same success tint as a True
@@ -505,6 +528,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.querySelector('[data-od-id="cond-note-RouteReady"]')?.textContent).toBe(
       ": Routes are published on the gateway",
@@ -533,6 +557,7 @@ describe("dev environments page", () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The deployment this portal serves is plain HTTP, where the Clipboard API
     // does not exist and `document.execCommand` is the only mechanism there is.
@@ -576,6 +601,7 @@ describe("dev environments page", () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     const value = () => container.querySelector('[data-od-id="token-value"]') as HTMLElement;
     const toggle = () => container.querySelector('[data-od-id="token-toggle"]') as HTMLElement;
@@ -645,6 +671,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // The card carries the login command and the download together in one row —
     // the generic endpoint row stands aside — so the key is named once.
@@ -728,6 +755,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     // Nothing is fetched until the user asks to open it.
     expect(openRequests).toEqual([]);
 
@@ -761,6 +789,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="endpoint-link"]') as HTMLElement).click();
     });
@@ -797,6 +826,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="endpoint-link"]') as HTMLElement).click();
     });
@@ -837,6 +867,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="endpoint-link"]') as HTMLElement).click();
     });
@@ -883,6 +914,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="endpoint-link"]') as HTMLElement).click();
     });
@@ -907,6 +939,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="token-toggle"]') as HTMLElement).click();
     });
@@ -941,6 +974,7 @@ describe("dev environments page", () => {
 
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
     await act(async () => {
       (container.querySelector('[data-od-id="token-toggle"]') as HTMLElement).click();
     });
@@ -973,102 +1007,66 @@ describe("dev environments page", () => {
     act(() => root.unmount());
   });
 
-  it("carries a stored selection across a mount, in localStorage", async () => {
+  it("starts with no detail open, ignoring any stored selection", async () => {
     localStorage.setItem("cubestack.dev-environments.selected", "project-a/ssh-dataset-prep");
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
 
-    // The stored key survives the initial load (not wiped as "empty items"),
-    // so the second environment — not the first — is the one selected.
+    // The drawer opens only when a row is clicked: a fresh arrival has none,
+    // and an old stored selection does not reopen one behind the reader's back.
+    expect(container.querySelector('[data-od-id^="dev-detail-"]')).toBeNull();
+    expect(container.querySelector('[data-od-id="detail-drawer"]')).toBeNull();
+    expect(container.textContent).not.toContain("连接信息");
     const row = container.querySelector('[data-od-id="dev-row-ssh-dataset-prep"]') as HTMLElement;
-    expect(row.style.background).toBe("var(--accent-soft)");
-    expect(container.textContent).toContain("连接信息");
-
-    act(() => root.unmount());
-  });
-
-  it("drops the stored selection when a successful response has no items", async () => {
-    localStorage.setItem("cubestack.dev-environments.selected", "project-a/ssh-dataset-prep");
-    stubData([]);
-    const { container, root } = renderPage();
-    await act(async () => {});
-
-    expect(container.querySelector('[data-od-id="dev-table"]')?.textContent).toContain("暂无开发环境");
-    // The deleted environment's key no longer lingers, so a later refresh will
-    // not try to reopen it.
-    expect(localStorage.getItem("cubestack.dev-environments.selected")).toBeNull();
-
-    act(() => root.unmount());
-  });
-
-  it("keeps the stored selection when the initial list request fails", async () => {
-    localStorage.setItem("cubestack.dev-environments.selected", "project-a/ssh-dataset-prep");
-    stubData([], false);
-    const { root } = renderPage();
-    await act(async () => {});
-
-    // A 500 says nothing about whether the environment still exists, so the key
-    // must survive for the next successful load to restore.
+    expect(row.getAttribute("aria-expanded")).toBe("false");
     expect(localStorage.getItem("cubestack.dev-environments.selected")).toBe("project-a/ssh-dataset-prep");
 
     act(() => root.unmount());
   });
 
-  it("survives a storage getter that throws, and renders with no selection", async () => {
+  it("still renders when storage access throws", async () => {
     const real = Storage.prototype.getItem;
-    const realSet = Storage.prototype.setItem;
-    const realRemove = Storage.prototype.removeItem;
-    // Only the selection key is denied: the locale read must keep working or the
-    // page renders in English and the assertions below target the wrong strings.
     vi.spyOn(Storage.prototype, "getItem").mockImplementation((key: string) => {
       if (key === "cubestack.dev-environments.selected" || key === "cubestack.inference-services.selected") {
         throw new Error("denied");
       }
       return real.call(window.localStorage, key);
     });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation((key: string, value: string) => {
-      if (key === "cubestack.dev-environments.selected" || key === "cubestack.inference-services.selected") {
-        throw new Error("denied");
-      }
-      return realSet.call(window.localStorage, key, value);
-    });
-    vi.spyOn(Storage.prototype, "removeItem").mockImplementation((key: string) => {
-      if (key === "cubestack.dev-environments.selected" || key === "cubestack.inference-services.selected") {
-        throw new Error("denied");
-      }
-      return realRemove.call(window.localStorage, key);
-    });
     try {
       stubData(devEnvironmentList());
       const { container, root } = renderPage();
       await act(async () => {});
       expect(container.textContent).toContain("jupyter-nlp-ln");
-      // No stored selection read + no write of one, but the page still renders
-      // and picks the default (first) environment.
-      expect(container.textContent).toContain("连接信息");
+      expect(container.querySelector('[data-od-id^="dev-detail-"]')).toBeNull();
       act(() => root.unmount());
     } finally {
       vi.restoreAllMocks();
     }
   });
 
-  it("carries the detail under its own row, and closes it on a second click", async () => {
+  it("opens the detail in a right-side drawer, and closes it on a second click", async () => {
     stubData(devEnvironmentList());
     const { container, root } = renderPage();
     await act(async () => {});
+    // Nothing is open until a row is clicked.
+    expect(container.querySelector('[data-od-id="dev-detail-jupyter-nlp-ln"]')).toBeNull();
 
-    // The panel is a sibling of the row it belongs to, inside the table: no
-    // column beside the table carries it.
     const row = container.querySelector('[data-od-id="dev-row-jupyter-nlp-ln"]') as HTMLElement;
+    await act(async () => {
+      row.click();
+    });
+
+    // The detail is a right-anchored dialog in its own shade, not a row
+    // expansion inside the table.
     const panel = container.querySelector('[data-od-id="dev-detail-jupyter-nlp-ln"]') as HTMLElement;
     expect(panel).not.toBeNull();
-    expect(panel.previousElementSibling).toBe(row);
-    expect(panel.closest('[data-od-id="dev-table"]')).not.toBeNull();
+    expect(panel.getAttribute("role")).toBe("dialog");
+    expect(panel.closest('[data-od-id="detail-drawer"]')).not.toBeNull();
+    expect(panel.closest('[data-od-id="dev-table"]')).toBeNull();
     expect(row.getAttribute("aria-expanded")).toBe("true");
 
-    // The open row is a disclosure: a second click closes it, and the detail
-    // goes with it rather than staying behind as a column would.
+    // The selected row is a disclosure: a second click closes the drawer.
     await act(async () => {
       row.click();
     });
@@ -1236,6 +1234,7 @@ describe("dev environments page", () => {
     ]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     // "The environment is —" is what interpolating a null phase rendered.
     expect(container.textContent).toContain("环境尚未上报状态");
@@ -1263,6 +1262,7 @@ describe("dev environments page", () => {
     stubData([devEnvironmentSummary({ name: "idle-env", idleTimeout: 3600 })]);
     const { container, root } = renderPage();
     await act(async () => {});
+    await openFirstDetail(container);
 
     expect(container.textContent).toContain("超过 60 分钟无活动即停止");
 

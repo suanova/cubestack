@@ -30,14 +30,20 @@ import {
 // from this module.
 export { applyPlatformTheme, applyStoredTheme, togglePlatformTheme, PLATFORM_THEME_STORAGE_KEY };
 
+// Platform font stack from the interactive-design prototype: the system stack
+// with the Chinese faces called out so PingFang/YaHei win over Segoe.
 export const PLATFORM_FONT_FAMILY =
-  'Inter, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+  '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Arial, sans-serif';
 
-export const PLATFORM_RADIUS = 8;
+export const PLATFORM_RADIUS = 10;
 
 interface PlatformPalette {
   accent: string;
+  /** Page canvas behind everything. */
   bg: string;
+  /** Card / menu paper — white in light, deep navy in dark (prototype). */
+  paper: string;
+  /** Soft panel fill (hover rows, code chips). */
   surface: string;
   fg: string;
   muted: string;
@@ -46,21 +52,31 @@ interface PlatformPalette {
 
 export const platformPalette: Record<PaletteMode, PlatformPalette> = {
   light: {
-    accent: "#1677ff",
-    bg: "#ffffff",
-    surface: "#f7f8fa",
-    fg: "#111111",
-    muted: "#6b7280",
-    border: "#d9dee7",
+    accent: "#215cd9",
+    bg: "#f4f7fc",
+    paper: "#ffffff",
+    surface: "#f5f8fd",
+    fg: "#1d3050",
+    muted: "#60708b",
+    border: "#e1e8f3",
   },
   dark: {
-    accent: "#1677ff",
-    bg: "#111111",
-    surface: "#1f1f1f",
-    fg: "#ffffff",
-    muted: "#9ca3af",
-    border: "#34373c",
+    accent: "#79b4ff",
+    bg: "#0b1429",
+    paper: "#11203b",
+    surface: "#192944",
+    fg: "#e4ecfb",
+    muted: "#a2b2d0",
+    border: "#293d60",
   },
+};
+
+// The interactive prototype paints primary buttons in --bright (a deeper blue
+// than the dark-mode link accent) so white text keeps its contrast in both
+// themes; the hover step is --bright-hover.
+export const PLATFORM_BRIGHT: Record<PaletteMode, { main: string; hover: string }> = {
+  light: { main: "#2668ee", hover: "#1958da" },
+  dark: { main: "#2668ee", hover: "#1958da" },
 };
 
 // ECharts categorical palette. The hues are sampled from the reference
@@ -105,14 +121,17 @@ export function buildPlatformMuiTheme(mode: PaletteMode): Theme {
     palette: {
       mode,
       primary: {
-        main: p.accent,
+        // Primary actions use --bright from the prototype, not the link
+        // accent: in dark mode the accent lifts to a light tone that would
+        // wash out white button labels.
+        main: PLATFORM_BRIGHT[mode].main,
         light: mode === "dark" ? "#5a9bff" : "#4d8efc",
-        dark: "#0f5cc0",
+        dark: PLATFORM_BRIGHT[mode].hover,
         contrastText: "#ffffff",
       },
-      // Cards on the platform are the page background separated by a border,
-      // so paper (Cards, menus) shares the page background here too.
-      background: { default: p.bg, paper: p.bg },
+      // Pages sit on the soft --bg canvas; cards and menus are the white
+      // (light) / deep navy (dark) paper from the prototype.
+      background: { default: p.bg, paper: p.paper },
       text: { primary: p.fg, secondary: p.muted },
       divider: p.border,
     },
@@ -171,7 +190,7 @@ export function platformChartsThemeOverride(
       tooltip: {
         textStyle: { color: p.fg },
         borderColor: p.border,
-        backgroundColor: mode === "dark" ? "rgba(31,47,47,0.95)" : "rgba(255,255,255,0.96)",
+        backgroundColor: mode === "dark" ? "rgba(17,32,59,0.95)" : "rgba(255,255,255,0.96)",
       },
     },
     sparkline: { color: p.accent, width: 2 },

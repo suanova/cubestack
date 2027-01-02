@@ -1,67 +1,122 @@
 @import "tailwindcss";
+@import "./prototype.css";
 
-/* Platform design tokens, aligned with the static prototype pages in public/
-   (overview.html and siblings). Dark/light is driven by <html data-theme>,
-   stamped by an inline script in the root layout from
-   localStorage["cubestack-theme"] (with a prefers-color-scheme fallback). */
+/* Platform design tokens, aligned with the CubeStack interactive-design
+   prototype (交互演示). Dark/light is driven by <html data-theme>, stamped by
+   an inline script in the root layout from localStorage["cubestack-theme"]
+   (with a prefers-color-scheme fallback).
+
+   Naming follows the prototype:
+   - --bg      page canvas          --surface  card/paper (white in light)
+   - --soft    soft panel fill      --hover    hover fill
+   - --line    hairline border      --ink      masthead navy
+   - --tint    accent wash          --accent   brand blue
+   Legacy aliases (--border, --accent-soft, --accent-strong, --ok/--warn/…)
+   are kept so components predating this palette keep rendering. */
 :root {
-  --bg: #ffffff;
-  --surface: #f7f8fa;
-  --fg: #111111;
-  --muted: #6b7280;
-  --border: #d9dee7;
-  --accent: #1677ff;
-  --accent-soft: color-mix(in oklch, var(--accent) 10%, transparent);
-  --accent-strong: color-mix(in oklch, var(--accent) 70%, black);
-  --font-body: Inter, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
-  --radius: 8px;
+  --heading: #0e203f;
+  --fg: #1d3050;
+  --nav: #3d4e6b;
+  --muted: #60708b;
+  --subtle: #8391a9;
+  --line: #e1e8f3;
+  --accent: #215cd9;
+  --blue: var(--accent);
+  --green: #11935f;
+  --teal: #3476da;
+  --tint: #e8f1ff;
+  --purple: #6b57de;
+  --orange: #e88c25;
+  --red: #da4e42;
+  --idle: #dbe3f0;
+  --bg: #f4f7fc;
+  --soft: #f5f8fd;
+  --surface: #ffffff;
+  --hover: #ecf2fd;
+  --ink: #081b40;
+  --sky: #7fc6ff;
+  --chart-past: #68a5f8;
+  --bright: #2668ee;
+  --bright-hover: #1958da;
+  --pool-a: #2b6aee;
+  --pool-b: #85baff;
+  --float: 0 8px 40px #0d265a15, 0 2px 7px #0d265a0a;
+  --top: 72px;
+  --g: 22px;
+  --side-pad: clamp(22px, 4.45vw, 72px);
+  --max: 1360px;
+  --frame: min(var(--max), calc(100vw - 2 * var(--side-pad)));
+  --section-height: 54px;
 
-  /* Semantic hues, derived from the single accent hue rather than registered
-     as new colors (reference: the static prototypes in public/, which define
-     the same block). Kept here so the React app and the prototypes read the
-     same palette — the components had been hardcoding their own approximations,
-     which is why two violets and two greens were in use at once. */
-  --ok: oklch(from var(--accent) l c calc(h - 114));
-  --warn: oklch(from var(--accent) l c calc(h - 179));
-  --danger: oklch(from var(--accent) l c calc(h + 129));
-  --violet: oklch(from var(--accent) l c calc(h + 41));
-  --violet-solid: oklch(from var(--accent) calc(l - .04) c calc(h + 41));
-  --ok-t: color-mix(in oklch, var(--ok) 13%, transparent);
-  --warn-t: color-mix(in oklch, var(--warn) 15%, transparent);
-  --danger-t: color-mix(in oklch, var(--danger) 13%, transparent);
-  --ok-text: color-mix(in oklch, var(--ok) 58%, var(--fg));
-  --warn-text: color-mix(in oklch, var(--warn) 52%, var(--fg));
-  --danger-text: color-mix(in oklch, var(--danger) 65%, var(--fg));
-  --violet-text: color-mix(in oklch, var(--violet) 66%, var(--fg));
-  --violet-bd: color-mix(in oklch, var(--violet) 42%, var(--border));
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
+    "Segoe UI", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --radius: 10px;
+
+  /* Legacy aliases. --border is the old hairline; --surface carried the old
+     soft-gray fill before the palette switched to the prototype's white-card
+     scheme (call sites now use --soft for that). */
+  --border: var(--line);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-strong: color-mix(in srgb, var(--accent) 78%, black);
+
+  /* Semantic hues, now the prototype's own green/orange/red/purple. */
+  --ok: var(--green);
+  --warn: var(--orange);
+  --danger: var(--red);
+  --violet: var(--purple);
+  --violet-solid: color-mix(in srgb, var(--purple) 88%, black);
+  --ok-t: color-mix(in srgb, var(--ok) 13%, transparent);
+  --warn-t: color-mix(in srgb, var(--warn) 15%, transparent);
+  --danger-t: color-mix(in srgb, var(--danger) 13%, transparent);
+  --ok-text: color-mix(in srgb, var(--ok) 62%, var(--fg));
+  --warn-text: color-mix(in srgb, var(--warn) 56%, var(--fg));
+  --danger-text: color-mix(in srgb, var(--danger) 68%, var(--fg));
+  --violet-text: color-mix(in srgb, var(--violet) 66%, var(--fg));
+  --violet-bd: color-mix(in srgb, var(--violet) 42%, var(--border));
 
   color-scheme: light;
 }
 
 :root[data-theme="dark"] {
-  --bg: #111111;
-  --surface: #1f1f1f;
-  --fg: #ffffff;
-  --muted: #9ca3af;
-  --border: #34373c;
-  --accent: #1677ff;
-  --accent-strong: color-mix(in oklch, var(--accent) 78%, #ffffff);
+  --heading: #f3f7ff;
+  --fg: #e4ecfb;
+  --nav: #c6d5f0;
+  --muted: #a2b2d0;
+  --subtle: #8e9dbd;
+  --line: #293d60;
+  --accent: #79b4ff;
+  --green: #4cdc99;
+  --teal: #79bcff;
+  --tint: #1a3364;
+  --purple: #b5a7ff;
+  --orange: #fcac58;
+  --red: #ff8880;
+  --bg: #0b1429;
+  --soft: #192944;
+  --surface: #11203b;
+  --hover: #1b3157;
+  --idle: #314467;
+  --sky: #7fc6ff;
+  --chart-past: #68a5f8;
+  --bright: #2668ee;
+  --bright-hover: #1958da;
+  --pool-a: #4681ff;
+  --pool-b: #98c9ff;
 
-  /* Same derived block, lifted so the hues stay legible on the dark surface. */
-  --ok: oklch(from var(--accent) calc(l + .1) c calc(h - 114));
-  --warn: oklch(from var(--accent) calc(l + .07) c calc(h - 179));
-  --danger: oklch(from var(--accent) calc(l + .1) c calc(h + 129));
-  --violet: oklch(from var(--accent) calc(l + .11) c calc(h + 41));
-  --violet-solid: oklch(from var(--accent) calc(l - .02) c calc(h + 41));
-  --ok-t: color-mix(in oklch, var(--ok) 24%, transparent);
-  --warn-t: color-mix(in oklch, var(--warn) 26%, transparent);
-  --danger-t: color-mix(in oklch, var(--danger) 24%, transparent);
-  --ok-text: color-mix(in oklch, var(--ok) 75%, var(--fg));
-  --warn-text: color-mix(in oklch, var(--warn) 85%, var(--fg));
-  --danger-text: color-mix(in oklch, var(--danger) 80%, var(--fg));
-  --violet-text: color-mix(in oklch, var(--violet) 82%, var(--fg));
-  --violet-bd: color-mix(in oklch, var(--violet) 42%, var(--border));
+  /* In the dark palette the accent is already the lightened text tone, so the
+     "stronger" alias stops darkening it and the washes lift for contrast. */
+  --accent-soft: color-mix(in srgb, var(--accent) 22%, transparent);
+  --accent-strong: var(--accent);
+
+  --ok-t: color-mix(in srgb, var(--ok) 24%, transparent);
+  --warn-t: color-mix(in srgb, var(--warn) 26%, transparent);
+  --danger-t: color-mix(in srgb, var(--danger) 24%, transparent);
+  --ok-text: color-mix(in srgb, var(--ok) 78%, var(--fg));
+  --warn-text: color-mix(in srgb, var(--warn) 85%, var(--fg));
+  --danger-text: color-mix(in srgb, var(--danger) 80%, var(--fg));
+  --violet-text: color-mix(in srgb, var(--violet) 82%, var(--fg));
+  --violet-bd: color-mix(in srgb, var(--violet) 42%, var(--border));
 
   color-scheme: dark;
 }
@@ -75,7 +130,7 @@
   --color-background: var(--bg);
   --color-foreground: var(--fg);
   --font-sans: var(--font-body);
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --font-mono: var(--font-mono);
 }
 
 body {
@@ -84,6 +139,7 @@ body {
   font-family: var(--font-body);
   font-size: 14px;
   line-height: 1.55;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -112,4 +168,266 @@ body {
   ::view-transition-new(*) {
     animation: none !important;
   }
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
 }
+
+/* ── Prototype-mirroring shell primitives ───────────────────────────────────
+   Shared by the masthead, section bar and the pages as they migrate. */
+
+/* The centered content frame from the prototype (.frame). */
+.frame {
+  width: min(100% - 2 * var(--side-pad), var(--max));
+  margin-inline: auto;
+}
+
+/* Card panel: white surface, hairline border, soft float shadow (.panel). */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  min-width: 0;
+}
+
+/* Status pill with the leading dot (.status .status-*). */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.6;
+  padding: 3px 9px;
+  border-radius: 24px;
+  --tone: var(--muted);
+  color: color-mix(in srgb, var(--tone) 76%, var(--heading));
+  background: color-mix(in srgb, var(--tone) 10%, var(--surface));
+}
+.status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone);
+}
+.status-green { --tone: var(--green); }
+.status-blue { --tone: var(--teal); }
+.status-orange { --tone: var(--orange); }
+.status-red { --tone: var(--red); }
+.status-purple { --tone: var(--purple); }
+
+/* Segmented control (.segmented). */
+.segmented {
+  display: inline-flex;
+  gap: 2px;
+  background: color-mix(in srgb, var(--line) 60%, var(--soft));
+  border-radius: 10px;
+  padding: 3px;
+  max-width: 100%;
+  overflow: auto;
+  scrollbar-width: none;
+  vertical-align: middle;
+}
+.segmented button {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 0 13px;
+  min-height: 29px;
+  font-weight: 500;
+  border-radius: 8px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.segmented button.active {
+  color: var(--heading);
+  box-shadow: 0 1px 4px #10285a17;
+  background: var(--surface);
+  font-weight: 570;
+}
+.segmented button:hover { color: var(--accent); }
+
+/* Toast stack (.app-toast) for shell-level notifications. */
+#toasts {
+  position: fixed;
+  z-index: 130;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 92%;
+  display: grid;
+  gap: 9px;
+  pointer-events: none;
+}
+.app-toast {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  width: max-content;
+  max-width: 90vw;
+  padding: 12px 18px;
+  background: #142b54;
+  box-shadow: var(--float);
+  border-radius: 12px;
+  font-size: 13px;
+  color: white;
+  margin: auto;
+}
+
+/* ── React shells for prototype elements that are anchors rather than buttons ── */
+.h-stats .h-stat {
+  text-align: left;
+  position: relative;
+  flex: 1;
+  padding-inline: clamp(19px, 2.15vw, 36px);
+  min-width: fit-content;
+  color: inherit;
+}
+.h-stats .h-stat:first-child { padding-left: 0; }
+.h-stats .h-stat:last-child { padding-right: 0; }
+.h-stats .h-stat + .h-stat::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  bottom: 6px;
+  left: 0;
+  width: 1px;
+  background: #cddeff33;
+}
+.h-stats .h-stat:hover :is(strong, span, .ico) { color: var(--sky); }
+@media (max-width: 1220px) { .h-stats .h-stat { padding-inline: 1.85vw; } }
+@media (max-width: 900px) { .h-stats .h-stat { padding-inline: 1.75vw; } }
+@media (max-width: 720px) { .h-stats .h-stat { padding-inline: 1.65vw; } }
+@media (max-width: 590px) {
+  .h-stats .h-stat { padding-inline: 0; flex: 0; }
+  .h-stats .h-stat + .h-stat::before { left: -4.2vw; bottom: 3px; }
+}
+.pool-key a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pool-key a:hover { color: var(--accent); }
+.work-line { color: inherit; }
+.hero-actions a.h-watch { text-decoration: none; }
+.h-tail a:hover { color: var(--accent); }
+
+/* ── Login gate credential form (prototype fields on the dark canvas) ── */
+.acct-gate header .wordmark { min-width: 0; }
+.wordmark-text { display: flex; flex-direction: column; min-width: 0; }
+.wordmark-sub {
+  color: #c2d8f9;
+  font-size: 12px;
+  font-weight: 420;
+  letter-spacing: 0.04em;
+  line-height: 1.3;
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.acct-auth { display: grid; gap: 13px; width: min(100%, 360px); }
+.acct-auth .field { color: #c9dbf8; font-size: 12.5px; font-weight: 520; gap: 6px; }
+.acct-auth .input {
+  height: 46px;
+  border-radius: 10px;
+  background: #0d2856b3;
+  border: 1px solid #dfefff38;
+  color: #f3f8ff;
+  font-size: 14px;
+  font-weight: 430;
+  padding: 0 14px;
+}
+.acct-auth .input::placeholder { color: #8aa5d2; }
+.acct-auth .input:hover { border-color: #9dc4ff66; }
+.acct-auth .input:focus {
+  border-color: #7bb8ff;
+  box-shadow: 0 0 0 3px #7bb8ff2e;
+  background: #0d2856d9;
+  outline: none;
+}
+.acct-auth .input[aria-invalid="true"] { border-color: #ff8880; }
+.acct-auth .acct-err { color: #ff9a9a; font-size: 12.5px; line-height: 1.5; margin: -3px 0 0; }
+.acct-copy .acct-auth .acct-submit {
+  width: 100%;
+  height: 50px;
+  justify-content: space-between;
+  padding: 0 20px;
+  margin-top: 4px;
+  font-size: 15px;
+}
+.acct-copy .acct-auth .acct-submit .ico { transition: transform 0.18s; }
+.acct-copy .acct-auth .acct-submit:hover .ico { transform: translateX(4px); }
+@media (max-width: 680px) {
+  .acct-auth { width: 100%; }
+  .acct-lead.acct-bound { align-items: stretch; }
+}
+
+/* ── Settings studio extras ── */
+.settings-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  padding: 14px clamp(23px, 3vw, 48px) 0;
+  font-size: 13px;
+}
+.settings-msg { color: var(--green); }
+.settings-err { color: var(--red); }
+.settings-pending { color: var(--muted); }
+.settings-readonly {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 26px clamp(23px, 3vw, 48px);
+  color: var(--muted);
+  font-size: 13.5px;
+  border-top: 1px solid var(--line);
+}
+.acct-square .ico { color: #9fcaff; }
+.acct-gate footer .acct-appearance { gap: 12px; font-size: 12px; }
+
+/* ── Workload pages: detail drawer anchored to the right edge ── */
+/* Prototype wraps its overlays in #dialogs (z-index 100), which lifts every
+   .shade above the sticky masthead (40) and the hero (4) while staying below
+   toasts (130) and MUI dialogs (1300). Portalled overlays need this explicitly. */
+.shade { z-index: 100; }
+.wl-drawer .modal-body { display: flex; flex-direction: column; gap: 16px; }
+.wl-drawer .wl-hero { margin-bottom: 2px; }
+.wl-drawer .wl-hero h3 { font-size: 17px; font-weight: 620; letter-spacing: -0.2px; }
+.wl-drawer .wl-hero > span:last-child { margin-left: auto; }
+.wl-drawer .modal-foot { padding: 14px 24px; }
+.wl-drawer .wl-foot { align-items: center; gap: 10px; }
+.wl-loading { padding: 48px 20px; text-align: center; font-size: 13px; color: var(--muted); }
+.wl-empty p { color: var(--muted); font-size: 13.5px; }
+.wl-card footer .btn { box-shadow: none; }
+.wl-replica-line { margin: 8px var(--wl-pad) 0; font-size: 11.5px; color: var(--muted); }
+.wl-replica-line > div { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.wl-replica-line > div > div { white-space: nowrap; }
+.dev-created-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 9px 13px;
+  border: 1px solid color-mix(in srgb, var(--green) 42%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--green) 9%, var(--surface));
+  font-size: 13px;
+}
+.dev-created-note .ico { color: var(--green); }
+.wl-props dd { overflow: hidden; text-overflow: ellipsis; }
+
+/* Access control: profile name (kept off h2 for heading-level discipline). */
+.ac-person .ac-pname{font-size:23px;font-weight:600;letter-spacing:-.4px;margin-top:10px}
+.ac-role{font-size:12.5px;color:var(--muted)}
+.ac-role.ac-blue{color:var(--blue)}
+.ac-role.ac-teal{color:#4d83cc}

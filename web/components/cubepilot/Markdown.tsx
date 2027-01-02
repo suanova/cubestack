@@ -210,7 +210,7 @@ export function Markdown({ text, sx }: { text: string; sx?: SxProps<Theme> }) {
                   fontFamily: "var(--font-mono)",
                   fontSize: 11.5,
                   lineHeight: 1.7,
-                  bgcolor: "var(--surface)",
+                  bgcolor: "var(--soft)",
                   border: "1px solid var(--border)",
                   borderLeft: "2px solid var(--violet-text)",
                   color: "var(--fg)",

@@ -36,7 +36,7 @@ const userBubbleSx = {
   borderRadius: "var(--radius)",
   borderBottomRightRadius: 2,
   bgcolor: "text.primary",
-  color: "background.default",
+  color: "background.paper",
   fontSize: 13.5,
   lineHeight: 1.6,
 } as const;
@@ -58,7 +58,7 @@ const agentBubbleSx = {
   p: "11px 14px",
   borderRadius: "var(--radius)",
   borderBottomLeftRadius: 2,
-  bgcolor: "background.default",
+  bgcolor: "background.paper",
   border: "1px solid var(--violet-bd)",
   fontSize: 13.5,
   lineHeight: 1.65,
@@ -168,7 +168,7 @@ function ToolCard({
                 lineHeight: 1.7,
                 // The command, in the softened treatment the fenced blocks got:
                 // a tinted box with a violet left bar, not an inverted --fg block.
-                bgcolor: "color-mix(in oklch, var(--violet) 8%, var(--surface))",
+                bgcolor: "color-mix(in oklch, var(--violet) 8%, var(--soft))",
                 borderLeft: "2px solid var(--violet-text)",
                 borderRadius: "6px",
                 p: "8px 10px",
@@ -186,7 +186,7 @@ function ToolCard({
                 fontFamily: "var(--font-mono)",
                 fontSize: 11,
                 lineHeight: 1.8,
-                bgcolor: "var(--surface)",
+                bgcolor: "var(--soft)",
                 border: "1px solid var(--border)",
                 borderRadius: "6px",
                 p: "8px 10px",
@@ -300,7 +300,7 @@ function AgentMarkdown({ text }: { text: string }) {
                 fontFamily: "var(--font-mono)",
                 fontSize: 11.5,
                 lineHeight: 1.7,
-                bgcolor: "var(--surface)",
+                bgcolor: "var(--soft)",
                 border: "1px solid var(--border)",
                 borderLeft: "2px solid var(--violet-text)",
                 color: "var(--fg)",
@@ -504,7 +504,7 @@ function AgentBubble({
                     p: "9px 11px",
                     ...(settled
                       ? { bgcolor: "var(--accent-soft)", borderColor: "color-mix(in oklch, var(--accent) 32%, var(--border))" }
-                      : { bgcolor: "var(--surface)", borderColor: "var(--border)" }),
+                      : { bgcolor: "var(--soft)", borderColor: "var(--border)" }),
                   }}
                 >
                   <Box

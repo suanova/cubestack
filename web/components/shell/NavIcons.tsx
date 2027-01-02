@@ -12,6 +12,7 @@ export type IconName =
   | "grid"
   | "activity"
   | "server"
+  | "vm"
   | "code"
   | "spark"
   | "shield"
@@ -20,6 +21,7 @@ export type IconName =
   | "folder"
   | "clock"
   | "chevron"
+  | "menu"
   | "globe"
   | "help"
   | "close";
@@ -45,6 +47,12 @@ const ICONS: Record<IconName, ReactNode> = {
       <rect x="3.5" y="4.5" width="17" height="6.5" rx="1.5" />
       <rect x="3.5" y="13" width="17" height="6.5" rx="1.5" />
       <path d="M7 7.75h.01M7 16.25h.01M11 7.75h3M11 16.25h3" />
+    </>
+  ),
+  vm: (
+    <>
+      <rect x="3.5" y="4" width="17" height="12" rx="2" />
+      <path d="M8 20h8M12 16v4M8 8h8M8 12h4" />
     </>
   ),
   code: (
@@ -91,6 +99,7 @@ const ICONS: Record<IconName, ReactNode> = {
     </>
   ),
   chevron: <path d="m9 18 6-6-6-6" />,
+  menu: <path d="M4 6.5h16M4 12h16M4 17.5h16" />,
   globe: (
     <>
       <circle cx="12" cy="12" r="9" />

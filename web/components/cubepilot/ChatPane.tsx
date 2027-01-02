@@ -152,7 +152,7 @@ const userMsgSx: SxProps<Theme> = {
   borderRadius: "var(--radius)",
   borderBottomRightRadius: 2,
   bgcolor: "text.primary",
-  color: "background.default",
+  color: "background.paper",
   fontSize: 13.5,
   lineHeight: 1.6,
 };
@@ -163,7 +163,7 @@ const botMsgSx: SxProps<Theme> = {
   padding: "11px 14px",
   borderRadius: "var(--radius)",
   borderBottomLeftRadius: 2,
-  bgcolor: "background.default",
+  bgcolor: "background.paper",
   border: 1,
   borderColor: "divider",
   fontSize: 13.5,
@@ -2060,7 +2060,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
               p: "12px 14px",
               mb: "8px",
               cursor: "pointer",
-              background: isAgent ? VIOLET_SOFT : "background.default",
+              background: isAgent ? VIOLET_SOFT : "background.paper",
               borderColor: isAgent ? VIOLET_BORDER : "divider",
               "&:hover": { borderColor: isAgent ? VIOLET_BORDER : "text.primary" },
             }}
@@ -2120,7 +2120,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
                   p: "12px 14px",
                   mb: "8px",
                   cursor: "pointer",
-                  background: active ? "var(--accent-soft)" : "background.default",
+                  background: active ? "var(--accent-soft)" : "background.paper",
                   borderColor: active ? "var(--accent)" : "divider",
                   "&:hover": { borderColor: active ? "var(--accent)" : "text.primary" },
                 }}
@@ -2266,7 +2266,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
                     ...monoSx,
                     fontSize: 11,
                     color: "text.secondary",
-                    bgcolor: "var(--surface)",
+                    bgcolor: "var(--soft)",
                     border: 1,
                     borderColor: "divider",
                     borderRadius: 6,
@@ -2356,7 +2356,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
               display: "flex",
               flexDirection: "column",
               gap: "14px",
-              bgcolor: "var(--surface)",
+              bgcolor: "var(--soft)",
               "@media (max-width: 1180px)": { flex: "1 1 480px" },
             }}
           >
@@ -2453,7 +2453,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
                 mx: "-18px",
                 px: "18px",
                 pb: "18px",
-                bgcolor: "var(--surface)",
+                bgcolor: "var(--soft)",
               }}
             >
               {/* The cards a turn is parked on end the thread instead of
@@ -2485,12 +2485,12 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
                     border: 1,
                     borderColor:
                       agentStatus?.phase === "Failed"
-                        ? "color-mix(in oklch, #e15c5c 45%, var(--border))"
-                        : "color-mix(in oklch, #e0a13a 45%, var(--border))",
+                        ? "color-mix(in oklch, var(--danger) 45%, var(--border))"
+                        : "color-mix(in oklch, var(--warn) 45%, var(--border))",
                     bgcolor:
                       agentStatus?.phase === "Failed"
-                        ? "color-mix(in oklch, #e15c5c 8%, transparent)"
-                        : "color-mix(in oklch, #e0a13a 8%, transparent)",
+                        ? "color-mix(in oklch, var(--danger) 8%, transparent)"
+                        : "color-mix(in oklch, var(--warn) 8%, transparent)",
                     borderRadius: "8px",
                     p: "10px 12px",
                   }}
@@ -2577,15 +2577,18 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
               mx: "14px",
               mb: "12px",
               border: 1,
-              borderColor: "divider",
-              borderRadius: "16px",
-              bgcolor: "background.default",
-              boxShadow: (theme) =>
-                `0 1px 2px ${theme.palette.mode === "dark" ? "rgba(0,0,0,0.45)" : "rgba(0,0,0,0.05)"}, 0 8px 20px ${
-                  theme.palette.mode === "dark" ? "rgba(0,0,0,0.5)" : "rgba(0,0,0,0.09)"
-                }`,
-              p: "6px 8px",
-              "&:focus-within": { borderColor: "var(--accent)" },
+              borderColor: "color-mix(in srgb, var(--line) 70%, var(--subtle))",
+              borderRadius: "20px",
+              bgcolor: "background.paper",
+              // Prototype .pt-box lift: a soft, wide shadow with a hairline
+              // contact shadow under it.
+              boxShadow: "0 6px 32px #182c5b0a, 0 3px 4px #162d6107",
+              p: "8px 10px",
+              transition: "border-color .2s, box-shadow .2s",
+              "&:focus-within": {
+                borderColor: "var(--bright)",
+                boxShadow: "0 0 0 3px var(--tint), 0 6px 22px #1229550a",
+              },
             }}
           >
             <CpTextArea
@@ -2707,7 +2710,7 @@ export function ChatPane({ roomExpanded = false, onToggleRoom }: ChatPaneProps =
                   border: 1,
                   borderColor: "divider",
                   borderRadius: "var(--radius)",
-                  bgcolor: "background.default",
+                  bgcolor: "background.paper",
                 },
               },
             }}

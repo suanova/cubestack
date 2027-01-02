@@ -1,17 +1,20 @@
 "use client";
 
 // 平台设置 — the entry is the avatar menu in the topbar (shown to admins only).
-// Branding is cluster-wide: it lives in the branding ConfigMap and the sidebar
-// and login page render it for everyone. The logo, brand name and subtitle can
-// each be customized; restoring the default clears all three.
+// Branding is cluster-wide: it lives in the branding ConfigMap and the top
+// navigation and login page render it for everyone. The logo, brand name and
+// subtitle can each be customized; restoring the default clears all three.
+// Structured after the prototype's identity editor (.acct-studio): a banner
+// previewing the current brand, then sections for the icon, the name and the
+// workspace appearance.
 
-import { Box, Button, TextField, Typography } from "@mui/material";
-import { ChangeEvent, useEffect, useState } from "react";
+import { ChangeEvent, DragEvent, useEffect, useRef, useState } from "react";
 
-import { NavIcon } from "@/components/shell/NavIcons";
-import { setBranding } from "@/components/shell/brandingStore";
-import { apiFetch } from "@/lib/base-path";
+import { DEFAULT_BRAND, setBranding } from "@/components/shell/brandingStore";
+import { Icon } from "@/components/ui/Icon";
+import { apiFetch, withBasePath } from "@/lib/base-path";
 import { useI18n } from "@/lib/i18n";
+import { PLATFORM_THEME_STORAGE_KEY } from "@/lib/perses/theme-storage";
 import {
   LOGO_ACCEPT,
   LOGO_MIME_TYPES,
@@ -31,6 +34,7 @@ type BrandingResponse = {
 };
 
 type BrandingPayload = { logo: string | null; title: string | null; subtitle: string | null };
+type ThemeMode = "light" | "dark";
 
 const TEXT_MAX = 64;
 
@@ -49,9 +53,9 @@ const KEEP_ORIGINAL = new Set(["image/svg+xml", "image/gif"]);
 /**
  * The data URL to store for a picked file. Large images are downscaled so a
  * phone photo does not end up as a multi-megabyte brand; a logo is never shown
- * wider than the sidebar, so 512px on the longest edge is plenty. Decoding is
- * best-effort: when the browser cannot (or will not) decode the file, the
- * original is returned and the caller's size check decides.
+ * wider than the navigation header, so 512px on the longest edge is plenty.
+ * Decoding is best-effort: when the browser cannot (or will not) decode the
+ * file, the original is returned and the caller's size check decides.
  */
 async function prepareLogo(file: File): Promise<string> {
   const original = await readFile(file);
@@ -106,6 +110,12 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [drag, setDrag] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [mode, setMode] = useState<ThemeMode>(() =>
+    typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+  );
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -133,11 +143,17 @@ export default function SettingsPage() {
     };
   }, []);
 
-  async function onPickFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    // Let the same file be picked again after an error.
-    event.target.value = "";
-    if (!file) return;
+  // Escape closes the login-page preview.
+  useEffect(() => {
+    if (!previewOpen) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setPreviewOpen(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewOpen]);
+
+  async function processFile(file: File) {
     setMessage(null);
     setError(null);
 
@@ -159,6 +175,22 @@ export default function SettingsPage() {
     } catch {
       setError(t("settings.logo.invalidType"));
     }
+  }
+
+  async function onPickFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    // Let the same file be picked again after an error.
+    event.target.value = "";
+    if (!file) return;
+    await processFile(file);
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDrag(false);
+    if (saving) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) void processFile(file);
   }
 
   async function save(next: BrandingPayload) {
@@ -198,173 +230,306 @@ export default function SettingsPage() {
     }
   }
 
+  function applyMode(next: ThemeMode) {
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem(PLATFORM_THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore — the choice still applies for this page
+    }
+    setMode(next);
+  }
+
   const preview = draft ?? logo;
   const dirty = draft !== null || title !== savedTitle || subtitle !== savedSubtitle;
   const hasBranding = logo !== null || savedTitle !== "" || savedSubtitle !== "";
+  const brandName = title || DEFAULT_BRAND;
+  const tagline = subtitle || t("brand.sub");
 
   return (
-    <Box sx={{ p: "26px 28px 64px", width: "100%", mx: "auto" }}>
-      <Box data-od-id="page-head" sx={{ mb: "22px" }}>
-        <Typography sx={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.015em", color: "text.primary" }}>
-          {t("nav.settings")}
-        </Typography>
-        <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>{t("settings.sub")}</Typography>
-      </Box>
-
-      <Box
-        data-od-id="settings-branding"
-        sx={{
-          maxWidth: 640,
-          border: 1,
-          borderColor: "divider",
-          borderRadius: "var(--radius)",
-          bgcolor: "background.paper",
-          p: { xs: "18px", sm: "24px" },
-        }}
-      >
-        <Typography sx={{ fontSize: 15, fontWeight: 600, color: "text.primary" }}>
-          {t("settings.logo.title")}
-        </Typography>
-        <Typography sx={{ color: "text.secondary", fontSize: 13, mt: "5px" }}>
-          {t("settings.logo.hint")}
-        </Typography>
-
-        {/* Logo is one thing: an image with its upload control beside it. */}
-        <Box sx={{ mt: "18px", display: "flex", alignItems: "flex-start", gap: "16px", flexWrap: "wrap" }}>
-          <Box
-            data-od-id="logo-preview"
-            sx={{
-              // With an image the tile shrinks to the rendered logo (capped
-              // here) so the whole logo is visible instead of sitting inside a
-              // fixed box; with no image it stays a stable 140x64 placeholder.
-              ...(preview
-                ? { width: "auto", height: "auto", maxWidth: 160, maxHeight: 64 }
-                : { width: 140, height: 64 }),
-              flex: "none",
-              boxSizing: "border-box",
-              p: "6px",
-              display: "grid",
-              placeItems: "center",
-              border: 1,
-              borderColor: "divider",
-              borderRadius: "var(--radius)",
-              bgcolor: "var(--surface)",
-              overflow: "hidden",
-            }}
-          >
-            {preview ? (
-              <Box
-                component="img"
-                src={preview}
-                alt={t("settings.logo.alt")}
-                sx={{
-                  display: "block",
-                  width: "auto",
-                  height: "auto",
-                  maxWidth: 148,
-                  maxHeight: 52,
-                  objectFit: "contain",
-                }}
-              />
-            ) : (
-              <Box sx={{ color: "text.secondary" }}>
-                <NavIcon name="brand" size={28} />
-              </Box>
-            )}
-          </Box>
-          {canEdit ? (
-            <Button
-              component="label"
-              variant="outlined"
-              disabled={saving}
-              sx={{ textTransform: "none", fontSize: 13, borderColor: "divider", color: "text.primary" }}
+    <>
+      <div className="page-head" data-od-id="page-head">
+        <div>
+          <h1>{t("nav.settings")}</h1>
+          <p>{t("settings.sub")}</p>
+        </div>
+        {canEdit ? (
+          <div className="row wrap">
+            <button
+              type="button"
+              className="btn"
+              disabled={!hasBranding || saving}
+              onClick={() => void save({ logo: null, title: null, subtitle: null })}
+              data-od-id="logo-reset"
             >
-              {t("settings.logo.choose")}
-              <Box
-                component="input"
-                type="file"
-                accept={LOGO_ACCEPT}
-                onChange={onPickFile}
-                data-od-id="logo-file"
-                sx={{ display: "none" }}
-              />
-            </Button>
-          ) : null}
-        </Box>
+              <Icon name="rotate-ccw" size={15} />
+              {t("settings.logo.reset")}
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!dirty || saving}
+              onClick={() => void save({ logo: draft ?? logo, title: title.trim() || null, subtitle: subtitle.trim() || null })}
+              data-od-id="logo-save"
+            >
+              <Icon name="check" size={16} />
+              {saving ? t("settings.studio.saving") : t("settings.studio.save")}
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="acct-studio" data-od-id="settings-branding">
+        {/* Dark masthead sample showing the current brand over the cluster art. */}
+        <div className="acct-banner">
+          <img className="acct-backdrop" src={withBasePath("/cluster-board.svg")} alt="" />
+          <div className="acct-sample">
+            <img
+              id="acct-sample-logo"
+              data-od-id="brand-sample-logo"
+              src={preview || withBasePath("/logo.svg")}
+              alt=""
+            />
+            <div>
+              <h2 data-od-id="brand-sample-title">{brandName}</h2>
+              <p data-od-id="brand-sample-subtitle">{tagline}</p>
+            </div>
+          </div>
+          <button type="button" className="acct-expand" onClick={() => setPreviewOpen(true)}>
+            <Icon name="expand" size={15} />
+            {t("settings.studio.preview")}
+          </button>
+        </div>
+
+        {loading || message || error || loadFailed ? (
+          <div className="settings-status">
+            {dirty && canEdit ? (
+              <span className="settings-pending" data-od-id="settings-dirty">
+                {t("settings.studio.pending")}
+              </span>
+            ) : null}
+            {message ? (
+              <span className="settings-msg" data-od-id="settings-message">
+                {message}
+              </span>
+            ) : null}
+            {error || loadFailed ? (
+              <span className="settings-err" data-od-id="settings-error">
+                {error ?? t("settings.logo.loadError")}
+              </span>
+            ) : null}
+            {loading && !message && !error && !loadFailed && !dirty ? (
+              <span className="settings-pending">{t("ov.loading")}</span>
+            ) : null}
+          </div>
+        ) : null}
 
         {!loading && !canEdit && !loadFailed ? (
-          <Typography data-od-id="settings-readonly" sx={{ mt: "16px", fontSize: 13, color: "text.secondary" }}>
+          <div className="settings-readonly" data-od-id="settings-readonly">
+            <Icon name="lock" size={16} />
             {t("settings.logo.readOnly")}
-          </Typography>
+          </div>
         ) : null}
 
         {canEdit ? (
-          <>
-            <Box sx={{ mt: "18px", display: "grid", gap: "12px", maxWidth: 420 }}>
-              <TextField
-                size="small"
-                label={t("settings.text.title")}
-                value={title}
-                onChange={(event) => setTitle(event.target.value)}
-                disabled={saving}
-                slotProps={{ htmlInput: { maxLength: TEXT_MAX } }}
-                data-od-id="brand-title"
-              />
-              <TextField
-                size="small"
-                label={t("settings.text.subtitle")}
-                value={subtitle}
-                onChange={(event) => setSubtitle(event.target.value)}
-                disabled={saving}
-                slotProps={{ htmlInput: { maxLength: TEXT_MAX } }}
-                data-od-id="brand-subtitle"
-              />
-            </Box>
-
-            <Box sx={{ mt: "18px", display: "flex", flexWrap: "wrap", gap: "10px" }}>
-              <Button
-                variant="contained"
-                disableElevation
-                disabled={!dirty || saving}
-                onClick={() =>
-                  save({
-                    logo: draft ?? logo,
-                    title: title.trim() || null,
-                    subtitle: subtitle.trim() || null,
-                  })
-                }
-                data-od-id="logo-save"
-                sx={{ textTransform: "none", fontSize: 13, fontWeight: 550, bgcolor: "var(--fg)", color: "var(--bg)" }}
+          <form
+            id="acct-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save({ logo: draft ?? logo, title: title.trim() || null, subtitle: subtitle.trim() || null });
+            }}
+          >
+            <section>
+              <div className="acct-intro">
+                <h2>{t("settings.studio.iconTitle")}</h2>
+                <p>{t("settings.studio.iconHint")}</p>
+              </div>
+              <div
+                className={`acct-upload${drag ? " drag" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDrag(true);
+                }}
+                onDragLeave={() => setDrag(false)}
+                onDrop={onDrop}
               >
-                {saving ? t("settings.logo.saving") : t("settings.logo.save")}
-              </Button>
-              <Button
-                variant="text"
-                disabled={!hasBranding || saving}
-                onClick={() => save({ logo: null, title: null, subtitle: null })}
-                data-od-id="logo-reset"
-                sx={{ textTransform: "none", fontSize: 13, color: "text.secondary" }}
-              >
-                {t("settings.logo.reset")}
-              </Button>
-            </Box>
-          </>
-        ) : null}
+                <button
+                  type="button"
+                  className="acct-square"
+                  title={t("settings.studio.iconTitle")}
+                  data-od-id="logo-preview"
+                  disabled={saving}
+                  onClick={() => fileRef.current?.click()}
+                >
+                  {preview ? (
+                    <img src={preview} alt={t("settings.logo.alt")} />
+                  ) : (
+                    <Icon name="boxes" size={34} />
+                  )}
+                </button>
+                <div>
+                  <div className="row wrap">
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={saving}
+                      onClick={() => fileRef.current?.click()}
+                    >
+                      <Icon name="upload" size={14} />
+                      {t("settings.logo.choose")}
+                    </button>
+                    {draft ? (
+                      <button
+                        type="button"
+                        className="link"
+                        data-od-id="logo-default"
+                        onClick={() => setDraft(null)}
+                      >
+                        {t("settings.studio.useDefault")}
+                      </button>
+                    ) : null}
+                    <span id="acct-upload-note" aria-live="polite">
+                      {draft ? t("settings.logo.pending") : t("settings.studio.dropHint")}
+                    </span>
+                  </div>
+                  <p>{t("settings.studio.formats")}</p>
+                </div>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept={LOGO_ACCEPT}
+                  hidden
+                  data-od-id="logo-file"
+                  aria-label={t("settings.studio.iconTitle")}
+                  onChange={onPickFile}
+                />
+              </div>
+            </section>
 
-        {dirty && canEdit ? (
-          <Typography sx={{ mt: "8px", fontSize: 12.5, color: "var(--muted)" }}>{t("settings.logo.pending")}</Typography>
+            <section>
+              <div className="acct-intro">
+                <h2>{t("settings.studio.nameTitle")}</h2>
+                <p>{t("settings.studio.nameHint")}</p>
+              </div>
+              <div className="grid2">
+                <label className="field" data-od-id="brand-title">
+                  <span className="row between">
+                    {t("settings.text.title")}
+                    <small className="muted">
+                      {title.length}/{TEXT_MAX}
+                    </small>
+                  </span>
+                  <input
+                    className="input"
+                    name="title"
+                    maxLength={TEXT_MAX}
+                    value={title}
+                    disabled={saving}
+                    onChange={(event) => setTitle(event.target.value)}
+                  />
+                </label>
+                <label className="field" data-od-id="brand-subtitle">
+                  <span className="row between">
+                    {t("settings.text.subtitle")}
+                    <small className="muted">
+                      {subtitle.length}/{TEXT_MAX}
+                    </small>
+                  </span>
+                  <input
+                    className="input"
+                    name="subtitle"
+                    maxLength={TEXT_MAX}
+                    value={subtitle}
+                    disabled={saving}
+                    onChange={(event) => setSubtitle(event.target.value)}
+                  />
+                </label>
+              </div>
+            </section>
+
+            <section>
+              <div className="acct-intro">
+                <h2>{t("settings.studio.appearanceTitle")}</h2>
+                <p>{t("settings.studio.appearanceHint")}</p>
+              </div>
+              <div className="acct-appearance row">
+                <span>{t("settings.studio.appearanceTitle")}</span>
+                <div
+                  className="acct-modes"
+                  role="group"
+                  aria-label={t("settings.studio.appearanceTitle")}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={mode === "light"}
+                    data-od-id="appearance-light"
+                    onClick={() => applyMode("light")}
+                  >
+                    <Icon name="sun" size={15} />
+                    {t("settings.studio.light")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={mode === "dark"}
+                    data-od-id="appearance-dark"
+                    onClick={() => applyMode("dark")}
+                  >
+                    <Icon name="moon" size={15} />
+                    {t("settings.studio.dark")}
+                  </button>
+                </div>
+              </div>
+            </section>
+          </form>
         ) : null}
-        {message ? (
-          <Typography data-od-id="settings-message" sx={{ mt: "14px", fontSize: 13, color: "#27c37b" }}>
-            {message}
-          </Typography>
-        ) : null}
-        {(error ?? loadFailed) ? (
-          <Typography data-od-id="settings-error" sx={{ mt: "14px", fontSize: 13, color: "#d4380d" }}>
-            {error ?? t("settings.logo.loadError")}
-          </Typography>
-        ) : null}
-      </Box>
-    </Box>
+      </div>
+
+      {previewOpen ? (
+        <div
+          className="shade"
+          data-od-id="settings-preview"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPreviewOpen(false);
+          }}
+        >
+          <div className="modal" style={{ width: "min(860px, 100%)" }}>
+            <div className="modal-title">
+              <h2>{t("settings.studio.previewTitle")}</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t("shell.close")}
+                onClick={() => setPreviewOpen(false)}
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="acct-mini">
+                <div className="wordmark">
+                  <img src={preview || withBasePath("/logo.svg")} alt="" />
+                  <b>{brandName}</b>
+                </div>
+                <div>
+                  <p className="acct-eyebrow">{tagline}</p>
+                  <h2>{t("auth.title", { brand: brandName })}</h2>
+                  <p>{t("auth.sub")}</p>
+                  <span>
+                    {t("auth.login")}
+                    <Icon name="arrow-right" size={14} />
+                  </span>
+                </div>
+                <img className="acct-backdrop" src={withBasePath("/cluster-board.svg")} alt="" />
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn primary" onClick={() => setPreviewOpen(false)}>
+                {t("settings.studio.back")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }

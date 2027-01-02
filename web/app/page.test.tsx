@@ -6,13 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OverviewPage from "./page";
 import { overviewSummary as summary } from "@/test/fixtures/overview";
 
-// The test files avoid JSX because tsconfig sets jsx: "preserve" (for Next),
-// which vitest's import-analysis can't transform. Render next/link as a plain
-// anchor so the page renders without router context (the clickable KPI cards
-// are built with <Box component={Link} />).
 vi.mock("next/link", () => ({
-  // Pass all props through so data-od-id stays on the anchor (the clickable
-  // KPI cards carry their test hook via <Box component={Link} data-od-id />).
   default: (props: Record<string, unknown>) => createElement("a", props),
 }));
 
@@ -30,13 +24,9 @@ function cardText(container: HTMLElement, dataOdId: string): string {
 
 describe("overview landing page", () => {
   beforeEach(() => {
-    // Pin the platform locale to zh-CN so assertions don't depend on jsdom's
-    // navigator.language ("en-US" by default) flipping the default locale.
     localStorage.clear();
     localStorage.setItem("cubestack-locale", "zh-CN");
     document.documentElement.dataset.locale = "zh-CN";
-    // jsdom's canvas is unimplemented; the trend chart must no-op cleanly.
-    HTMLCanvasElement.prototype.getContext = vi.fn(() => null);
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   });
 
@@ -56,10 +46,20 @@ describe("overview landing page", () => {
     return { container, root };
   }
 
+  const sampleServices = [
+    { name: "deepseek-v3-llm", namespace: "inference", engine: "vllm", modelRef: "DeepSeek-V3", phase: "Ready", gpuRoles: [{ name: "main", gpuPerPod: 8, replicas: 1, groupSize: 1 }], gpuPerPod: 8, metrics: { qps: 142, p95: 48, tps: null, spark: [1, 2, 3, 2, 4] } },
+    { name: "qwen2.5-72b", namespace: "inference", engine: "sglang", modelRef: "Qwen2.5-72B", phase: "Progressing", gpuRoles: [{ name: "main", gpuPerPod: 4, replicas: 1, groupSize: 1 }], gpuPerPod: 4, metrics: null },
+  ];
+
   function stubOverview(payload: object, ok = true) {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ ok, status: ok ? 200 : 500, json: async () => payload })),
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/inferenceservices")) return { ok: true, status: 200, json: async () => ({ items: sampleServices }) };
+        if (url.includes("/api/devenvironments")) return { ok: true, status: 200, json: async () => ({ items: [] }) };
+        return { ok, status: ok ? 200 : 500, json: async () => payload };
+      }),
     );
   }
 
@@ -73,90 +73,54 @@ describe("overview landing page", () => {
     act(() => root.unmount());
   });
 
-  it("renders the KPI row with live-cluster values and a real subtitle", async () => {
+  it("renders the hero stats, workload rows and GPU allocation from live data", async () => {
     stubOverview(summary());
     const { container, root } = renderPage();
     await act(async () => {});
 
     expect(container.textContent).toContain("Kubernetes v1.29 · 16 节点");
+    expect(cardText(container, "kpi-util")).toContain("GPU 利用率");
+    expect(cardText(container, "kpi-util")).toContain("62%");
+    expect(cardText(container, "kpi-mem")).toContain("显存占用");
+    expect(cardText(container, "kpi-mem")).toContain("58%");
+    expect(cardText(container, "kpi-alloc")).toContain("80/ 128");
+    expect(cardText(container, "kpi-nodes")).toContain("15/ 16");
 
-    // 节点总数 is the first card (replaces the prototype's 活跃告警). It links
-    // to the /dashboards landing with Resource Overview preselected: the full
-    // per-node CPU/GPU/Memory/RDMA usage rows.
-    expect(cardText(container, "kpi-nodes")).toContain("节点总数");
-    expect(cardText(container, "kpi-nodes")).toContain("16");
-    expect(cardText(container, "kpi-nodes")).toContain("Ready 15 · NotReady 1");
-    expect(container.querySelector('[data-od-id="kpi-nodes"]')?.getAttribute("href")).toBe(
-      "/dashboards?dashboard=resource-overview-dashboard",
-    );
+    // Workloads panel: live service rows under the inference tab.
+    const work = cardText(container, "workloads-panel");
+    expect(work).toContain("工作负载");
+    expect(work).toContain("deepseek-v3-llm");
+    expect(work).toContain("已就绪");
+    expect(work).toContain("142");
+    expect(work).toContain("qwen2.5-72b");
 
-    expect(cardText(container, "kpi-gpu")).toContain("GPU 卡总数");
-    expect(cardText(container, "kpi-gpu")).toContain("128");
-    expect(cardText(container, "kpi-gpu")).toContain("2 品牌");
-    expect(cardText(container, "kpi-gpu")).toContain("当前利用率 62% · 显存 58%");
-    // The GPU card lands on the full Resource Overview: with the gpu filter on
-    // All, every node and GPU panel is shown.
-    expect(container.querySelector('[data-od-id="kpi-gpu"]')?.getAttribute("href")).toBe(
-      "/dashboards?dashboard=resource-overview-dashboard",
-    );
+    // GPU allocation panel: 128 cells + legend counts.
+    const pool = container.querySelector(".home-pool") as HTMLElement;
+    expect(pool.textContent).toContain("GPU 资源分配");
+    expect(pool.textContent).toContain("63");
+    expect(pool.textContent).toContain("已分配 80 / 128 张");
+    expect(pool.querySelectorAll(".pool-cells button")).toHaveLength(128);
+    expect(pool.textContent).toContain("50");
+    expect(pool.textContent).toContain("30");
+    expect(pool.textContent).toContain("48");
 
-    expect(cardText(container, "kpi-inference")).toContain("推理服务");
-    expect(cardText(container, "kpi-inference")).toContain("12");
-    expect(cardText(container, "kpi-inference")).toContain("就绪 11 · 准备中 1");
-    // The inference card links to the /dashboards landing with Inference Service
-    // preselected.
-    expect(container.querySelector('[data-od-id="kpi-inference"]')?.getAttribute("href")).toBe(
-      "/dashboards?dashboard=inference-service-dashboard",
-    );
-
-    expect(cardText(container, "kpi-devenv")).toContain("开发环境");
-    expect(cardText(container, "kpi-devenv")).toContain("8");
-    expect(cardText(container, "kpi-devenv")).toContain("运行中 5 · 已停止 3");
-    // The dev-env card links to the /dashboards landing with the Dev Environment
-    // dashboard preselected (cluster-wide GPU/CPU/memory/network/storage usage).
-    expect(container.querySelector('[data-od-id="kpi-devenv"]')?.getAttribute("href")).toBe(
-      "/dashboards?dashboard=dev-environment-dashboard",
-    );
+    // Inbox derives attention items from the summary.
+    const inbox = container.querySelector(".home-inbox") as HTMLElement;
+    expect(inbox.textContent).toContain("节点未就绪");
+    expect(inbox.textContent).toContain("推理服务准备中");
+    expect(inbox.textContent).toContain("开发环境已停止");
 
     act(() => root.unmount());
   });
 
-  it("renders the utilization trend and allocation cards from live data", async () => {
-    stubOverview(summary());
-    const { container, root } = renderPage();
-    await act(async () => {});
-
-    const trend = cardText(container, "gpu-trend-card");
-    expect(trend).toContain("GPU 集群利用率 · 近 24 小时");
-    expect(trend).toContain("算力利用率 62%");
-    expect(trend).toContain("显存占用 58%");
-    expect(container.querySelector('[data-od-id="trend-empty"]')).toBeNull();
-
-    const alloc = cardText(container, "gpu-alloc-card");
-    expect(alloc).toContain("GPU 资源分配");
-    expect(alloc).toContain("共 128 卡");
-    expect(alloc).toContain("已分配 / 卡");
-    expect(alloc).toContain("计算池(训练/开发)");
-    expect(alloc).toContain("推理池(vLLM/SGLang)");
-    expect(alloc).toContain("空闲可调度");
-    expect(alloc).toContain("50");
-    expect(alloc).toContain("30");
-    expect(alloc).toContain("48");
-
-    act(() => root.unmount());
-  });
-
-  it("shows the trend empty state and hides the GPU foot when Prometheus has no data", async () => {
+  it("shows dashes without trend data", async () => {
     stubOverview(summary({ trend: null }));
     const { container, root } = renderPage();
     await act(async () => {});
 
-    const empty = container.querySelector('[data-od-id="trend-empty"]');
-    expect(empty?.textContent).toContain("暂无监控数据");
-    // The GPU card keeps its count and vendor meta, but no fabricated util/mem.
-    expect(cardText(container, "kpi-gpu")).toContain("128");
-    expect(cardText(container, "kpi-gpu")).toContain("2 品牌");
-    expect(cardText(container, "kpi-gpu")).not.toContain("当前利用率");
+    expect(cardText(container, "kpi-util")).toContain("—");
+    expect(cardText(container, "kpi-mem")).toContain("—");
+    expect(cardText(container, "kpi-alloc")).toContain("80");
 
     act(() => root.unmount());
   });
@@ -171,7 +135,11 @@ describe("overview landing page", () => {
     let calls = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => {
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/inferenceservices") || url.includes("/api/devenvironments")) {
+          return { ok: true, status: 200, json: async () => ({ items: [] }) };
+        }
         const payload = [first, second, third][Math.min(calls, 2)];
         calls += 1;
         return { ok: true, status: 200, json: async () => payload };
@@ -181,17 +149,15 @@ describe("overview landing page", () => {
     const { container, root } = renderPage();
     await act(async () => {});
     expect(calls).toBe(1);
-    expect(container.textContent).toContain("16");
+    expect(container.textContent).toContain("16 节点");
 
-    // First poll: a fresh cluster snapshot replaces the rendered values.
     await act(async () => {
       vi.advanceTimersByTime(30_000);
       await Promise.resolve();
     });
     expect(calls).toBe(2);
-    expect(container.textContent).toContain("17");
+    expect(container.textContent).toContain("17 节点");
 
-    // Hidden tab: the interval is cleared, no further fetches.
     Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));
@@ -201,7 +167,6 @@ describe("overview landing page", () => {
     });
     expect(calls).toBe(2);
 
-    // Visible again: polling resumes from the next tick.
     Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));
@@ -211,7 +176,7 @@ describe("overview landing page", () => {
       await Promise.resolve();
     });
     expect(calls).toBe(3);
-    expect(container.textContent).toContain("18");
+    expect(container.textContent).toContain("18 节点");
 
     act(() => root.unmount());
   });
@@ -224,7 +189,6 @@ describe("overview landing page", () => {
     expect(container.querySelector('[data-od-id="overview-error"]')).not.toBeNull();
     expect(cardText(container, "overview-error")).toContain("加载失败");
     expect(cardText(container, "overview-error")).toContain("重试");
-    expect(container.querySelector('[data-od-id="kpi-row"]')).toBeNull();
 
     act(() => root.unmount());
   });

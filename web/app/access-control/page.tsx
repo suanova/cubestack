@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useState } from "react";
 import styles from "./access-control.module.css";
+import { Icon } from "@/components/ui/Icon";
 
 type Section = "quota" | "users" | "organizations" | "projects" | "project-detail" | "roles" | "audit";
 type Role = "Platform Admin" | "Org Admin" | "Project Admin" | "Project User";
@@ -93,7 +94,7 @@ export default function AccessControlPage() {
   const [query, setQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState("All roles");
   const [dialog, setDialog] = useState<"member" | "role" | "remove" | "quota" | "create-user" | "create-organization" | "create-project" | null>(null);
-  const [selected, setSelected] = useState<Person>(initialPeople[2]);
+  const [selected, setSelected] = useState<Person>(initialPeople[0]);
   const [toast, setToast] = useState("");
   const [selectedKcUsers, setSelectedKcUsers] = useState<string[]>([]);
   const [projectTab, setProjectTab] = useState("Members");
@@ -259,8 +260,18 @@ export default function AccessControlPage() {
     announce(`${selected.name} 已移除`);
   }
 
+  const roleText = (role: Role | null) => role ? ({ "Platform Admin": "平台管理员", "Org Admin": "组织管理员", "Project Admin": "项目管理员", "Project User": "项目成员" } as Record<Role, string>)[role] : "未分配";
+  const roleClass = (role: Role | null) => `ac-${["blue", "teal", "purple", "orange"][role ? roleOrder.indexOf(role) : 0]}`;
+  const toneClass = (index: number) => `ac-${["blue", "teal", "purple", "orange", "green"][index % 5]}`;
+  const initialsOf = (name: string) => name.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
+  const activeCount = people.filter((person) => person.status === "Active").length;
+  const pendingCount = people.filter((person) => person.status === "Pending").length;
+  const statusChip = (status: Person["status"]) => status === "Active"
+    ? <span className="status status-green">活跃</span>
+    : <span className="status status-orange">待激活</span>;
+  const orgNamesOf = (person: Person) => person.memberships.filter((m) => m.kind === "organization").map((m) => m.scope);
   const isLastProjectAdmin = selected.memberships.some((membership) => membership.role === "Project Admin" && people.reduce((total, person) => total + person.memberships.filter((other) => other.scope === membership.scope && other.role === "Project Admin").length, 0) < 2);
-  const pageTitle = section === "project-detail" ? "LLM 推理" : navItems.find((item) => item.id === section)?.label ?? "总览";
+  const pageTitle = section === "project-detail" ? "LLM 推理" : section === "users" ? "成员目录" : section === "organizations" ? "组织管理" : section === "projects" ? "项目管理" : navItems.find((item) => item.id === section)?.label ?? "总览";
   const pageDescriptions: Partial<Record<Section, string>> = {
     users: "管理平台用户及其成员关系。主体（Principal）预先创建并与 Keycloak 身份绑定。",
     organizations: "管理组织、组织管理员与配额。仅平台管理员可创建或删除组织。",
@@ -275,36 +286,184 @@ export default function AccessControlPage() {
     <div className={styles.page}>
 
 
-        <div className={styles.content}>
-          <div className={styles.pageHead}>
-            <div className={styles.pageHeadTitle}>
-              <span className={`${styles.pageHeadIcon} ${section === "organizations" ? styles.green : section === "roles" ? styles.purple : ""}`}><Glyph name={navItems.find((item) => item.id === section)?.icon ?? "users"} size={22}/></span>
-              <div><div className={styles.pageTitleRow}><h1>{pageTitle}</h1></div><p>{pageDescriptions[section] ?? ""}</p></div>
+        <div className="ac-root">
+          <div className="page-head" data-od-id="page-head">
+            <div>
+              <h1>{pageTitle}</h1>
+              <p>{section === "users" ? `${people.length} 位用户 · ${organizations.length} 个组织` : pageDescriptions[section] ?? ""}</p>
             </div>
-            <div className={styles.headActions}>{section === "users" ? <button className={styles.buttonPrimary} onClick={() => { setSelectedKcUsers([]); setDialog("create-user"); }}><Glyph name="plus" size={16}/>创建用户</button> : section === "organizations" || section === "projects" ? <button className={styles.buttonPrimary} onClick={() => setDialog(section === "organizations" ? "create-organization" : "create-project")}><Glyph name="plus" size={16}/>{section === "organizations" ? "创建组织" : "创建项目"}</button> : section === "project-detail" ? <button className={styles.buttonPrimary} onClick={() => go("projects")}>管理成员</button> : null}</div>
+            <div className="row wrap">
+              {section === "users" ? <button type="button" className="btn primary" data-od-id="create-user-btn" onClick={() => { setSelectedKcUsers([]); setDialog("create-user"); }}><Icon name="plus" size={16} />创建用户</button> : section === "organizations" || section === "projects" ? <button type="button" className="btn primary" data-od-id={section === "organizations" ? "create-org-btn" : "create-project-btn"} onClick={() => setDialog(section === "organizations" ? "create-organization" : "create-project")}><Icon name="plus" size={16} />{section === "organizations" ? "创建组织" : "创建项目"}</button> : section === "project-detail" ? <button type="button" className="btn primary" onClick={() => go("projects")}>管理成员</button> : null}
+            </div>
           </div>
 
-          {section === "quota" && <div className={styles.sectionBlock}>
-            <div className={styles.quotaMetrics}>
-              {quotaLabels.map(({ key, label, unit }) => <div className={styles.quotaMetric} key={key}><span>{label} 额度</span><b>{orgQuota[key]} {unit}</b><small>已分配 {allocatedQuota[key]} · 剩余 {orgQuota[key] - allocatedQuota[key]} {unit}</small></div>)}
+          {section === "quota" && <section className="ac-root" data-od-id="ac-quota">
+            <div className="panel ac-list" style={{ padding: 0 }}>
+              <div className="ac-tools row wrap between">
+                <div className="row wrap" style={{ gap: 26 }}>
+                  {quotaLabels.map(({ key, label, unit }) => <div key={key} className={styles.quotaMetric} style={{ padding: "0 0 0 12px" }}><span>{label} 额度</span><b>{orgQuota[key]} {unit}</b><small>已分配 {allocatedQuota[key]} · 剩余 {orgQuota[key] - allocatedQuota[key]} {unit}</small></div>)}
+                </div>
+                <div className="row wrap ac-tools-input">
+                  <button type="button" className="btn" onClick={() => openQuotaEditor({ kind: "organization", name: "Suanova" })}>设置组织额度</button>
+                </div>
+              </div>
+              <div className="row between" style={{ padding: "20px 24px 0" }}>
+                <div><h2 style={{ fontSize: 18 }}>项目额度分配</h2><p className="muted small">额度是组织上限中的分配值，不是瞬时用量保证。</p></div>
+              </div>
+              <div className="table-wrap ac-table" style={{ marginTop: 14 }}>
+                <table>
+                  <thead><tr><th>项目</th><th>组织</th><th>CPU</th><th>Memory</th><th>PVC Storage</th><th>GPU</th><th>下发</th><th /></tr></thead>
+                  <tbody>{projects.map((project) => {
+                    const quota = projectQuotas[project.name];
+                    const used = quota ? { cpu: Math.round(quota.cpu * 0.72), memory: Math.round(quota.memory * 0.64), storage: Math.round(quota.storage * 0.45 * 10) / 10, gpu: Math.round(quota.gpu * 0.62) } : null;
+                    return <tr key={project.namespace}>
+                      <td><b>{project.name}</b><small className="muted" style={{ display: "block" }}>{project.org}</small></td>
+                      <td>{project.org}</td>
+                      <td>{quota ? <span className="ac-meter"><span className="row between"><span>{used!.cpu} / {quota.cpu} cores</span><b>{Math.round(used!.cpu / quota.cpu * 100)}%</b></span><span className="ac-track"><span style={{ width: `${Math.min(100, Math.round(used!.cpu / quota.cpu * 100))}%` }} /></span></span> : "—"}</td>
+                      <td>{quota ? `${quota.memory} GiB` : "—"}</td>
+                      <td>{quota ? `${quota.storage} TiB` : "—"}</td>
+                      <td>{quota ? `${quota.gpu} cards` : "—"}</td>
+                      <td>{project.quota === "Applied" ? <span className="status status-green">已生效</span> : <span className="status status-orange">待确认</span>}</td>
+                      <td><button type="button" className="btn sm" onClick={() => { setSelectedProject(project.name); openQuotaEditor({ kind: "project", name: project.name }); }}>编辑额度</button></td>
+                    </tr>;
+                  })}</tbody>
+                </table>
+              </div>
+              <div className={styles.tableFoot}><span>合计分配：CPU {allocatedQuota.cpu} cores · Memory {allocatedQuota.memory} GiB · Storage {allocatedQuota.storage} TiB · GPU {allocatedQuota.gpu} cards</span><span>组织额度：CPU {orgQuota.cpu} cores</span></div>
             </div>
-            <div className={styles.sectionHead}><div><h2><Glyph name="org"/> 项目额度分配</h2><p>额度是组织上限中的分配值，不是瞬时用量保证。</p></div><button className={styles.buttonSecondary} onClick={() => openQuotaEditor({ kind: "organization", name: "Suanova" })}>设置组织额度</button></div>
-            <div className={styles.tableWrap}><table><thead><tr><th>项目</th><th>组织</th><th>CPU</th><th>Memory</th><th>PVC Storage</th><th>GPU</th><th>下发</th><th/></tr></thead><tbody>{projects.map((project) => {
-              const quota = projectQuotas[project.name];
-              return <tr key={project.namespace}><td><b>{project.name}</b></td><td>{project.org}</td><td>{quota ? `${quota.cpu} cores` : "—"}</td><td>{quota ? `${quota.memory} GiB` : "—"}</td><td>{quota ? `${quota.storage} TiB` : "—"}</td><td>{quota ? `${quota.gpu} cards` : "—"}</td><td><span className={project.quota === "Applied" ? styles.appliedTag : styles.pendingTag}><i/>{project.quota}</span></td><td><button className={styles.rowLink} onClick={() => { setSelectedProject(project.name); openQuotaEditor({ kind: "project", name: project.name }); }}>编辑额度</button></td></tr>;
-            })}</tbody></table></div>
-            <div className={styles.tableFoot}><span>合计分配：CPU {allocatedQuota.cpu} cores · Memory {allocatedQuota.memory} GiB · Storage {allocatedQuota.storage} TiB · GPU {allocatedQuota.gpu} cards</span><span>组织额度：CPU {orgQuota.cpu} cores</span></div>
-          </div>}
-
-          {section === "users" && <section className={styles.sectionBlock}>
-            <div className={styles.toolbar}><label className={styles.search}><Glyph name="search" size={17}/><input placeholder="搜索姓名或邮箱..." value={query} onChange={(event) => setQuery(event.target.value)}/></label><select className={styles.select} value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)}><option>All roles</option>{roleOrder.map((role) => <option key={role}>{role}</option>)}</select><button className={styles.buttonSecondary} onClick={() => { setQuery(""); setRoleFilter("All roles"); }}>重置筛选</button></div>
-            <PeopleTable people={visiblePeople} onEdit={(person) => { setSelected(person); setDialog("role"); }} onRemove={(person) => { setSelected(person); setDialog("remove"); }}/>
-            <div className={styles.tableFoot}>显示 {visiblePeople.length} 个主体 <span>平台成员列表由 IAM 数据库维护</span></div>
           </section>}
 
-          {section === "organizations" && <section className={styles.sectionBlock}><div className={styles.toolbar}><label className={styles.search}><Glyph name="search" size={17}/><input placeholder="搜索组织名称或 slug..." value={query} onChange={(event) => setQuery(event.target.value)}/></label><button className={styles.buttonSecondary} onClick={() => setQuery("")}>清除</button></div><div className={styles.entityGrid}>{organizations.filter((item) => `${item.name} ${item.slug}`.toLowerCase().includes(query.toLowerCase())).map((org) => <article className={styles.entityCard} key={org.slug}><div className={styles.entityTop}><span className={`${styles.orgBadge} ${styles[org.tone]}`}><Glyph name="org" size={20}/></span><span className={styles.entityStatus}><i/>Active</span></div><h3>{org.name}</h3><code>{org.slug}</code><div className={styles.entityStats}><span><b>{org.projects}</b>Projects</span><span><b>{org.admins}</b>Admins</span></div><div className={styles.quotaLine}><span>GPU allocation</span><b>{org.quota.cpu} cores · {org.quota.memory} GiB · {org.quota.storage} TiB · {org.quota.gpu} GPU</b></div><button className={styles.entityLink} onClick={() => openQuotaEditor({ kind: "organization", name: org.name })}>管理配额 <Glyph name="chevron" size={14}/></button><button className={styles.entityLink} onClick={() => { go("projects"); setQuery(""); }}>查看项目 <Glyph name="chevron" size={14}/></button></article>)}</div></section>}
+          {section === "users" && <section className="ac-root" data-od-id="ac-users">
+            <div className="panel ac-list ac-directory">
+              <div className="ac-tools row wrap between">
+                <div className="segmented" role="tablist">
+                  <button type="button" role="tab" aria-selected={roleFilter === "All roles" && !query} className={roleFilter === "All roles" && !query ? "active" : ""} onClick={() => { setRoleFilter("All roles"); setQuery(""); }}>全部用户 {people.length}</button>
+                  <button type="button" role="tab" aria-selected={false} onClick={() => setQuery("")}>活跃 {activeCount}</button>
+                  <button type="button" role="tab" aria-selected={false} onClick={() => setQuery("")}>待激活 {pendingCount}</button>
+                  <button type="button" role="tab" aria-selected={false} onClick={() => setQuery("")}>已禁用 0</button>
+                </div>
+                <div className="row wrap ac-tools-input">
+                  <select className={styles.select + " select"} aria-label="全部角色" value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)}>
+                    <option value="All roles">全部角色</option>
+                    {roleOrder.map((role) => <option key={role} value={role}>{roleText(role)}</option>)}
+                  </select>
+                  <label className="ac-search">
+                    <Icon name="search" size={16} />
+                    <input type="search" className="input" placeholder="搜索姓名、邮箱或组织" aria-label="搜索姓名、邮箱或组织" value={query} onChange={(event) => setQuery(event.target.value)} />
+                  </label>
+                </div>
+              </div>
+              <div className="ac-book">
+                <section className="ac-roster" aria-label="成员列表">
+                  <div className="table-wrap ac-table">
+                    <table>
+                      <thead><tr><th>用户</th><th>组织</th><th>角色</th><th>成员关系（组织 / 项目）</th><th>状态</th><th>操作</th></tr></thead>
+                      <tbody>{visiblePeople.map((person) => (
+                        <tr key={person.email} aria-selected={selected.email === person.email} style={{ cursor: "pointer", background: selected.email === person.email ? "color-mix(in srgb, var(--tint) 75%, var(--surface))" : undefined }} onClick={() => setSelected(person)} data-od-id={`ac-user-row-${person.email}`}>
+                          <td><span className="row ac-address"><span className={`ac-avatar ${toneClass(people.indexOf(person))}`}>{person.initials || initialsOf(person.name)}</span><span><b>{person.name}</b><small>{person.email}</small></span></span></td>
+                          <td className="ac-org-cell">{orgNamesOf(person)[0] ?? "未加入组织"}</td>
+                          <td><span className={`ac-role ${roleClass(person.platformRole)}`}>{roleText(person.platformRole)}</span></td>
+                          <td><div className={styles.memberTags}>{person.memberships.map((membership) => <span className={styles.memberTag} key={`${membership.scope}-${membership.role}`}><span className={styles.memberScope}>{membership.scope}</span><span className={`${styles.roleBadge} ${styles[`badge${roleOrder.indexOf(membership.role)}`]}`}>{membership.role}</span></span>)}{person.memberships.length === 0 ? <span className={styles.dash}>未加入组织或项目</span> : null}</div></td>
+                          <td>{statusChip(person.status)}</td>
+                          <td><div className="row" style={{ gap: 12 }}><button type="button" className="link" onClick={(event) => { event.stopPropagation(); setSelected(person); setDialog("role"); }}>编辑角色</button><button type="button" className="link" style={{ color: "var(--red)" }} onClick={(event) => { event.stopPropagation(); setSelected(person); setDialog("remove"); }}>移除</button></div></td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                  {visiblePeople.length === 0 && <div className="empty">未找到匹配的用户</div>}
+                  <div className="ac-footer row between"><span>共 {visiblePeople.length} 人</span><div className="row"><button type="button" className="icon-btn" aria-label="上一页"><Icon name="chevron-left" size={16} /></button><span>1 / 1</span><button type="button" className="icon-btn" aria-label="下一页"><Icon name="chevron-right" size={16} /></button></div></div>
+                </section>
+                <aside className="ac-profile" aria-label="用户资料">
+                  <div className="ac-cover" aria-hidden="true">
+                    <svg viewBox="0 0 400 118" preserveAspectRatio="none">
+                      <g stroke="currentColor" fill="none" strokeWidth=".72">
+                        {Array.from({ length: 26 }, (_, i) => <ellipse key={i} cx={285 + i * 4} cy={120 - i * 2} rx={195 - i * 3} ry="69" transform={`rotate(${-34 + i * 0.74} 290 80)`} />)}
+                      </g>
+                    </svg>
+                  </div>
+                  <div className="ac-person">
+                    <div className="row between ac-bust">
+                      <span className={`ac-avatar ${toneClass(people.indexOf(selected))}`}>{selected.initials || initialsOf(selected.name)}</span>
+                      {statusChip(selected.status)}
+                    </div>
+                    <div className="ac-pname">{selected.name}</div>
+                    <button type="button" className="ac-mail row" title="复制邮箱" onClick={() => { navigator.clipboard?.writeText(selected.email).catch(() => undefined); announce("邮箱已复制"); }}>{selected.email} <Icon name="copy" size={14} /></button>
+                    <div className="ac-facts">
+                      <div className="row between ac-line"><span className="muted">所属组织</span><div>{orgNamesOf(selected).length ? orgNamesOf(selected).map((name) => <button key={name} type="button" className="link" onClick={() => go("organizations")}>{name}</button>) : <span className="muted">未加入组织</span>}</div></div>
+                      <div className="row between ac-line"><span className="muted">平台角色</span><div><span className={`ac-role ${roleClass(selected.platformRole)}`}>{roleText(selected.platformRole)}</span></div></div>
+                    </div>
+                    <h4>参与项目 <span>{selected.memberships.filter((m) => m.kind === "project").length}</span></h4>
+                    <div className="ac-project-tags">
+                      {selected.memberships.filter((m) => m.kind === "project").map((m) => <button key={m.scope} type="button" className="ac-tag" onClick={() => go("projects")}><Icon name="folder" size={15} />{m.scope} <Icon name="arrow-up-right" size={14} /></button>)}
+                      {selected.memberships.every((m) => m.kind !== "project") && <span className="small muted">暂无项目</span>}
+                    </div>
+                    <h4>权限范围</h4>
+                    <p className="muted">{selected.platformRole === "Platform Admin" ? "管理所有组织、账号与集群资源。" : selected.platformRole === "Org Admin" ? "管理所属组织内的项目和成员。" : selected.platformRole === "Project Admin" ? "管理所属项目内的成员和计算资源。" : selected.platformRole === "Project User" ? "在已加入的项目中使用分配的资源。" : "尚未分配角色。"}</p>
+                    <div className="ac-person-actions">
+                      <button type="button" className="btn primary" onClick={() => setDialog("role")}><Icon name="pencil" size={16} />编辑用户</button>
+                      <button type="button" className="btn" onClick={() => { setDialog("remove"); }}>{selected.status === "Active" ? "禁用账号" : "启用账号"}</button>
+                    </div>
+                  </div>
+                </aside>
+              </div>
+            </div>
+          </section>}
 
-          {section === "projects" && <section className={styles.sectionBlock}><div className={styles.toolbar}><label className={styles.search}><Glyph name="search" size={17}/><input placeholder="搜索项目、组织或 namespace..." value={query} onChange={(event) => setQuery(event.target.value)}/></label><select className={styles.select}><option>All organizations</option><option>Suanova</option><option>Healthcare AI</option></select><select className={styles.select}><option>All roles</option><option>Admin</option><option>Member</option></select></div><div className={styles.tableWrap}><table><thead><tr><th>项目</th><th>组织</th><th>Namespace</th><th>成员</th><th>配额下发</th><th>状态</th><th/></tr></thead><tbody>{projects.filter((item) => `${item.name} ${item.org} ${item.namespace}`.toLowerCase().includes(query.toLowerCase())).map((project) => <tr key={project.namespace}><td><span className={styles.projectName}><span className={styles.miniFolder}><Glyph name="folder" size={15}/></span><b>{project.name}</b></span></td><td>{project.org}</td><td><code>{project.namespace}</code></td><td>{project.members}</td><td><div className={styles.projectQuotaCell}><span className={project.quota === "Applied" ? styles.appliedTag : styles.pendingTag}><i/>{project.quota}</span><small>GPU {projectQuotas[project.name]?.gpu ?? 0} / {orgQuota.gpu}</small><button onClick={() => { setSelectedProject(project.name); openQuotaEditor({ kind: "project", name: project.name }); }}>管理配额</button></div></td><td><span className={styles.activeText}><i/>正常</span></td><td><button className={styles.rowLink} onClick={() => { setSelectedProject(project.name); setProjectTab("Members"); go("project-detail"); }}>查看</button></td></tr>)}</tbody></table></div><div className={styles.tableFoot}>显示第 1–4 条，共 36 个项目</div></section>}
+          {section === "organizations" && <section className="ac-root" data-od-id="ac-organizations">
+            <div className="panel ac-list">
+              <div className="ac-tools row wrap between">
+                <label className="ac-search">
+                  <Icon name="search" size={16} />
+                  <input type="search" className="input" placeholder="搜索组织名称或标识" aria-label="搜索组织名称或标识" value={query} onChange={(event) => setQuery(event.target.value)} />
+                </label>
+                {query && <button type="button" className="btn sm" onClick={() => setQuery("")}>清除</button>}
+              </div>
+              <div>
+                {organizations.filter((item) => `${item.name} ${item.slug}`.toLowerCase().includes(query.toLowerCase())).map((org, index) => {
+                  const orgMembers = people.filter((person) => orgNamesOf(person).includes(org.name));
+                  return <article className="ac-entity" key={org.slug}>
+                    <div className="row"><span className={`ac-icon ${toneClass(index)}`}><Icon name="building-2" size={20} /></span><div><button type="button" className="ac-title" onClick={() => openQuotaEditor({ kind: "organization", name: org.name })}>{org.name}</button><p className="muted small">{org.slug}</p></div></div>
+                    <div><small>团队成员</small><button type="button" className="ac-people row" onClick={() => announce(`${org.name} · ${orgMembers.length} 位成员`)}><span className="ac-faces">{orgMembers.slice(0, 4).map((person) => <span key={person.email} className={`ac-avatar ${toneClass(people.indexOf(person))}`}>{person.initials}</span>)}</span>{orgMembers.length} 人</button></div>
+                    <div><small>管理范围</small>{org.projects} 个项目 · {org.admins} 位管理员</div>
+                    <div><small>资源配额</small><b style={{ fontWeight: 550 }}>{org.quota.cpu} cores · {org.quota.memory} GiB · {org.quota.storage} TiB · {org.quota.gpu} GPU</b></div>
+                    <div className="row ac-end"><button type="button" className="btn sm" onClick={() => openQuotaEditor({ kind: "organization", name: org.name })}>管理配额</button><button type="button" className="link" onClick={() => { go("projects"); setQuery(""); }}>查看项目</button></div>
+                  </article>;
+                })}
+                {organizations.filter((item) => `${item.name} ${item.slug}`.toLowerCase().includes(query.toLowerCase())).length === 0 && <div className="empty">未找到组织</div>}
+              </div>
+            </div>
+          </section>}
+
+          {section === "projects" && <section className="ac-root" data-od-id="ac-projects">
+            <div className="panel ac-list">
+              <div className="ac-tools row wrap between">
+                <div className="row wrap ac-tools-input">
+                  <select className={styles.select + " select"} aria-label="全部组织"><option>全部组织</option>{organizations.map((org) => <option key={org.slug}>{org.name}</option>)}</select>
+                  <select className={styles.select + " select"} aria-label="全部角色"><option>全部角色</option><option>管理员</option><option>成员</option></select>
+                </div>
+                <label className="ac-search">
+                  <Icon name="search" size={16} />
+                  <input type="search" className="input" placeholder="搜索项目、组织或 namespace" aria-label="搜索项目、组织或 namespace" value={query} onChange={(event) => setQuery(event.target.value)} />
+                </label>
+              </div>
+              <div className="table-wrap ac-table">
+                <table>
+                  <thead><tr><th>项目</th><th>组织</th><th>Namespace</th><th>成员</th><th>配额下发</th><th>状态</th><th /></tr></thead>
+                  <tbody>{projects.filter((item) => `${item.name} ${item.org} ${item.namespace}`.toLowerCase().includes(query.toLowerCase())).map((project) => <tr key={project.namespace}>
+                    <td><span className="row" style={{ gap: 10 }}><span className={`ac-icon ${toneClass(projects.indexOf(project))}`} style={{ width: 32, height: 32, borderRadius: 9 }}><Icon name="folder" size={16} /></span><b>{project.name}</b></span></td>
+                    <td>{project.org}</td>
+                    <td><code>{project.namespace}</code></td>
+                    <td>{project.members}</td>
+                    <td><div className={styles.projectQuotaCell}><span className={project.quota === "Applied" ? styles.appliedTag : styles.pendingTag}><i />{project.quota}</span><small>GPU {projectQuotas[project.name]?.gpu ?? 0} / {orgQuota.gpu}</small><button type="button" onClick={() => { setSelectedProject(project.name); openQuotaEditor({ kind: "project", name: project.name }); }}>管理配额</button></div></td>
+                    <td><span className="status status-green">正常</span></td>
+                    <td><button type="button" className="btn sm" onClick={() => { setSelectedProject(project.name); setProjectTab("Members"); go("project-detail"); }}>查看</button></td>
+                  </tr>)}</tbody>
+                </table>
+              </div>
+              <div className={styles.tableFoot}>显示第 1–{projects.length} 条，共 {projects.length} 个项目</div>
+            </div>
+          </section>}
+
 
           {section === "project-detail" && <><div className={styles.tabs}>{["Overview", "Members", "Resources", "Quota", "Audit"].map((tab) => <button key={tab} className={`${styles.tab} ${projectTab === tab ? styles.tabOn : ""}`} onClick={() => setProjectTab(tab)}>{tab === "Overview" ? "总览" : tab === "Members" ? "成员" : tab === "Resources" ? "资源" : tab === "Quota" ? "配额" : "审计"}</button>)}</div>{projectTab === "Quota" ? <section className={styles.quotaBlock}><div className={styles.quotaTop}><div><h2>项目配额 · {selectedProject}</h2><p>配额是组织资源上限中的分配额度，不是瞬时用量保证。</p></div><button className={styles.buttonPrimary} onClick={() => openQuotaEditor({ kind: "project", name: selectedProject })}>编辑配额</button></div><div className={styles.quotaBars}>{quotaLabels.map(({key,label,unit}) => { const current = projectQuotas[selectedProject] ?? initialProjectQuotas["LLM 推理"]; const used = Math.round(current[key] * ({cpu:.62,memory:.72,storage:.54,gpu:.48}[key] ?? .5)); const percent = Math.min(100,Math.round(used/current[key]*100)); return <QuotaBar key={key} label={label} used={used} limit={current[key]} unit={unit} percent={percent}/>; })}</div><div className={styles.allocationNotice}><span className={styles.infoMark}>i</span><span>组织当前剩余：CPU {orgQuota.cpu - allocatedQuota.cpu} cores · Memory {orgQuota.memory - allocatedQuota.memory} GiB · Storage {orgQuota.storage - allocatedQuota.storage} TiB · GPU {orgQuota.gpu - allocatedQuota.gpu} cards。项目调整需保持分配合计不超过组织上限。</span></div><div className={styles.rolloutLine}><span className={styles.appliedTag}><i/> desired_version 4</span><span>→</span><span className={styles.pendingTag}><i/> applied_version 3 · 下发中</span></div></section> : projectTab === "Members" ? <section className={styles.sectionBlock}><div className={styles.sectionHead}><div><h2><Glyph name="users"/> 项目成员 <span className={styles.countTag}>12</span></h2><p>管理项目成员与角色。组织管理员自动继承管理员权限。</p></div><div className={styles.memberControls}><label className={styles.search}><Glyph name="search" size={17}/><input placeholder="搜索成员..." value={query} onChange={(event) => setQuery(event.target.value)}/></label><select className={styles.select}><option>全部角色</option><option>管理员</option><option>用户</option></select><button className={styles.buttonPrimary} onClick={() => setDialog("member")}><Glyph name="plus" size={15}/>添加成员</button></div></div><PeopleTable people={visiblePeople} onEdit={(person) => { setSelected(person); setDialog("role"); }} onRemove={(person) => { setSelected(person); setDialog("remove"); }}/><div className={styles.tableFoot}>显示 1–{visiblePeople.length} 条，共 12 名成员</div></section> : <div className={styles.sectionBlock}><div className={styles.detailEmpty}><Glyph name={projectTab === "Overview" ? "grid" : projectTab === "Audit" ? "clock" : "folder"} size={24}/><b>{projectTab === "Overview" ? "项目概览" : projectTab === "Resources" ? "Kubernetes 资源" : "项目审计事件"}</b><span>此交互原型重点展示项目成员和配额管理。其他详情可通过上方标签切换。</span></div></div>}</>}
 
@@ -312,7 +471,7 @@ export default function AccessControlPage() {
 
           {section === "audit" && <section className={styles.sectionBlock}><div className={styles.sectionHead}><div><h2><Glyph name="clock"/> 审计日志 <span className={styles.countTag}>Append-only</span></h2><p>管理操作与授权变更 · request_id 串联端到端调用</p></div><button className={styles.buttonSecondary} onClick={() => announce("审计日志已导出（演示）")}>导出 CSV</button></div><div className={styles.toolbar}><label className={styles.search}><Glyph name="search" size={17}/><input placeholder="搜索 Actor、操作、目标或 Request ID..." value={query} onChange={(event) => setQuery(event.target.value)}/></label><select className={styles.select}><option>所有操作</option><option>成员变更</option><option>角色变更</option></select><select className={styles.select}><option>最近 30 天</option><option>最近 7 天</option></select></div><EventTable events={events.filter((event) => `${event.action} ${event.target} ${event.actor}`.toLowerCase().includes(query.toLowerCase()))} audit/></section>}
 
-          <footer className={styles.pageFooter}><span><b>CubeStack IAM</b> · unified identity &amp; authorization</span><span>管理面由 IAM DB 授权 · 数据面由 SpiceDB 决策</span></footer>
+          <div className="vm-footlinks" style={{ justifyContent: "space-between" }}><span><b>CubeStack IAM</b> · unified identity &amp; authorization</span><span>管理面由 IAM DB 授权 · 数据面由 SpiceDB 决策</span></div>
         </div>
 
       {dialog && <div className={styles.modalBackdrop} role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDialog(null); }}><section className={`${styles.dialog} ${dialog === "create-user" || dialog === "create-organization" || dialog === "create-project" ? styles.dialogWide : ""}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className={styles.modalHead}><div><div className={styles.eyebrow}>IAM · CONTROL PLANE</div><h2 id="modal-title">{dialog === "member" ? "添加项目成员" : dialog === "role" ? "编辑成员角色" : dialog === "remove" ? "移除项目成员" : dialog === "create-user" ? "同步 Keycloak 用户" : dialog === "create-organization" ? "创建组织" : dialog === "create-project" ? "创建项目" : "编辑资源配额"}</h2></div><button className={styles.modalClose} onClick={() => setDialog(null)} aria-label="关闭">×</button></div>

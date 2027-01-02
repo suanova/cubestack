@@ -155,10 +155,11 @@ export function Card({
     <Box
       {...rest}
       sx={{
-        bgcolor: "background.default",
+        bgcolor: "background.paper",
         border: 1,
-        borderColor: "divider",
-        borderRadius: "var(--radius)",
+        borderColor: "var(--line)",
+        borderRadius: "16px",
+        boxShadow: "0 3px 10px #112b5404",
         overflow: "hidden",
         ...sx,
       }}
@@ -329,7 +330,7 @@ export function Btn({
       "&:hover:not([data-disabled])": { bgcolor: "color-mix(in oklch, var(--accent) 82%, black)" },
     },
     secondary: {
-      bgcolor: "background.default",
+      bgcolor: "background.paper",
       color: "text.primary",
       borderColor: "divider",
       "&:hover:not([data-disabled])": { borderColor: "var(--fg)" },
@@ -377,7 +378,7 @@ export const inputSx: SxProps<Theme> = {
   border: 1,
   borderColor: "divider",
   borderRadius: "var(--radius)",
-  bgcolor: "background.default",
+  bgcolor: "background.paper",
   color: "text.primary",
   font: "inherit",
   fontSize: 13.5,
